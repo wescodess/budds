@@ -8,18 +8,63 @@ import { buildVerifiedAcademicTranscript } from '~~/shared/learn-m2-transcript-e
 import DailyLoopEntry from '~/components/learn/daily-loop/DailyLoopEntry.vue'
 import type { LearnDailyLoopClient } from '~/composables/useLearnDailyLoop'
 
+const todayRouteHarness = vi.hoisted(() => ({
+  stubProps: null as Record<string, unknown> | null,
+  triggerStartSession: null as ((payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }) => void) | null,
+}))
+
+vi.mock('~/lib/learn-m2-daily-loop-entry', async () => {
+  const { defineComponent: defineComp, h: createVNode } = await import('vue')
+  const DailyLoopEntryRouteStub = defineComp({
+    name: 'DailyLoopEntryRouteStub',
+    props: {
+      enabled: { type: Boolean, default: false },
+      allowed: { type: Boolean, default: false },
+      checkingAccess: { type: Boolean, default: false },
+      todaySessionTitle: { type: String, default: null },
+      todaySessionLearningVoidId: { type: String, default: null },
+      todaySessionId: { type: String, default: null },
+    },
+    emits: ['start-session'],
+    setup(props, { emit }) {
+      todayRouteHarness.stubProps = props as unknown as Record<string, unknown>
+      todayRouteHarness.triggerStartSession = (payload) => {
+        emit('start-session', payload)
+      }
+      return () => createVNode('div', { 'data-testid': 'daily-loop-route-stub' }, props.todaySessionTitle ?? '')
+    },
+  })
+  return {
+    LEARN_M2_DAILY_LOOP_ENTRY_ENABLED: true,
+    LearnM2DailyLoopEntry: DailyLoopEntryRouteStub,
+  }
+})
+
+const todayQueryDataRef = ref<Record<string, unknown> | null>(null)
+const navigateToSpy = vi.fn()
+
 const accessAllowedRef = ref(true)
 const accessCheckingRef = ref(false)
 const accessHookSpy = vi.fn(() => ({
   allowed: computed(() => accessAllowedRef.value),
   checkingAccess: computed(() => accessCheckingRef.value),
+  treatmentContract: ref(null),
 }))
 
 mockNuxtImport('useLearnV2Access', () => () => accessHookSpy())
 mockNuxtImport('useConvex', () => () => ({
   query: vi.fn(),
   mutation: vi.fn(),
+  onUpdate: vi.fn(() => () => {}),
 }))
+mockNuxtImport('useConvexQuery', () => () => ({
+  data: todayQueryDataRef,
+  pending: ref(false),
+}))
+mockNuxtImport('useConvexMutation', () => () => ({
+  mutate: vi.fn(async () => ({})),
+}))
+mockNuxtImport('navigateTo', () => (...args: unknown[]) => navigateToSpy(...args))
 
 const FIXED_NOW_UTC_MS = Date.UTC(2026, 11, 14, 15, 0) // Monday Dec 14, 2026 15:00 UTC
 
@@ -662,6 +707,10 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     accessAllowedRef.value = true
     accessCheckingRef.value = false
     accessHookSpy.mockClear()
+    todayQueryDataRef.value = null
+    navigateToSpy.mockReset()
+    todayRouteHarness.stubProps = null
+    todayRouteHarness.triggerStartSession = null
   })
 
   it('renders nothing and fires 0 Convex queries/mutations in default off-mode and explicit enabled:false', async () => {
@@ -1066,7 +1115,7 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     await wrapper.get('[data-testid="daily-loop-check-progression-void_prob"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="daily-loop-progression-withdrawn-void_prob"]').text()).toContain('2 verified capability excluded due to withdrawn source lineage')
+    expect(wrapper.get('[data-testid="daily-loop-progression-withdrawn-void_prob"]').text()).toContain('2 verified capabilities excluded due to withdrawn source lineage')
     expect(wrapper.find('[data-testid="daily-loop-advance-toggle-void_prob"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="daily-loop-move-maintenance-void_prob"]').exists()).toBe(false)
     wrapper.unmount()
@@ -1381,5 +1430,606 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
 
     wrapper.unmount()
     host.remove()
+  })
+
+  it('Finding 1: keeps Practise unseen case unqueued on rejected mutation, shows Queuing… while in-flight, and wipes on disable (G-06)', async () => {
+    let rejectFirst!: (reason: Error) => void
+    let callCount = 0
+    const mock = createMockClient({
+      mutationHandlers: {
+        updateMisconceptionStatus: (args) => {
+          callCount += 1
+          if (callCount === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirst = reject
+            })
+          }
+          return {
+            enabled: true,
+            resolution: {
+              resolutionKey: `${String(args.tag).toLowerCase()}|${args.objectiveId ?? ''}|`,
+              tag: args.tag,
+              objectiveId: args.objectiveId ?? null,
+              learningVoidId: 'void_prob',
+              conceptKey: args.conceptKey ?? null,
+              status: args.status,
+              resolvedAt: null,
+              learnerNote: args.learnerNote ?? null,
+              revision: 2,
+              updatedAt: FIXED_NOW_UTC_MS,
+            },
+          }
+        },
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        initialPane: 'review',
+      },
+    })
+    await flushPromises()
+
+    const key = 'base_rate_neglect|obj_bayes|'
+    await wrapper.get(`[data-testid="daily-loop-misc-practice-toggle-${key}"]`).trigger('click')
+    const confirmBtn = wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${key}"]`)
+    expect(confirmBtn.text()).toBe('Confirm queue')
+    expect(confirmBtn.attributes('aria-pressed')).toBe('false')
+
+    await confirmBtn.trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(confirmBtn.text()).toBe('Queuing…')
+    expect(confirmBtn.attributes('aria-pressed')).toBe('false')
+    expect(confirmBtn.attributes('disabled')).toBeDefined()
+
+    // Server rejects: button MUST revert to Confirm queue, never stuck at Queued for next session.
+    rejectFirst(new Error('Database write timed out'))
+    await flushPromises()
+    expect(confirmBtn.text()).toBe('Confirm queue')
+    expect(confirmBtn.attributes('aria-pressed')).toBe('false')
+    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value[key]).toBeUndefined()
+    expect(wrapper.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Database write timed out')
+
+    // Subsequent confirmed retry marks it queued ONLY after server confirmation.
+    await confirmBtn.trigger('click')
+    await flushPromises()
+    expect(confirmBtn.text()).toBe('Queued for next session')
+    expect(confirmBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value[key]).toBe(true)
+
+    // Disable wipes queuedPracticeKeys immediately.
+    await wrapper.setProps({ enabled: false })
+    await flushPromises()
+    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value).toEqual({})
+    wrapper.unmount()
+  })
+
+  it('Finding 2: guards withdrawn-source locks against delayed proposal/refresh races, clears cached exports/previews, and keeps lock banner visible without proposal (G-01, G-08)', async () => {
+    const base = makeBaseResponses()
+    let proposalCallCount = 0
+    let resolveDelayedProposal!: (value: unknown) => void
+    const mock = createMockClient({
+      queryHandlers: {
+        getMissionProgressionProposal: () => {
+          proposalCallCount += 1
+          if (proposalCallCount === 1) {
+            return structuredClone(base.getMissionProgressionProposal)
+          }
+          return new Promise((resolve) => {
+            resolveDelayedProposal = resolve
+          })
+        },
+      },
+      mutationHandlers: {
+        advanceMissionToNextLevel: () => {
+          throw new Error('source_lineage_withdrawn')
+        },
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        initialPane: 'portfolio',
+        downloadHandler: () => true,
+      },
+    })
+    await flushPromises()
+
+    // Populate cached exports & load progression proposal + open advance confirmation panel.
+    await wrapper.vm.dailyLoop.exportIcsSchedule()
+    await wrapper.vm.dailyLoop.exportAcademicTranscript('markdown')
+    expect(wrapper.vm.dailyLoop.lastIcsExport.value).not.toBeNull()
+    expect(wrapper.vm.dailyLoop.lastTranscriptExportAt.value).not.toBeNull()
+
+    await wrapper.get('[data-testid="daily-loop-check-progression-void_prob"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="daily-loop-advance-toggle-void_prob"]').trigger('click')
+    expect(wrapper.find('[data-testid="daily-loop-advance-panel-void_prob"]').exists()).toBe(true)
+
+    // Start a delayed loadProgressionProposal (simulating an in-flight pre-withdrawal query).
+    const delayedProposalPromise = wrapper.vm.dailyLoop.loadProgressionProposal('void_prob')
+
+    // Trigger advance mutation that fails with withdrawn source error.
+    await wrapper.get('[data-testid="daily-loop-advance-confirm-btn-void_prob"]').trigger('click')
+    await flushPromises()
+
+    // Cached exports & proposal cleared immediately; lock notice visible even without progressionProposals['void_prob'];
+    // Level N+1 button and advance panel hidden.
+    expect(wrapper.vm.dailyLoop.withdrawnLockedSubjectIds.value).toContain('void_prob')
+    expect(wrapper.vm.dailyLoop.progressionProposals.value.void_prob).toBeUndefined()
+    expect(wrapper.vm.dailyLoop.lastIcsExport.value).toBeNull()
+    expect(wrapper.vm.dailyLoop.lastTranscriptExportAt.value).toBeNull()
+    expect(wrapper.find('[data-testid="daily-loop-progression-withdrawn-void_prob"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="daily-loop-check-progression-void_prob"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="daily-loop-advance-panel-void_prob"]').exists()).toBe(false)
+
+    // Delayed pre-withdrawal proposal resolves with eligibleForProgression:true -> MUST NOT unlock or repopulate!
+    resolveDelayedProposal(structuredClone(base.getMissionProgressionProposal))
+    await delayedProposalPromise
+    await flushPromises()
+    expect(wrapper.vm.dailyLoop.withdrawnLockedSubjectIds.value).toContain('void_prob')
+    expect(wrapper.vm.dailyLoop.progressionProposals.value.void_prob).toBeUndefined()
+    expect(wrapper.find('[data-testid="daily-loop-progression-withdrawn-void_prob"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // Global withdrawal lock clears hydrated caches immediately and invalidates older in-flight refreshAll().
+    let portfolioCall = 0
+    let resolveStaleRefresh!: (value: unknown) => void
+    let resolvePostWithdrawalRefresh!: (value: unknown) => void
+    const mockGlobal = createMockClient({
+      queryHandlers: {
+        listSubjectPortfolio: () => {
+          portfolioCall += 1
+          if (portfolioCall === 1) return structuredClone(base.listSubjectPortfolio)
+          if (portfolioCall === 2) {
+            return new Promise((resolve) => {
+              resolveStaleRefresh = resolve
+            })
+          }
+          return new Promise((resolve) => {
+            resolvePostWithdrawalRefresh = resolve
+          })
+        },
+      },
+      mutationHandlers: {
+        selectDailyEnergyMode: () => {
+          throw new Error('source_lineage_withdrawn')
+        },
+      },
+    })
+
+    const wrapperGlobal = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockGlobal.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        downloadHandler: () => true,
+      },
+    })
+    await flushPromises()
+
+    await wrapperGlobal.vm.dailyLoop.exportIcsSchedule()
+    await wrapperGlobal.vm.dailyLoop.exportAcademicTranscript('json')
+    await wrapperGlobal.vm.dailyLoop.previewSubjectActivation(base.listSubjectPortfolio.subjects[3]!)
+    expect(wrapperGlobal.vm.dailyLoop.feasibilityPreview.value).not.toBeNull()
+
+    // Start an older refreshAll (call 2), then trigger global withdrawal via selectEnergyMode.
+    const olderRefresh = wrapperGlobal.vm.dailyLoop.refreshAll()
+    await wrapperGlobal.vm.dailyLoop.selectEnergyMode('minimum_15')
+
+    // All hydrated refs cleared immediately before post-withdrawal refresh finishes.
+    expect(wrapperGlobal.vm.dailyLoop.portfolio.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.timetableState.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.weeklyReview.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.misconceptionRegister.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.feasibilityPreview.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.progressionProposals.value).toEqual({})
+    expect(wrapperGlobal.vm.dailyLoop.lastIcsExport.value).toBeNull()
+    expect(wrapperGlobal.vm.dailyLoop.lastTranscriptExportAt.value).toBeNull()
+
+    // Resolving the older pre-withdrawal refresh MUST NOT repopulate stale data.
+    resolveStaleRefresh(structuredClone(base.listSubjectPortfolio))
+    await olderRefresh
+    await flushPromises()
+    expect(wrapperGlobal.vm.dailyLoop.portfolio.value).toBeNull()
+
+    // Resolving the post-withdrawal refresh hydrates cleanly with fresh server data.
+    const refreshedPortfolio = structuredClone(base.listSubjectPortfolio)
+    refreshedPortfolio.subjects = [refreshedPortfolio.subjects[1]!]
+    resolvePostWithdrawalRefresh(refreshedPortfolio)
+    await flushPromises()
+    expect(wrapperGlobal.vm.dailyLoop.portfolio.value?.subjects.map(s => s.learningVoidId)).toEqual(['void_ds'])
+    wrapperGlobal.unmount()
+  })
+
+  it('Finding 3: prevents cross-subject session launch and title bleed in today.vue and TodayBriefingPane', async () => {
+    // Part A: TodayBriefingPane does NOT bleed todaySessionTitle across mismatched subject/session IDs.
+    const mock = createMockClient()
+    const wrapperBriefing = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        todaySessionTitle: 'Explain Subject A gravity',
+        todaySessionLearningVoidId: 'void_other',
+        todaySessionId: 'sess_other',
+      },
+    })
+    await flushPromises()
+    expect(wrapperBriefing.get('[data-testid="daily-loop-today-title"]').text()).toBe('Applied Probability & Bayes')
+    expect(wrapperBriefing.get('[data-testid="daily-loop-today-title"]').text()).not.toContain('Explain Subject A gravity')
+
+    await wrapperBriefing.setProps({
+      todaySessionLearningVoidId: 'void_prob',
+      todaySessionId: 'sess_prob_999',
+    })
+    await flushPromises()
+    expect(wrapperBriefing.get('[data-testid="daily-loop-today-title"]').text()).toBe('Applied Probability & Bayes')
+
+    await wrapperBriefing.setProps({
+      todaySessionLearningVoidId: 'void_prob',
+      todaySessionId: 'sess_prob_1',
+    })
+    await flushPromises()
+    expect(wrapperBriefing.get('[data-testid="daily-loop-today-title"]').text()).toBe('Explain Subject A gravity')
+    wrapperBriefing.unmount()
+
+    // Part B: today.vue handleDailyLoopStartSession never launches Subject A candidate for Subject B,
+    // routes directly to /app/learn/:voidId/sessions/:sessionId when both IDs exist, and passes candidate IDs down.
+    todayQueryDataRef.value = {
+      status: 'ready',
+      learningVoidId: 'void_A',
+      sessionId: 'sess_A',
+      sessionRevision: 1,
+      content: { revision: 2 },
+      plan: { recordRevision: 3, blueprintRecordRevision: 4 },
+      objective: { title: 'Subject A Objective', estimatedMinutes: 25 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+    }
+    const TodayPage = await import('~/pages/app/learn/today.vue')
+    const wrapperPage = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['candidate'],
+            template: '<section data-testid="today-session-launched">{{ candidate.learningVoidId }}:{{ candidate.studySessionId }}</section>',
+          },
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapperPage.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
+    expect(todayRouteHarness.stubProps?.todaySessionTitle).toBe('Subject A Objective')
+    expect(todayRouteHarness.stubProps?.todaySessionLearningVoidId).toBe('void_A')
+    expect(todayRouteHarness.stubProps?.todaySessionId).toBe('sess_A')
+
+    // Subject B with both voidId + sessionId -> navigates directly to session route, never launches Subject A.
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_B', studySessionId: 'sess_B', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapperPage.find('[data-testid="today-session-launched"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_B/sessions/sess_B')
+
+    // Subject B without studySessionId -> navigates to Subject B overview, NEVER launches Subject A candidate!
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_B', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapperPage.find('[data-testid="today-session-launched"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_B')
+
+    // Subject A with different sessionId -> navigates directly to that session route.
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_A', studySessionId: 'sess_A2', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapperPage.find('[data-testid="today-session-launched"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_A/sessions/sess_A2')
+
+    // Exact match for Subject A + sess_A -> launches inline TodaySession.
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_A', studySessionId: 'sess_A', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapperPage.get('[data-testid="today-session-launched"]').text()).toBe('void_A:sess_A')
+    wrapperPage.unmount()
+  })
+
+  it('Finding 4: resets native <select> DOM values back to confirmed props when subject or misconception mutations reject', async () => {
+    const mock = createMockClient({
+      mutationHandlers: {
+        upsertSubjectPortfolioSettings: () => {
+          throw new Error('Portfolio save rejected')
+        },
+        updateMisconceptionStatus: () => {
+          throw new Error('Misconception save rejected')
+        },
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        initialPane: 'portfolio',
+      },
+    })
+    await flushPromises()
+
+    const lifecycleSelect = wrapper.get('[data-testid="daily-loop-lifecycle-void_ds"]')
+    await lifecycleSelect.setValue('paused')
+    await flushPromises()
+    expect((lifecycleSelect.element as HTMLSelectElement).value).toBe('active')
+
+    const prioritySelect = wrapper.get('[data-testid="daily-loop-priority-void_prob"]')
+    await prioritySelect.setValue('low')
+    await flushPromises()
+    expect((prioritySelect.element as HTMLSelectElement).value).toBe('high')
+
+    await wrapper.get('[data-testid="daily-loop-nav-review"]').trigger('click')
+    await flushPromises()
+    const statusSelect = wrapper.get('[data-testid="daily-loop-misc-status-base_rate_neglect|obj_bayes|"]')
+    await statusSelect.setValue('resolved')
+    await flushPromises()
+    expect((statusSelect.element as HTMLSelectElement).value).toBe('active')
+    wrapper.unmount()
+  })
+
+  it('Finding 5: moves keyboard focus to PortfolioTradeoffPane heading after async pane swap from clicking a paused subject (G-08)', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    let resolveFeasibility!: (value: unknown) => void
+    const mock = createMockClient({
+      queryHandlers: {
+        previewSubjectFeasibility: () => new Promise((resolve) => {
+          resolveFeasibility = resolve
+        }),
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      attachTo: host,
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    // Still on Today while async feasibility preview is pending.
+    expect(wrapper.find('[data-testid="daily-loop-pane-today"]').exists()).toBe(true)
+
+    resolveFeasibility(makeBaseResponses().previewSubjectFeasibility)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="daily-loop-pane-portfolio"]').exists()).toBe(true)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="daily-loop-portfolio-title"]').element)
+
+    wrapper.unmount()
+    host.remove()
+  })
+
+  it('Finding 6: preserves confirmed accepted lighter-week target after refreshAll returns a recomputed lower suggestion', async () => {
+    const base = makeBaseResponses()
+    let reviewCalls = 0
+    const mock = createMockClient({
+      queryHandlers: {
+        getWeeklyReviewSummary: () => {
+          reviewCalls += 1
+          if (reviewCalls === 1) {
+            return structuredClone(base.getWeeklyReviewSummary)
+          }
+          const recomputed = structuredClone(base.getWeeklyReviewSummary)
+          recomputed.summary.weeklyBudgetCapMinutes = 210
+          recomputed.summary.suggestedWeeklyTargetMinutes = 165 // 2h 45m recomputed lower suggestion
+          recomputed.summary.shouldSuggestEasing = true
+          return recomputed
+        },
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        initialPane: 'review',
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="daily-loop-ease-accept"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.vm.dailyLoop.acceptedEasingTargetMinutes.value).toBe(210)
+    expect(wrapper.get('[data-testid="daily-loop-easing-strip"]').text()).toContain('3h 30m')
+    expect(wrapper.get('[data-testid="daily-loop-easing-strip"]').text()).not.toContain('2h 45m')
+    expect(wrapper.get('[data-testid="daily-loop-easing-message"]').text()).toContain('Saved: Next week eased to 3h 30m')
+    wrapper.unmount()
+  })
+
+  it('Finding 7: hydrates non-mutating missed-session reflow previews, surfaces partial unplaced reasons, handles 0-reflow completion, and checks downloadFile failures', async () => {
+    const base = makeBaseResponses()
+
+    // 7A: previewMissedReflow runs during hydration (apply:false) and surfaces slot preview even when consecutiveMissedDays === 0.
+    const mockPreview = createMockClient({
+      queryHandlers: {
+        getWeeklyReviewSummary: () => {
+          const summary = structuredClone(base.getWeeklyReviewSummary)
+          summary.summary.consecutiveMissedDays = 0
+          return summary
+        },
+      },
+    })
+    const wrapperPreview = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockPreview.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        downloadHandler: () => false,
+      },
+    })
+    await flushPromises()
+
+    expect(mockPreview.mutationCalls).toContainEqual({
+      name: 'learnM2DailyLoop:reflowCrossSubjectMissedSessions',
+      args: { nowUtcMs: FIXED_NOW_UTC_MS, horizonDays: 14, apply: false },
+    })
+    expect(wrapperPreview.find('[data-testid="daily-loop-reflow-strip"]').exists()).toBe(true)
+    expect(wrapperPreview.get('[data-testid="daily-loop-reflow-accept"]').text()).toMatch(/Reflow to Thu.*19:15/)
+
+    // Verify failed downloadHandler does NOT announce export success or set lastIcsExport / lastTranscriptExportAt.
+    await wrapperPreview.get('[data-testid="daily-loop-export-ics"]').trigger('click')
+    await flushPromises()
+    expect(wrapperPreview.vm.dailyLoop.lastIcsExport.value).toBeNull()
+    expect(wrapperPreview.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Could not start the calendar file download')
+    const transcriptOk = await wrapperPreview.vm.dailyLoop.exportAcademicTranscript('markdown')
+    expect(transcriptOk).toBe(false)
+    expect(wrapperPreview.vm.dailyLoop.lastTranscriptExportAt.value).toBeNull()
+    wrapperPreview.unmount()
+
+    // 7B: Partial placement (BOTH reflowedSessions.length > 0 AND unplacedSessions.length > 0) shows reflowed slot AND unplaced reason.
+    const mockPartial = createMockClient({
+      mutationHandlers: {
+        reflowCrossSubjectMissedSessions: args => ({
+          enabled: true,
+          applied: args.apply !== false,
+          inventoryTruncated: false,
+          result: {
+            version: 'learn-v2.m2-timetable.v1',
+            timezone: 'UTC',
+            reflowedSessions: [
+              {
+                studySessionId: 'sess_missed_1',
+                learningVoidId: 'void_ds',
+                subjectTitle: 'Distributed Systems',
+                previousStartAt: Date.UTC(2026, 11, 13, 18, 0),
+                newStartAt: Date.UTC(2026, 11, 17, 19, 15),
+                newEndAt: Date.UTC(2026, 11, 17, 19, 40),
+                localDate: '2026-12-17',
+                offsetMinutes: 0,
+                durationMinutes: 25,
+              },
+            ],
+            unplacedSessions: [
+              { studySessionId: 'sess_missed_2', learningVoidId: 'void_es', reason: 'weekly_budget_exhausted' },
+            ],
+            totalReflowed: 1,
+            totalUnplaced: 1,
+            hasOverlaps: false,
+            inventoryTruncated: false,
+          },
+        }),
+      },
+    })
+    const wrapperPartial = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockPartial.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-heading"]').text()).toContain('1 session could not fit')
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-body"]').text()).toContain('weekly study budget is full')
+
+    await wrapperPartial.get('[data-testid="daily-loop-reflow-accept"]').trigger('click')
+    await flushPromises()
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-heading"]').text()).toContain('Moved Distributed Systems')
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-heading"]').text()).toContain('1 session still unplaced')
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-body"]').text()).toContain('Reflowed 1 session')
+    expect(wrapperPartial.get('[data-testid="daily-loop-reflow-body"]').text()).toContain('weekly study budget is full')
+    wrapperPartial.unmount()
+
+    // 7C: applied && totalReflowed === 0 && totalUnplaced === 0 shows clean completion copy (never stale "Yesterday's study session stayed open").
+    const mockZeroApply = createMockClient({
+      mutationHandlers: {
+        reflowCrossSubjectMissedSessions: (args) => {
+          if (args.apply === false) {
+            return {
+              enabled: true,
+              applied: false,
+              inventoryTruncated: false,
+              result: {
+                version: 'learn-v2.m2-timetable.v1',
+                timezone: 'UTC',
+                reflowedSessions: [
+                  {
+                    studySessionId: 'sess_missed_1',
+                    learningVoidId: 'void_ds',
+                    subjectTitle: 'Distributed Systems',
+                    previousStartAt: Date.UTC(2026, 11, 13, 18, 0),
+                    newStartAt: Date.UTC(2026, 11, 17, 19, 15),
+                    newEndAt: Date.UTC(2026, 11, 17, 19, 40),
+                    localDate: '2026-12-17',
+                    offsetMinutes: 0,
+                    durationMinutes: 25,
+                  },
+                ],
+                unplacedSessions: [],
+                totalReflowed: 1,
+                totalUnplaced: 0,
+                hasOverlaps: false,
+                inventoryTruncated: false,
+              },
+            }
+          }
+          return {
+            enabled: true,
+            applied: true,
+            inventoryTruncated: false,
+            result: {
+              version: 'learn-v2.m2-timetable.v1',
+              timezone: 'UTC',
+              reflowedSessions: [],
+              unplacedSessions: [],
+              totalReflowed: 0,
+              totalUnplaced: 0,
+              hasOverlaps: false,
+              inventoryTruncated: false,
+            },
+          }
+        },
+      },
+    })
+    const wrapperZero = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockZeroApply.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperZero.get('[data-testid="daily-loop-reflow-accept"]').trigger('click')
+    await flushPromises()
+    expect(wrapperZero.get('[data-testid="daily-loop-reflow-heading"]').text()).toBe('No open sessions needed reflow')
+    expect(wrapperZero.get('[data-testid="daily-loop-reflow-heading"]').text()).not.toContain('Yesterday')
+    expect(wrapperZero.get('[data-testid="daily-loop-reflow-body"]').text()).toContain('already placed')
+    wrapperZero.unmount()
   })
 })

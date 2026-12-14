@@ -71,6 +71,8 @@ const props = defineProps<{
   tradeoffOptions: readonly DailyLoopFeasibilityTradeoffOption[]
   selectedTradeoffId: string | null
   easingDecision: 'accepted' | 'kept' | null
+  acceptedEasingTargetMinutes: number | null
+  queuedPracticeKeys: Readonly<Record<string, boolean>>
   expandingMapsDisabledByServer: boolean
   progressionProposals: Readonly<Record<string, DailyLoopProgressionProposalDto>>
   progressionLoadingIds: Readonly<Record<string, boolean>>
@@ -80,6 +82,8 @@ const props = defineProps<{
   actionFeedback: DailyLoopActionFeedback | null
   liveAnnouncement: string
   todaySessionTitle?: string | null
+  todaySessionLearningVoidId?: string | null
+  todaySessionId?: string | null
   todaySessionBriefing?: string | null
 }>()
 
@@ -160,11 +164,7 @@ async function focusActivePaneHeading() {
 
 function handleSelectPane(pane: DailyLoopPane, focusSubjectId?: string | null) {
   mobileIndexExpanded.value = false
-  const changed = pane !== props.activePane
   emit('select-pane', pane, focusSubjectId)
-  if (changed) {
-    void focusActivePaneHeading()
-  }
 }
 
 function handleSelectSubject(subject: DailyLoopPortfolioSubjectDto) {
@@ -175,8 +175,15 @@ function handleSelectSubject(subject: DailyLoopPortfolioSubjectDto) {
   else {
     emit('select-pane', 'portfolio', subject.learningVoidId)
   }
-  void focusActivePaneHeading()
 }
+
+// Move keyboard focus to the newly active pane heading on every pane transition,
+// including async transitions such as clicking a paused subject to preview feasibility.
+watch(() => props.activePane, (nextPane, prevPane) => {
+  if (nextPane !== prevPane) {
+    void focusActivePaneHeading()
+  }
+})
 
 // Keep keyboard focus anchored if a sync error strip disappears after retry.
 watch(() => props.syncError, (nextError, prevError) => {
@@ -400,6 +407,8 @@ function feedbackBorderClass(tone: DailyLoopActionFeedback['tone']): string {
         :preserved-misconception="preservedMisconception"
         :last-ics-export="lastIcsExport"
         :today-session-title="todaySessionTitle"
+        :today-session-learning-void-id="todaySessionLearningVoidId"
+        :today-session-id="todaySessionId"
         :today-session-briefing="todaySessionBriefing"
         :busy-action="busyAction"
         :cta-disabled="ctaDisabled"
@@ -444,6 +453,8 @@ function feedbackBorderClass(tone: DailyLoopActionFeedback['tone']): string {
         :misconception-register="misconceptionRegister"
         :misconception-filter="misconceptionFilter"
         :easing-decision="easingDecision"
+        :accepted-easing-target-minutes="acceptedEasingTargetMinutes"
+        :queued-practice-keys="queuedPracticeKeys"
         :busy-action="busyAction"
         :cta-disabled="ctaDisabled"
         @update:misconception-filter="emit('update:misconceptionFilter', $event)"

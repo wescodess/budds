@@ -69,7 +69,7 @@ const liveCandidate = computed(() => {
   if (result.value?.status !== 'ready') return null
   const row = result.value
   const admission = row.admittedChecks?.find(({ destination }) => destination.kind === 'today' && destination.studySessionId === row.sessionId)
-  return { studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), ...(row.assessmentPurpose ? { assessmentPurpose: row.assessmentPurpose } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, teachingProjection: row.teachingProjection ?? null, progress: { retained: 0, independent: 0, total: 0 } }
+  return { ...(row.learningVoidId ? { learningVoidId: row.learningVoidId } : {}), studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), ...(row.assessmentPurpose ? { assessmentPurpose: row.assessmentPurpose } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, teachingProjection: row.teachingProjection ?? null, progress: { retained: 0, independent: 0, total: 0 } }
 })
 const retainedCandidate = shallowRef<NonNullable<typeof liveCandidate.value> | null>(null)
 watch(liveCandidate, (value) => {
@@ -98,8 +98,15 @@ const showDailyLoopDesk = computed(() =>
 )
 function handleDailyLoopStartSession(payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }) {
   if (!LEARN_M2_DAILY_LOOP_ENTRY_ENABLED) return
-  if (candidate.value && (!payload.studySessionId || candidate.value.studySessionId === payload.studySessionId)) {
+  const current = candidate.value
+  const sessionMatches = !payload.studySessionId || (current !== null && current.studySessionId === payload.studySessionId)
+  const voidMatches = !payload.learningVoidId || (current !== null && current.learningVoidId === payload.learningVoidId)
+  if (current && sessionMatches && voidMatches) {
     beginSession()
+    return
+  }
+  if (payload.learningVoidId && payload.studySessionId) {
+    void navigateTo(`/app/learn/${encodeURIComponent(payload.learningVoidId)}/sessions/${encodeURIComponent(payload.studySessionId)}`)
     return
   }
   if (payload.learningVoidId) {
@@ -131,6 +138,8 @@ function leaveSession() {
       :allowed="allowed"
       :checking-access="checkingAccess"
       :today-session-title="candidate?.objectiveTitle ?? null"
+      :today-session-learning-void-id="candidate?.learningVoidId ?? null"
+      :today-session-id="candidate?.studySessionId ?? null"
       @start-session="handleDailyLoopStartSession"
     />
     <template v-else-if="!result || result.status === 'pending'">

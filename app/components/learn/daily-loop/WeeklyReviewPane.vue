@@ -24,6 +24,8 @@ const props = defineProps<{
   misconceptionRegister: DailyLoopMisconceptionRegisterDto | null
   misconceptionFilter: 'all' | M2MisconceptionStatus
   easingDecision: 'accepted' | 'kept' | null
+  acceptedEasingTargetMinutes: number | null
+  queuedPracticeKeys: Readonly<Record<string, boolean>>
   busyAction: string | null
   ctaDisabled: boolean
 }>()
@@ -48,7 +50,6 @@ defineExpose({
 })
 
 const expandedPracticeKey = ref<string | null>(null)
-const queuedPracticeKeys = ref<Record<string, boolean>>({})
 
 const FILTERS: ReadonlyArray<{ value: 'all' | M2MisconceptionStatus, label: string }> = [
   { value: 'all', label: 'All' },
@@ -71,6 +72,11 @@ const showEasingPrompt = computed(() =>
   ),
 )
 
+const showEasingStrip = computed(() =>
+  showEasingPrompt.value
+  || (props.easingDecision === 'accepted' && props.acceptedEasingTargetMinutes !== null),
+)
+
 const headerPill = computed(() => {
   if (showEasingPrompt.value && props.easingDecision === null) {
     return { tone: 'attention' as const, label: 'Load easing available' }
@@ -90,11 +96,23 @@ const recurringBlockerText = computed(() => {
   return missed === 1 ? '1 missed study day this week' : `${missed} consecutive missed days`
 })
 
-const easingMessage = computed(() => {
+const easingHeading = computed(() => {
+  if (props.easingDecision === 'accepted' && props.acceptedEasingTargetMinutes !== null) {
+    return `Next week eased to ${formatBudgetMinutes(props.acceptedEasingTargetMinutes)}`
+  }
   const suggested = props.weeklyReview?.suggestedWeeklyTargetMinutes
+  const missedDays = props.weeklyReview?.consecutiveMissedDays ?? 0
+  if (suggested !== null && suggested !== undefined) {
+    return `Ease next week to ${formatBudgetMinutes(suggested)} after ${missedDays} consecutive missed ${missedDays === 1 ? 'day' : 'days'}?`
+  }
+  return 'Load easing available'
+})
+
+const easingMessage = computed(() => {
+  const confirmedTarget = props.acceptedEasingTargetMinutes ?? props.weeklyReview?.suggestedWeeklyTargetMinutes
   const currentCap = props.weeklyReview?.weeklyBudgetCapMinutes ?? 300
-  if (props.easingDecision === 'accepted' && suggested) {
-    return `Saved: Next week eased to ${formatBudgetMinutes(suggested)}. Completed minutes and mastery rungs stay unchanged.`
+  if (props.easingDecision === 'accepted' && confirmedTarget) {
+    return `Saved: Next week eased to ${formatBudgetMinutes(confirmedTarget)}. Completed minutes and mastery rungs stay unchanged.`
   }
   if (props.easingDecision === 'kept') {
     return `Kept current ${formatBudgetMinutes(currentCap)} weekly pace.`
@@ -138,10 +156,6 @@ function togglePracticeStrip(resolutionKey: string) {
 }
 
 function handleConfirmQueue(item: DailyLoopMisconceptionItemDto) {
-  queuedPracticeKeys.value = {
-    ...queuedPracticeKeys.value,
-    [item.resolutionKey]: true,
-  }
   emit('queue-practice', item)
 }
 
@@ -149,6 +163,7 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
   const select = event.target as HTMLSelectElement
   const nextStatus = select.value as M2MisconceptionStatus
   if (nextStatus === item.status) return
+  select.value = item.status
   emit('update-misconception-status', {
     tag: item.tag,
     objectiveId: item.objectiveId,
@@ -224,7 +239,7 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
     </div>
 
     <div
-      v-if="showEasingPrompt && weeklyReview?.suggestedWeeklyTargetMinutes"
+      v-if="showEasingStrip"
       role="status"
       data-testid="daily-loop-easing-strip"
       class="flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5 rounded-r-lg border border-border border-l-[3px] border-l-primary bg-card px-3.5 py-3"
@@ -233,7 +248,7 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
         <Clock class="mt-0.5 size-5 shrink-0 text-primary" aria-hidden="true" />
         <div class="min-w-0">
           <p class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
-            Ease next week to {{ formatBudgetMinutes(weeklyReview.suggestedWeeklyTargetMinutes) }} after {{ weeklyReview.consecutiveMissedDays }} consecutive missed days?
+            {{ easingHeading }}
           </p>
           <p
             data-testid="daily-loop-easing-message"
@@ -245,7 +260,7 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
       </div>
 
       <div
-        v-if="easingDecision === null"
+        v-if="easingDecision === null && weeklyReview?.suggestedWeeklyTargetMinutes"
         class="flex flex-wrap items-center gap-2"
       >
         <button
@@ -443,7 +458,9 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
                 :class="DAILY_LOOP_BTN_OUTLINE"
                 @click="handleConfirmQueue(item)"
               >
-                {{ queuedPracticeKeys[item.resolutionKey] ? 'Queued for next session' : 'Confirm queue' }}
+                {{ busyAction === `misconception:${item.tag}`
+                  ? 'Queuing…'
+                  : (queuedPracticeKeys[item.resolutionKey] ? 'Queued for next session' : 'Confirm queue') }}
               </button>
             </div>
           </div>

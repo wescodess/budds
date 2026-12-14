@@ -134,6 +134,8 @@ export interface UseLearnDailyLoopReturn {
   tradeoffOptions: ComputedRef<readonly DailyLoopFeasibilityTradeoffOption[]>
   selectedTradeoffId: Ref<string | null>
   easingDecision: Ref<'accepted' | 'kept' | null>
+  acceptedEasingTargetMinutes: Ref<number | null>
+  queuedPracticeKeys: Ref<Record<string, boolean>>
   progressionProposals: Ref<Record<string, DailyLoopProgressionProposalDto>>
   progressionLoadingIds: Ref<Record<string, boolean>>
   withdrawnLockedSubjectIds: Ref<readonly string[]>
@@ -208,14 +210,22 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       liveAccess.value = accessScope.run(() => useLearnV2Access()) ?? null
     }
     if (!options.client && !defaultConvexClient && import.meta.client) {
-      const rawConvex = useConvex() as unknown as {
+      type RawConvexClient = {
         query?: (ref: unknown, args: Record<string, unknown>) => Promise<unknown>
         mutation?: (ref: unknown, args: Record<string, unknown>) => Promise<unknown>
-      } | null
+      }
+      let rawConvex: RawConvexClient | null = null
+      try {
+        rawConvex = useConvex() as unknown as RawConvexClient | null
+      }
+      catch {
+        // Unavailable in isolated test harnesses without a mounted Nuxt Convex plugin.
+      }
       if (rawConvex && typeof rawConvex.query === 'function' && typeof rawConvex.mutation === 'function') {
+        const boundConvex = rawConvex
         defaultConvexClient = {
-          query: (ref, args) => rawConvex.query!(ref, args) as Promise<never>,
-          mutation: (ref, args) => rawConvex.mutation!(ref, args) as Promise<never>,
+          query: (ref, args) => boundConvex.query!(ref, args) as Promise<never>,
+          mutation: (ref, args) => boundConvex.mutation!(ref, args) as Promise<never>,
         }
       }
     }
@@ -288,6 +298,8 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   const feasibilityPreview = ref<DailyLoopFeasibilityPreviewState | null>(null)
   const selectedTradeoffId = ref<string | null>(null)
   const easingDecision = ref<'accepted' | 'kept' | null>(null)
+  const acceptedEasingTargetMinutes = ref<number | null>(null)
+  const queuedPracticeKeys = ref<Record<string, boolean>>({})
   const progressionProposals = ref<Record<string, DailyLoopProgressionProposalDto>>({})
   const progressionLoadingIds = ref<Record<string, boolean>>({})
   const withdrawnLockedSubjectIds = ref<string[]>([])
@@ -296,9 +308,12 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
 
   // Monotonic generation tokens guarding every async boundary (G-08):
   // - `wipeEpoch` increments on disable/refusal/wipe to invalidate ALL in-flight reads & mutations.
-  // - `refreshToken` increments on every `refreshAll()` so slower overlapping reads never overwrite newer ones.
+  // - `refreshToken` increments on every `refreshAll()` and withdrawal lock so older reads never overwrite newer ones.
+  // - `progressionEpoch` + `progressionSubjectTokens` guard delayed progression proposal reads against withdrawal races.
   let wipeEpoch = 0
   let refreshToken = 0
+  let progressionEpoch = 0
+  const progressionSubjectTokens = new Map<string, number>()
   // Deterministic idempotency key cache for retry stability on advanceMissionToNextLevel (G-08).
   const advanceIdempotencyKeys = new Map<string, string>()
 
@@ -394,6 +409,8 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   function wipeAllHydratedState(flags?: { serverDisabled?: boolean, accessDenied?: boolean }) {
     wipeEpoch += 1
     refreshToken += 1
+    progressionEpoch += 1
+    progressionSubjectTokens.clear()
     loading.value = false
     busyAction.value = null
     syncError.value = null
@@ -414,6 +431,8 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     feasibilityPreview.value = null
     selectedTradeoffId.value = null
     easingDecision.value = null
+    acceptedEasingTargetMinutes.value = null
+    queuedPracticeKeys.value = {}
     progressionProposals.value = {}
     progressionLoadingIds.value = {}
     withdrawnLockedSubjectIds.value = []
@@ -429,17 +448,51 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   }
 
   function lockWithdrawnSubject(learningVoidId?: string) {
+    progressionEpoch += 1
+    refreshToken += 1
+    loading.value = false
+    lastIcsExport.value = null
+    lastTranscriptExportAt.value = null
     if (learningVoidId) {
+      progressionSubjectTokens.set(learningVoidId, (progressionSubjectTokens.get(learningVoidId) ?? 0) + 1)
       if (!withdrawnLockedSubjectIds.value.includes(learningVoidId)) {
         withdrawnLockedSubjectIds.value = [...withdrawnLockedSubjectIds.value, learningVoidId]
       }
       progressionProposals.value = Object.fromEntries(
         Object.entries(progressionProposals.value).filter(([key]) => key !== learningVoidId),
       )
+      progressionLoadingIds.value = Object.fromEntries(
+        Object.entries(progressionLoadingIds.value).filter(([key]) => key !== learningVoidId),
+      )
+      if (
+        feasibilityPreview.value
+        && (
+          feasibilityPreview.value.candidateVoidId === learningVoidId
+          || feasibilityPreview.value.feasibility.proposedRebalances.some(r => r.learningVoidId === learningVoidId)
+          || feasibilityPreview.value.feasibility.suggestedLifecycleChanges.some(c => c.learningVoidId === learningVoidId)
+        )
+      ) {
+        feasibilityPreview.value = null
+        selectedTradeoffId.value = null
+      }
     }
     else {
+      progressionSubjectTokens.clear()
+      portfolio.value = null
+      timetableState.value = null
+      weeklyReview.value = null
+      misconceptionRegister.value = null
+      serverEnergyPlan.value = null
+      reflowState.value = {
+        applied: false,
+        deferred: false,
+        inventoryTruncated: false,
+        result: null,
+      }
+      feasibilityPreview.value = null
+      selectedTradeoffId.value = null
       progressionProposals.value = {}
-      lastIcsExport.value = null
+      progressionLoadingIds.value = {}
     }
     actionFeedback.value = {
       tone: 'error',
@@ -464,7 +517,57 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     }
   }
 
-  async function refreshAll(): Promise<boolean> {
+  async function fetchMissedReflowPreview(
+    epoch: number,
+    readToken: number,
+    nowUtcMs: number,
+  ): Promise<boolean> {
+    if (!canInteract.value) return false
+    const client = getClient()
+    if (!client) return false
+
+    const isCurrent = () => epoch === wipeEpoch && readToken === refreshToken
+    const horizonDays = validateHorizonDaysClient(14)
+
+    try {
+      const raw = await client.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+        nowUtcMs,
+        horizonDays,
+        apply: false,
+      })
+      if (!isCurrent()) return false
+      if (isDisabledEnvelope(raw)) {
+        wipeAllHydratedState({ serverDisabled: true })
+        return false
+      }
+      const parsed = sanitizeReflowResponse(raw)
+      if (!parsed) return false
+      if (reflowState.value.applied || reflowState.value.deferred) {
+        return true
+      }
+      reflowState.value = {
+        applied: false,
+        deferred: false,
+        inventoryTruncated: parsed.inventoryTruncated,
+        result: parsed.result,
+      }
+      return true
+    }
+    catch (error) {
+      if (!isCurrent()) return false
+      if (isAccessRefusalError(error)) {
+        wipeAllHydratedState({ accessDenied: true })
+        return false
+      }
+      if (isWithdrawnSourceError(error)) {
+        lockWithdrawnSubject()
+        return false
+      }
+      return false
+    }
+  }
+
+  async function runRefreshAll(skipReflowPreview = false): Promise<boolean> {
     if (!canInteract.value) return false
     const client = getClient()
     if (!client) return false
@@ -520,6 +623,11 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         selectedSubjectId.value = nextPortfolio.subjects[0]!.learningVoidId
       }
 
+      if (!skipReflowPreview && !reflowState.value.applied && !reflowState.value.deferred) {
+        await fetchMissedReflowPreview(epoch, readToken, nowUtcMs)
+        if (!isCurrentRead()) return false
+      }
+
       return true
     }
     catch (error) {
@@ -545,6 +653,10 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     }
   }
 
+  function refreshAll(): Promise<boolean> {
+    return runRefreshAll(false)
+  }
+
   function selectPane(pane: DailyLoopPane, focusSubjectId?: string | null) {
     activePane.value = pane
     if (focusSubjectId !== undefined) {
@@ -552,7 +664,11 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     }
     const targetId = focusSubjectId ?? selectedSubjectId.value ?? portfolio.value?.subjects[0]?.learningVoidId ?? null
     if (pane === 'portfolio' && targetId && !expandingMapsDisabledByServer.value && canInteract.value) {
-      if (!progressionProposals.value[targetId] && !progressionLoadingIds.value[targetId]) {
+      if (
+        !progressionProposals.value[targetId]
+        && !progressionLoadingIds.value[targetId]
+        && !withdrawnLockedSubjectIds.value.includes(targetId)
+      ) {
         void loadProgressionProposal(targetId)
       }
     }
@@ -613,6 +729,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     if (!client) return false
 
     const token = wipeEpoch
+    const readToken = refreshToken
     const nowUtcMs = getNowUtcMs()
     const horizonDays = validateHorizonDaysClient(14)
     busyAction.value = apply ? 'reflow:apply' : 'reflow:preview'
@@ -624,7 +741,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         horizonDays,
         apply,
       })
-      if (token !== wipeEpoch) return false
+      if (token !== wipeEpoch || (!apply && readToken !== refreshToken)) return false
       if (isDisabledEnvelope(raw)) {
         wipeAllHydratedState({ serverDisabled: true })
         return false
@@ -633,16 +750,21 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       if (!parsed) {
         throw new Error('Could not compute a conflict-free reflow plan.')
       }
+      const effectiveApplied = apply && parsed.applied
       reflowState.value = {
-        applied: parsed.applied,
+        applied: effectiveApplied,
         deferred: false,
         inventoryTruncated: parsed.inventoryTruncated,
         result: parsed.result,
       }
 
-      if (parsed.applied) {
+      if (effectiveApplied) {
         const first = parsed.result.reflowedSessions[0]
-        if (first) {
+        if (first && parsed.result.totalUnplaced > 0) {
+          const slotLabel = formatSlotDateTime(first.newStartAt, parsed.result.timezone)
+          announce(`Moved ${first.subjectTitle} to ${slotLabel} with zero overlaps. ${parsed.result.totalUnplaced} missed ${parsed.result.totalUnplaced === 1 ? 'session' : 'sessions'} could not fit.`)
+        }
+        else if (first) {
           const slotLabel = formatSlotDateTime(first.newStartAt, parsed.result.timezone)
           announce(`Moved ${first.subjectTitle} to ${slotLabel} with zero overlaps.`)
         }
@@ -650,14 +772,14 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
           announce('Some missed sessions could not fit in the current weekly budget.')
         }
         else {
-          announce('No missed sessions needed reflow.')
+          announce('No open sessions needed reflow.')
         }
-        await refreshAll()
+        await runRefreshAll(true)
       }
       return true
     }
     catch (error) {
-      if (token !== wipeEpoch) return false
+      if (token !== wipeEpoch || (!apply && readToken !== refreshToken)) return false
       handleEndpointError(error, 'Could not reflow missed sessions right now. Your schedule is unchanged.')
       return false
     }
@@ -987,8 +1109,10 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   async function acceptLighterWeek(): Promise<boolean> {
     const suggested = weeklyReview.value?.suggestedWeeklyTargetMinutes
     if (!suggested || !canInteract.value || busyAction.value !== null) return false
+    const token = wipeEpoch
     const ok = await saveWeeklyBudgetCap(suggested)
-    if (ok) {
+    if (ok && token === wipeEpoch) {
+      acceptedEasingTargetMinutes.value = suggested
       easingDecision.value = 'accepted'
       actionFeedback.value = {
         tone: 'success',
@@ -999,6 +1123,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   }
 
   function keepCurrentPace() {
+    acceptedEasingTargetMinutes.value = null
     easingDecision.value = 'kept'
     const currentCap = weeklyReview.value?.weeklyBudgetCapMinutes ?? weeklyBudget.value?.effectiveWeeklyBudgetMinutes ?? 300
     actionFeedback.value = {
@@ -1058,6 +1183,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   }
 
   async function queueMisconceptionPractice(item: DailyLoopMisconceptionItemDto): Promise<boolean> {
+    const token = wipeEpoch
     const nextStatus: M2MisconceptionStatus = item.status === 'resolved' ? 'improving' : item.status
     const ok = await updateMisconception({
       tag: item.tag,
@@ -1066,7 +1192,11 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       status: nextStatus,
       learnerNote: 'Queued unseen transfer practice for next study session.',
     })
-    if (ok) {
+    if (ok && token === wipeEpoch) {
+      queuedPracticeKeys.value = {
+        ...queuedPracticeKeys.value,
+        [item.resolutionKey]: true,
+      }
       actionFeedback.value = {
         tone: 'success',
         message: `Queued one unseen transfer case for ${item.subjectTitle ?? 'your next session'}.`,
@@ -1082,6 +1212,13 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     if (!client) return null
 
     const token = wipeEpoch
+    const progEpoch = progressionEpoch
+    const subjectToken = (progressionSubjectTokens.get(learningVoidId) ?? 0) + 1
+    progressionSubjectTokens.set(learningVoidId, subjectToken)
+    const isCurrentProposal = () =>
+      token === wipeEpoch
+      && progEpoch === progressionEpoch
+      && progressionSubjectTokens.get(learningVoidId) === subjectToken
     progressionLoadingIds.value = { ...progressionLoadingIds.value, [learningVoidId]: true }
 
     try {
@@ -1089,7 +1226,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         learningVoidId,
         nowUtcMs: getNowUtcMs(),
       })
-      if (token !== wipeEpoch) return null
+      if (!isCurrentProposal()) return null
       if (isDisabledEnvelope(raw)) {
         expandingMapsDisabledByServer.value = true
         progressionProposals.value = {}
@@ -1121,6 +1258,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         wipeAllHydratedState({ accessDenied: true })
         return null
       }
+      if (!isCurrentProposal()) return null
       if (isWithdrawnSourceError(error)) {
         lockWithdrawnSubject(learningVoidId)
         return null
@@ -1128,7 +1266,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       return null
     }
     finally {
-      if (token === wipeEpoch) {
+      if (token === wipeEpoch && progressionSubjectTokens.get(learningVoidId) === subjectToken) {
         progressionLoadingIds.value = Object.fromEntries(
           Object.entries(progressionLoadingIds.value).filter(([key]) => key !== learningVoidId),
         )
@@ -1294,8 +1432,16 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       if (!parsed) {
         throw new Error('Could not generate a valid RFC 5545 calendar file.')
       }
+      const downloaded = downloadFile(parsed.filename, parsed.icsContent, LEARN_M2_ICS_MIME_TYPE)
+      if (!downloaded) {
+        actionFeedback.value = {
+          tone: 'error',
+          message: 'Could not start the calendar file download in this browser.',
+        }
+        announce('Could not start the calendar file download.')
+        return null
+      }
       lastIcsExport.value = parsed
-      downloadFile(parsed.filename, parsed.icsContent, LEARN_M2_ICS_MIME_TYPE)
       const summary = parsed.eventCount === 1
         ? `Exported 1 scheduled session to ${parsed.filename}.`
         : `Exported ${parsed.eventCount} scheduled sessions to ${parsed.filename}.`
@@ -1349,7 +1495,15 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         ? 'text/markdown; charset=utf-8'
         : 'application/json; charset=utf-8'
 
-      downloadFile(filename, content, mimeType)
+      const downloaded = downloadFile(filename, content, mimeType)
+      if (!downloaded) {
+        actionFeedback.value = {
+          tone: 'error',
+          message: 'Could not start the transcript download in this browser.',
+        }
+        announce('Could not start the transcript download.')
+        return false
+      }
       lastTranscriptExportAt.value = getNowUtcMs()
       const capCount = parsed.transcript.summary.totalVerifiedCapabilities
       const summary = `Downloaded verified academic transcript (${filename}, ${capCount} verified ${capCount === 1 ? 'capability' : 'capabilities'}).`
@@ -1425,6 +1579,8 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     tradeoffOptions,
     selectedTradeoffId,
     easingDecision,
+    acceptedEasingTargetMinutes,
+    queuedPracticeKeys,
     progressionProposals,
     progressionLoadingIds,
     withdrawnLockedSubjectIds,

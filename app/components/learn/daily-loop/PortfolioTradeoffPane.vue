@@ -151,10 +151,11 @@ function handleLifecycleChange(subject: DailyLoopPortfolioSubjectDto, event: Eve
   const nextLifecycle = select.value as M2SubjectLifecycle
   if (nextLifecycle === subject.lifecycle) return
 
+  // Keep native select aligned with confirmed props so DOM never stays stuck on a rejected mutation.
+  select.value = subject.lifecycle
+
   if (nextLifecycle === 'active' && (subject.lifecycle === 'paused' || subject.lifecycle === 'archived')) {
     emit('preview-activation', subject)
-    // Keep native select aligned with persisted lifecycle until confirmed.
-    select.value = subject.lifecycle
     return
   }
 
@@ -170,6 +171,7 @@ function handlePriorityChange(subject: DailyLoopPortfolioSubjectDto, event: Even
   const select = event.target as HTMLSelectElement
   const nextPriority = select.value as M2SubjectPriority
   if (nextPriority === subject.priority) return
+  select.value = subject.priority
   emit('update-subject', {
     learningVoidId: subject.learningVoidId,
     lifecycle: subject.lifecycle,
@@ -197,6 +199,15 @@ function toggleAdvanceConfirm(learningVoidId: string) {
 function isSubjectWithdrawnLocked(learningVoidId: string): boolean {
   return props.withdrawnLockedSubjectIds.includes(learningVoidId)
 }
+
+watch(
+  () => props.withdrawnLockedSubjectIds,
+  (lockedIds) => {
+    if (expandedAdvanceSubjectId.value && lockedIds.includes(expandedAdvanceSubjectId.value)) {
+      expandedAdvanceSubjectId.value = null
+    }
+  },
+)
 
 function handleSaveBudget() {
   emit('save-weekly-budget', draftWeeklyCap.value)
@@ -464,7 +475,7 @@ function handleSaveBudget() {
             </button>
 
             <button
-              v-else-if="!expandingMapsDisabledByServer && !progressionProposals[subject.learningVoidId] && (subject.lifecycle === 'active' || subject.lifecycle === 'maintenance')"
+              v-else-if="!expandingMapsDisabledByServer && !progressionProposals[subject.learningVoidId] && !isSubjectWithdrawnLocked(subject.learningVoidId) && (subject.lifecycle === 'active' || subject.lifecycle === 'maintenance')"
               type="button"
               :data-testid="`daily-loop-check-progression-${subject.learningVoidId}`"
               :disabled="ctaDisabled || Boolean(progressionLoadingIds[subject.learningVoidId])"
@@ -475,6 +486,18 @@ function handleSaveBudget() {
               <span>{{ progressionLoadingIds[subject.learningVoidId] ? 'Checking…' : 'Level N+1' }}</span>
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="isSubjectWithdrawnLocked(subject.learningVoidId) && (!progressionProposals[subject.learningVoidId] || expandingMapsDisabledByServer || subject.lifecycle === 'archived')"
+          role="status"
+          :data-testid="`daily-loop-progression-withdrawn-${subject.learningVoidId}`"
+          class="flex items-start gap-2 rounded-md border border-border bg-card px-2.5 py-2"
+        >
+          <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]" aria-hidden="true" />
+          <p class="font-inter text-xs font-medium text-foreground">
+            Progression actions are locked while withdrawn source lineage is being refreshed.
+          </p>
         </div>
 
         <template v-if="!expandingMapsDisabledByServer && subject.lifecycle !== 'archived' && progressionProposals[subject.learningVoidId]">
@@ -511,7 +534,7 @@ function handleSaveBudget() {
               <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]" aria-hidden="true" />
               <p class="font-inter text-xs font-medium text-foreground">
                 {{ progressionProposals[subject.learningVoidId]!.readiness.excludedWithdrawnCount > 0
-                  ? `${progressionProposals[subject.learningVoidId]!.readiness.excludedWithdrawnCount} verified capability excluded due to withdrawn source lineage. Withdrawn proofs never carry forward.`
+                  ? `${progressionProposals[subject.learningVoidId]!.readiness.excludedWithdrawnCount} verified ${progressionProposals[subject.learningVoidId]!.readiness.excludedWithdrawnCount === 1 ? 'capability' : 'capabilities'} excluded due to withdrawn source lineage. Withdrawn proofs never carry forward.`
                   : 'Progression actions are locked while withdrawn source lineage is being refreshed.' }}
               </p>
             </div>
@@ -555,7 +578,7 @@ function handleSaveBudget() {
             </p>
 
             <div
-              v-if="expandedAdvanceSubjectId === subject.learningVoidId && progressionProposals[subject.learningVoidId]!.readiness.canAdvanceToNextLevel"
+              v-if="expandedAdvanceSubjectId === subject.learningVoidId && progressionProposals[subject.learningVoidId]!.readiness.canAdvanceToNextLevel && !isSubjectWithdrawnLocked(subject.learningVoidId)"
               :id="`daily-loop-advance-confirm-${subject.learningVoidId}`"
               :data-testid="`daily-loop-advance-panel-${subject.learningVoidId}`"
               class="mt-1 flex flex-col gap-2.5 rounded-lg border border-border bg-card p-3"

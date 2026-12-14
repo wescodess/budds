@@ -39,6 +39,14 @@ const props = defineProps({
     type: String as PropType<string | null>,
     default: null,
   },
+  todaySessionLearningVoidId: {
+    type: String as PropType<string | null>,
+    default: null,
+  },
+  todaySessionId: {
+    type: String as PropType<string | null>,
+    default: null,
+  },
   todaySessionBriefing: {
     type: String as PropType<string | null>,
     default: null,
@@ -121,6 +129,8 @@ defineExpose({
       :tradeoff-options="dailyLoop.tradeoffOptions.value"
       :selected-tradeoff-id="dailyLoop.selectedTradeoffId.value"
       :easing-decision="dailyLoop.easingDecision.value"
+      :accepted-easing-target-minutes="dailyLoop.acceptedEasingTargetMinutes.value"
+      :queued-practice-keys="dailyLoop.queuedPracticeKeys.value"
       :expanding-maps-disabled-by-server="dailyLoop.expandingMapsDisabledByServer.value"
       :progression-proposals="dailyLoop.progressionProposals.value"
       :progression-loading-ids="dailyLoop.progressionLoadingIds.value"
@@ -130,6 +140,8 @@ defineExpose({
       :action-feedback="dailyLoop.actionFeedback.value"
       :live-announcement="dailyLoop.liveAnnouncement.value"
       :today-session-title="todaySessionTitle"
+      :today-session-learning-void-id="todaySessionLearningVoidId"
+      :today-session-id="todaySessionId"
       :today-session-briefing="todaySessionBriefing"
       @select-pane="(pane, subjectId) => dailyLoop.selectPane(pane, subjectId)"
       @select-energy="dailyLoop.selectEnergyMode"

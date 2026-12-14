@@ -50,6 +50,8 @@ const props = defineProps<{
   preservedMisconception: DailyLoopMisconceptionItemDto | null
   lastIcsExport: DailyLoopIcsExportDto | null
   todaySessionTitle?: string | null
+  todaySessionLearningVoidId?: string | null
+  todaySessionId?: string | null
   todaySessionBriefing?: string | null
   busyAction: string | null
   ctaDisabled: boolean
@@ -100,9 +102,27 @@ const headerKicker = computed(() => {
   return `${datePart} · ${formatEnergyModeLabel(props.activeEnergyMode)}`
 })
 
+const todaySessionMatchesLead = computed(() => {
+  const expectedVoidId = props.todaySessionLearningVoidId ?? null
+  const expectedSessionId = props.todaySessionId ?? null
+  if (!expectedVoidId && !expectedSessionId) return true
+  const leadVoidId = leadItem.value?.learningVoidId ?? leadSubject.value?.learningVoidId ?? null
+  const leadSessionId = leadItem.value?.existingSessionId ?? leadSubject.value?.nextScheduledSession?.studySessionId ?? null
+  if (expectedVoidId && leadVoidId !== expectedVoidId) {
+    return false
+  }
+  if (expectedSessionId && leadSessionId && leadSessionId !== expectedSessionId) {
+    return false
+  }
+  if (expectedSessionId && !expectedVoidId && !leadSessionId) {
+    return false
+  }
+  return true
+})
+
 const headerTitle = computed(() => {
   if (!hasActiveSubjects.value) return 'Today'
-  if (props.todaySessionTitle && props.todaySessionTitle.trim().length > 0) {
+  if (todaySessionMatchesLead.value && props.todaySessionTitle && props.todaySessionTitle.trim().length > 0) {
     return props.todaySessionTitle
   }
   if (leadItem.value) return leadItem.value.subjectTitle
@@ -115,7 +135,7 @@ const cardSubjectMeta = computed(() => {
 })
 
 const cardBriefingCopy = computed(() => {
-  if (props.todaySessionBriefing && props.todaySessionBriefing.trim().length > 0) {
+  if (todaySessionMatchesLead.value && props.todaySessionBriefing && props.todaySessionBriefing.trim().length > 0) {
     return props.todaySessionBriefing
   }
   if (props.activeEnergyPlan?.guiltFreeMessage) {
@@ -160,12 +180,19 @@ const weekSummaryLine = computed(() => {
 
 const firstReflowed = computed(() => props.reflowState.result?.reflowedSessions[0] ?? null)
 const firstUnplaced = computed(() => props.reflowState.result?.unplacedSessions[0] ?? null)
+const totalReflowed = computed(() => props.reflowState.result?.totalReflowed ?? props.reflowState.result?.reflowedSessions.length ?? 0)
+const totalUnplaced = computed(() => props.reflowState.result?.totalUnplaced ?? props.reflowState.result?.unplacedSessions.length ?? 0)
+const reflowTimezone = computed(() => props.reflowState.result?.timezone ?? 'UTC')
+
+const isReflowSuccessState = computed(() =>
+  props.reflowState.applied && totalUnplaced.value === 0,
+)
 
 const showReflowStrip = computed(() => {
   if (!hasActiveSubjects.value) return false
   if (props.reflowState.result) {
-    return props.reflowState.result.totalReflowed > 0
-      || props.reflowState.result.totalUnplaced > 0
+    return totalReflowed.value > 0
+      || totalUnplaced.value > 0
       || props.reflowState.applied
       || props.reflowState.deferred
   }
@@ -178,18 +205,41 @@ const reflowHeading = computed(() => {
       ? `Kept ${firstReflowed.value.subjectTitle} in backlog`
       : 'Kept open sessions in backlog'
   }
-  if (props.reflowState.applied && firstReflowed.value) {
-    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, props.reflowState.result?.timezone ?? 'UTC')
-    return `Moved ${firstReflowed.value.subjectTitle} to ${slotLabel}`
+  if (props.reflowState.applied) {
+    if (firstReflowed.value && totalUnplaced.value > 0) {
+      const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, reflowTimezone.value)
+      const unplacedLabel = totalUnplaced.value === 1
+        ? '1 session still unplaced'
+        : `${totalUnplaced.value} sessions still unplaced`
+      return `Moved ${firstReflowed.value.subjectTitle} to ${slotLabel} · ${unplacedLabel}`
+    }
+    if (firstReflowed.value) {
+      const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, reflowTimezone.value)
+      return totalReflowed.value > 1
+        ? `Moved ${firstReflowed.value.subjectTitle} to ${slotLabel} (+${totalReflowed.value - 1} more)`
+        : `Moved ${firstReflowed.value.subjectTitle} to ${slotLabel}`
+    }
+    if (firstUnplaced.value) {
+      return 'Could not fit all missed sessions automatically'
+    }
+    return 'No open sessions needed reflow'
   }
-  if (props.reflowState.applied && firstUnplaced.value) {
-    return 'Could not fit all missed sessions automatically'
+  if (firstReflowed.value && totalUnplaced.value > 0) {
+    const unplacedLabel = totalUnplaced.value === 1
+      ? '1 session could not fit'
+      : `${totalUnplaced.value} sessions could not fit`
+    return `Earlier ${firstReflowed.value.subjectTitle} session stayed open · ${unplacedLabel}`
   }
   if (firstReflowed.value) {
     return `Earlier ${firstReflowed.value.subjectTitle} session stayed open`
   }
+  if (firstUnplaced.value) {
+    return totalUnplaced.value === 1
+      ? '1 open study session could not fit in your current weekly budget'
+      : `${totalUnplaced.value} open study sessions could not fit in your current weekly budget`
+  }
   const missedDays = props.weeklyReview?.consecutiveMissedDays ?? 1
-  return missedDays === 1
+  return missedDays <= 1
     ? 'Yesterday’s study session stayed open'
     : `${missedDays} recent study sessions stayed open`
 })
@@ -198,14 +248,33 @@ const reflowBody = computed(() => {
   if (props.reflowState.deferred) {
     return 'Nothing was penalized. You can reflow into an open window whenever you are ready.'
   }
-  if (props.reflowState.applied && firstReflowed.value) {
-    return 'Weekly schedule updated cleanly with zero overlaps and zero penalty.'
+  if (props.reflowState.applied) {
+    if (firstReflowed.value && firstUnplaced.value) {
+      const unplacedCountText = totalUnplaced.value === 1
+        ? '1 session could not be placed'
+        : `${totalUnplaced.value} sessions could not be placed`
+      return `Reflowed ${totalReflowed.value} ${totalReflowed.value === 1 ? 'session' : 'sessions'} with zero overlaps. ${unplacedCountText}: ${formatUnplacedReflowReason(firstUnplaced.value.reason)}`
+    }
+    if (firstReflowed.value) {
+      return 'Weekly schedule updated cleanly with zero overlaps and zero penalty.'
+    }
+    if (firstUnplaced.value) {
+      return formatUnplacedReflowReason(firstUnplaced.value.reason)
+    }
+    return 'All scheduled study sessions are already placed with zero overlaps and zero penalty.'
+  }
+  if (firstReflowed.value && firstUnplaced.value) {
+    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, reflowTimezone.value)
+    const unplacedCountText = totalUnplaced.value === 1
+      ? '1 session still cannot fit'
+      : `${totalUnplaced.value} sessions still cannot fit`
+    return `Auto-reflow places ${firstReflowed.value.subjectTitle} on ${slotLabel} with zero overlaps. ${unplacedCountText}: ${formatUnplacedReflowReason(firstUnplaced.value.reason)}`
   }
   if (firstUnplaced.value) {
     return formatUnplacedReflowReason(firstUnplaced.value.reason)
   }
   if (firstReflowed.value) {
-    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, props.reflowState.result?.timezone ?? 'UTC')
+    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, reflowTimezone.value)
     return `Auto-reflow places ${firstReflowed.value.subjectTitle} on ${slotLabel} with zero overlaps and zero penalty.`
   }
   return 'Auto-reflow moves open sessions into your next available study window with zero overlaps and zero penalty.'
@@ -214,7 +283,7 @@ const reflowBody = computed(() => {
 const reflowAcceptLabel = computed(() => {
   if (props.busyAction === 'reflow:apply') return 'Reflowing…'
   if (firstReflowed.value) {
-    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, props.reflowState.result?.timezone ?? 'UTC')
+    const slotLabel = formatSlotDateTime(firstReflowed.value.newStartAt, reflowTimezone.value)
     return `Reflow to ${slotLabel}`
   }
   return 'Reflow missed sessions'
@@ -270,12 +339,12 @@ function handleResumeSubject() {
       data-testid="daily-loop-reflow-strip"
       :class="[
         'flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5 rounded-r-lg border border-border border-l-[3px] bg-card px-3.5 py-3',
-        reflowState.applied && firstReflowed ? 'border-l-[var(--learn-success)]' : 'border-l-[var(--learn-attention)]',
+        isReflowSuccessState ? 'border-l-[var(--learn-success)]' : 'border-l-[var(--learn-attention)]',
       ]"
     >
       <div class="flex min-w-0 flex-1 basis-[220px] items-start gap-2.5">
         <CheckCircle2
-          v-if="reflowState.applied && firstReflowed"
+          v-if="isReflowSuccessState"
           class="mt-0.5 size-5 shrink-0 text-green-700 dark:text-green-400"
           aria-hidden="true"
         />
