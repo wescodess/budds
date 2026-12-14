@@ -921,6 +921,8 @@
   "learnConcepts:rejectConceptMapping": null,
   "learnConcepts:renameConcept": null,
   "learnConcepts:revokeConceptMapping": null,
+  "learnM2Exports:exportStudyScheduleIcs": null,
+  "learnM2Exports:exportVerifiedAcademicTranscript": null,
   "learnPhaseGDiscoveryAction:discoverSources": null,
   "learnPhaseGDiscoveryAction:verifyPromotedFolderlessSourceBlock": null,
   "learnPhaseGEmptyKb:createOrResumeFolderlessVoid": null,
