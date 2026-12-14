@@ -2,9 +2,9 @@
 
 Use for the Lean Beta Reset review workflow ([review-gate](../../.agents/skills/review-gate/SKILL.md#routing-and-preparation)):
 
-- **Stage A (Every PR):** **`1×` (NOT `2×` parallel) `codex / gpt-6.1-sol` @ `reasoningEffort: "high"`** (NEVER `"ultra"` on routine PRs) with the mandatory [6-Point Astra-6.3-Style Daybreak-Safe Review Protocol](#tuned-sol-61-gpt-61-sol-6-point-astra-63-style-daybreak-safe-review-protocol) below. Fall back immediately to `codex / gpt-6.3-astra @ high` if Daybreak ever triggers.
+- **Stage A (Every PR):** **`1×` (NOT `2×` parallel) `codex / gpt-6.1-sol`** at **`reasoningEffort: "max"`** for full code/runtime reviews and **`reasoningEffort: "high"`** for docs-only PRs (NEVER `"ultra"` on routine PRs) with the mandatory [6-Point Astra-6.3-Style Daybreak-Safe Review Protocol](#tuned-sol-61-gpt-61-sol-6-point-astra-63-style-daybreak-safe-review-protocol) below. Fall back immediately to `codex / gpt-6.3-astra @ high` if Daybreak ever triggers.
 - **Narrow delta check:** **`1×` focused `codex / gpt-6.1-sol` @ `reasoningEffort: "high"`** (with the 6-point protocol) only when a follow-up fix (`<= 30` non-test lines) changes runtime logic; test-only and docs-only follow-ups verify via targeted tests + CI (`20/20`) without resetting clean reviews.
-- **Stage B (High-risk gates ONLY):** **SKIP Stage B completely** on ordinary feature, UI, bugfix, and docs PRs once `1× Tuned gpt-6.1-sol @ high` + CI (`20/20`) are green. Run **`1× codex / gpt-6.3-astra` @ `high`** (`"xhigh"` only for schema or auth) **ONLY** on high-risk **auth, security/privacy isolation (`#20`), schema, or release-gate** PRs. Reserve **`"ultra"`** strictly for the final integrated pre-release **`#817`** audit — **NEVER** on routine per-PR reviews.
+- **Stage B (High-risk gates ONLY):** **SKIP Stage B completely** on ordinary feature, UI, bugfix, and docs PRs once `1× Tuned gpt-6.1-sol` (`"max"` full code/runtime, `"high"` docs-only) + CI (`20/20`) are green. Run **`1× codex / gpt-6.3-astra` @ `high`** (`"xhigh"` only for schema or auth) **ONLY** on high-risk **auth, security/privacy isolation (`#20`), schema, or release-gate** PRs. Reserve **`"ultra"`** strictly for the final integrated pre-release **`#817`** audit — **NEVER** on routine per-PR reviews.
 
 Replace the angle-bracket fields before dispatch. Describe product behaviour plainly in neutral product-correctness terms, including the action, state, or result the reviewer must verify.
 
@@ -42,7 +42,7 @@ Replace the angle-bracket fields before dispatch. Describe product behaviour pla
 <a id="tuned-sol-62-gpt-62-sol-5-tweak-daybreak-safe-review-protocol"></a>
 ## Tuned Sol 6.1 (`gpt-6.1-sol`) 6-Point Astra-6.3-Style Daybreak-Safe Review Protocol
 
-Include all six requirements below whenever dispatching `codex / gpt-6.1-sol @ high` (Stage A or narrow delta check), and apply the same technical verification discipline on high-risk `codex / gpt-6.3-astra` Stage B runs. If a Daybreak filter abort ever occurs on `gpt-6.1-sol`, do **not** retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high` and record the fallback in the review ledger.
+Include all six requirements below whenever dispatching `codex / gpt-6.1-sol` (`"max"` for full code/runtime Stage A, `"high"` for narrow delta checks and docs-only PRs), and apply the same technical verification discipline on high-risk `codex / gpt-6.3-astra` Stage B runs. If a Daybreak filter abort ever occurs on `gpt-6.1-sol`, do **not** retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high` and record the fallback in the review ledger.
 
 1. **Zero-Edit `/tmp` Vite-Plugin Runtime Probe Recipe (skip with explicit `N/A` note if docs/policy-only):**
    Never edit tracked repository files to run runtime or mutation probes. Create a unique temp directory per concurrent reviewer (`/tmp/probe-<slot>`, e.g., `/tmp/probe-sa1`), verify `git status --porcelain` is empty at start and end, and remove `/tmp/probe-<slot>` before returning:
@@ -92,7 +92,7 @@ Include all six requirements below whenever dispatching `codex / gpt-6.1-sol @ h
 ### Copy-paste addendum for Tuned Sol 6.1 (`gpt-6.1-sol`) briefs
 
 ```markdown
-## Tuned Sol 6.1 (gpt-6.1-sol @ high) 6-point execution protocol (mandatory)
+## Tuned Sol 6.1 (gpt-6.1-sol @ max full / high delta & docs) 6-point execution protocol (mandatory)
 1. **Zero-edit `/tmp` Vite-plugin runtime probes (explicit `N/A` if docs/policy-only):** Put throwaway probe configs in a unique `/tmp/probe-<slot>/probe.config.mjs` (Vite `transform` plugin wrapping `<REPO_ROOT>/vitest.config.ts`) and run `node_modules/.bin/vitest run --config /tmp/probe-<slot>/probe.config.mjs --no-cache --no-file-parallelism --maxWorkers=1 -t '<TAG>'`. Never edit repo files; remove `/tmp/probe-<slot>` before exit and confirm `git status --porcelain` is empty at start and end.
 2. **Paired `(control, variant)` differential probing (`>= 2` targeted probes; explicit `N/A` if docs/policy-only):** Run `>= 2` paired positive/negative runtime probes comparing unmodified `(control)` vs injected `(variant)` runs across real registered entrypoints and boundary transitions.
 3. **Output-surface field-origin audit:** Enumerate every serialized learner/client projection field and persisted record field touched by the diff and classify each as `server-issued` vs `provider-returned` vs `cached-snapshot` (explicit `N/A` if none touched).
