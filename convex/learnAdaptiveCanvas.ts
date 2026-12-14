@@ -1208,8 +1208,18 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
     const prompts = blocks.filter(block => block.kind === (opportunity.purpose.kind === 'independent_application' ? 'independent_application' : 'transfer_challenge'))
     if (blocks.length > 16 || prompts.length !== 1 || !assessmentPrimitive(prompts[0]?.content).ok) return denied('response_format_unavailable')
+    const canvasAttachmentRubrics: unknown[] = []
+    if (content.assessmentRubricSnapshot !== undefined) {
+      canvasAttachmentRubrics.push(content.assessmentRubricSnapshot)
+    }
+    else {
+      const fallbackObjective = await ctx.db.get(content.objectiveId ?? opportunity.objectiveId)
+      if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
+        canvasAttachmentRubrics.push(fallbackObjective.assessmentContract)
+      }
+    }
     if (detectPrivateRubricEcho({
-      rubrics: content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : [],
+      rubrics: canvasAttachmentRubrics,
       texts: [{ label: `assessment:${prompts[0]!.kind}`, text: prompts[0]!.content! }],
     }).leaked) {
       return denied('evidence_unavailable')
@@ -2999,15 +3009,25 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     }) : 'not_admitted'
   const awaitingStart = startReason === null
   const rawDelivered = !admissionDenied && !phaseDProjectionFailed && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
-  const delivered = rawDelivered && !(
-    opportunity.assessmentPins.kind === 'session_application'
-    && detectPrivateRubricEcho({
-      rubrics: content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : [],
+  let delivered = rawDelivered
+  if (rawDelivered && opportunity.assessmentPins.kind === 'session_application') {
+    const deliveredRubrics: unknown[] = []
+    if (content.assessmentRubricSnapshot !== undefined) {
+      deliveredRubrics.push(content.assessmentRubricSnapshot)
+    }
+    else {
+      const fallbackObjective = phaseDScopeRecords?.objective ?? await ctx.db.get(content.objectiveId ?? opportunity.objectiveId)
+      if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
+        deliveredRubrics.push(fallbackObjective.assessmentContract)
+      }
+    }
+    if (detectPrivateRubricEcho({
+      rubrics: deliveredRubrics,
       texts: [{ label: 'assessment:session_application', text: rawDelivered.prompt }],
-    }).leaked
-  )
-    ? rawDelivered
-    : null
+    }).leaked) {
+      delivered = null
+    }
+  }
   const state = options.includeSavedResponse !== false && allowed && !admissionDenied && !phaseDProjectionFailed
     && (!isOrdinaryPhaseDCanvasAssessment || phaseDAssessmentVerified)
     && !(isPhaseDAssessmentSession && paused)

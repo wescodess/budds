@@ -29,6 +29,8 @@ export type LearnRubricEchoTextEntry = {
 
 const INVISIBLE_FORMAT_RE = /\p{Cf}/gu
 
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/gu
+
 const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u
 
 // Explicit grading/rubric schema identifiers that must never appear in learner-facing prose.
@@ -47,8 +49,8 @@ const RUBRIC_SCHEMA_METADATA_PATTERNS: ReadonlyArray<{ label: string, pattern: R
 ]
 
 // Unambiguous grading/rubric context markers (avoids bare physics/math/study words like
-// "weight", "score", "grade", "checklist", or domain "stability criterion").
-const GRADING_CONTEXT_MARKER_RE = /(?:(?<![\p{L}\p{N}])(?:rubrics?|(?:grading|rubric|scoring|assessment|evaluation|marking|passing|mastery|essential)\s+criteri(?:on|a)|criteri(?:on|a)\s*(?:[:=]|keys?|weights?|results?|breakdown|list|descriptions?|scores?)|(?:meet|meets|met|satisfy|satisfies|satisfied|pass|passes|passed|check|checks|checked)\s+(?:all\s+|the\s+|each\s+|every\s+)?(?:essential\s+)?criteri(?:on|a)|grading|graded|grader|grade\s+(?:this|the|whether|on|by|rubric|criteri(?:on|a)|response|answer|student|learner)|scoring|scorer|scored\s+(?:on|by|using|against|with)|passing\s+score|rubric\s+score|score\s+(?:percent|breakdown)|score\s*[:=]|weight\s*percent|(?:criteri(?:on|a)|rubric)\s+weights?|weighted\s+at|\d{1,3}\s*%\s*weight|weight\s*[:=]\s*\d|awarded|award\s+(?:(?:full|partial|no)\s+)?credit|(?:full|partial)\s+credit|deduct\s+(?:points?|marks?|credit)|mark(?:s|ing)?\s+(?:allocation|scheme|breakdown|rubric|criteri(?:on|a)|guide|instructions?)|point(?:s)?\s+(?:allocation|breakdown|rubric|criteri(?:on|a))|(?:rubric|criteri(?:on|a))\s+keys?|keys?\s*[:=]|evaluated\s+on|assessed\s+on|must\s+satisfy)(?![\p{L}\p{N}])|(?:评分标准|评分细则|给分标准|采分点))/giu
+// "weight", "score", "grade", "checklist", "meet the criterion", or domain "stability criterion").
+const GRADING_CONTEXT_MARKER_RE = /(?:(?<![\p{L}\p{N}])(?:rubrics?|(?:grading|rubric|scoring|assessment|evaluation|marking|passing|mastery|essential)\s+criteri(?:on|a)|criteri(?:on|a)\s*(?:[:=]|keys?|weights?|results?|breakdown|list|descriptions?|scores?)|grading|graded|grader|grade\s+(?:this|the|whether|on|by|rubric|criteri(?:on|a)|response|answer|student|learner)|scoring|scorer|scored\s+(?:on|by|using|against|with)|passing\s+score|rubric\s+score|score\s+(?:percent|breakdown)|score\s*[:=]|weight\s*percent|(?:criteri(?:on|a)|rubric)\s+weights?|weights?\s+(?:allocation|breakdown|distribution|scheme)|weighting\s*[:=]|weighted\s+at|\d{1,3}\s*%\s*weight|weights?\s*[:=](?=\s*(?:\d{1,3}\s*%|["'`“‘]?[\p{L}\p{N}_-]{1,40}(?:\s+[\p{L}\p{N}_-]{1,24}){0,2}["'`”’]?\s*(?:\(\s*\d{1,3}\s*%\s*\)|[:=-]\s*\d{1,3}\s*%)))|awarded|award\s+(?:(?:full|partial|no)\s+)?credit|(?:full|partial)\s+credit|deduct\s+(?:points?|marks?|credit)|mark(?:s|ing)?\s+(?:allocation|scheme|breakdown|rubric|criteri(?:on|a)|guide|instructions?)|point(?:s)?\s+(?:allocation|breakdown|rubric|criteri(?:on|a))|(?:rubric|criteri(?:on|a))\s+keys?|keys?\s*[:=]|evaluated\s+on|assessed\s+on)(?![\p{L}\p{N}])|(?:评分标准|评分细则|给分标准|采分点))/giu
 
 const FLAT_KEY_LIST_SEPARATOR_RE = /^[\s,;:|/•·\-–—[\]()'"`“”‘’&+]+$/
 
@@ -62,7 +64,10 @@ const SAFE_GENERATION_INSTRUCTIONS_NORMALIZED = new Set(
 )
 
 function stripInvisible(text: string): string {
-  return text.normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '')
+  return text
+    .normalize('NFKC')
+    .replace(INVISIBLE_FORMAT_RE, '')
+    .replace(UNICODE_DASH_RE, '-')
 }
 
 function splitCamelCase(text: string): string {
@@ -160,15 +165,17 @@ type CompiledCriterionKey = {
   compact: string
   weightPercent: number
   isCompound: boolean
+  isSingleChar: boolean
+  isNonOrdinaryIdentifier: boolean
   explicitSeparatorRe: RegExp | null
   camelCaseRe: RegExp | null
   collapsedRe: RegExp | null
   allCapsRe: RegExp | null
-  backtickedRe: RegExp
+  backtickedRe: RegExp | null
   quotedRe: RegExp | null
   keyValueOrBoolRe: RegExp
   weightAnnotationGlobalRe: RegExp
-  bracketedRe: RegExp
+  bracketedRe: RegExp | null
   anyFormGlobalRe: RegExp
   anyFormSource: string
 }
@@ -195,9 +202,11 @@ function compileCriterionKey(rawKey: string, weightPercent: number): CompiledCri
   const cleanedKey = stripInvisible(rawKey).trim()
   const tokens = tokenizeNormalized(cleanedKey)
   const compact = tokens.join('')
-  if (tokens.length === 0 || compact.length < 2) return null
+  if (tokens.length === 0 || compact.length === 0) return null
 
+  const isSingleChar = tokens.length === 1 && compact.length === 1
   const isCompound = tokens.length >= 2 || /[-_.:/]/.test(cleanedKey)
+  const isNonOrdinaryIdentifier = isCompound || /\p{N}/u.test(cleanedKey)
   const escapedTokens = tokens.map(escapeRegex)
   const hasCasedLetters = tokens.some(token => token.toUpperCase() !== token.toLowerCase())
 
@@ -241,26 +250,38 @@ function compileCriterionKey(rawKey: string, weightPercent: number): CompiledCri
             ? new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(tokens[0]!.toUpperCase())}(?![\\p{L}\\p{N}_-])`, 'u')
             : null
 
-  const backtickedRe = new RegExp('`\\s*' + anyFormSource + '\\s*`', 'iu')
-  const quotedRe = (tokens.length >= 2 || compact.length >= 4)
+  // Single ordinary-word keys (e.g. "accuracy") are NOT flagged standalone just for appearing
+  // inside quotes or backticks — they require corroborating grading/rubric context (caught via
+  // anyFormGlobalRe + nearGrading). Compound or alphanumeric identifier keys still match directly.
+  const backtickedRe = isNonOrdinaryIdentifier
+    ? new RegExp('`\\s*' + anyFormSource + '\\s*`', 'iu')
+    : null
+  const quotedRe = isNonOrdinaryIdentifier && (tokens.length >= 2 || compact.length >= 4)
     ? new RegExp(`["'“‘]\\s*${anyFormSource}\\s*["'”’]`, 'iu')
     : null
 
-  const keyValueOrBoolRe = new RegExp(
-    `(?:(?<![\\p{L}\\p{N}])(?:key|criteri(?:on|a)|rubric|metric)["'\`]?\\s*[:=]\\s*["'\`]?${anyFormSource}(?![\\p{L}\\p{N}]))`
-    + `|(?:(?<![\\p{L}\\p{N}])${anyFormSource}\\s*[:=]\\s*(?:true|false)(?![\\p{L}\\p{N}]))`,
-    'iu',
-  )
+  const keyValueOrBoolRe = isSingleChar
+    ? new RegExp(
+        `(?<![\\p{L}\\p{N}])(?:rubric\\s+key|criteri(?:on|a)(?:\\s+key)?)["'\`]?\\s*[:=]\\s*["'\`]?${anyFormSource}(?![\\p{L}\\p{N}])`,
+        'iu',
+      )
+    : new RegExp(
+        `(?:(?<![\\p{L}\\p{N}])(?:key|criteri(?:on|a)|rubric|metric)["'\`]?\\s*[:=]\\s*["'\`]?${anyFormSource}(?![\\p{L}\\p{N}]))`
+        + `|(?:(?<![\\p{L}\\p{N}])${anyFormSource}\\s*[:=]\\s*(?:true|false)(?![\\p{L}\\p{N}]))`,
+        'iu',
+      )
 
   const weightAnnotationGlobalRe = new RegExp(
-    `(?<![\\p{L}\\p{N}])${anyFormSource}\\s*(?:(\\(\\s*(\\d{1,3})\\s*%\\s*\\))|([:\\-–—=])\\s*(\\d{1,3})\\s*%)`,
+    `(?<![\\p{L}\\p{N}])["'\`“‘]?${anyFormSource}["'\`”’]?\\s*(?:(\\(\\s*(\\d{1,3})\\s*%\\s*\\))|([:\\-=])\\s*(\\d{1,3})\\s*%)`,
     'giu',
   )
 
-  const bracketedRe = new RegExp(
-    `\\[\\s*["'\`]?${anyFormSource}["'\`]?(?:\\s*,\\s*["'\`]?[\\p{L}\\p{N}_\\s.:/-]{1,64}["'\`]?)*\\s*\\]`,
-    'iu',
-  )
+  const bracketedRe = isSingleChar
+    ? null
+    : new RegExp(
+        `\\[\\s*["'\`]?${anyFormSource}["'\`]?(?:\\s*,\\s*["'\`]?[\\p{L}\\p{N}_\\s.:/-]{1,64}["'\`]?)*\\s*\\]`,
+        'iu',
+      )
 
   const anyFormGlobalRe = new RegExp(`(?<![\\p{L}\\p{N}])${anyFormSource}(?![\\p{L}\\p{N}])`, 'giu')
 
@@ -270,6 +291,8 @@ function compileCriterionKey(rawKey: string, weightPercent: number): CompiledCri
     compact,
     weightPercent,
     isCompound,
+    isSingleChar,
+    isNonOrdinaryIdentifier,
     explicitSeparatorRe,
     camelCaseRe,
     collapsedRe,
@@ -360,6 +383,7 @@ function compileRubricMatcher(rubric: LearnV2StructuredAssessmentContract): Comp
       if (i === j) continue
       const left = keys[i]!
       const right = keys[j]!
+      if (left.isSingleChar || right.isSingleChar) continue
       const leftSep = left.tokens.map(escapeRegex).join('[-_.:/]*')
       const rightSep = right.tokens.map(escapeRegex).join('[-_.:/]*')
       concatenatedKeyPairRes.push({
@@ -501,6 +525,7 @@ function checkTextAgainstCompiledRubric(
 
   // 4. Actual rubric criterion keys (exact & transformed).
   const keyOccurrences: Array<{ start: number, end: number, keyIndex: number, rawKey: string }> = []
+  const exactWeightMatchedKeys = new Map<number, string>()
   for (let keyIndex = 0; keyIndex < compiled.keys.length; keyIndex += 1) {
     const key = compiled.keys[keyIndex]!
     if (key.explicitSeparatorRe?.test(cleaned)) {
@@ -515,7 +540,7 @@ function checkTextAgainstCompiledRubric(
     if (key.allCapsRe?.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
     }
-    if (key.backtickedRe.test(cleaned)) {
+    if (key.backtickedRe?.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
     }
     if (key.quotedRe?.test(cleaned)) {
@@ -536,14 +561,25 @@ function checkTextAgainstCompiledRubric(
       if (nearGrading) {
         return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
       }
-      if (operator !== '=' && key.weightPercent > 0 && percent === key.weightPercent) {
+      if (!key.isSingleChar && operator !== '=' && key.weightPercent > 0 && percent === key.weightPercent) {
         return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
+      }
+      if (key.weightPercent > 0 && percent === key.weightPercent) {
+        exactWeightMatchedKeys.set(keyIndex, key.rawKey)
+        if (exactWeightMatchedKeys.size >= 2) {
+          return {
+            label,
+            kind: 'rubric_criterion_key_list_echo',
+            matchedValue: [...exactWeightMatchedKeys.values()].slice(0, 2).join(','),
+          }
+        }
       }
       if (weightMatch[0].length === 0) key.weightAnnotationGlobalRe.lastIndex += 1
     }
-    if (key.bracketedRe.test(cleaned)) {
+    if (key.bracketedRe?.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
     }
+    if (key.isSingleChar) continue
 
     key.anyFormGlobalRe.lastIndex = 0
     let match: RegExpExecArray | null

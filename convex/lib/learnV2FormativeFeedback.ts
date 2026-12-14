@@ -2635,6 +2635,59 @@ export async function grantFormativeFeedbackForOwner(
   }
 }
 
+async function resolveSessionRetrievalObjectiveIds(
+  ctx: ReadCtx,
+  userId: string,
+  input: {
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    content: Doc<'sessionContent'>
+    blocks: ReadonlyArray<Doc<'sessionContentBlocks'>>
+    extraCandidateObjectiveIds?: ReadonlyArray<Id<'learnObjectives'> | null | undefined>
+  },
+): Promise<Id<'learnObjectives'>[]> {
+  const distinctIds: Id<'learnObjectives'>[] = []
+  const seen = new Set<string>([String(input.session.primaryObjectiveId)])
+  const push = (id: Id<'learnObjectives'> | null | undefined) => {
+    if (!id || distinctIds.length >= 3) return
+    const key = String(id)
+    if (seen.has(key)) return
+    seen.add(key)
+    distinctIds.push(id)
+  }
+
+  for (const id of input.extraCandidateObjectiveIds ?? []) {
+    push(id)
+  }
+  for (const block of input.blocks) {
+    push(block.targetObjectiveId)
+  }
+
+  if (
+    input.content.briefSnapshotId
+    && (distinctIds.length === 0 || input.content.retrievalApplicability === 'selected')
+  ) {
+    const briefSnapshot = await ctx.db.get(input.content.briefSnapshotId)
+    if (briefSnapshot && briefSnapshot.userId === userId) {
+      push(briefSnapshot.retrievalObjectiveId)
+    }
+  }
+
+  if (distinctIds.length === 0 && input.content.retrievalApplicability === 'selected') {
+    const retrievalLinks = await ctx.db.query('studySessionRetrievalObjectives')
+      .withIndex('by_userId_and_studySessionId_and_order', q =>
+        q.eq('userId', userId).eq('studySessionId', input.session._id))
+      .take(MAX_RETRIEVAL_LINKS_READ)
+    for (const link of retrievalLinks) {
+      if (link.userId !== userId) continue
+      if (link.blueprintRevisionId !== undefined && link.blueprintRevisionId !== input.blueprint._id) continue
+      push(link.objectiveId)
+    }
+  }
+
+  return distinctIds
+}
+
 async function loadDistinctRetrievalObjectiveRubrics(
   ctx: ReadCtx,
   userId: string,
@@ -2649,7 +2702,7 @@ async function loadDistinctRetrievalObjectiveRubrics(
     if (seen.has(key)) continue
     seen.add(key)
     distinctIds.push(id)
-    if (distinctIds.length >= 2) break
+    if (distinctIds.length >= 3) break
   }
   if (distinctIds.length === 0) return []
   const rubrics: unknown[] = []
@@ -2868,11 +2921,21 @@ export async function readFormativeFeedbackForOwner(
     })),
   ]
   if (feedbackEchoTexts.length > 0) {
+    const retrievalObjectiveIds = await resolveSessionRetrievalObjectiveIds(ctx, userId, {
+      session,
+      blueprint,
+      content,
+      blocks,
+      extraCandidateObjectiveIds: [
+        slot.targetObjectiveId,
+        ...validated.guideClaims.map(claim => claim.targetObjectiveId),
+      ],
+    })
     const retrievalRubrics = await loadDistinctRetrievalObjectiveRubrics(
       ctx,
       userId,
       session.primaryObjectiveId,
-      [slot.targetObjectiveId, ...validated.guideClaims.map(claim => claim.targetObjectiveId)],
+      retrievalObjectiveIds,
     )
     const feedbackRubrics: unknown[] = [
       ...(content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : []),
@@ -3445,14 +3508,21 @@ export async function readFormativeStageStateForOwner(
     formativeEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
   }
   if (formativeEchoTexts.length > 0) {
+    const retrievalObjectiveIds = await resolveSessionRetrievalObjectiveIds(ctx, userId, {
+      session,
+      blueprint,
+      content,
+      blocks,
+      extraCandidateObjectiveIds: [
+        ...surfaces.map(surface => surface.targetObjectiveId),
+        ...safeClaims.map(claim => claim.targetObjectiveId),
+      ],
+    })
     const retrievalRubrics = await loadDistinctRetrievalObjectiveRubrics(
       ctx,
       userId,
       session.primaryObjectiveId,
-      [
-        ...surfaces.map(surface => surface.targetObjectiveId),
-        ...safeClaims.map(claim => claim.targetObjectiveId),
-      ],
+      retrievalObjectiveIds,
     )
     const rubricsToCheck: unknown[] = [
       ...(content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : []),

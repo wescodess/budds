@@ -421,14 +421,26 @@ async function readActivityEvidence(
   const legacyClaimEchoTexts = claims.flatMap(claim =>
     claim.claimText ? [{ label: `claim:${claim.claimId}`, text: claim.claimText }] : [],
   )
-  if (
-    legacyClaimEchoTexts.length > 0
-    && detectPrivateRubricEcho({
-      rubrics: preloadedContent?.assessmentRubricSnapshot !== undefined ? [preloadedContent.assessmentRubricSnapshot] : [],
+  if (legacyClaimEchoTexts.length > 0) {
+    const rubricsToCheck: unknown[] = []
+    if (preloadedContent?.assessmentRubricSnapshot !== undefined) {
+      rubricsToCheck.push(preloadedContent.assessmentRubricSnapshot)
+    }
+    else {
+      const fallbackObjectiveId = preloadedContent?.objectiveId ?? activity.objectiveId
+      if (fallbackObjectiveId) {
+        const fallbackObjective = await ctx.db.get(fallbackObjectiveId)
+        if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
+          rubricsToCheck.push(fallbackObjective.assessmentContract)
+        }
+      }
+    }
+    if (detectPrivateRubricEcho({
+      rubrics: rubricsToCheck,
       texts: legacyClaimEchoTexts,
-    }).leaked
-  ) {
-    return blockedResult('unavailable')
+    }).leaked) {
+      return blockedResult('unavailable')
+    }
   }
   const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
   if (sourceState !== 'ready') {

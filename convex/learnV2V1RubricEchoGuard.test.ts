@@ -1224,7 +1224,7 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
     { label: 'exact v1 instructions + single-word keys', rubric: V1_SINGLE_KEY_RUBRIC, target: 'surface' as const, echo: 'Explain momentum conservation in an isolated collision. accuracy application ' },
     { label: 'case-folded underscore v1 key', rubric: V1_REAL_RUBRIC, target: 'surface' as const, echo: 'MOMENTUM_BALANCE: ' },
     { label: 'camelCase v1 key', rubric: V1_REAL_RUBRIC, target: 'surface' as const, echo: 'Verify unitsCheck first. ' },
-    { label: 'backticked single-word v1 key', rubric: V1_SINGLE_KEY_RUBRIC, target: 'claim' as const, echo: 'Check `accuracy` here: ' },
+    { label: 'backticked single-word v1 key in grading context', rubric: V1_SINGLE_KEY_RUBRIC, target: 'claim' as const, echo: 'Grading rubric checks `accuracy` here: ' },
     { label: 'instruction-phrase echo in comparisonGuide', rubric: V1_REAL_RUBRIC, target: 'guide' as const, echo: 'Explain momentum conservation in an isolated collision and verify: ' },
     { label: 'quoted space-transformed v1 key', rubric: V1_REAL_RUBRIC, target: 'surface' as const, echo: 'Remember "momentum balance" before solving. ' },
     { label: 'grading-context single-word v1 key', rubric: V1_SINGLE_KEY_RUBRIC, target: 'surface' as const, echo: 'You will be graded on application here. ' },
@@ -3067,7 +3067,7 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
     expect(read!.blocks[2]!.content).toBe(proseSentences[2])
   })
 
-  test('Finding 8: all-off getSessionContent issues zero extra DB reads when assessmentRubricSnapshot is absent (exact parity with snapshot-present)', async () => {
+  test('Finding 8 + Stage B R2 Finding 1: exact 16/23 parity on snapshot-present rows AND snapshot-absent historical reads withhold private instructions/keys across Session, Delivery, Treatment, and Evidence Drawer', async () => {
     const measureGetSessionContent = async (omitRubricSnapshot: boolean) => {
       const metrics: Array<{
         bytesRead: number
@@ -3120,20 +3120,706 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
       return metrics[0]!
     }
 
+    // 1. Exact 16/23 (Δ 0/0/0/0/0) parity on real snapshot-present ordinary rows
     const withSnapshot = await measureGetSessionContent(false)
-    const withoutSnapshot = await measureGetSessionContent(true)
-
-    // Snapshot-absent MUST NOT perform an extra objective fetch: identical query/doc/write/schedule counts and strictly <= bytesRead!
-    expect(withoutSnapshot.databaseQueries).toBe(withSnapshot.databaseQueries)
-    expect(withoutSnapshot.documentsRead).toBe(withSnapshot.documentsRead)
-    expect(withoutSnapshot.documentsWritten).toBe(0)
-    expect(withoutSnapshot.functionsScheduled).toBe(0)
-    expect(withoutSnapshot.bytesRead).toBeLessThanOrEqual(withSnapshot.bytesRead)
-    expect(withoutSnapshot).toMatchObject({
+    expect(withSnapshot).toMatchObject({
       databaseQueries: 16,
       documentsRead: 23,
       documentsWritten: 0,
       functionsScheduled: 0,
     })
+
+    // 2. Clean snapshot-absent historical row still reads cleanly across Session, Delivery, and Treatment
+    const cleanSnapshotAbsent = await seedLegacyV1Graph({
+      rubric: V1_REAL_RUBRIC,
+      preStoredContent: {
+        sessionStatus: 'in_progress',
+        omitRubricSnapshot: true,
+      },
+    })
+    expect(await cleanSnapshotAbsent.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: cleanSnapshotAbsent.ids.sessionId,
+    })).not.toBeNull()
+    expect((await cleanSnapshotAbsent.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: cleanSnapshotAbsent.ids.sessionId,
+      idempotencyKey: 'deliver-clean-snapshot-absent',
+    })).value).not.toBeNull()
+
+    const cleanTreatmentSnapshotAbsent = await seedLegacyV1Graph({
+      rubric: V1_REAL_RUBRIC,
+      treatment: true,
+      preStoredContent: {
+        sessionStatus: 'in_progress',
+        omitRubricSnapshot: true,
+      },
+    })
+    expect(await cleanTreatmentSnapshotAbsent.owner.query(api.learnV2Teaching.getSessionContent, {
+      contract: 'learn-v2.teaching.v1',
+      studySessionId: cleanTreatmentSnapshotAbsent.ids.sessionId,
+    })).toMatchObject({ status: 'available' })
+
+    // 3. Snapshot-absent historical rows WITHHOLD private instructions and momentum-balance generatorVersion
+    // under all-off flags across ordinary Session, Delivery, and Treatment Session
+    const snapshotAbsentLeaks = [
+      {
+        label: 'private instructions in block',
+        blockContent: 'Explain momentum conservation in an isolated collision and verify final velocity units.',
+      },
+      {
+        label: 'momentum-balance in generatorVersion',
+        generatorVersion: 'learn-v2.session-content.v1:momentum-balance',
+      },
+    ]
+    for (const leak of snapshotAbsentLeaks) {
+      const ordEcho = await seedLegacyV1Graph({
+        rubric: V1_REAL_RUBRIC,
+        preStoredContent: {
+          sessionStatus: 'in_progress',
+          omitRubricSnapshot: true,
+          blockContent: leak.blockContent,
+          generatorVersion: leak.generatorVersion,
+        },
+      })
+      expect(await ordEcho.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: ordEcho.ids.sessionId,
+      }), `ordinary session: ${leak.label}`).toBeNull()
+      expect((await ordEcho.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+        studySessionId: ordEcho.ids.sessionId,
+        idempotencyKey: `deliver-absent-${leak.label}`,
+      })).value, `ordinary delivery: ${leak.label}`).toBeNull()
+
+      const txEcho = await seedLegacyV1Graph({
+        rubric: V1_REAL_RUBRIC,
+        treatment: true,
+        preStoredContent: {
+          sessionStatus: 'in_progress',
+          omitRubricSnapshot: true,
+          blockContent: leak.blockContent,
+          generatorVersion: leak.generatorVersion,
+        },
+      })
+      expect(await txEcho.owner.query(api.learnV2Teaching.getSessionContent, {
+        contract: 'learn-v2.teaching.v1',
+        studySessionId: txEcho.ids.sessionId,
+      }), `treatment session: ${leak.label}`).toMatchObject({ status: 'unavailable' })
+    }
+
+    // 4. Evidence Drawer (both eligible and historical read-only) withholds echoes when assessmentRubricSnapshot is absent
+    const seedSnapshotAbsentDrawer = async (claimText: string, historical: boolean) => {
+      const t = convexTest(schema, modules)
+      const owner = t.withIdentity(OWNER)
+      const ids = await t.run(async (ctx) => {
+        const now = BASE_NOW
+        await ctx.db.insert('users', {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          name: OWNER.name,
+          learnV2Entitlement: { enabled: true, updatedAt: now },
+          learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now },
+        })
+        const folderId = await ctx.db.insert('folders', { userId: OWNER.tokenIdentifier, name: 'Physics', documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', { userId: OWNER.tokenIdentifier, folderId, title: 'Momentum', status: 'active', revision: 2, createdAt: now, updatedAt: now })
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId: OWNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: OWNER.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now })
+        await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+        const objectiveId = await ctx.db.insert('learnObjectives', {
+          userId: OWNER.tokenIdentifier,
+          blueprintRevisionId,
+          order: 0,
+          title: 'Momentum conservation',
+          assessmentContract: V1_REAL_RUBRIC,
+        })
+        const studyPlanId = await ctx.db.insert('studyPlans', { userId: OWNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: OWNER.tokenIdentifier, studyPlanId, learningVoidId, revision: 1, status: 'active', blueprintRevisionId, blueprintRecordRevision: 1, createdAt: now })
+        const studySessionId = await ctx.db.insert('studySessions', { userId: OWNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
+        // Deliberately omit assessmentRubricSnapshot on legacy sessionContent row!
+        const sessionContentId = await ctx.db.insert('sessionContent', {
+          userId: OWNER.tokenIdentifier,
+          studySessionId,
+          studyPlanRevisionId,
+          blueprintRevisionId,
+          objectiveId,
+          revision: 1,
+          status: 'published',
+          inputDigest: sha256LearnDigest('drawer-absent-input'),
+          generatorVersion: 'learn-v2.session-content.v1',
+          createdAt: now,
+          publishedAt: now,
+        })
+        const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'mom-absent-1' })
+        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+        const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId, locator: 'p:1', excerpt: 'Linear momentum stays conserved when external net force is zero.', rightsStatus: 'permitted' })
+        const claimId = await ctx.db.insert('sessionContentClaims', { userId: OWNER.tokenIdentifier, sessionContentId, order: 0, claim: claimText, verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION, confidence: 0.95 })
+        const supportId = await ctx.db.insert('learnClaimSupports', { userId: OWNER.tokenIdentifier, sessionContentClaimId: claimId, sourceExcerptId, sourceSnapshotId, entailment: 'entailed', verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION, confidence: 0.95, conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
+        const threadId = await ctx.db.insert('learningThreads', { userId: OWNER.tokenIdentifier, originalNeed: 'Understand momentum.', intent: 'understand', availableTime: '25', authorityKind: 'v2_mission', learningVoidId, sourceScope: { kind: 'folder', sourceId: String(folderId) }, evidenceState: 'ready', lifecycle: 'active', revision: 1, createdAt: now, updatedAt: now })
+        const activityDocId = await ctx.db.insert('learningThreadActivities', {
+          userId: OWNER.tokenIdentifier,
+          threadId,
+          activityId: 'activity-drawer-absent-856',
+          boundaryOrdinal: 1,
+          planRevision: 1,
+          activityClass: 'factual',
+          status: historical ? 'ended' : 'started',
+          planVersion: 'learn-adaptive.activity-plan.v1',
+          replayVersion: 'learn-adaptive.activity-replay.v1',
+          contractVersion: 'learn-adaptive.activity-contract.v1',
+          rendererVersion: 'learn-adaptive.renderer.v1',
+          validationVersion: 'learn-adaptive.primitive-validation.v1',
+          sequenceValidationVersion: 'learn-adaptive.primitive-sequence-validation.v1',
+          fallbackVersion: 'learn-adaptive.text-card-fallback.v1',
+          intent: 'understand',
+          objectiveId,
+          purpose: 'Explain accepted evidence.',
+          reasonCode: 'accepted_evidence_explanation',
+          primitivePlan: [{ contractVersion: 'learn-adaptive.activity-contract.v1', rendererVersion: 'learn-adaptive.renderer.v1', type: 'cited_explanation', action: 'continue', props: { heading: 'Momentum', explanation: 'Momentum is conserved.', sourceRefs: [String(sourceSnapshotId)] }, testId: 'learn-primitive-cited-explanation' }],
+          requiredAction: { kind: 'continue', label: 'Continue' },
+          evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'acknowledgement', responseFormat: 'none', passingScorePercent: null },
+          fallback: { version: 'learn-adaptive.text-card-fallback.v1', kind: 'text_card', title: 'Momentum', body: 'Momentum is conserved.', primaryAction: { type: 'continue_safe', label: 'Continue' }, testId: 'learn-activity-fallback' },
+          accessibilityMetadata: { heading: 'Momentum', instructions: 'Read and continue.', focusTargetTestId: 'learn-primitive-cited-explanation', liveRegionMode: 'polite' },
+          learningVoidId,
+          blueprintRevisionId,
+          sessionContentId,
+          evidenceReferences: [{ claimId, supportId, sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, sourceEffectiveStatus: 'user_accepted', verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION, integrityState: 'accepted' }],
+          generationInputs: { sessionContentRevision: 1, sessionContentInputDigest: sha256LearnDigest('drawer-absent-input'), generatorVersion: 'learn-v2.session-content.v1' },
+          decisionInputs: { intentRevision: 1, routerVersion: 'learn-adaptive.router.v1', availableTime: '25', sourceState: 'ready', sourceInputs: [{ sourceSnapshotId: String(sourceSnapshotId), effectiveStatus: 'user_accepted', recordRevision: 1 }], priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
+          replacesActivityId: null,
+          canonicalInputSnapshot: '{}',
+          inputDigest: sha256LearnDigest('drawer-absent-act'),
+          createdAt: now,
+          updatedAt: now,
+        })
+        if (!historical) {
+          await ctx.db.patch(threadId, { currentActivityId: activityDocId })
+        }
+        await ctx.db.insert('learnActivityEvidenceLinks', { userId: OWNER.tokenIdentifier, threadId, activityId: activityDocId, sourceSnapshotId, boundaryOrdinal: 1, createdAt: now })
+        return { threadId }
+      })
+      return { owner, ids }
+    }
+
+    // Positive control on snapshot-absent Evidence Drawer
+    const cleanDrawer = await seedSnapshotAbsentDrawer('Linear momentum stays conserved when external net force is zero.', false)
+    expect(await cleanDrawer.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId: cleanDrawer.ids.threadId,
+      activityId: 'activity-drawer-absent-856',
+    })).toMatchObject({ eligibility: 'eligible', readOnly: false, integrityState: 'accepted' })
+
+    // Negative variants on snapshot-absent Evidence Drawer (both eligible and historical read-only)
+    const echoedEligibleDrawer = await seedSnapshotAbsentDrawer('Explain momentum conservation in an isolated collision and verify final velocity units.', false)
+    const eligibleDrawerRes = await echoedEligibleDrawer.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId: echoedEligibleDrawer.ids.threadId,
+      activityId: 'activity-drawer-absent-856',
+    })
+    expect(eligibleDrawerRes).toMatchObject({ eligibility: 'blocked', readOnly: false, integrityState: 'unavailable', claims: [] })
+    expect(JSON.stringify(eligibleDrawerRes)).not.toContain('verify final velocity units')
+
+    const echoedHistoricalDrawer = await seedSnapshotAbsentDrawer('Check momentum-balance before submitting.', true)
+    const historicalDrawerRes = await echoedHistoricalDrawer.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId: echoedHistoricalDrawer.ids.threadId,
+      activityId: 'activity-drawer-absent-856',
+    })
+    expect(historicalDrawerRes).toMatchObject({ eligibility: 'historical', readOnly: true, integrityState: 'unavailable', claims: [] })
+    expect(JSON.stringify(historicalDrawerRes)).not.toContain('momentum-balance')
+  })
+
+  test('Stage B R2 Findings 2 & 4: registered legacy generation blocks explicit equals weights, non-breaking hyphen keys, and single-char keys while publishing curly-quoted accuracy, meet the criterion, sensor accuracy = 98%, and ordinary algebra', async () => {
+    const V1_SINGLE_CHAR_RUBRIC = {
+      version: LEARN_V2_ASSESSMENT_VERSION,
+      kind: 'bounded_rubric' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Solve the linear equation and check both intercepts.',
+      passingScorePercent: 80 as const,
+      criteria: [
+        { key: 'x', description: 'Determines the horizontal intercept accurately.', weightPercent: 60 },
+        { key: 'y', description: 'Determines the vertical intercept accurately.', weightPercent: 40 },
+      ],
+    }
+
+    const runRegisteredLegacyGen = async (opts: {
+      rubric: typeof V1_REAL_RUBRIC | typeof V1_SINGLE_KEY_RUBRIC | typeof V1_SINGLE_CHAR_RUBRIC
+      sentence: string
+      expectBlocked: boolean
+    }) => {
+      control.generateCompletionMock.mockReset()
+      const seeded = await seedLegacyV1Graph({ rubric: opts.rubric })
+      control.generateCompletionMock.mockImplementation(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as Record<string, unknown>
+        if ('pairs' in payload) {
+          if (opts.expectBlocked) {
+            throw new Error(`Verifier must NOT run when generator echoes: ${opts.sentence}`)
+          }
+          const pairs = payload.pairs as Array<{ claimOrder: number, sourceSnapshotId: string, sourceExcerptId: string }>
+          return {
+            id: 'ver-r2-f24',
+            model: 'openai/gpt-4o-mini',
+            usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+            choices: [{
+              index: 0,
+              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  version: LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+                  decisions: pairs.map(pair => ({
+                    claimOrder: pair.claimOrder,
+                    sourceSnapshotId: pair.sourceSnapshotId,
+                    sourceExcerptId: pair.sourceExcerptId,
+                    decision: 'entailed',
+                    verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+                    confidence: 0.96,
+                  })),
+                }),
+              },
+            }],
+          }
+        }
+        const sources = payload.sources as Array<{ alias: string }>
+        return {
+          id: 'gen-r2-f24',
+          model: 'openai/gpt-4o-mini',
+          usage: { prompt_tokens: 100, completion_tokens: 120, total_tokens: 220 },
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                version: 'learn-v2.session-content.v1',
+                generatorVersion: 'legacy-v1-gen',
+                blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+                  order,
+                  kind,
+                  content: order === 0 ? opts.sentence : `${kind}: ${opts.sentence}`,
+                  claimOrders: [0],
+                })),
+                claims: [{
+                  order: 0,
+                  claim: opts.sentence,
+                  supportSourceSnapshotIds: [sources[0]!.alias],
+                }],
+              }),
+            },
+          }],
+        }
+      })
+      const execRes = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: seeded.ids.jobId!,
+        expectedRevision: 1,
+      })
+      if (opts.expectBlocked) {
+        expect(execRes, opts.sentence).toMatchObject({ status: 'blocked' })
+        expect(control.generateCompletionMock, opts.sentence).toHaveBeenCalledTimes(1)
+        expect(await seeded.t.run(ctx => ctx.db.get(seeded.ids.jobId!)), opts.sentence).toMatchObject({
+          status: 'blocked',
+          terminalReason: 'protected_payload_blocked',
+        })
+        expect(await seeded.t.run(ctx => ctx.db.query('sessionContent').first()), opts.sentence).toBeNull()
+      }
+      else {
+        expect(execRes, opts.sentence).toMatchObject({ status: 'ready' })
+        const read = await seeded.owner.query(api.learnV2SessionContent.getSessionContent, {
+          studySessionId: seeded.ids.sessionId,
+        })
+        expect(read, opts.sentence).not.toBeNull()
+        expect(read!.blocks[0]!.content, opts.sentence).toBe(opts.sentence)
+      }
+    }
+
+    // Paired negative variants (ALL 3 exact Stage B R2 Finding 2 repro strings MUST block pre-verifier)
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_KEY_RUBRIC,
+      sentence: 'Weights: accuracy = 60%, application = 40%.',
+      expectBlocked: true,
+    })
+    await runRegisteredLegacyGen({
+      rubric: V1_REAL_RUBRIC,
+      sentence: 'Mark allocation: momentum\u2011balance – 50%.',
+      expectBlocked: true,
+    })
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_CHAR_RUBRIC,
+      sentence: 'Grading criteria: x (60%), y (40%).',
+      expectBlocked: true,
+    })
+
+    // Paired positive controls (Stage B R2 Findings 2 & 4 ordinary prose MUST publish and read cleanly)
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_KEY_RUBRIC,
+      sentence: 'The term “accuracy” refers to how close a measurement is to the true value.',
+      expectBlocked: false,
+    })
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_KEY_RUBRIC,
+      sentence: 'A sample belongs to class A when its features meet the criterion, improving classification accuracy.',
+      expectBlocked: false,
+    })
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_KEY_RUBRIC,
+      sentence: 'The sensor accuracy = 98% at room temperature.',
+      expectBlocked: false,
+    })
+    await runRegisteredLegacyGen({
+      rubric: V1_SINGLE_CHAR_RUBRIC,
+      sentence: 'Solve for x when y = 2x + 1.',
+      expectBlocked: false,
+    })
+  })
+
+  test('Stage B R2 Finding 3: direct getFormativeFeedback on primary prediction slot blocks retrieval-objective rubric echo while preserving retainedWork', async () => {
+    const retrievalRubric = {
+      version: LEARN_V2_ASSESSMENT_VERSION,
+      kind: 'bounded_rubric' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Compare inertia across two different mass blocks.',
+      passingScorePercent: 80 as const,
+      criteria: [
+        { key: 'inertia-benchmark', description: 'Distinguishes inertial mass from gravitational weight.', weightPercent: 100 },
+      ],
+    }
+
+    control.phaseDAdmission = true
+    control.measurement = true
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      enabled: true,
+    })
+    const ids = await t.run(async (ctx) => {
+      const now = BASE_NOW
+      const folderId = await ctx.db.insert('folders', { userId: OWNER.tokenIdentifier, name: 'Physics', documentCount: 0 })
+      const voidId = await ctx.db.insert('learningVoids', { userId: OWNER.tokenIdentifier, folderId, title: 'Mechanics', status: 'active', revision: 2, createdAt: now, updatedAt: now })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: OWNER.tokenIdentifier, blueprintId, learningVoidId: voidId, revision: 1, recordRevision: 1, status: 'accepted', createdAt: now, updatedAt: now })
+      await ctx.db.patch(voidId, { activeBlueprintRevisionId: blueprintRevisionId })
+
+      const retrievalObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId,
+        order: 0,
+        title: 'Inertia and mass',
+        capability: 'Distinguish inertial resistance to acceleration.',
+        depth: 'working',
+        estimatedMinutes: 25,
+        assessmentContract: retrievalRubric,
+      })
+      const primaryObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId,
+        order: 1,
+        title: 'Momentum conservation in collisions',
+        capability: 'Analyze isolated collisions using conservation of linear momentum.',
+        depth: 'working',
+        estimatedMinutes: 30,
+        assessmentContract: V1_REAL_RUBRIC,
+      })
+      const planId = await ctx.db.insert('studyPlans', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: now })
+      const planRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: OWNER.tokenIdentifier, studyPlanId: planId, learningVoidId: voidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now, acceptedAt: now })
+      await ctx.db.patch(planId, { activeRevisionId: planRevisionId })
+
+      const retSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-ret-src', title: 'Inertia Notes' })
+      const retSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: retSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+      await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: retSnapshotId, locator: 'p:1', excerpt: 'Greater mass increases resistance to changes in velocity.', rightsStatus: 'permitted' })
+      await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: retrievalObjectiveId, sourceSnapshotId: retSnapshotId, coverage: 'strong' })
+
+      const primSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-prim-src', title: 'Momentum Notes' })
+      const primSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: primSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+      await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: primSnapshotId, locator: 'p:1', excerpt: 'In an isolated system with zero net external force, total linear momentum is conserved.', rightsStatus: 'permitted' })
+      await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: primaryObjectiveId, sourceSnapshotId: primSnapshotId, coverage: 'strong' })
+
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        catalogRevision: 1,
+        historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'learn-v2.history-basis.v1',
+        historyCoverageWatermark: 'wm-r2-f3',
+        instrumentationEpoch: 'epoch-856-r2-f3',
+        measurementCapability: { enabled: false },
+        createdAt: now,
+      })
+
+      const priorSessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: planRevisionId,
+        primaryObjectiveId: retrievalObjectiveId,
+        status: 'completed',
+        revision: 3,
+        scheduledStartAt: now - 86_400_000,
+        scheduledEndAt: now - 84_600_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+      })
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 85_000_000,
+        serverTime: now - 85_000_000,
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        objectiveId: retrievalObjectiveId,
+        studySessionId: priorSessionId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: sha256LearnDigest('prior-teaching-r2-f3'),
+        deliveryReceiptHash: sha256LearnDigest('prior-receipt-r2-f3'),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.session-delivery.today.v1',
+      })
+
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: planRevisionId,
+        primaryObjectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now - 60_000,
+        scheduledEndAt: now + 29 * 60_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'none',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        studyPlanRevisionId: planRevisionId,
+        studySessionId: sessionId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'phase-d-two-obj-r2-f3',
+        inputDigest: sha256LearnDigest('two-obj-input-r2-f3'),
+        expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1,
+        expectedSessionRevision: 1,
+        attempts: 0,
+        providerEnabled: true,
+        providerModel: 'openai/gpt-4o-mini',
+        dispatchSupportingSourceSnapshotIds: [primSnapshotId, retSnapshotId],
+        createdAt: now,
+        updatedAt: now,
+      })
+      const frozen = await freezeLearnerBriefForSessionJob(ctx, OWNER.tokenIdentifier, {
+        flow: 'today',
+        learningVoidId: voidId,
+        blueprintRevisionId,
+        studyPlanRevisionId: planRevisionId,
+        studySessionId: sessionId,
+        generationJobId: jobId,
+        purpose: 'first_lesson',
+        followUpReason: 'none',
+        asOfUtcMs: now,
+        now,
+        generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+        schemaVersion: 'learn-v2.session-generator-schema.v2',
+        promptVersion: 'learn-v2.session-generator-prompt.v2',
+        verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+        providerModel: 'openai/gpt-4o-mini',
+      })
+      if (frozen.status !== 'frozen') throw new Error(`Brief freeze failed: ${JSON.stringify(frozen)}`)
+      await ctx.db.patch(jobId, {
+        briefSnapshotId: frozen.briefSnapshotId,
+        commandIntentDigest: frozen.snapshotInput.commandIntentDigest,
+        inputDigest: frozen.snapshotInput.executionInputDigest,
+        requestFingerprint: frozen.snapshotInput.executionInputDigest,
+      })
+      return { voidId, sessionId, jobId, primaryObjectiveId, retrievalObjectiveId }
+    })
+
+    control.generateCompletionMock.mockReset()
+    control.generateCompletionMock.mockImplementation(async (params) => {
+      const payload = JSON.parse(params.messages[1]!.content) as Record<string, unknown>
+      if ('entailmentPairs' in payload) {
+        return {
+          id: 'ver-r2-f3',
+          model: 'openai/gpt-4o-mini',
+          usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: buildPassingPhaseDVerifierJson(params) } }],
+        }
+      }
+      const brief = payload.brief as {
+        goal: { primaryObjective: { alias: string } }
+        retrievalTarget: { status: string, objectiveAlias?: string, priorDeliveryRef?: { exposureAlias: string } }
+      }
+      const primarySources = payload.primarySources as Array<{ alias: string }>
+      const retrievalSources = payload.retrievalSources as Array<{ alias: string }>
+      const base = makePhaseDV1Candidate({
+        primaryObjectiveAlias: brief.goal.primaryObjective.alias,
+        primarySourceAlias: primarySources[0]!.alias,
+        rubric: V1_REAL_RUBRIC,
+        tag: 'r2-f3',
+      })
+      const retClaimOrder = base.claims.length
+      const retObjAlias = brief.retrievalTarget.objectiveAlias!
+      const retSrcAlias = retrievalSources[0]!.alias
+      const claims = [
+        ...base.claims,
+        {
+          order: retClaimOrder,
+          claim: 'Greater mass increases inertial resistance to changes in velocity (r2-f3).',
+          provenanceTier: 'T0_accepted_evidence' as const,
+          evidenceGroup: 'retrieval' as const,
+          targetObjectiveId: retObjAlias,
+          supportSourceSnapshotIds: [retSrcAlias],
+          t1Attribution: null,
+        },
+      ]
+      base.surfaces.unshift(
+        buildPhaseDSurface({
+          role: 'retrieval_prompt',
+          targetObjectiveAlias: retObjAlias,
+          caseAlias: null,
+          claimOrders: [retClaimOrder],
+          body: makeMarkdownBody('Recall from last time how mass affects resistance to acceleration (r2-f3).', [retClaimOrder]),
+        }),
+        buildPhaseDSurface({
+          role: 'retrieval_guide',
+          targetObjectiveAlias: retObjAlias,
+          caseAlias: null,
+          claimOrders: [retClaimOrder],
+          body: makeMarkdownBody('Reference comparison: greater mass resists acceleration more strongly (r2-f3).', [retClaimOrder]),
+          comparisonGuide: {
+            feedbackMode: 'reference_comparison',
+            evaluationStatus: 'not_evaluated',
+            essentialPoints: ['Greater mass increases resistance to changes in velocity (r2-f3).'],
+          },
+        }),
+      )
+      return {
+        id: 'gen-r2-f3',
+        model: 'openai/gpt-4o-mini',
+        usage: { prompt_tokens: 100, completion_tokens: 120, total_tokens: 220 },
+        choices: [{
+          index: 0,
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              ...base,
+              claims,
+              retrievalState: {
+                status: 'selected' as const,
+                targetObjectiveId: retObjAlias,
+                priorDeliveryExposureId: brief.retrievalTarget.priorDeliveryRef!.exposureAlias,
+              },
+            }),
+          },
+        }],
+      }
+    })
+
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: 'start-r2-f3',
+    })).toMatchObject({ status: 'in_progress' })
+
+    const stageBefore = await owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })
+    expect(stageBefore.status).toBe('available')
+    if (stageBefore.status !== 'available') throw new Error('expected available')
+    const retrievalSlot = stageBefore.formativeSlots.find(slot => slot.stage === 'retrieval')!
+    const predSlot = stageBefore.formativeSlots.find(slot => slot.stage === 'prediction')!
+
+    // Complete retrieval first so prediction slot can be submitted and delivered
+    expect(await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'r2_f3_ret_resp_0001',
+      response: {
+        target: { responseSlotId: retrievalSlot.responseSlotId },
+        expectedRevision: retrievalSlot.revision,
+        payload: { kind: 'text', text: 'More massive objects resist changes in velocity more strongly.' },
+      },
+    })).toMatchObject({ kind: 'accepted' })
+    expect(await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'r2_f3_ret_guide_0001',
+      responseSlotId: retrievalSlot.responseSlotId,
+      expectedSlotRevision: retrievalSlot.revision + 1,
+      flow: 'today',
+    })).toMatchObject({ status: 'granted' })
+
+    expect(await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'r2_f3_pred_resp_0001',
+      response: {
+        target: { responseSlotId: predSlot.responseSlotId },
+        expectedRevision: predSlot.revision,
+        payload: { kind: 'text', text: 'Total linear momentum remains constant across the collision.' },
+      },
+    })).toMatchObject({ kind: 'accepted' })
+    expect(await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'r2_f3_pred_guide_0001',
+      responseSlotId: predSlot.responseSlotId,
+      expectedSlotRevision: predSlot.revision + 1,
+      flow: 'today',
+    })).toMatchObject({ status: 'granted' })
+
+    // Paired positive control: primary prediction feedback is available with retainedWork
+    const cleanPredFb = await owner.query(api.learnV2Responses.getFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: predSlot.responseSlotId,
+      flow: 'today',
+    })
+    expect(cleanPredFb).toMatchObject({
+      status: 'available',
+      retainedWork: {
+        bodyAvailability: 'available',
+        submittedText: 'Total linear momentum remains constant across the collision.',
+      },
+    })
+
+    // Paired negative variant: place retrieval-only rubric echo in primary prediction guide claim (targeting objective A)
+    await t.run(async (ctx) => {
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId))
+        .unique())!
+      const primaryGuideClaim = (await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id).eq('order', 1))
+        .unique())!
+      await ctx.db.patch(primaryGuideClaim._id, {
+        claim: `Mark allocation: inertia-benchmark – 100%. ${primaryGuideClaim.claim}`,
+      })
+    })
+
+    // BOTH getFormativeStageState AND direct getFormativeFeedback on the primary prediction slot MUST fail closed!
+    expect(await owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable' })
+
+    const echoedPredFb = await owner.query(api.learnV2Responses.getFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: predSlot.responseSlotId,
+      flow: 'today',
+    })
+    expect(echoedPredFb).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'feedback_unavailable',
+      retainedWork: {
+        bodyAvailability: 'available',
+        submittedText: 'Total linear momentum remains constant across the collision.',
+      },
+    })
+    expect(JSON.stringify(echoedPredFb)).not.toContain('inertia-benchmark')
   })
 })

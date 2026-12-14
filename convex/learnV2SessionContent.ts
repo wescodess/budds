@@ -11325,11 +11325,9 @@ const getSessionContentRead = defineTeachingRead({
       const rubricsToCheck: unknown[] = [];
       if (content.assessmentRubricSnapshot !== undefined) {
         rubricsToCheck.push(content.assessmentRubricSnapshot);
-      } else if (loadedObjective?.assessmentContract) {
-        rubricsToCheck.push(loadedObjective.assessmentContract);
-      } else if (isPhaseDProgressionEnabled('today')) {
-        const fallbackObjective = await ctx.db.get(session.primaryObjectiveId);
-        if (fallbackObjective?.assessmentContract) {
+      } else {
+        const fallbackObjective = loadedObjective ?? await ctx.db.get(content.objectiveId ?? session.primaryObjectiveId);
+        if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
           rubricsToCheck.push(fallbackObjective.assessmentContract);
         }
       }
@@ -12313,11 +12311,9 @@ export async function getSessionContentInTx(
     const rubricsToCheck: unknown[] = [];
     if (content.assessmentRubricSnapshot !== undefined) {
       rubricsToCheck.push(content.assessmentRubricSnapshot);
-    } else if (loadedTreatmentObjective?.assessmentContract) {
-      rubricsToCheck.push(loadedTreatmentObjective.assessmentContract);
-    } else if (isPhaseDProgressionEnabled('today')) {
-      const fallbackObjective = await ctx.db.get(session.primaryObjectiveId);
-      if (fallbackObjective?.assessmentContract) {
+    } else {
+      const fallbackObjective = loadedTreatmentObjective ?? await ctx.db.get(content.objectiveId ?? session.primaryObjectiveId);
+      if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
         rubricsToCheck.push(fallbackObjective.assessmentContract);
       }
     }

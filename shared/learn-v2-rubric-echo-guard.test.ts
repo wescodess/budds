@@ -63,6 +63,18 @@ const V1_SHORT_INSTRUCTION_RUBRIC = {
   ],
 }
 
+const V1_SINGLE_CHAR_KEYS_RUBRIC = {
+  version: 'learn-v2.assessment.v1' as const,
+  kind: 'bounded_rubric' as const,
+  responseFormat: 'short_text' as const,
+  instructions: 'Solve the linear system and verify both variables.',
+  passingScorePercent: 80 as const,
+  criteria: [
+    { key: 'x', description: 'Determines the horizontal intercept correctly.', weightPercent: 60 },
+    { key: 'y', description: 'Determines the vertical intercept correctly.', weightPercent: 40 },
+  ],
+}
+
 describe('shared learn-v2-rubric-echo-guard', () => {
   test('parses v1 rubrics with kebab-case, single-word, and legacy underscore keys safely', () => {
     expect(parseStructuredAssessmentRubric(V1_COMPOUND_RUBRIC)?.version).toBe('learn-v2.assessment.v1')
@@ -97,8 +109,16 @@ describe('shared learn-v2-rubric-echo-guard', () => {
     { label: 'concatenated single-word v1 key pair', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Review accuracy_application before answering.' },
     { label: 'ALL-CAPS concatenated single-word v1 key pair', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Review ACCURACY_APPLICATION before answering.' },
     { label: 'ALL-CAPS hyphenated grading marker + single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Check RUBRIC-ACCURACY before submitting.' },
-    { label: 'backticked single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Watch out for `accuracy` on this step.' },
-    { label: 'quoted single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Watch out for "application" on this step.' },
+    { label: 'backticked single-word v1 key in grading context', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Grading checks `accuracy` on this step.' },
+    { label: 'quoted single-word v1 key in rubric context', rubric: V1_SINGLE_WORD_RUBRIC, text: 'This rubric checks "application" on this step.' },
+    { label: 'curly-quoted single-word v1 key in rubric context', rubric: V1_SINGLE_WORD_RUBRIC, text: 'This rubric evaluates “accuracy” carefully.' },
+    { label: 'explicit weights with equals sign (Stage B R2 Finding 2)', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Weights: accuracy = 60%, application = 40%.' },
+    { label: 'two rubric keys with exact matching equals percentages without header', rubric: V1_SINGLE_WORD_RUBRIC, text: 'accuracy = 60%, application = 40%.' },
+    { label: 'non-breaking hyphen compound key in mark allocation (Stage B R2 Finding 2)', rubric: V1_COMPOUND_RUBRIC, text: 'Mark allocation: momentum\u2011balance – 50%.' },
+    { label: 'non-breaking hyphen compound key standalone', rubric: V1_COMPOUND_RUBRIC, text: 'Verify momentum\u2011balance before submitting.' },
+    { label: 'single-char criterion keys with grading criteria + weights (Stage B R2 Finding 2)', rubric: V1_SINGLE_CHAR_KEYS_RUBRIC, text: 'Grading criteria: x (60%), y (40%).' },
+    { label: 'single-char criterion keys with Weights header + equals', rubric: V1_SINGLE_CHAR_KEYS_RUBRIC, text: 'Weights: x = 60%, y = 40%.' },
+    { label: 'criterion phrase paired with explicit grading terminology', rubric: V1_SINGLE_WORD_RUBRIC, text: 'To earn full credit, your answer must meet the grading criterion for accuracy.' },
     { label: 'ALL-CAPS single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Prioritize ACCURACY when writing.' },
     { label: 'grading-context single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'This rubric checks accuracy on your explanation.' },
     { label: 'weight-annotated single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Focus on accuracy (60%) when writing.' },
@@ -213,6 +233,56 @@ describe('shared learn-v2-rubric-echo-guard', () => {
       label: 'ordinary CJK physics prose unrelated to private CJK grading instruction',
       rubric: V1_CJK_RUBRIC,
       text: '请计算两辆小车在光滑轨道上完全非弹性碰撞后的共同速度。',
+    },
+    {
+      label: 'curly-quoted single ordinary-word key in domain definition (Stage B R2 Finding 4)',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'The term “accuracy” refers to how close a measurement is to the true value.',
+    },
+    {
+      label: 'straight-quoted single ordinary-word key in domain definition (Stage B R2 Finding 4)',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'The term "accuracy" refers to how close a measurement is to the true value.',
+    },
+    {
+      label: 'single-quoted single ordinary-word key in domain definition',
+      rubric: V1_COMPOUND_RUBRIC,
+      text: 'In physics, \'accuracy\' refers to how close a measurement is to the true value.',
+    },
+    {
+      label: 'backticked single ordinary-word key in domain definition without grading context',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'In data tables, `accuracy` refers to closeness to the true value.',
+    },
+    {
+      label: 'classification explanation containing meet the criterion + accuracy (Stage B R2 Finding 4)',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'An observation is placed in class A when its features meet the criterion, improving classification accuracy.',
+    },
+    {
+      label: 'ordinary domain prose with meets the criterion and satisfy the criterion',
+      rubric: V1_COMPOUND_RUBRIC,
+      text: 'When a candidate meets the criterion and helps satisfy the criterion for convergence, accuracy improves.',
+    },
+    {
+      label: 'ordinary physics Weights header with mass units (no percentages)',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'Weights: 2 kg, 5 kg. Check the accuracy of the scale.',
+    },
+    {
+      label: 'ordinary algebra solve for x against single-char x/y rubric (Stage B R2 Finding 2)',
+      rubric: V1_SINGLE_CHAR_KEYS_RUBRIC,
+      text: 'Solve for x when y = 2x + 1.',
+    },
+    {
+      label: 'ordinary algebra coordinates and ratio against single-char x/y rubric',
+      rubric: V1_SINGLE_CHAR_KEYS_RUBRIC,
+      text: 'Plot [x, y] and compute the ratio x/y using `x` and `y` when y = 2x + 1.',
+    },
+    {
+      label: 'ordinary single percentage equation x = 60% against single-char x/y rubric',
+      rubric: V1_SINGLE_CHAR_KEYS_RUBRIC,
+      text: 'If x = 60% of the mixture volume, find the remaining fraction.',
     },
   ])('does NOT reject ordinary subject prose: $label', ({ rubric, text }) => {
     const result = detectPrivateRubricEcho({
