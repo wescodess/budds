@@ -6659,4 +6659,182 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(afterValidReplay).toEqual(beforeValidReplay)
     expect(afterValidReplay.updatedAt).toBe(beforeValidReplay.updatedAt)
   })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #876: expired post-dispatch worker re-entry reconciles before entitlement refusal across Call 1, Call 2, and Verifier (treatment=$treatment)', async ({ treatment }) => {
+    const laneTag = treatment ? 'treat' : 'ord'
+    const revokeEntitlement = async (t: Awaited<ReturnType<typeof seedPhaseDGraph>>['t']) => {
+      await t.run(async (ctx) => {
+        const user = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier))
+          .unique()
+        if (user) {
+          await ctx.db.patch(user._id, {
+            learnV2Entitlement: { enabled: false, updatedAt: Date.now() },
+          })
+        }
+      })
+    }
+    const invokeRegisteredWorker = async (
+      t: Awaited<ReturnType<typeof seedPhaseDGraph>>['t'],
+      jobId: Id<'learnJobs'>,
+      expectedRevision: number,
+    ) => {
+      return treatment
+        ? await t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId,
+            expectedRevision,
+          })
+        : await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId,
+            expectedRevision,
+          })
+    }
+
+    // Variant: Expired tracked post-dispatch job + revoked entitlement + registered worker re-entry
+    // across Call 1, Call 2, and Verifier checkpoints settles reconciliationState='required'
+    // with exact original request digest and denies further dispatch.
+    for (const checkpoint of ['provider_dispatch_started', 'held_out_dispatch_started', 'verifier_dispatch_started'] as const) {
+      phaseDControl.generateCompletionMock.mockClear()
+      const seeded = await seedStageBJobToStage({
+        treatment,
+        routed: true,
+        v2Contract: true,
+        withBrief: true,
+        stage: checkpoint,
+        tag: `876-revoked-${laneTag}-${checkpoint}`,
+      })
+      const expectedDigest = checkpoint === 'provider_dispatch_started'
+        ? seeded.providerRequestDigest
+        : checkpoint === 'held_out_dispatch_started'
+          ? seeded.heldOutApplicationRequestDigest
+          : seeded.verifierRequestDigest
+
+      await revokeEntitlement(seeded.t)
+      vi.setSystemTime(Date.now() + 6 * 60_000)
+
+      // Paired Control (queued-revision replay): replaying original queued revision (1) MUST reject with zero writes.
+      const beforeQueuedReplay = (await seeded.t.run(ctx => ctx.db.get(seeded.graph.jobId)))!
+      await expect(invokeRegisteredWorker(seeded.t, seeded.graph.jobId, 1))
+        .rejects.toThrow('Session-content job not found')
+      const afterQueuedReplay = (await seeded.t.run(ctx => ctx.db.get(seeded.graph.jobId)))!
+      expect(afterQueuedReplay).toEqual(beforeQueuedReplay)
+      expect(phaseDControl.generateCompletionMock).not.toHaveBeenCalled()
+
+      // Variant: registered worker re-entry with current running revision reconciles before entitlement refusal.
+      const reentryResult = await invokeRegisteredWorker(seeded.t, seeded.graph.jobId, seeded.runningRevision)
+      expect(reentryResult).toEqual({ status: 'blocked' })
+      expect(phaseDControl.generateCompletionMock).not.toHaveBeenCalled()
+
+      const afterReentry = await seeded.t.run(async ctx => ({
+        job: (await ctx.db.get(seeded.graph.jobId))!,
+        session: (await ctx.db.get(seeded.graph.sessionId))!,
+      }))
+      expect(afterReentry.job.status).toBe('blocked')
+      expect(afterReentry.job.terminalReason).toBe('reconciliation_required')
+      expect(afterReentry.job.reconciliationState).toBe('required')
+      expect(afterReentry.job.reconciliationRequestDigest).toBe(expectedDigest)
+      expect(afterReentry.job.checkpoint).toBeUndefined()
+      expect(afterReentry.job.leaseToken).toBeUndefined()
+      expect(afterReentry.session.status).toBe('blocked')
+      expect(afterReentry.session.auditReasonCode).toBe('reconciliation_required')
+    }
+
+    // Paired Control (positive): intact entitlement + expired post-dispatch job + registered worker re-entry
+    // settles reconciliationState='required' with exact original request digest and denies further dispatch.
+    for (const checkpoint of ['provider_dispatch_started', 'held_out_dispatch_started', 'verifier_dispatch_started'] as const) {
+      phaseDControl.generateCompletionMock.mockClear()
+      const intact = await seedStageBJobToStage({
+        treatment,
+        routed: true,
+        v2Contract: true,
+        withBrief: true,
+        stage: checkpoint,
+        tag: `876-intact-${laneTag}-${checkpoint}`,
+      })
+      const expectedDigest = checkpoint === 'provider_dispatch_started'
+        ? intact.providerRequestDigest
+        : checkpoint === 'held_out_dispatch_started'
+          ? intact.heldOutApplicationRequestDigest
+          : intact.verifierRequestDigest
+
+      vi.setSystemTime(Date.now() + 6 * 60_000)
+      const intactResult = await invokeRegisteredWorker(intact.t, intact.graph.jobId, intact.runningRevision)
+      expect(intactResult).toEqual({ status: 'blocked' })
+      expect(phaseDControl.generateCompletionMock).not.toHaveBeenCalled()
+
+      const afterIntact = await intact.t.run(async ctx => ({
+        job: (await ctx.db.get(intact.graph.jobId))!,
+        session: (await ctx.db.get(intact.graph.sessionId))!,
+      }))
+      expect(afterIntact.job.status).toBe('blocked')
+      expect(afterIntact.job.terminalReason).toBe('reconciliation_required')
+      expect(afterIntact.job.reconciliationState).toBe('required')
+      expect(afterIntact.job.reconciliationRequestDigest).toBe(expectedDigest)
+      expect(afterIntact.session.status).toBe('blocked')
+      expect(afterIntact.session.auditReasonCode).toBe('reconciliation_required')
+    }
+
+    // Paired Control (negative): pre-dispatch entitlement revocation (both fresh queued and expired preparing_input)
+    // settles blocked / access_revoked / not_required with no reconciliation digest.
+    phaseDControl.generateCompletionMock.mockClear()
+    const preDispatchPreparing = await seedStageBJobToStage({
+      treatment,
+      routed: true,
+      v2Contract: true,
+      withBrief: true,
+      stage: 'preparing_input',
+      tag: `876-predispatch-prep-${laneTag}`,
+    })
+    await revokeEntitlement(preDispatchPreparing.t)
+    vi.setSystemTime(Date.now() + 6 * 60_000)
+    const prepRevokedRes = await invokeRegisteredWorker(
+      preDispatchPreparing.t,
+      preDispatchPreparing.graph.jobId,
+      preDispatchPreparing.runningRevision,
+    )
+    expect(prepRevokedRes).toEqual({ status: 'blocked' })
+    expect(phaseDControl.generateCompletionMock).not.toHaveBeenCalled()
+    const afterPrepRevoked = (await preDispatchPreparing.t.run(ctx => ctx.db.get(preDispatchPreparing.graph.jobId)))!
+    expect(afterPrepRevoked.status).toBe('blocked')
+    expect(afterPrepRevoked.terminalReason).toBe('access_revoked')
+    expect(afterPrepRevoked.reconciliationState).toBe('not_required')
+    expect(afterPrepRevoked.reconciliationRequestDigest).toBeUndefined()
+
+    // Fresh queued pre-dispatch entitlement revocation:
+    phaseDControl.generateCompletionMock.mockClear()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const approvedTreatment = treatment ? buildStageBApprovedTreatmentEpoch(`876-queued-${laneTag}`) : null
+    phaseDControl.treatmentEpoch = approvedTreatment?.epoch ?? null
+    phaseDControl.enabled = true
+    phaseDControl.phaseDAdmissionOverride = true
+    const queuedSeed = await seedPhaseDGraph()
+    await queuedSeed.t.run(async (ctx) => {
+      await ctx.db.patch(queuedSeed.graph.jobId, { reconciliationState: 'not_required' })
+      if (approvedTreatment) {
+        const ref = approvedTreatment.ref
+        const planRev = await ctx.db.get(queuedSeed.graph.planRevisionId)
+        await ctx.db.patch(queuedSeed.graph.voidId, { teachingExecutionRef: ref })
+        await ctx.db.patch(queuedSeed.graph.blueprintRevisionId, { teachingExecutionRef: ref })
+        if (planRev) await ctx.db.patch(planRev.studyPlanId, { teachingExecutionRef: ref })
+        await ctx.db.patch(queuedSeed.graph.planRevisionId, { teachingExecutionRef: ref })
+        await ctx.db.patch(queuedSeed.graph.sessionId, { teachingExecutionRef: ref })
+        await ctx.db.patch(queuedSeed.graph.jobId, { teachingExecutionRef: ref })
+      }
+    })
+    await revokeEntitlement(queuedSeed.t)
+    const queuedRevokedRes = await invokeRegisteredWorker(queuedSeed.t, queuedSeed.graph.jobId, 1)
+    expect(queuedRevokedRes).toEqual({ status: 'blocked' })
+    expect(phaseDControl.generateCompletionMock).not.toHaveBeenCalled()
+    const afterQueuedRevoked = (await queuedSeed.t.run(ctx => ctx.db.get(queuedSeed.graph.jobId)))!
+    expect(afterQueuedRevoked.status).toBe('blocked')
+    expect(afterQueuedRevoked.terminalReason).toBe('access_revoked')
+    expect(afterQueuedRevoked.reconciliationState).toBe('not_required')
+    expect(afterQueuedRevoked.reconciliationRequestDigest).toBeUndefined()
+  })
 })
