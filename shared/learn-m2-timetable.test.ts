@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import {
+  accumulateIntervalMinutesByWeek,
   computeCrossSubjectTimetable,
   computeDailyEnergyPlan,
   computeGuiltFreeMissedSessionReflow,
@@ -557,5 +558,105 @@ describe('computeGuiltFreeMissedSessionReflow', () => {
     expect(crossWeek.unplacedSessions).toEqual([
       { studySessionId: 'm_60', learningVoidId: 'void_la', reason: 'weekly_budget_exhausted' },
     ])
+  })
+
+  test('enforces per-week committed caps in computeCrossSubjectTimetable across 14-day horizons, mid-week 1-day previews, and cross-week intervals', () => {
+    // 1. Direct cross-week helper check: Sunday 23:30–Monday 00:30 UTC splits 30m/30m across adjacent ISO weeks.
+    const split = accumulateIntervalMinutesByWeek([
+      {
+        startAt: Date.UTC(2026, 11, 13, 23, 30, 0),
+        endAt: Date.UTC(2026, 11, 14, 0, 30, 0),
+      },
+    ], 'UTC')
+    expect(split.get('2026-12-07')).toBe(30)
+    expect(split.get('2026-12-14')).toBe(30)
+
+    // 2. 14-day preview under 60m weekly cap: schedules <= 60m in Week 1 and <= 60m in Week 2 (NEVER 120m in Week 1).
+    const twoWeek = computeCrossSubjectTimetable({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      startLocalDate: '2026-12-14',
+      horizonDays: 14,
+      budget: standardBudget({
+        weeklyMinutesCap: 60,
+        dailyWindows: [
+          { weekday: 1, start: '09:00', end: '12:00' },
+          { weekday: 2, start: '09:00', end: '12:00' },
+          { weekday: 3, start: '09:00', end: '12:00' },
+        ],
+      }),
+      subjects: [
+        { learningVoidId: 'void_la', title: 'Linear Algebra', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 120 },
+      ],
+      existingSessions: [],
+    })
+    assertStrictlyNonOverlapping(twoWeek.blocks)
+    const week1Minutes = twoWeek.blocks
+      .filter(b => b.localDate >= '2026-12-14' && b.localDate <= '2026-12-20')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    const week2Minutes = twoWeek.blocks
+      .filter(b => b.localDate >= '2026-12-21' && b.localDate <= '2026-12-27')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    expect(week1Minutes).toBeLessThanOrEqual(60)
+    expect(week2Minutes).toBeLessThanOrEqual(60)
+    expect(week1Minutes).toBe(60)
+    expect(week2Minutes).toBe(60)
+
+    // 3. 1-day Tuesday preview after 60m already completed on Monday proposes 0 additional minutes.
+    const tuesdayAfterMondayCap = computeCrossSubjectTimetable({
+      nowUtcMs: Date.UTC(2026, 11, 15, 8, 0, 0), // Tuesday 08:00 UTC
+      startLocalDate: '2026-12-15',
+      horizonDays: 1,
+      budget: standardBudget({
+        weeklyMinutesCap: 60,
+        dailyWindows: [
+          { weekday: 1, start: '09:00', end: '12:00' },
+          { weekday: 2, start: '09:00', end: '12:00' },
+        ],
+      }),
+      subjects: [
+        { learningVoidId: 'void_la', title: 'Linear Algebra', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 60 },
+      ],
+      existingSessions: [
+        {
+          studySessionId: 'monday_done_60',
+          learningVoidId: 'void_la',
+          subjectTitle: 'Linear Algebra',
+          status: 'completed',
+          startAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+          endAt: Date.UTC(2026, 11, 14, 10, 0, 0),
+        },
+      ],
+    })
+    expect(tuesdayAfterMondayCap.blocks.filter(b => !b.existingSessionId)).toHaveLength(0)
+    expect(tuesdayAfterMondayCap.remainingCapacityMinutes).toBe(0)
+
+    // 4. Cross-week completed session (Sunday 23:30–Monday 00:30 UTC) consumes 30m of Monday's week,
+    //    leaving only 30m of a 60m weekly cap for new Monday–Sunday blocks.
+    const crossWeekTimetable = computeCrossSubjectTimetable({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+      budget: standardBudget({
+        weeklyMinutesCap: 60,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+      }),
+      subjects: [
+        { learningVoidId: 'void_la', title: 'Linear Algebra', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 60 },
+      ],
+      existingSessions: [
+        {
+          studySessionId: 'sunday_crossing_monday',
+          learningVoidId: 'void_sql',
+          status: 'completed',
+          startAt: Date.UTC(2026, 11, 13, 23, 30, 0),
+          endAt: Date.UTC(2026, 11, 14, 0, 30, 0),
+        },
+      ],
+    })
+    const newCrossWeekMinutes = crossWeekTimetable.blocks
+      .filter(b => !b.existingSessionId)
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    expect(newCrossWeekMinutes).toBe(30)
+    expect(crossWeekTimetable.remainingCapacityMinutes).toBe(0)
   })
 })

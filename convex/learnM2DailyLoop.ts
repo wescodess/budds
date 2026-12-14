@@ -1,7 +1,8 @@
 import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
-import { requireAuth } from './lib/auth'
+import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { hasLearnSessionReflowAuthority } from './lib/learnV2FixedChecks'
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, projectLearnSessionState, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import {
@@ -174,14 +175,28 @@ function parseSafeMisconceptionTagsJson(raw: string | undefined): string[] {
   return out
 }
 
-async function stampM2DailyLoopRecordsOwner(ctx: MutationCtx, userId: string): Promise<void> {
+export class LearnAccessError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'LearnAccessError'
+  }
+}
+
+export async function markOwnerHasM2DailyLoopRecords(
+  ctx: MutationCtx,
+  userId: string,
+): Promise<Doc<'users'>> {
   const ownerRow = await ctx.db
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
     .unique()
-  if (ownerRow && ownerRow.hasM2DailyLoopRecords !== true) {
+  if (!ownerRow) {
+    throw new LearnAccessError('Owner user record is required for M2 writes')
+  }
+  if (ownerRow.hasM2DailyLoopRecords !== true) {
     await ctx.db.patch(ownerRow._id, { hasM2DailyLoopRecords: true })
   }
+  return ownerRow
 }
 
 // Strict allowlisted server-issued DTO projections (Learn Standard #20 / G-03).
@@ -449,7 +464,11 @@ async function loadOwnedPortfolioSubjects(
   )
   const subjects: M2PortfolioSubjectInput[] = voids.map((voidRow) => {
     const profile = profileByVoidId.get(voidRow._id)
-    const lifecycle = profile?.lifecycle ?? defaultLifecycleFromVoidStatus(voidRow.status)
+    const lifecycle: M2SubjectLifecycle = voidRow.status === 'archived'
+      ? 'archived'
+      : voidRow.status === 'paused'
+        ? 'paused'
+        : (profile?.lifecycle ?? defaultLifecycleFromVoidStatus(voidRow.status))
     const priority: M2SubjectPriority = profile?.priority ?? 'medium'
     return {
       learningVoidId: String(voidRow._id),
@@ -475,6 +494,46 @@ interface OwnedStudySessionEntry {
   session: Doc<'studySessions'>
   learningVoidId: Id<'learningVoids'>
   subjectTitle: string
+  voidStatus: Doc<'learningVoids'>['status']
+  isCurrentPlan: boolean
+}
+
+function isSchedulableVoidStatus(status: Doc<'learningVoids'>['status']): boolean {
+  return status !== 'paused' && status !== 'archived' && status !== 'completed'
+}
+
+function coveredWeekBoundsMs(
+  startDate: ReturnType<typeof parseLocalDate>,
+  horizonDays: number,
+  timezone: string,
+): { weekRangeStartMs: number, weekRangeEndMs: number } {
+  const endDate = startDate.add({ days: horizonDays - 1 })
+  const firstWeekStart = parseLocalDate(weekStartLocalDate(startDate.toString()))
+  const lastWeekEnd = parseLocalDate(weekStartLocalDate(endDate.toString())).add({ days: 7 })
+  return {
+    weekRangeStartMs: resolveLocalInstant(firstWeekStart, { hour: 0, minute: 0 }, timezone).instantMs,
+    weekRangeEndMs: resolveLocalInstant(lastWeekEnd, { hour: 0, minute: 0 }, timezone).instantMs,
+  }
+}
+
+function isFixedAssessmentSession(session: Doc<'studySessions'>): boolean {
+  return session.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION
+    || session.assessmentOpportunityId !== undefined
+    || session.canvasColdCheckId !== undefined
+}
+
+function filterSessionsForTimetable(
+  entries: readonly OwnedStudySessionEntry[],
+  lifecycleByVoid: ReadonlyMap<string, M2SubjectLifecycle>,
+): OwnedStudySessionEntry[] {
+  return entries.filter((entry) => {
+    if (entry.session.status === 'completed') return true
+    if (!entry.isCurrentPlan) return false
+    const lifecycle = lifecycleByVoid.get(String(entry.learningVoidId))
+    if (lifecycle === 'paused' || lifecycle === 'archived') return false
+    if (entry.voidStatus === 'paused' || entry.voidStatus === 'archived') return false
+    return true
+  })
 }
 
 function sessionMatchesSlice(session: Doc<'studySessions'>, slice: SessionSliceSpec): boolean {
@@ -576,19 +635,79 @@ async function loadOwnedStudySessionsWithVoid(
     candidateById.set(compact._id, compact)
   }
 
-  const planRevCache = new Map<Id<'studyPlanRevisions'>, Id<'learningVoids'> | null>()
+  const planRevCache = new Map<Id<'studyPlanRevisions'>, Doc<'studyPlanRevisions'> | null>()
+  const studyPlanCache = new Map<Id<'studyPlans'>, Doc<'studyPlans'> | null>()
+  const activeRevCache = new Map<Id<'studyPlans'>, Doc<'studyPlanRevisions'> | null>()
   const out: OwnedStudySessionEntry[] = []
   for (const session of candidateById.values()) {
-    let voidId = planRevCache.get(session.studyPlanRevisionId)
-    if (voidId === undefined) {
-      const planRev = await ctx.db.get(session.studyPlanRevisionId)
-      voidId = planRev && planRev.userId === userId && !hasStoredPilotScope(planRev) ? planRev.learningVoidId : null
-      planRevCache.set(session.studyPlanRevisionId, voidId)
+    let planRev = planRevCache.get(session.studyPlanRevisionId)
+    if (planRev === undefined) {
+      const loaded = await ctx.db.get(session.studyPlanRevisionId)
+      planRev = loaded && loaded.userId === userId && !hasStoredPilotScope(loaded) ? loaded : null
+      planRevCache.set(session.studyPlanRevisionId, planRev)
     }
-    if (!voidId) continue
-    const voidRow = voidById.get(voidId) ?? await ctx.db.get(voidId)
+    if (!planRev) continue
+
+    let studyPlan = studyPlanCache.get(planRev.studyPlanId)
+    if (studyPlan === undefined) {
+      const loadedPlan = await ctx.db.get(planRev.studyPlanId)
+      studyPlan = loadedPlan
+        && loadedPlan.userId === userId
+        && !hasStoredPilotScope(loadedPlan)
+        && loadedPlan.learningVoidId === planRev.learningVoidId
+        ? loadedPlan
+        : null
+      studyPlanCache.set(planRev.studyPlanId, studyPlan)
+    }
+    if (!studyPlan) continue
+
+    let activeRev = activeRevCache.get(studyPlan._id)
+    if (activeRev === undefined) {
+      if (studyPlan.activeRevisionId) {
+        const loadedActive = await ctx.db.get(studyPlan.activeRevisionId)
+        activeRev = loadedActive
+          && loadedActive.userId === userId
+          && !hasStoredPilotScope(loadedActive)
+          && loadedActive.studyPlanId === studyPlan._id
+          && (loadedActive.status === 'active' || loadedActive.status === 'accepted')
+          ? loadedActive
+          : null
+      }
+      else {
+        activeRev = null
+      }
+      activeRevCache.set(studyPlan._id, activeRev)
+    }
+
+    const voidRow = voidById.get(planRev.learningVoidId) ?? await ctx.db.get(planRev.learningVoidId)
     if (!voidRow || voidRow.userId !== userId || hasStoredPilotScope(voidRow)) continue
-    out.push({ session, learningVoidId: voidId, subjectTitle: voidRow.title })
+
+    const isBlueprintCurrent = activeRev !== null
+      && (!activeRev.blueprintRevisionId
+        || !voidRow.activeBlueprintRevisionId
+        || activeRev.blueprintRevisionId === voidRow.activeBlueprintRevisionId)
+    const isActivePlanDirect = activeRev !== null
+      && isBlueprintCurrent
+      && planRev._id === activeRev._id
+      && (planRev.status === 'active' || planRev.status === 'accepted')
+    const isValidCarried = activeRev !== null
+      && isBlueprintCurrent
+      && planRev.status !== 'draft'
+      && session.carriedPlanRevisionId !== undefined
+      && session.carriedPlanRevisionId === activeRev._id
+    const isFixedCarried = activeRev !== null
+      && isBlueprintCurrent
+      && isFixedAssessmentSession(session)
+      && await hasLearnSessionReflowAuthority(ctx, userId, session, planRev)
+    const isCurrentPlan = isActivePlanDirect || isValidCarried || isFixedCarried
+
+    out.push({
+      session,
+      learningVoidId: planRev.learningVoidId,
+      subjectTitle: voidRow.title,
+      voidStatus: voidRow.status,
+      isCurrentPlan,
+    })
   }
   return { sessions: out, truncated }
 }
@@ -834,7 +953,7 @@ export const saveSessionWorkingState = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     // Cheap pre-DB validation before any DB read/write.
     const draftText = assertValidDraftText(args.draftText)
     const draftRevision = assertPositiveRevision(args.draftRevision, 'Draft revision')
@@ -884,6 +1003,7 @@ export const saveSessionWorkingState = mutation({
       const resumePhase = args.phase === 'paused_partial'
         ? (existing.resumePhase ?? (existing.phase === 'paused_partial' ? 'orient' : existing.phase))
         : args.phase
+      await markOwnerHasM2DailyLoopRecords(ctx, userId)
       await ctx.db.patch(existing._id, {
         phase: args.phase,
         resumePhase,
@@ -898,7 +1018,6 @@ export const saveSessionWorkingState = mutation({
         ...(args.phase === 'paused_partial' ? { endedPartiallyAt: existing.endedPartiallyAt ?? now } : {}),
         updatedAt: now,
       })
-      await stampM2DailyLoopRecordsOwner(ctx, userId)
       const updated = (await ctx.db.get(existing._id))!
       return {
         enabled: true as const,
@@ -911,6 +1030,7 @@ export const saveSessionWorkingState = mutation({
       throw new Error('Active study seconds jump exceeds maximum single-save delta')
     }
     const resumePhase = args.phase === 'paused_partial' ? 'orient' : args.phase
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     const id = await ctx.db.insert('learnSessionWorkingState', {
       storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
       userId,
@@ -930,7 +1050,6 @@ export const saveSessionWorkingState = mutation({
       createdAt: now,
       updatedAt: now,
     })
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
     const created = (await ctx.db.get(id))!
     return {
       enabled: true as const,
@@ -952,7 +1071,7 @@ export const endSessionPartially = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     if (args.draftText !== undefined) assertValidDraftText(args.draftText)
     if (args.draftRevision !== undefined) assertPositiveRevision(args.draftRevision, 'Draft revision')
     if (args.activeStudySeconds !== undefined) assertValidActiveSeconds(args.activeStudySeconds)
@@ -1023,6 +1142,7 @@ export const endSessionPartially = mutation({
       // Advance revision on every actual active -> paused_partial transition (even pure pause)
       // so stale concurrent callers cannot overwrite the paused state.
       const nextRevision = args.draftRevision ?? (existing.draftRevision + 1)
+      await markOwnerHasM2DailyLoopRecords(ctx, userId)
       await ctx.db.patch(existing._id, {
         phase: 'paused_partial',
         resumePhase: nextResumePhase,
@@ -1037,7 +1157,6 @@ export const endSessionPartially = mutation({
         endedPartiallyAt: now,
         updatedAt: now,
       })
-      await stampM2DailyLoopRecordsOwner(ctx, userId)
       const updated = (await ctx.db.get(existing._id))!
       return {
         enabled: true as const,
@@ -1050,6 +1169,7 @@ export const endSessionPartially = mutation({
     if (activeStudySeconds > MAX_ACTIVE_SECONDS_SAVE_DELTA) {
       throw new Error('Active study seconds jump exceeds maximum single-save delta')
     }
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     const id = await ctx.db.insert('learnSessionWorkingState', {
       storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
       userId,
@@ -1069,7 +1189,6 @@ export const endSessionPartially = mutation({
       createdAt: now,
       updatedAt: now,
     })
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
     const created = (await ctx.db.get(id))!
     return {
       enabled: true as const,
@@ -1085,7 +1204,7 @@ export const getSessionWorkingState = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     await requireOwnedSessionWithVoid(ctx, userId, args.studySessionId)
     const existing = await ctx.db
       .query('learnSessionWorkingState')
@@ -1111,7 +1230,7 @@ export const upsertSubjectPortfolioSettings = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     if (args.targetWeeklyMinutes !== undefined) {
       assertValidTargetWeeklyMinutes(args.targetWeeklyMinutes)
     }
@@ -1128,6 +1247,7 @@ export const upsertSubjectPortfolioSettings = mutation({
       .unique()
 
     const now = Date.now()
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     let savedId: Id<'learnSubjectPortfolioProfiles'>
     if (existing) {
       await ctx.db.patch(existing._id, {
@@ -1152,7 +1272,6 @@ export const upsertSubjectPortfolioSettings = mutation({
         updatedAt: now,
       })
     }
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
 
     const [{ budget }, { subjects }, saved] = await Promise.all([
       resolveOwnedBudget(ctx, userId),
@@ -1187,7 +1306,7 @@ export const listSubjectPortfolio = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     const nowUtcMs = args.nowUtcMs ?? Date.now()
     if (!Number.isFinite(nowUtcMs)) throw new Error('nowUtcMs must be a finite timestamp')
 
@@ -1197,16 +1316,17 @@ export const listSubjectPortfolio = query({
     ])
     const validatedBudget = validateWeeklyAvailabilityBudget(budget)
     const startDate = parseLocalDate(localDateAtInstant(nowUtcMs, validatedBudget.timezone))
-    const windowStartMs = resolveLocalInstant(startDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
-    const windowEndMs = resolveLocalInstant(startDate.add({ days: 7 }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
-    const paddedStartMs = windowStartMs - MAX_SESSION_DURATION_PADDING_MS
+    const { weekRangeStartMs, weekRangeEndMs } = coveredWeekBoundsMs(startDate, 7, validatedBudget.timezone)
+    const paddedStartMs = weekRangeStartMs - MAX_SESSION_DURATION_PADDING_MS
     const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById, [
       { status: 'planned', minStartAt: paddedStartMs },
       { status: 'ready', minStartAt: paddedStartMs },
       { status: 'in_progress' },
-      { status: 'completed', minStartAt: paddedStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+      { status: 'completed', minStartAt: paddedStartMs, maxStartAt: weekRangeEndMs, maxExclusive: true },
     ])
-    const existingIntervals = ownedSessions.map(toExistingInterval)
+    const lifecycleByVoid = new Map<string, M2SubjectLifecycle>(subjects.map(s => [s.learningVoidId, s.lifecycle]))
+    const timetableSessions = filterSessionsForTimetable(ownedSessions, lifecycleByVoid)
+    const existingIntervals = timetableSessions.map(toExistingInterval)
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
       horizonDays: 7,
@@ -1224,8 +1344,9 @@ export const listSubjectPortfolio = query({
       status: Doc<'studySessions'>['status']
       placementKind: Doc<'studySessions'>['placementKind'] | null
     }>()
-    for (const entry of ownedSessions) {
+    for (const entry of timetableSessions) {
       const s = entry.session
+      if (!entry.isCurrentPlan) continue
       if (s.status !== 'planned' && s.status !== 'ready' && s.status !== 'in_progress') continue
       if (s.scheduledStartAt < nowUtcMs && s.status !== 'in_progress') continue
       const key = String(entry.learningVoidId)
@@ -1290,7 +1411,7 @@ export const getLearnerWeeklyBudget = query({
   args: {},
   handler: async (ctx) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     const { configured, row, budget } = await resolveOwnedBudget(ctx, userId)
     if (row) {
       return {
@@ -1329,7 +1450,7 @@ export const upsertLearnerWeeklyBudget = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const validated = validateWeeklyAvailabilityBudget({
       timezone: args.timezone,
       weeklyMinutesCap: args.weeklyMinutesCap,
@@ -1343,6 +1464,7 @@ export const upsertLearnerWeeklyBudget = mutation({
       .unique()
 
     const now = Date.now()
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     let savedId: Id<'learnWeeklyAvailabilityProfiles'>
     if (existing) {
       await ctx.db.patch(existing._id, {
@@ -1370,7 +1492,6 @@ export const upsertLearnerWeeklyBudget = mutation({
         updatedAt: now,
       })
     }
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
     const saved = (await ctx.db.get(savedId))!
     return {
       enabled: true as const,
@@ -1387,7 +1508,7 @@ export const computeCrossSubjectTimetable = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     const nowUtcMs = args.nowUtcMs ?? Date.now()
     if (!Number.isFinite(nowUtcMs)) throw new Error('nowUtcMs must be a finite timestamp')
     if (args.startLocalDate !== undefined) parseLocalDate(args.startLocalDate, 'startLocalDate')
@@ -1403,21 +1524,22 @@ export const computeCrossSubjectTimetable = query({
     const validatedBudget = validateWeeklyAvailabilityBudget(budget)
     const startLocalDate = args.startLocalDate ?? localDateAtInstant(nowUtcMs, validatedBudget.timezone)
     const startDate = parseLocalDate(startLocalDate, 'startLocalDate')
-    const windowStartMs = resolveLocalInstant(startDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
-    const windowEndMs = resolveLocalInstant(startDate.add({ days: horizonDays }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const { weekRangeStartMs, weekRangeEndMs } = coveredWeekBoundsMs(startDate, horizonDays, validatedBudget.timezone)
     const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(
       ctx,
       userId,
       voidById,
-      blockingWindowSlices(windowStartMs, windowEndMs),
+      blockingWindowSlices(weekRangeStartMs, weekRangeEndMs),
     )
+    const lifecycleByVoid = new Map<string, M2SubjectLifecycle>(subjects.map(s => [s.learningVoidId, s.lifecycle]))
+    const timetableSessions = filterSessionsForTimetable(ownedSessions, lifecycleByVoid)
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
       startLocalDate: args.startLocalDate,
       horizonDays,
       budget,
       subjects,
-      existingSessions: ownedSessions.map(toExistingInterval),
+      existingSessions: timetableSessions.map(toExistingInterval),
       inventoryTruncated,
     })
     return {
@@ -1439,7 +1561,7 @@ export const previewSubjectFeasibility = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     assertValidTargetWeeklyMinutes(args.requestedWeeklyMinutes, 'Requested weekly minutes')
     if (args.candidateTitle !== undefined && args.candidateTitle.trim().length > MAX_CANDIDATE_TITLE_CHARS) {
       throw new Error(`Candidate title must not exceed ${MAX_CANDIDATE_TITLE_CHARS} characters`)
@@ -1485,7 +1607,7 @@ export const selectDailyEnergyMode = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const nowUtcMs = args.nowUtcMs ?? Date.now()
     if (!Number.isFinite(nowUtcMs)) throw new Error('nowUtcMs must be a finite timestamp')
     if (args.localDate !== undefined) parseLocalDate(args.localDate, 'localDate')
@@ -1498,6 +1620,7 @@ export const selectDailyEnergyMode = mutation({
     const now = Date.now()
     const selection = { localDate: targetLocalDate, mode: args.mode, selectedAt: now }
 
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     if (row) {
       await ctx.db.patch(row._id, {
         preferredEnergyMode: args.mode,
@@ -1521,25 +1644,25 @@ export const selectDailyEnergyMode = mutation({
         updatedAt: now,
       })
     }
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
 
     const validatedBudget = validateWeeklyAvailabilityBudget(budget)
     const targetDate = parseLocalDate(targetLocalDate, 'localDate')
-    const dayStartMs = resolveLocalInstant(targetDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
-    const dayEndMs = resolveLocalInstant(targetDate.add({ days: 1 }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const { weekRangeStartMs, weekRangeEndMs } = coveredWeekBoundsMs(targetDate, 1, validatedBudget.timezone)
     const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(
       ctx,
       userId,
       voidById,
-      blockingWindowSlices(dayStartMs, dayEndMs),
+      blockingWindowSlices(weekRangeStartMs, weekRangeEndMs),
     )
+    const lifecycleByVoid = new Map<string, M2SubjectLifecycle>(subjects.map(s => [s.learningVoidId, s.lifecycle]))
+    const timetableSessions = filterSessionsForTimetable(ownedSessions, lifecycleByVoid)
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
       startLocalDate: targetLocalDate,
       horizonDays: 1,
       budget,
       subjects,
-      existingSessions: ownedSessions.map(toExistingInterval),
+      existingSessions: timetableSessions.map(toExistingInterval),
       inventoryTruncated,
     })
     const todayBlocks = timetable.blocks.filter(block => block.localDate === targetLocalDate)
@@ -1566,7 +1689,7 @@ export const reflowCrossSubjectMissedSessions = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const nowUtcMs = args.nowUtcMs ?? Date.now()
     if (!Number.isFinite(nowUtcMs)) throw new Error('nowUtcMs must be a finite timestamp')
     const horizonDays = args.horizonDays ?? 14
@@ -1580,11 +1703,7 @@ export const reflowCrossSubjectMissedSessions = mutation({
     ])
     const validatedBudget = validateWeeklyAvailabilityBudget(budget)
     const startDate = parseLocalDate(localDateAtInstant(nowUtcMs, validatedBudget.timezone))
-    const endDate = startDate.add({ days: horizonDays - 1 })
-    const firstWeekStart = parseLocalDate(weekStartLocalDate(startDate.toString()))
-    const lastWeekEnd = parseLocalDate(weekStartLocalDate(endDate.toString())).add({ days: 7 })
-    const weekRangeStartMs = resolveLocalInstant(firstWeekStart, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
-    const weekRangeEndMs = resolveLocalInstant(lastWeekEnd, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const { weekRangeStartMs, weekRangeEndMs } = coveredWeekBoundsMs(startDate, horizonDays, validatedBudget.timezone)
 
     const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById, [
       { status: 'missed' },
@@ -1595,6 +1714,7 @@ export const reflowCrossSubjectMissedSessions = mutation({
       { status: 'completed', minStartAt: weekRangeStartMs - MAX_SESSION_DURATION_PADDING_MS, maxStartAt: weekRangeEndMs, maxExclusive: true },
     ])
     const priorityByVoid = new Map<string, M2SubjectPriority>(subjects.map(s => [s.learningVoidId, s.priority]))
+    const lifecycleByVoid = new Map<string, M2SubjectLifecycle>(subjects.map(s => [s.learningVoidId, s.lifecycle]))
 
     const missedInputs: M2ReflowMissedSessionInput[] = []
     const missedSessionById = new Map<string, Doc<'studySessions'>>()
@@ -1603,13 +1723,25 @@ export const reflowCrossSubjectMissedSessions = mutation({
     for (const entry of ownedSessions) {
       const s = entry.session
       const interval = toExistingInterval(entry)
-      const isFixedAssessment = s.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION
-        || s.assessmentOpportunityId !== undefined
-        || s.canvasColdCheckId !== undefined
+      if (!entry.isCurrentPlan) {
+        // Real completed sessions from superseded plans still count toward weekly committed minutes,
+        // but non-completed superseded sessions are NEVER republished or treated as active blocks.
+        if (s.status === 'completed') {
+          occupiedIntervals.push(interval)
+        }
+        continue
+      }
+
+      const subjectLifecycle = lifecycleByVoid.get(String(entry.learningVoidId))
+      const isSubjectActiveForReflow = (subjectLifecycle === 'active' || subjectLifecycle === 'maintenance')
+        && isSchedulableVoidStatus(entry.voidStatus)
+      const isFixedAssessment = isFixedAssessmentSession(s)
       const isOverdueUnstarted = (s.status === 'planned' || s.status === 'ready') && interval.endAt <= nowUtcMs
       const isReflowCandidate = !isFixedAssessment && (s.status === 'missed' || s.status === 'needs_reschedule' || isOverdueUnstarted)
 
       if (isReflowCandidate) {
+        // Never flip paused, archived, or completed subjects' missed sessions back to planned.
+        if (!isSubjectActiveForReflow) continue
         missedInputs.push({
           studySessionId: String(s._id),
           learningVoidId: String(entry.learningVoidId),
@@ -1621,7 +1753,13 @@ export const reflowCrossSubjectMissedSessions = mutation({
         })
         missedSessionById.set(String(s._id), s)
       }
-      else {
+      else if (
+        s.status === 'completed'
+        || isFixedAssessment
+        || ((subjectLifecycle === 'active' || subjectLifecycle === 'maintenance')
+          && entry.voidStatus !== 'paused'
+          && entry.voidStatus !== 'archived')
+      ) {
         occupiedIntervals.push(interval)
       }
     }
@@ -1675,7 +1813,7 @@ export const getMisconceptionRegister = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     const limit = args.limit ?? 50
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       throw new Error('Limit must be an integer between 1 and 100')
@@ -1719,7 +1857,7 @@ export const updateMisconceptionStatus = mutation({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const tag = normalizeMisconceptionTag(args.tag)
     const conceptKey = normalizeOptionalConceptKey(args.conceptKey)
     const learnerNote = normalizeOptionalLearnerNote(args.learnerNote)
@@ -1747,6 +1885,7 @@ export const updateMisconceptionStatus = mutation({
 
     const now = Date.now()
     const resolvedAt = args.status === 'resolved' ? now : undefined
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
     let savedId: Id<'learnMisconceptionResolutions'>
     if (existing) {
       await ctx.db.patch(existing._id, {
@@ -1778,7 +1917,6 @@ export const updateMisconceptionStatus = mutation({
         updatedAt: now,
       })
     }
-    await stampM2DailyLoopRecordsOwner(ctx, userId)
     const saved = (await ctx.db.get(savedId))!
     return {
       enabled: true as const,
@@ -1798,7 +1936,7 @@ export const getWeeklyReviewSummary = query({
   },
   handler: async (ctx, args) => {
     if (!isLearnM2DailyLoopEnabled()) return disabledResponse()
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     const nowUtcMs = args.nowUtcMs ?? Date.now()
     if (!Number.isFinite(nowUtcMs)) throw new Error('nowUtcMs must be a finite timestamp')
     if (args.weekStartLocalDate !== undefined) parseLocalDate(args.weekStartLocalDate, 'weekStartLocalDate')
@@ -1854,6 +1992,7 @@ export const getWeeklyReviewSummary = query({
 
     for (const entry of ownedSessions) {
       const s = entry.session
+      if (!entry.isCurrentPlan && s.status !== 'completed') continue
       const inWindow = s.scheduledStartAt >= windowStartMs && s.scheduledStartAt < windowEndMs
       if (!inWindow) continue
       const duration = sessionDurationMinutes(s)

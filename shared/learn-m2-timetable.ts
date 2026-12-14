@@ -609,36 +609,29 @@ function assertZeroIntervalOverlaps(blocks: readonly Pick<M2TimetableBlock, 'sta
   }
 }
 
-function placeIntoFreeIntervals(
-  free: FreeInterval[],
-  durationMinutes: number,
-  minRestMinutes: number,
-  preferredMinStartMs = 0,
-): { startAt: number, endAt: number, localDate: string, adjustment?: M2ScheduleAdjustment } | null {
-  const durationMs = durationMinutes * MINUTE_MS
-  const restMs = minRestMinutes * MINUTE_MS
-  for (let i = 0; i < free.length; i++) {
-    const slot = free[i]!
-    const candidateStart = Math.max(slot.startMs, preferredMinStartMs)
-    if (slot.endMs - candidateStart < durationMs) continue
-    const candidateEnd = candidateStart + durationMs
-    const replacement: FreeInterval[] = []
-    if (candidateStart - slot.startMs >= M2_MIN_BLOCK_MINUTES * MINUTE_MS) {
-      replacement.push({ ...slot, endMs: candidateStart - restMs })
-    }
-    const tailStart = candidateEnd + restMs
-    if (slot.endMs - tailStart >= M2_MIN_BLOCK_MINUTES * MINUTE_MS) {
-      replacement.push({ ...slot, startMs: tailStart })
-    }
-    free.splice(i, 1, ...replacement.filter(item => item.endMs - item.startMs >= M2_MIN_BLOCK_MINUTES * MINUTE_MS))
-    return {
-      startAt: candidateStart,
-      endAt: candidateEnd,
-      localDate: slot.localDate,
-      adjustment: slot.adjustment,
+export function accumulateIntervalMinutesByWeek(
+  intervals: readonly Pick<M2ExistingSessionInterval, 'startAt' | 'endAt'>[],
+  timezone: string,
+): Map<string, number> {
+  const committedMinutesByWeek = new Map<string, number>()
+  for (const interval of intervals) {
+    if (interval.endAt <= interval.startAt) continue
+    let cursor = interval.startAt
+    while (cursor < interval.endAt) {
+      const weekKey = weekStartLocalDate(localDateAtInstant(cursor, timezone))
+      const nextWeekStartMs = resolveLocalInstant(
+        parseLocalDate(weekKey, 'weekKey').add({ days: 7 }),
+        { hour: 0, minute: 0 },
+        timezone,
+      ).instantMs
+      const segmentEnd = nextWeekStartMs > cursor ? Math.min(interval.endAt, nextWeekStartMs) : interval.endAt
+      const segmentMinutes = Math.max(1, Math.ceil((segmentEnd - cursor) / MINUTE_MS))
+      committedMinutesByWeek.set(weekKey, (committedMinutesByWeek.get(weekKey) ?? 0) + segmentMinutes)
+      if (segmentEnd <= cursor) break
+      cursor = segmentEnd
     }
   }
-  return null
+  return committedMinutesByWeek
 }
 
 function placeIntoFreeIntervalsWithWeeklyBudget(
@@ -736,7 +729,10 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
 
   const existingMinutesBySubject = new Map<string, number>()
   for (const session of rawBlocking) {
-    const durationMinutes = Math.max(1, Math.round((session.endAt - session.startAt) / MINUTE_MS))
+    const clippedStart = Math.max(session.startAt, windowStartMs)
+    const clippedEnd = Math.min(session.endAt, windowEndMs)
+    if (clippedEnd <= clippedStart) continue
+    const durationMinutes = Math.max(1, Math.ceil((clippedEnd - clippedStart) / MINUTE_MS))
     existingMinutesBySubject.set(
       session.learningVoidId,
       (existingMinutesBySubject.get(session.learningVoidId) ?? 0) + durationMinutes,
@@ -766,10 +762,43 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
     })
   }
 
+  const coveredWeeks = new Set<string>()
+  for (let offset = 0; offset < horizonDays; offset++) {
+    coveredWeeks.add(weekStartLocalDate(startDate.add({ days: offset }).toString()))
+  }
+  const allBlockingSessions = input.existingSessions
+    .filter(session => isBlockingSessionStatus(session.status) && session.endAt > session.startAt)
+  const committedMinutesByWeek = accumulateIntervalMinutesByWeek(allBlockingSessions, budget.timezone)
+  const coveredWeeksExistingBySubject = new Map<string, number>()
+  for (const session of allBlockingSessions) {
+    const perWeek = accumulateIntervalMinutesByWeek([session], budget.timezone)
+    let minutesInCoveredWeeks = 0
+    for (const [weekKey, mins] of perWeek.entries()) {
+      if (coveredWeeks.has(weekKey)) minutesInCoveredWeeks += mins
+    }
+    if (minutesInCoveredWeeks > 0) {
+      coveredWeeksExistingBySubject.set(
+        session.learningVoidId,
+        (coveredWeeksExistingBySubject.get(session.learningVoidId) ?? 0) + minutesInCoveredWeeks,
+      )
+    }
+  }
+
+  const remainingCapacityAcrossCoveredWeeks = () => {
+    let total = 0
+    for (const weekKey of coveredWeeks) {
+      total += Math.max(0, budget.effectiveWeeklyBudgetMinutes - (committedMinutesByWeek.get(weekKey) ?? 0))
+    }
+    return total
+  }
+
   const horizonWeeksScale = horizonDays <= 7 ? 1 : horizonDays / 7
   const scaledBudgetMinutes = Math.floor(budget.effectiveWeeklyBudgetMinutes * horizonWeeksScale)
   const existingTotalMinutes = Array.from(existingMinutesBySubject.values()).reduce((sum, mins) => sum + mins, 0)
-  let remainingBudget = Math.max(0, scaledBudgetMinutes - existingTotalMinutes)
+  let remainingBudget = Math.min(
+    Math.max(0, scaledBudgetMinutes - existingTotalMinutes),
+    remainingCapacityAcrossCoveredWeeks(),
+  )
 
   // Compute target additional minutes per schedulable subject.
   const requestedBySubject = new Map<string, number>()
@@ -777,16 +806,17 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
   let specifiedSum = 0
 
   for (const subject of schedulableSubjects) {
+    const alreadyInCoveredWeeks = coveredWeeksExistingBySubject.get(subject.learningVoidId) ?? 0
     if (subject.lifecycle === 'maintenance') {
       const target = Math.min(45, subject.targetWeeklyMinutes ?? M2_DEFAULT_MAINTENANCE_WEEKLY_MINUTES)
       const scaled = Math.max(M2_MIN_BLOCK_MINUTES, Math.round(target * horizonWeeksScale))
       requestedBySubject.set(subject.learningVoidId, scaled)
-      specifiedSum += Math.max(0, scaled - (existingMinutesBySubject.get(subject.learningVoidId) ?? 0))
+      specifiedSum += Math.max(0, scaled - alreadyInCoveredWeeks)
     }
     else if (subject.targetWeeklyMinutes !== undefined) {
       const scaled = Math.max(M2_MIN_BLOCK_MINUTES, Math.round(subject.targetWeeklyMinutes * horizonWeeksScale))
       requestedBySubject.set(subject.learningVoidId, scaled)
-      specifiedSum += Math.max(0, scaled - (existingMinutesBySubject.get(subject.learningVoidId) ?? 0))
+      specifiedSum += Math.max(0, scaled - alreadyInCoveredWeeks)
     }
     else {
       activeUnspecified.push(subject)
@@ -808,7 +838,7 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
   const subjectQueues: Array<{ subject: M2PortfolioSubjectInput, chunks: number[], isRetention: boolean }> = []
   for (const subject of schedulableSubjects) {
     const requested = requestedBySubject.get(subject.learningVoidId) ?? 0
-    const already = existingMinutesBySubject.get(subject.learningVoidId) ?? 0
+    const already = coveredWeeksExistingBySubject.get(subject.learningVoidId) ?? 0
     const needed = Math.max(0, requested - already)
     const chunks = splitSubjectMinutesIntoBlocks(needed, subject.lifecycle === 'maintenance' ? 15 : M2_DEFAULT_BLOCK_MINUTES)
     if (chunks.length > 0) {
@@ -825,21 +855,50 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
   // Subtract the union of ALL persisted blocking intervals (including overlapping ones)
   // so newly placed blocks can NEVER collide with any persisted session.
   const freeSlots = subtractOccupiedIntervals(rawSlots, rawBlocking, budget.minRestMinutes)
+  const maxRemainingInFreeSlotWeeks = () => {
+    let best = 0
+    for (const slot of freeSlots) {
+      const slotDurationMin = Math.floor((slot.endMs - slot.startMs) / MINUTE_MS)
+      if (slotDurationMin < M2_MIN_BLOCK_MINUTES) continue
+      const wk = weekStartLocalDate(slot.localDate)
+      const rem = Math.max(0, budget.effectiveWeeklyBudgetMinutes - (committedMinutesByWeek.get(wk) ?? 0))
+      const achievable = Math.min(slotDurationMin, rem)
+      if (achievable > best) best = achievable
+    }
+    return best
+  }
 
   const allocatedNewBySubject = new Map<string, number>()
+  const touchedWeeks = new Set<string>()
   let placedCounter = 0
   let progress = !inventoryTruncated
   while (progress && remainingBudget >= M2_MIN_BLOCK_MINUTES) {
     progress = false
     for (const queue of subjectQueues) {
       if (queue.chunks.length === 0 || remainingBudget < M2_MIN_BLOCK_MINUTES) continue
+      const maxWeekRem = maxRemainingInFreeSlotWeeks()
+      if (maxWeekRem < M2_MIN_BLOCK_MINUTES) break
       const desired = queue.chunks[0]!
-      const blockMinutes = Math.min(desired, remainingBudget)
+      const blockMinutes = Math.min(desired, remainingBudget, maxWeekRem)
       if (blockMinutes < M2_MIN_BLOCK_MINUTES) continue
-      const placed = placeIntoFreeIntervals(freeSlots, blockMinutes, budget.minRestMinutes)
-      if (!placed) continue
-      queue.chunks.shift()
+      const placement = placeIntoFreeIntervalsWithWeeklyBudget(
+        freeSlots,
+        blockMinutes,
+        budget.minRestMinutes,
+        budget.effectiveWeeklyBudgetMinutes,
+        committedMinutesByWeek,
+      )
+      if (!placement.placed) continue
+      const { placed } = placement
+      const leftover = desired - blockMinutes
+      if (leftover >= M2_MIN_BLOCK_MINUTES) {
+        queue.chunks[0] = leftover
+      }
+      else {
+        queue.chunks.shift()
+      }
       remainingBudget -= blockMinutes
+      touchedWeeks.add(placed.weekKey)
       placedCounter++
       allocatedNewBySubject.set(
         queue.subject.learningVoidId,
@@ -876,6 +935,12 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
       }
     }
   }
+  for (const weekKey of touchedWeeks) {
+    const committed = committedMinutesByWeek.get(weekKey) ?? 0
+    if (committed > budget.effectiveWeeklyBudgetMinutes) {
+      throw new Error('Cross-subject timetable invariant violated: weekly budget cap exceeded')
+    }
+  }
 
   let totalAllocated = 0
   let totalUnallocated = 0
@@ -908,7 +973,10 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
     effectiveWeeklyBudgetMinutes: budget.effectiveWeeklyBudgetMinutes,
     allocatedMinutes: totalAllocated,
     unallocatedMinutes: totalUnallocated,
-    remainingCapacityMinutes: Math.max(0, scaledBudgetMinutes - totalAllocated),
+    remainingCapacityMinutes: Math.min(
+      Math.max(0, scaledBudgetMinutes - totalAllocated),
+      remainingCapacityAcrossCoveredWeeks(),
+    ),
     hasOverlaps: detectedExistingConflicts > 0,
     hasNewOverlaps: false,
     hasPersistedConflicts: detectedExistingConflicts > 0,
@@ -1184,23 +1252,7 @@ export function computeGuiltFreeMissedSessionReflow(input: MissedSessionReflowIn
 
   // Track committed blocking minutes per local ISO calendar week, splitting any
   // interval crossing a local week boundary across every intersected week.
-  const committedMinutesByWeek = new Map<string, number>()
-  for (const busy of blockingOccupied) {
-    let cursor = busy.startAt
-    while (cursor < busy.endAt) {
-      const weekKey = weekStartLocalDate(localDateAtInstant(cursor, budget.timezone))
-      const nextWeekStartMs = resolveLocalInstant(
-        parseLocalDate(weekKey, 'weekKey').add({ days: 7 }),
-        { hour: 0, minute: 0 },
-        budget.timezone,
-      ).instantMs
-      const segmentEnd = nextWeekStartMs > cursor ? Math.min(busy.endAt, nextWeekStartMs) : busy.endAt
-      const segmentMinutes = Math.max(1, Math.ceil((segmentEnd - cursor) / MINUTE_MS))
-      committedMinutesByWeek.set(weekKey, (committedMinutesByWeek.get(weekKey) ?? 0) + segmentMinutes)
-      if (segmentEnd <= cursor) break
-      cursor = segmentEnd
-    }
-  }
+  const committedMinutesByWeek = accumulateIntervalMinutesByWeek(blockingOccupied, budget.timezone)
 
   const reflowedSessions: M2ReflowedSession[] = []
   const unplacedSessions: M2UnplacedReflowSession[] = []

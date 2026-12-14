@@ -7,6 +7,7 @@ import schema from './schema'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION } from '../shared/learn-m2-capabilities'
+import { LearnAccessError, markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2SessionStates'
 
 const m2Flags = vi.hoisted(() => ({
@@ -68,7 +69,9 @@ interface TestIdentity {
 async function seedOwnerUser(
   t: TestConvex<typeof schema>,
   identity: TestIdentity,
+  options: { entitled?: boolean } = {},
 ) {
+  const entitled = options.entitled ?? true
   await t.run(async (ctx) => {
     const existing = await ctx.db
       .query('users')
@@ -79,6 +82,12 @@ async function seedOwnerUser(
         tokenIdentifier: identity.tokenIdentifier,
         name: identity.name,
         email: identity.email,
+        ...(entitled ? { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } } : {}),
+      })
+    }
+    else if (entitled && existing.learnV2Entitlement?.enabled !== true) {
+      await ctx.db.patch(existing._id, {
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
       })
     }
   })
@@ -236,6 +245,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(BASE_TIME)
   m2Flags.enabled = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'm2-test-export-cursor-secret')
 })
 
@@ -1215,9 +1225,9 @@ describe('Cross-user isolation, auth & tombstone denial', () => {
     const asA = t.withIdentity(USER_A)
     const asB = t.withIdentity(USER_B)
 
-    // Unauthenticated denied.
-    await expect(t.query(api.learnM2DailyLoop.getLearnerWeeklyBudget, {})).rejects.toThrow('Unauthenticated')
-    await expect(t.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, { mode: 'minimum_15' })).rejects.toThrow('Unauthenticated')
+    // Unauthenticated denied via Learn V2 access gate.
+    await expect(t.query(api.learnM2DailyLoop.getLearnerWeeklyBudget, {})).rejects.toThrow('Learn V2 access denied')
+    await expect(t.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, { mode: 'minimum_15' })).rejects.toThrow('Learn V2 access denied')
 
     // Seed User A records.
     await asA.mutation(api.learnM2DailyLoop.saveSessionWorkingState, {
@@ -1291,7 +1301,7 @@ describe('Cross-user isolation, auth & tombstone denial', () => {
         updatedAt: BASE_TIME,
       })
     })
-    await expect(asA.query(api.learnM2DailyLoop.getLearnerWeeklyBudget, {})).rejects.toThrow('Account deletion is in progress')
+    await expect(asA.query(api.learnM2DailyLoop.getLearnerWeeklyBudget, {})).rejects.toThrow('Learn V2 access denied')
   })
 })
 
@@ -1420,5 +1430,537 @@ describe('Data export & account deletion coverage (including rollback survival)'
     expect(remaining.bPort).toHaveLength(1)
     expect(remaining.bBud).toHaveLength(1)
     expect(remaining.bMisc).toHaveLength(1)
+  })
+})
+
+describe('Stage B security, lineage & per-week cap regressions', () => {
+  test('enforces Learn V2 access gate across all 14 endpoints when entitlement is revoked or LEARN_V2_ENABLED is false while keeping export & deletion rollback-accessible', { timeout: 25_000 }, async () => {
+    const t = convexTest(schema, modules)
+    const graphA = await seedSubjectGraph(t, USER_A, { title: 'Learn V2 Gate Subject' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed one row in every M2 table while entitled so export/deletion rollback access is also verified.
+    await asA.mutation(api.learnM2DailyLoop.saveSessionWorkingState, {
+      studySessionId: graphA.studySessionId,
+      phase: 'orient',
+      draftText: 'Authorized draft',
+      draftRevision: 1,
+      activeStudySeconds: 90,
+      hintTierUsed: 0,
+      assistedHelpUsed: false,
+      timerState: 'running',
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: graphA.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 90,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 180,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '11:00' }],
+    })
+    await asA.mutation(api.learnM2DailyLoop.updateMisconceptionStatus, {
+      tag: 'gate_test_tag',
+      objectiveId: graphA.objectiveId,
+      status: 'active',
+      learnerNote: 'Initial note',
+    })
+
+    const all14Invocations: Array<() => Promise<unknown>> = [
+      () => asA.mutation(api.learnM2DailyLoop.saveSessionWorkingState, {
+        studySessionId: graphA.studySessionId,
+        phase: 'orient',
+        draftText: 'Blocked draft',
+        draftRevision: 2,
+        activeStudySeconds: 120,
+        hintTierUsed: 0,
+        assistedHelpUsed: false,
+        timerState: 'running',
+      }),
+      () => asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+        studySessionId: graphA.studySessionId,
+      }),
+      () => asA.query(api.learnM2DailyLoop.getSessionWorkingState, {
+        studySessionId: graphA.studySessionId,
+      }),
+      () => asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+        learningVoidId: graphA.learningVoidId,
+        lifecycle: 'maintenance',
+        priority: 'medium',
+      }),
+      () => asA.query(api.learnM2DailyLoop.listSubjectPortfolio, {}),
+      () => asA.query(api.learnM2DailyLoop.getLearnerWeeklyBudget, {}),
+      () => asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+        timezone: 'UTC',
+        weeklyMinutesCap: 120,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '11:00' }],
+      }),
+      () => asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {}),
+      () => asA.query(api.learnM2DailyLoop.previewSubjectFeasibility, {
+        learningVoidId: graphA.learningVoidId,
+        lifecycle: 'active',
+        priority: 'high',
+        requestedWeeklyMinutes: 60,
+      }),
+      () => asA.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, {
+        mode: 'standard_25',
+      }),
+      () => asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+        apply: false,
+      }),
+      () => asA.query(api.learnM2DailyLoop.getMisconceptionRegister, {}),
+      () => asA.mutation(api.learnM2DailyLoop.updateMisconceptionStatus, {
+        tag: 'gate_test_tag',
+        objectiveId: graphA.objectiveId,
+        status: 'resolved',
+      }),
+      () => asA.query(api.learnM2DailyLoop.getWeeklyReviewSummary, {}),
+    ]
+
+    // 1. Revoke cohort entitlement -> all 14 endpoints MUST reject with Learn V2 access denied.
+    await t.run(async (ctx) => {
+      const user = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique()
+      await ctx.db.patch(user!._id, {
+        learnV2Entitlement: { enabled: false, updatedAt: BASE_TIME + 1_000 },
+      })
+    })
+    expect(all14Invocations).toHaveLength(14)
+    for (const invoke of all14Invocations) {
+      await expect(invoke()).rejects.toThrow('Learn V2 access denied')
+    }
+
+    // 2. Restore entitlement but disable global LEARN_V2_ENABLED -> all 14 endpoints MUST reject.
+    await t.run(async (ctx) => {
+      const user = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique()
+      await ctx.db.patch(user!._id, {
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME + 2_000 },
+      })
+    })
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    for (const invoke of all14Invocations) {
+      await expect(invoke()).rejects.toThrow('Learn V2 access denied')
+    }
+
+    // 3. Data export & account deletion MUST remain accessible even with entitlement revoked and LEARN_V2_ENABLED=false.
+    await t.run(async (ctx) => {
+      const user = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique()
+      await ctx.db.patch(user!._id, {
+        learnV2Entitlement: { enabled: false, updatedAt: BASE_TIME + 3_000 },
+      })
+    })
+    const exportMeta = await asA.query(api.dataExport.getExportMetadata, {})
+    expect(exportMeta).toMatchObject({
+      m2DailyLoopCollections: expect.arrayContaining([
+        'learnSessionWorkingState',
+        'learnSubjectPortfolioProfiles',
+        'learnWeeklyAvailabilityProfiles',
+        'learnMisconceptionResolutions',
+      ]),
+    })
+    const authId = await authorizeExport(asA)
+    const exportedBudget = await asA.query(api.dataExport.getUserDataPage, {
+      authorizationId: authId,
+      collection: 'learnWeeklyAvailabilityProfiles',
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedBudget.page).toHaveLength(1)
+
+    await t.mutation(internal.accountDeletion.deleteAccountCascade, { userId: USER_A.tokenIdentifier })
+    await drainAccountDeletion(t, USER_A.tokenIdentifier)
+    const remainingBudget = await t.run(ctx =>
+      ctx.db.query('learnWeeklyAvailabilityProfiles').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+    )
+    expect(remainingBudget).toEqual([])
+  })
+
+  test('fails closed on M2 writes without an owner users row and atomically stamps hasM2DailyLoopRecords on every M2 write', { timeout: 25_000 }, async () => {
+    const t = convexTest(schema, modules)
+    const MISSING_OWNER = {
+      tokenIdentifier: 'https://auth.example.com|m2_missing_owner',
+      name: 'No User Row',
+      email: 'missing@example.com',
+    }
+    const asMissing = t.withIdentity(MISSING_OWNER)
+
+    // 1. Direct helper guard throws LearnAccessError when owner users row is absent.
+    await expect(
+      t.run(async (ctx) => {
+        await markOwnerHasM2DailyLoopRecords(ctx, MISSING_OWNER.tokenIdentifier)
+      }),
+    ).rejects.toThrow(LearnAccessError)
+
+    // 2. Registered M2 write mutations reject when authenticated caller has NO users row and persist 0 rows.
+    await expect(
+      asMissing.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+        timezone: 'UTC',
+        weeklyMinutesCap: 180,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '11:00' }],
+      }),
+    ).rejects.toThrow('Learn V2 access denied')
+    await expect(
+      asMissing.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, { mode: 'standard_25' }),
+    ).rejects.toThrow('Learn V2 access denied')
+
+    const persistedForMissing = await t.run(async ctx => ({
+      ws: await ctx.db.query('learnSessionWorkingState').withIndex('by_userId', q => q.eq('userId', MISSING_OWNER.tokenIdentifier)).collect(),
+      port: await ctx.db.query('learnSubjectPortfolioProfiles').withIndex('by_userId', q => q.eq('userId', MISSING_OWNER.tokenIdentifier)).collect(),
+      bud: await ctx.db.query('learnWeeklyAvailabilityProfiles').withIndex('by_userId', q => q.eq('userId', MISSING_OWNER.tokenIdentifier)).collect(),
+      misc: await ctx.db.query('learnMisconceptionResolutions').withIndex('by_userId', q => q.eq('userId', MISSING_OWNER.tokenIdentifier)).collect(),
+    }))
+    expect(persistedForMissing).toEqual({ ws: [], port: [], bud: [], misc: [] })
+
+    // 3. Every M2 write stamps users.hasM2DailyLoopRecords === true atomically, enabling rollback export & deletion drain.
+    const graphA = await seedSubjectGraph(t, USER_A, { title: 'Atomic Stamp Subject' })
+    const asA = t.withIdentity(USER_A)
+
+    const clearFlag = async () => {
+      await t.run(async (ctx) => {
+        const user = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+          .unique()
+        await ctx.db.patch(user!._id, { hasM2DailyLoopRecords: undefined })
+      })
+    }
+    const readFlag = async () => await t.run(async (ctx) => {
+      const user = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique()
+      return user?.hasM2DailyLoopRecords
+    })
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.saveSessionWorkingState, {
+      studySessionId: graphA.studySessionId,
+      phase: 'orient',
+      draftText: 'Atomic check',
+      draftRevision: 1,
+      activeStudySeconds: 60,
+      hintTierUsed: 0,
+      assistedHelpUsed: false,
+      timerState: 'running',
+    })
+    expect(await readFlag()).toBe(true)
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+      studySessionId: graphA.studySessionId,
+    })
+    expect(await readFlag()).toBe(true)
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: graphA.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 60,
+    })
+    expect(await readFlag()).toBe(true)
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 120,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '11:00' }],
+    })
+    expect(await readFlag()).toBe(true)
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, { mode: 'minimum_15' })
+    expect(await readFlag()).toBe(true)
+
+    await clearFlag()
+    await asA.mutation(api.learnM2DailyLoop.updateMisconceptionStatus, {
+      tag: 'atomic_stamp_tag',
+      objectiveId: graphA.objectiveId,
+      status: 'active',
+    })
+    expect(await readFlag()).toBe(true)
+
+    // Roll back M2 capability -> export & account deletion still drain 100% of rows to 0.
+    m2Flags.enabled = false
+    const authId = await authorizeExport(asA)
+    for (const collection of [
+      'learnSessionWorkingState',
+      'learnSubjectPortfolioProfiles',
+      'learnWeeklyAvailabilityProfiles',
+      'learnMisconceptionResolutions',
+    ] as const) {
+      const page = await asA.query(api.dataExport.getUserDataPage, {
+        authorizationId: authId,
+        collection,
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(page.page).toHaveLength(1)
+    }
+
+    await t.mutation(internal.accountDeletion.deleteAccountCascade, { userId: USER_A.tokenIdentifier })
+    await drainAccountDeletion(t, USER_A.tokenIdentifier)
+    const afterDrain = await t.run(async ctx => ({
+      ws: await ctx.db.query('learnSessionWorkingState').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+      port: await ctx.db.query('learnSubjectPortfolioProfiles').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+      bud: await ctx.db.query('learnWeeklyAvailabilityProfiles').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+      misc: await ctx.db.query('learnMisconceptionResolutions').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+    }))
+    expect(afterDrain).toEqual({ ws: [], port: [], bud: [], misc: [] })
+  })
+
+  test('never republishes superseded-plan sessions or paused/archived-subject sessions in timetable or reflow', async () => {
+    const t = convexTest(schema, modules)
+    const activeGraph = await seedSubjectGraph(t, USER_A, {
+      title: 'Active Calculus',
+      sessionStartAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 9, 30, 0),
+      sessionStatus: 'planned',
+    })
+    const pausedByVoid = await seedSubjectGraph(t, USER_A, {
+      title: 'Paused Void History',
+      sessionStartAt: Date.UTC(2026, 11, 13, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 13, 9, 30, 0),
+      sessionStatus: 'missed',
+    })
+    const pausedByPortfolio = await seedSubjectGraph(t, USER_A, {
+      title: 'Paused Portfolio Chemistry',
+      sessionStartAt: Date.UTC(2026, 11, 13, 10, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 13, 10, 30, 0),
+      sessionStatus: 'missed',
+    })
+    const archivedGraph = await seedSubjectGraph(t, USER_A, {
+      title: 'Archived Latin',
+      sessionStartAt: Date.UTC(2026, 11, 13, 11, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 13, 11, 30, 0),
+      sessionStatus: 'missed',
+    })
+
+    // Supersede activeGraph's rev 1 with rev 2, add current-plan planned & missed sessions on rev 2,
+    // and add a superseded missed session on rev 1. Also pause/archive the other subjects.
+    const ids = await t.run(async (ctx) => {
+      const userId = USER_A.tokenIdentifier
+      await ctx.db.patch(activeGraph.studyPlanRevisionId, { status: 'superseded' })
+      const supersededMissedId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: activeGraph.studyPlanRevisionId,
+        primaryObjectiveId: activeGraph.objectiveId,
+        status: 'missed',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 13, 8, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 13, 8, 30, 0),
+        timezone: 'UTC',
+        offsetMinutes: 0,
+        placementKind: 'learning',
+        effectiveDurationMinutes: 30,
+      })
+
+      const rev2Id = await ctx.db.insert('studyPlanRevisions', {
+        userId,
+        studyPlanId: activeGraph.studyPlanId,
+        learningVoidId: activeGraph.learningVoidId,
+        revision: 2,
+        recordRevision: 1,
+        status: 'active',
+        parentRevisionId: activeGraph.studyPlanRevisionId,
+        blueprintRevisionId: activeGraph.blueprintRevisionId,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+      await ctx.db.patch(activeGraph.studyPlanId, { activeRevisionId: rev2Id, revision: 2 })
+
+      const currentPlannedId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: rev2Id,
+        primaryObjectiveId: activeGraph.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 14, 10, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 14, 10, 30, 0),
+        timezone: 'UTC',
+        offsetMinutes: 0,
+        placementKind: 'learning',
+        effectiveDurationMinutes: 30,
+      })
+      const currentMissedId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: rev2Id,
+        primaryObjectiveId: activeGraph.objectiveId,
+        status: 'missed',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 13, 14, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 13, 14, 30, 0),
+        timezone: 'UTC',
+        offsetMinutes: 0,
+        placementKind: 'learning',
+        effectiveDurationMinutes: 30,
+      })
+
+      await ctx.db.patch(pausedByVoid.learningVoidId, { status: 'paused' })
+      await ctx.db.patch(archivedGraph.learningVoidId, { status: 'archived' })
+      return { supersededMissedId, currentPlannedId, currentMissedId }
+    })
+
+    const asA = t.withIdentity(USER_A)
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: pausedByPortfolio.learningVoidId,
+      lifecycle: 'paused',
+      priority: 'low',
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 300,
+      dailyWindows: [
+        { weekday: 1, start: '09:00', end: '12:00' },
+        { weekday: 2, start: '09:00', end: '12:00' },
+      ],
+    })
+
+    // 1. Timetable MUST exclude the superseded rev-1 planned session (09:00–09:30) and keep rev-2 (10:00–10:30).
+    const tt = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    expect(tt.enabled).toBe(true)
+    if (!tt.enabled) return
+    const existingIds = tt.timetable.blocks.map(b => b.existingSessionId).filter(Boolean)
+    expect(existingIds).not.toContain(String(activeGraph.studySessionId))
+    expect(existingIds).toContain(String(ids.currentPlannedId))
+    expect(tt.timetable.blocks.some(b => b.learningVoidId === String(pausedByVoid.learningVoidId))).toBe(false)
+    expect(tt.timetable.blocks.some(b => b.learningVoidId === String(pausedByPortfolio.learningVoidId))).toBe(false)
+    expect(tt.timetable.blocks.some(b => b.learningVoidId === String(archivedGraph.learningVoidId))).toBe(false)
+
+    // 2. Portfolio nextScheduledSession MUST point to current rev-2 planned session, not superseded rev-1.
+    const portfolio = await asA.query(api.learnM2DailyLoop.listSubjectPortfolio, { nowUtcMs: BASE_TIME })
+    expect(portfolio.enabled).toBe(true)
+    if (!portfolio.enabled) return
+    const activeItem = portfolio.subjects.find(s => s.learningVoidId === activeGraph.learningVoidId)
+    expect(activeItem?.nextScheduledSession?.studySessionId).toBe(ids.currentPlannedId)
+
+    // 3. Reflow with apply: true MUST reflow ONLY activeGraph's current rev-2 missed session,
+    //    leaving superseded rev-1, pausedByVoid, pausedByPortfolio, and archivedGraph untouched.
+    const reflow = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    expect(reflow.enabled).toBe(true)
+    if (!reflow.enabled) return
+    expect(reflow.applied).toBe(true)
+    expect(reflow.result.reflowedSessions.map(s => s.studySessionId)).toEqual([String(ids.currentMissedId)])
+
+    const persisted = await t.run(async ctx => ({
+      currentMissed: await ctx.db.get(ids.currentMissedId),
+      supersededMissed: await ctx.db.get(ids.supersededMissedId),
+      pausedVoidMissed: await ctx.db.get(pausedByVoid.studySessionId),
+      pausedPortMissed: await ctx.db.get(pausedByPortfolio.studySessionId),
+      archivedMissed: await ctx.db.get(archivedGraph.studySessionId),
+    }))
+    expect(persisted.currentMissed?.status).toBe('planned')
+    expect(persisted.currentMissed?.revision).toBe(2)
+    expect(persisted.supersededMissed?.status).toBe('missed')
+    expect(persisted.supersededMissed?.revision).toBe(1)
+    expect(persisted.pausedVoidMissed?.status).toBe('missed')
+    expect(persisted.pausedVoidMissed?.revision).toBe(1)
+    expect(persisted.pausedPortMissed?.status).toBe('missed')
+    expect(persisted.pausedPortMissed?.revision).toBe(1)
+    expect(persisted.archivedMissed?.status).toBe('missed')
+    expect(persisted.archivedMissed?.revision).toBe(1)
+  })
+
+  test('enforces per-week committed caps in registered computeCrossSubjectTimetable for 14-day horizons and Tuesday 1-day previews after Monday completion', async () => {
+    const t = convexTest(schema, modules)
+    const graph = await seedSubjectGraph(t, USER_A, {
+      title: 'Per-Week Cap Physics',
+      sessionStartAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 10, 0, 0),
+      sessionStatus: 'completed',
+    })
+    const asA = t.withIdentity(USER_A)
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: graph.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 120,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 60,
+      dailyWindows: [
+        { weekday: 1, start: '09:00', end: '12:00' },
+        { weekday: 2, start: '09:00', end: '12:00' },
+        { weekday: 3, start: '09:00', end: '12:00' },
+      ],
+    })
+
+    // 1. 1-day Tuesday preview after 60m already completed on Monday MUST propose 0 new minutes.
+    const tuesdayNow = Date.UTC(2026, 11, 15, 8, 0, 0)
+    const tuesdayPreview = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: tuesdayNow,
+      startLocalDate: '2026-12-15',
+      horizonDays: 1,
+    })
+    expect(tuesdayPreview.enabled).toBe(true)
+    if (!tuesdayPreview.enabled) return
+    expect(tuesdayPreview.timetable.blocks.filter(b => !b.existingSessionId)).toHaveLength(0)
+    expect(tuesdayPreview.timetable.remainingCapacityMinutes).toBe(0)
+
+    const tuesdayEnergy = await asA.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, {
+      mode: 'full_45',
+      localDate: '2026-12-15',
+      nowUtcMs: tuesdayNow,
+    })
+    expect(tuesdayEnergy.enabled).toBe(true)
+    if (!tuesdayEnergy.enabled) return
+    expect(tuesdayEnergy.dailyPlan.selectedItems).toHaveLength(0)
+    expect(tuesdayEnergy.dailyPlan.plannedMinutes).toBe(0)
+
+    // 2. 14-day preview starting Monday Dec 14 with 60m already completed in Week 1 and 0m in Week 2:
+    //    schedules 0 new minutes in Week 1 (60m total in Week 1) and <= 60m in Week 2 (NEVER > 60m in either week!).
+    const fourteenDayWithMonDone = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 14,
+    })
+    expect(fourteenDayWithMonDone.enabled).toBe(true)
+    if (!fourteenDayWithMonDone.enabled) return
+    const w1New = fourteenDayWithMonDone.timetable.blocks
+      .filter(b => !b.existingSessionId && b.localDate >= '2026-12-14' && b.localDate <= '2026-12-20')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    const w2New = fourteenDayWithMonDone.timetable.blocks
+      .filter(b => !b.existingSessionId && b.localDate >= '2026-12-21' && b.localDate <= '2026-12-27')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    expect(w1New).toBe(0)
+    expect(w2New).toBeLessThanOrEqual(60)
+    expect(w2New).toBe(60)
+
+    // 3. Clean 14-day preview with 0 prior sessions under 60m cap: <= 60m in Week 1 AND <= 60m in Week 2.
+    await t.run(async (ctx) => {
+      await ctx.db.delete(graph.studySessionId)
+    })
+    const fourteenDayClean = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 14,
+    })
+    expect(fourteenDayClean.enabled).toBe(true)
+    if (!fourteenDayClean.enabled) return
+    const cleanW1 = fourteenDayClean.timetable.blocks
+      .filter(b => b.localDate >= '2026-12-14' && b.localDate <= '2026-12-20')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    const cleanW2 = fourteenDayClean.timetable.blocks
+      .filter(b => b.localDate >= '2026-12-21' && b.localDate <= '2026-12-27')
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    expect(cleanW1).toBe(60)
+    expect(cleanW2).toBe(60)
   })
 })
