@@ -5704,18 +5704,27 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(committed1.admitted).toBe(true)
     const s1 = committed1.persistedFolderlessSources![0]!
 
-    // Promote S1 to T0 at intentRevision 1.
-    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
-      folderlessVoidId: created.voidId,
-      publicSourceId: s1.publicSourceId,
-      expectedSourceRevision: s1.revision,
-    }) as { promoted: boolean, voidRevision: number }
-    expect(promoted.promoted).toBe(true)
+    // Promote S1 to T0 at intentRevision 1 and settle scheduled T0 verification before subsequent edits.
+    vi.useFakeTimers()
+    let voidRevAfterPromote: number
+    try {
+      const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: created.voidId,
+        publicSourceId: s1.publicSourceId,
+        expectedSourceRevision: s1.revision,
+      }) as { promoted: boolean, voidRevision: number }
+      expect(promoted.promoted).toBe(true)
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      voidRevAfterPromote = (await t.run(ctx => ctx.db.get(created.voidId)))!.revision
+    }
+    finally {
+      vi.useRealTimers()
+    }
 
     // Edit focus (still relevant to quantum harmonic oscillator eigenstates) -> intentRevision becomes 2.
     const editedRelated = await owner.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
       folderlessVoidId: created.voidId,
-      expectedRevision: promoted.voidRevision,
+      expectedRevision: voidRevAfterPromote,
       title: 'Quantum harmonic oscillator',
       familiarity: 'Heard the terms',
       focus: 'Zero-point energy and eigenstates',

@@ -131,6 +131,7 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
     coverageThreshold: 3,
     verifiedCoverageCount: 0,
     candidates: [],
+    executedLanes: [],
     allowLabelledT2Teaching: true,
     t2FallbackNotice: {
       tier: 'T2',
@@ -141,6 +142,7 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
       reason: 'phase_g_disabled',
       policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
     },
+    t2OrientationBlock: null,
     reason: 'phase_g_disabled',
   },
 }

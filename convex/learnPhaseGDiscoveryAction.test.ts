@@ -13,6 +13,7 @@ import * as safeFetchModule from '../server/utils/learn-v2-safe-fetch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_PHASE_G_STORAGE_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
+import { T2_REQUIRED_LABEL, validateT2TeachingBlock } from '../shared/learn-phase-g-discovery'
 import { LEARN_V2_FETCH_POLICY_VERSION, LEARN_V2_RIGHTS_POLICY_VERSION, SafeFetchError, type SafeFetchResult } from '../server/utils/learn-v2-safe-fetch'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -1354,6 +1355,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       coverageThreshold: 1,
       verifiedCoverageCount: 0,
       candidates: [],
+      executedLanes: [],
       allowLabelledT2Teaching: true,
       t2FallbackNotice: {
         policyVersion: 'learn-v2.phase-g-provenance.v1',
@@ -1364,6 +1366,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
         allowedUses: ['analogy', 'example', 'prerequisite_bridge', 'practice_prompt', 'simulation'],
         reason: 'phase_g_disabled',
       },
+      t2OrientationBlock: null,
       reason: 'phase_g_disabled',
     })
   })
@@ -3115,6 +3118,7 @@ test.each(['withdraw_A', 'withdraw_B', 'regrant_B_same_bytes', 'license_correcti
         sourceId: storedRow._id,
         expectedSourceRevision: storedRow.revision,
       })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
 
       // 2. Seed 8 earlier recipients sharing hopA/hopB/hopC so the first cleanup batch
       //    is completely consumed before reaching our T0 owner!
@@ -4506,3 +4510,546 @@ test.each(['changed_bytes', 'same_bytes_cc0_to_pdm', 'unchanged_cc0_control'] as
     }
   },
 )
+
+describe('#845 Items #6 and #7: committed-only discovery handles, distinct learner-safe reasons, executedLanes, and ADR-0009 T2 orientation', () => {
+  beforeEach(() => {
+    phaseGFlags.enabled = true
+    phaseGFlags.sharedPublicSourceCache = true
+    phaseGFlags.nominatedUrlDiscovery = false
+    phaseGFlags.citationHopDiscovery = false
+    phaseGFlags.freeWebSearch = false
+    phaseGFlags.measurementResponses = false
+    phaseGFlags.paid = true
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    vi.stubEnv('BETTER_AUTH_SECRET', 'phase-g-845-test-secret')
+  })
+
+  afterEach(() => {
+    phaseGFlags.enabled = true
+    phaseGFlags.paid = true
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  async function setupFolderlessLearner(t: ReturnType<typeof convexTest>, opts: { title: string, focus: string, familiarity?: 'First time seeing this' | 'Heard the terms' | 'Applying in class' }) {
+    const now = Date.UTC(2026, 11, 13, 18, 0, 0)
+    await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        name: OWNER.name,
+        learnV2Entitlement: { enabled: true, updatedAt: now },
+      })
+    })
+    await seedApprovedActionProfiles(t, now)
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: `845-void-${Math.random().toString(36).slice(2)}`,
+      title: opts.title,
+      familiarity: opts.familiarity ?? 'First time seeing this',
+      focus: opts.focus,
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    return { now, owner, voidId: created.voidId, revision: created.revision }
+  }
+
+  test('#845 Item #6: 12-source cap, duplicate hash, and rights suppression filter discoverSources strictly to committed handles and recompute coverage', async () => {
+    vi.useFakeTimers()
+    const t = convexTest(schema, modules)
+    const { now, owner, voidId, revision } = await setupFolderlessLearner(t, {
+      title: 'Photonic quasicrystals diffraction patterns',
+      focus: 'Bragg peaks and aperiodic crystal symmetry',
+    })
+
+    // Seed 11 existing active sources (leaving room for ONLY 1 more under the 12-source cap)
+    // where source #0 already owns `dupHash` so any duplicate-hash candidate is also dropped!
+    const dupHash = 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 11; i++) {
+        const url = `https://existing.example.org/quasicrystal-note-${i}`
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER.tokenIdentifier,
+          folderlessVoidId: voidId,
+          sourceKey: `cand:${String(i).padStart(16, 'a')}`,
+          publicSourceId: `cand:${String(i).padStart(16, 'a')}`,
+          canonicalUrl: url,
+          intentRevision: 1,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: `Existing Note ${i}`,
+          displayHost: 'existing.example.org',
+          publicLocator: url,
+          attribution: 'existing.example.org',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: i === 0 ? dupHash : `sha256:${String(i).padStart(64, '1')}`,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: `Existing verified note ${i} about photonic quasicrystals.`,
+          hasEntailmentVerifiedT0Block: false,
+          revision: 1,
+          createdAt: now - 10_000 + i,
+          updatedAt: now - 10_000 + i,
+        })
+      }
+    })
+
+    const urlDupHash = 'https://mirror.example.org/photonic-dup-hash'
+    const urlCommitted = 'https://open.example.org/photonic-quasicrystals-committed'
+    const urlCappedOut = 'https://overflow.example.org/photonic-quasicrystals-capped-13th'
+
+    const rawResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidId,
+          expectedVoidRevision: revision,
+        },
+        idempotencyKey: 'item6-cap-and-dup-1',
+      },
+      {
+        searchWikimedia: async () => ({
+          provider: 'open_database_wikimedia',
+          costMicroUsd: 0,
+          candidates: [
+            {
+              id: 'wiki-dup',
+              title: 'Photonic Quasicrystals Mirror',
+              url: urlDupHash,
+              snippet: 'Photonic quasicrystals diffraction patterns.',
+              lane: 'open_database_wikimedia',
+              provenanceTier: 'T1',
+              rightsStatus: 'unknown',
+              attribution: 'Mirror',
+              costMicroUsd: 0,
+            },
+            {
+              id: 'wiki-commit',
+              title: 'Photonic Quasicrystals Diffraction Guide',
+              url: urlCommitted,
+              snippet: 'Photonic quasicrystals diffraction guide.',
+              lane: 'open_database_wikimedia',
+              provenanceTier: 'T1',
+              rightsStatus: 'unknown',
+              attribution: 'Open Guide',
+              costMicroUsd: 0,
+            },
+          ],
+        }),
+        searchCrossref: async () => ({
+          provider: 'open_database_crossref',
+          costMicroUsd: 0,
+          candidates: [
+            {
+              id: 'xref-capped',
+              title: 'Photonic Quasicrystals Overflow Paper',
+              url: urlCappedOut,
+              snippet: 'Photonic quasicrystals overflow study.',
+              lane: 'open_database_crossref',
+              provenanceTier: 'T1',
+              rightsStatus: 'unknown',
+              attribution: 'Overflow Press',
+              costMicroUsd: 0,
+            },
+          ],
+        }),
+        safeFetch: async (url) => {
+          if (url === urlDupHash) {
+            return {
+              ...makeSafeFetchSuccess(url, 'permitted', 'Photonic quasicrystals diffraction mirror with duplicate bytes.'),
+              contentHash: dupHash,
+            }
+          }
+          if (url === urlCommitted) {
+            return {
+              ...makeSafeFetchSuccess(url, 'permitted', 'Photonic quasicrystals produce sharp Bragg diffraction peaks despite lacking periodic lattice symmetry.'),
+              contentHash: 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+            }
+          }
+          return {
+            ...makeSafeFetchSuccess(url, 'permitted', 'Photonic quasicrystals overflow paper exceeding the 12-source per-void cap.'),
+            contentHash: 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+          }
+        },
+        nowMs: () => now,
+      },
+    )
+
+    // Waterfall verified 3 candidates, but commitDiscoveryDeliveryAuthority dropped:
+    // - urlDupHash (duplicate contentHash matching existing row #0)
+    // - urlCappedOut (exceeds MAX_FOLDERLESS_SOURCES_PER_VOID = 12)
+    // So ONLY urlCommitted (1 source) may be returned!
+    expect(rawResult.ok).toBe(true)
+    expect(rawResult.candidates).toHaveLength(1)
+    expect(rawResult.candidates[0]!.url).toBe(urlCommitted)
+    expect(rawResult.verifiedCoverageCount).toBe(1)
+    expect(rawResult.coverageMet).toBe(false)
+    expect(rawResult.allowLabelledT2Teaching).toBe(true)
+    expect(rawResult.t2OrientationBlock).not.toBeNull()
+
+    const projected = await projectPhaseGDiscoveryResultForClient(rawResult)
+    expect(projected.candidates).toHaveLength(1)
+    expect(projected.verifiedCoverageCount).toBe(1)
+    expect(projected.coverageMet).toBe(false)
+    expect(projected.candidates[0]!.id).toMatch(/^cand:[0-9a-f]{16}$/u)
+    expect(projected.candidates[0]!.sourceRevision).toBe(1)
+
+    // Every returned candidate MUST be cleanly promotable to T0 and verify end-to-end!
+    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidId,
+      publicSourceId: projected.candidates[0]!.id,
+      expectedSourceRevision: projected.candidates[0]!.sourceRevision!,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted.promoted).toBe(true)
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    const wsAfter = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidId,
+    }) as { workspace: { revision: number, provenance: { hasEntailmentVerifiedT0Block: boolean, masteryMeasurementAllowed: boolean } } }
+    expect(wsAfter.workspace.revision).toBe(promoted.voidRevision + 1)
+    expect(wsAfter.workspace.provenance.hasEntailmentVerifiedT0Block).toBe(true)
+    expect(wsAfter.workspace.provenance.masteryMeasurementAllowed).toBe(true)
+
+    // Rights suppression with 0 active survivors keeps candidates=[] and stage='not-measurable'
+    const tSupp = convexTest(schema, modules)
+    const suppLearner = await setupFolderlessLearner(tSupp, {
+      title: 'Aperiodic tilings quasicrystal geometry',
+      focus: 'Penrose tilings and diffraction',
+    })
+    const urlSupp = 'https://suppressed.example.org/penrose-tiling'
+    const baseSuppCtx = makeActionCtx(tSupp)
+    let withdrewBeforeCommit = false
+    const suppCtx = {
+      ...baseSuppCtx,
+      runMutation: async (ref: unknown, mutArgs: Record<string, unknown>) => {
+        if (!withdrewBeforeCommit && getFunctionName(ref as never) === 'learnPhaseGSearch:commitDiscoveryDeliveryAuthority') {
+          withdrewBeforeCommit = true
+          await tSupp.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [urlSupp],
+            tokenIdentifier: OWNER.tokenIdentifier,
+            folderlessVoidId: suppLearner.voidId,
+            nowMs: suppLearner.now + 5,
+          })
+        }
+        return await baseSuppCtx.runMutation(ref as never, mutArgs as never)
+      },
+    }
+    const suppRes = await orchestratePhaseGDiscovery(
+      suppCtx as never,
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: suppLearner.voidId,
+          expectedVoidRevision: suppLearner.revision,
+        },
+        idempotencyKey: 'item6-suppression-zero-survivors',
+      },
+      {
+        searchWikimedia: async () => ({
+          provider: 'open_database_wikimedia',
+          costMicroUsd: 0,
+          candidates: [{
+            id: 'wiki-supp',
+            title: 'Penrose Tilings Guide',
+            url: urlSupp,
+            snippet: 'Aperiodic tilings quasicrystal geometry.',
+            lane: 'open_database_wikimedia',
+            provenanceTier: 'T1',
+            rightsStatus: 'unknown',
+            attribution: 'Suppressed Org',
+            costMicroUsd: 0,
+          }],
+        }),
+        searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+        searchExa: async () => ({
+          provider: 'web_exa_lite',
+          requestId: 'exa-test-empty',
+          maxChargeMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+          estimatedChargeMicroUsd: 0,
+          actualChargeMicroUsd: 0,
+          candidates: [],
+        }),
+        readExaConfig: () => ({ apiKey: 'exa_test_key_123456', endpoint: 'https://api.exa.ai/search', endpointOrigin: 'https://api.exa.ai', credentialRef: 'env:EXA_API_KEY' }),
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted', 'Aperiodic tilings quasicrystal geometry and Penrose tiling diffraction.'),
+        nowMs: () => suppLearner.now,
+      },
+    )
+    expect(suppRes.ok).toBe(true)
+    expect(suppRes.candidates).toEqual([])
+    expect(suppRes.verifiedCoverageCount).toBe(0)
+    expect(suppRes.coverageMet).toBe(false)
+    expect(suppRes.allowLabelledT2Teaching).toBe(true)
+    const voidAfterSupp = await tSupp.run(ctx => ctx.db.get(suppLearner.voidId))
+    expect(voidAfterSupp?.stage).toBe('not-measurable')
+  })
+
+  test('#845 Item #7: distinct learner-safe reasons, server-confirmed executedLanes without internal leakage, and ADR-0009 validated T2 orientation block', async () => {
+    // 1. budget_exhausted (monthly spend cap reached on web_exa_lite)
+    const tBudget = convexTest(schema, modules)
+    const bLearner = await setupFolderlessLearner(tBudget, {
+      title: 'Nonabelian anyon braiding statistics',
+      focus: 'Topological qubits and fusion rules',
+      familiarity: 'First time seeing this',
+    })
+    await tBudget.run(async (ctx) => {
+      const monthKey = utcMonthKeyFromTimestamp(bLearner.now)
+      await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: monthKey,
+        ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: bLearner.now,
+        updatedAt: bLearner.now,
+      })
+    })
+    const budgetRaw = await orchestratePhaseGDiscovery(
+      makeActionCtx(tBudget),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: bLearner.voidId,
+          expectedVoidRevision: bLearner.revision,
+        },
+        idempotencyKey: 'item7-budget-exhausted',
+      },
+      {
+        searchWikimedia: async () => ({ provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }),
+        searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => bLearner.now,
+      },
+    )
+    const budgetClient = await projectPhaseGDiscoveryResultForClient(budgetRaw)
+    expect(budgetClient.reason).toBe('budget_exhausted')
+    expect(budgetClient.t2FallbackNotice?.reason).toBe('budget_exhausted')
+    expect(budgetClient.allowLabelledT2Teaching).toBe(true)
+    expect(budgetClient.executedLanes).toEqual(expect.arrayContaining([
+      { lane: 'shared_packs', status: 'empty', matchedCount: 0 },
+      { lane: 'open_oer', status: 'empty', matchedCount: 0 },
+      { lane: 'web_search', status: 'budget_exhausted', matchedCount: 0 },
+    ]))
+    expect(budgetClient.t2OrientationBlock).not.toBeNull()
+    expect(budgetClient.t2OrientationBlock).toMatchObject({
+      tier: 'T2',
+      label: T2_REQUIRED_LABEL,
+      useKind: 'analogy',
+      awardsMastery: false,
+      countsAsEvidence: false,
+      topicLabel: 'Nonabelian anyon braiding statistics',
+    })
+    expect(validateT2TeachingBlock(budgetClient.t2OrientationBlock!).ok).toBe(true)
+    const serializedBudget = JSON.stringify(budgetClient)
+    expect(serializedBudget).not.toContain('monthly_budget_exhausted')
+    expect(serializedBudget).not.toContain('web_exa_lite')
+    expect(serializedBudget).not.toContain('open_database_crossref')
+    expect(serializedBudget).not.toContain(String(PHASE_G_MONTHLY_BUDGET_MICRO_USD))
+
+    // 2. waterfall_exhausted (all lanes run cleanly with 0 matches, no errors/budget caps)
+    const tWaterfall = convexTest(schema, modules)
+    const wLearner = await setupFolderlessLearner(tWaterfall, {
+      title: 'Obscure prehistoric cuneiform metrology',
+      focus: 'Sexagesimal grain capacity units',
+      familiarity: 'Applying in class',
+    })
+    phaseGFlags.paid = false
+    const waterfallRaw = await orchestratePhaseGDiscovery(
+      makeActionCtx(tWaterfall),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: wLearner.voidId,
+          expectedVoidRevision: wLearner.revision,
+        },
+        idempotencyKey: 'item7-waterfall-exhausted',
+      },
+      {
+        searchWikimedia: async () => ({ provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }),
+        searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+        nowMs: () => wLearner.now,
+      },
+    )
+    const waterfallClient = await projectPhaseGDiscoveryResultForClient(waterfallRaw)
+    expect(waterfallClient.reason).toBe('waterfall_exhausted')
+    expect(waterfallClient.t2FallbackNotice?.reason).toBe('waterfall_exhausted')
+    expect(waterfallClient.executedLanes.every(lane => ['shared_packs', 'open_oer', 'citations', 'web_search'].includes(lane.lane))).toBe(true)
+    expect(waterfallClient.t2OrientationBlock).toMatchObject({
+      tier: 'T2',
+      label: T2_REQUIRED_LABEL,
+      useKind: 'example',
+      awardsMastery: false,
+      countsAsEvidence: false,
+      topicLabel: 'Obscure prehistoric cuneiform metrology',
+    })
+    expect(validateT2TeachingBlock(waterfallClient.t2OrientationBlock!).ok).toBe(true)
+
+    // 3. provider_unavailable (upstream free provider returns HTTP 503)
+    phaseGFlags.paid = true
+    const tProvider = convexTest(schema, modules)
+    const pLearner = await setupFolderlessLearner(tProvider, {
+      title: 'Quasigeostrophic baroclinic instability',
+      focus: 'Eady model growth rate',
+      familiarity: 'Heard the terms',
+    })
+    const providerRaw = await orchestratePhaseGDiscovery(
+      makeActionCtx(tProvider),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: pLearner.voidId,
+          expectedVoidRevision: pLearner.revision,
+        },
+        idempotencyKey: 'item7-provider-unavailable',
+      },
+      {
+        fetcher: async (input) => {
+          const url = String(input)
+          if (url.startsWith('https://en.wikipedia.org/')) {
+            return new Response('Upstream error', { status: 503 })
+          }
+          return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+        },
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => pLearner.now,
+      },
+    )
+    const providerClient = await projectPhaseGDiscoveryResultForClient(providerRaw)
+    expect(providerClient.reason).toBe('provider_unavailable')
+    expect(providerClient.t2FallbackNotice?.reason).toBe('provider_unavailable')
+    expect(providerClient.executedLanes).toEqual(expect.arrayContaining([
+      { lane: 'open_oer', status: 'unavailable', matchedCount: 0 },
+    ]))
+    expect(providerClient.t2OrientationBlock).not.toBeNull()
+    expect(validateT2TeachingBlock(providerClient.t2OrientationBlock!).ok).toBe(true)
+
+    // 4. deadline_exceeded (run clock passes 45s deadline before delivery)
+    const tDeadline = convexTest(schema, modules)
+    const dLearner = await setupFolderlessLearner(tDeadline, {
+      title: 'Barotropic Rossby wave dispersion',
+      focus: 'Beta-plane phase velocity',
+    })
+    let dClock = dLearner.now
+    const deadlineRaw = await orchestratePhaseGDiscovery(
+      makeActionCtx(tDeadline),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: dLearner.voidId,
+          expectedVoidRevision: dLearner.revision,
+        },
+        idempotencyKey: 'item7-deadline-exceeded',
+      },
+      {
+        searchWikimedia: async () => {
+          dClock += 46_000
+          return { provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }
+        },
+        searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+        nowMs: () => dClock,
+      },
+    )
+    const deadlineClient = await projectPhaseGDiscoveryResultForClient(deadlineRaw)
+    expect(deadlineClient.reason).toBe('deadline_exceeded')
+    expect(deadlineClient.t2FallbackNotice?.reason).toBe('deadline_exceeded')
+    expect(deadlineClient.t2OrientationBlock).not.toBeNull()
+    expect(validateT2TeachingBlock(deadlineClient.t2OrientationBlock!).ok).toBe(true)
+
+    // 5. assessment_help_denied (live open assessment -> executedLanes=[], t2OrientationBlock=null)
+    const tOpen = convexTest(schema, modules)
+    const oLearner = await setupFolderlessLearner(tOpen, {
+      title: 'Supply and demand price elasticity',
+      focus: 'Tax incidence on inelastic goods',
+    })
+    await tOpen.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'test_open',
+        submissionId: undefined,
+        closeAt: oLearner.now + 60_000,
+      })
+    })
+    const openClient = await projectPhaseGDiscoveryResultForClient(
+      await orchestratePhaseGDiscovery(
+        makeActionCtx(tOpen),
+        {
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: oLearner.voidId,
+            expectedVoidRevision: oLearner.revision,
+          },
+          idempotencyKey: 'item7-open-assessment',
+        },
+        { nowMs: () => oLearner.now },
+      ),
+    )
+    expect(openClient).toMatchObject({
+      ok: false,
+      enabled: true,
+      reason: 'assessment_help_denied',
+      executedLanes: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      t2OrientationBlock: null,
+    })
+
+    // 6. discovery_unavailable (stale void revision -> scope_changed_before_delivery -> discovery_unavailable, t2OrientationBlock=null)
+    const tStale = convexTest(schema, modules)
+    const sLearner = await setupFolderlessLearner(tStale, {
+      title: 'Bayesian conjugate priors',
+      focus: 'Beta-binomial updating',
+    })
+    const staleBaseCtx = makeActionCtx(tStale)
+    let bumpedRevision = false
+    const staleCtx = {
+      ...staleBaseCtx,
+      runMutation: async (ref: unknown, mutArgs: Record<string, unknown>) => {
+        if (!bumpedRevision && getFunctionName(ref as never) === 'learnPhaseGSearch:commitDiscoveryDeliveryAuthority') {
+          bumpedRevision = true
+          await tStale.run(ctx => ctx.db.patch(sLearner.voidId, { revision: sLearner.revision + 5 }))
+        }
+        return await staleBaseCtx.runMutation(ref as never, mutArgs as never)
+      },
+    }
+    const staleClient = await projectPhaseGDiscoveryResultForClient(
+      await orchestratePhaseGDiscovery(
+        staleCtx as never,
+        {
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: sLearner.voidId,
+            expectedVoidRevision: sLearner.revision,
+          },
+          idempotencyKey: 'item7-stale-scope',
+        },
+        {
+          searchWikimedia: async () => ({ provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }),
+          searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+          nowMs: () => sLearner.now,
+        },
+      ),
+    )
+    expect(staleClient.reason).toBe('discovery_unavailable')
+    expect(staleClient.t2OrientationBlock).toBeNull()
+
+    // 7. phase_g_disabled (registered action with flags off -> executedLanes=[], t2OrientationBlock=null)
+    phaseGFlags.enabled = false
+    const disabledClient = await oLearner.owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: oLearner.voidId,
+        expectedVoidRevision: oLearner.revision,
+      },
+      idempotencyKey: 'item7-disabled',
+    })
+    expect(disabledClient).toMatchObject({
+      ok: false,
+      enabled: false,
+      reason: 'phase_g_disabled',
+      executedLanes: [],
+      t2OrientationBlock: null,
+    })
+  })
+})

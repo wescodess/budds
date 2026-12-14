@@ -2745,6 +2745,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
     let gapTerms: string[]
     let gapSpecs: ObjectiveGapSpec[] = []
     let coverageThreshold: number
+    let orientationTopicContext: { topicTitle: string, focus?: string, familiarity?: string } | undefined
     const existingAcceptedCandidates: DiscoveryCandidate[] = []
     const existingAcceptedExcludeUrls: string[] = []
     const existingAcceptedExcludeRepresentationKeys: string[] = []
@@ -2763,6 +2764,11 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       derivedSearchQuery = derived.query
       gapTerms = derived.gapTerms
       coverageThreshold = 3
+      orientationTopicContext = {
+        topicTitle: folderlessVoid.title,
+        ...(folderlessVoid.focus.trim() ? { focus: folderlessVoid.focus } : {}),
+        familiarity: folderlessVoid.familiarity,
+      }
 
       const folderlessSources = await ctx.db
         .query('phaseGFolderlessSources')
@@ -2784,10 +2790,12 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
           ?? await sourceRepresentationRightsKey(rawUrl)
           ?? bareReprKey
+        const resolvedPublicSourceId = source.publicSourceId ?? await computeOpaquePublicSourceId(canonical, source.verifiedContentHash)
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
           folderlessSourceId: String(source._id),
-          ...(source.publicSourceId ? { publicSourceId: source.publicSourceId } : {}),
+          publicSourceId: resolvedPublicSourceId,
+          sourceRevision: source.revision,
           ...(reprKey ? { representationKey: reprKey } : {}),
           ...(liveGrants.length ? { grants: liveGrants } : {}),
           title: source.title,
@@ -2875,6 +2883,12 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       const derived = derivePublicSearchQueryFromTopicParts(topicParts)
       derivedSearchQuery = derived.query
       gapTerms = derived.gapTerms
+      orientationTopicContext = {
+        topicTitle: activeObjectives[0]?.title?.trim() || learningVoid.title,
+        ...(activeObjectives[0]?.capability?.trim()
+          ? { focus: activeObjectives[0].capability.trim() }
+          : (revision.desiredOutcome?.trim() ? { focus: revision.desiredOutcome.trim() } : {})),
+      }
 
       // A6: Track uncovered objective/version gap IDs so coverage is gap-specific.
       if (gapObjectives.length > 0) {
@@ -3165,6 +3179,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       gapTerms,
       gapSpecs,
       coverageThreshold,
+      ...(orientationTopicContext ? { orientationTopicContext } : {}),
       existingAcceptedCandidates,
       existingAcceptedExcludeUrls,
       existingAcceptedExcludeRepresentationKeys,
@@ -3541,6 +3556,19 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
 
       let recorded = 0
       let refreshed = 0
+      const emittedSourceIds = new Set<string>()
+      const recordEmitted = (entry: {
+        canonicalUrl: string
+        representationKey: string
+        publicSourceId: string
+        sourceId: Id<'phaseGFolderlessSources'>
+        revision: number
+      }) => {
+        const key = String(entry.sourceId)
+        if (emittedSourceIds.has(key)) return
+        emittedSourceIds.add(key)
+        persistedFolderlessSources.push(entry)
+      }
       for (const candidate of args.folderlessDelivery.candidates) {
         const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl)
         const sanitizedCanonical = canonical ? deriveCanonicalRightsUrl(canonical) : null
@@ -3633,7 +3661,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             seenHashes.add(contentHash.toLowerCase())
             hasActiveSource = true
             refreshed++
-            persistedFolderlessSources.push({
+            recordEmitted({
               canonicalUrl: canonical,
               representationKey: reprKey,
               publicSourceId,
@@ -3646,7 +3674,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             await ctx.db.patch(existingMatch._id, { publicSourceId, updatedAt: now })
           }
           hasActiveSource = true
-          persistedFolderlessSources.push({
+          recordEmitted({
             canonicalUrl: canonical,
             representationKey: reprKey,
             publicSourceId,
@@ -3697,7 +3725,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         seenHashes.add(contentHash.toLowerCase())
         hasActiveSource = true
         recorded++
-        persistedFolderlessSources.push({
+        recordEmitted({
           canonicalUrl: canonical,
           representationKey: reprKey,
           publicSourceId,

@@ -215,6 +215,199 @@ export function createLabelledT2FallbackNotice(reason: string): LabelledT2Fallba
   }
 }
 
+export type T2OrientationBlock = {
+  tier: 'T2'
+  label: typeof T2_REQUIRED_LABEL
+  useKind: AllowedT2TeachingUse
+  awardsMastery: false
+  countsAsEvidence: false
+  topicLabel: string
+  explanation: string
+  exampleOrAnalogy: string
+  boundaryNote: string
+  policyVersion: typeof LEARN_PHASE_G_PROVENANCE_POLICY_VERSION
+}
+
+export type T2OrientationBlockInput = {
+  topicTitle?: string
+  query?: string
+  subjectArea?: CuratedOerSubjectArea
+  goal?: string
+  background?: string
+  familiarity?: string
+  focus?: string
+}
+
+function sanitizeOrientationText(value: string | undefined, maxChars: number): string {
+  if (typeof value !== 'string') return ''
+  let cleaned = ''
+  for (const ch of value.normalize('NFKC')) {
+    const code = ch.codePointAt(0) ?? 0
+    cleaned += (code <= 31 || code === 127) ? ' ' : ch
+  }
+  const collapsed = cleaned.replace(/\s+/gu, ' ').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+function inferOrientationSubjectArea(
+  explicit: CuratedOerSubjectArea | undefined,
+  topicText: string,
+): CuratedOerSubjectArea | 'physical_science' | 'general' {
+  if (explicit) return explicit
+  const tokens = new Set(tokenizeQuery(topicText))
+  if (tokens.size === 0) return 'general'
+
+  const catalogScores = new Map<CuratedOerSubjectArea, number>()
+  for (const entry of CURATED_OER_CATALOG) {
+    let overlap = 0
+    for (const term of extractObjectiveGapTerms([...entry.topics, ...entry.keywords])) {
+      if (tokens.has(term)) overlap += 1
+    }
+    if (overlap > 0) {
+      catalogScores.set(entry.subjectArea, (catalogScores.get(entry.subjectArea) ?? 0) + overlap)
+    }
+  }
+  let bestArea: CuratedOerSubjectArea | null = null
+  let bestScore = 0
+  for (const [area, score] of catalogScores) {
+    if (score > bestScore) {
+      bestScore = score
+      bestArea = area
+    }
+  }
+  if (bestArea) return bestArea
+
+  const physicalScienceCues = [
+    'physics', 'quantum', 'thermodynamics', 'entropy', 'mechanics', 'optics', 'photonic',
+    'chemistry', 'molecule', 'reaction', 'equilibrium', 'fluid', 'baroclinic', 'wave', 'energy',
+  ]
+  for (const cue of physicalScienceCues) {
+    if (tokens.has(cue)) return 'physical_science'
+  }
+  return 'general'
+}
+
+function selectT2OrientationUseKind(familiarity: string, background: string): AllowedT2TeachingUse {
+  const combined = `${familiarity} ${background}`.toLowerCase()
+  if (combined.includes('first time') || combined.includes('beginner') || combined.includes('new')) {
+    return 'analogy'
+  }
+  if (combined.includes('applying') || combined.includes('class') || combined.includes('practice') || combined.includes('working')) {
+    return 'example'
+  }
+  return 'prerequisite_bridge'
+}
+
+/**
+ * Builds an ADR-0009 compliant, topic-specific T2 ("not source-checked") orientation
+ * teaching block grounded strictly in the learner's own topic/query/intent.
+ * Never awards mastery, never counts as evidence, and validates via `validateT2TeachingBlock`.
+ */
+export function buildT2OrientationBlock(input: T2OrientationBlockInput): T2OrientationBlock {
+  const topicLabel = sanitizeOrientationText(input.topicTitle, 140)
+    || sanitizeOrientationText(input.query, 140)
+    || 'this topic'
+  const focus = sanitizeOrientationText(input.focus || input.goal, 220)
+  const familiarity = sanitizeOrientationText(input.familiarity, 80)
+  const background = sanitizeOrientationText(input.background, 120)
+  const effectiveBackground = background || familiarity
+  const useKind = selectT2OrientationUseKind(familiarity, background)
+
+  const combinedTopicText = [topicLabel, focus, sanitizeOrientationText(input.query, 140)].filter(Boolean).join(' ')
+  const domain = inferOrientationSubjectArea(input.subjectArea, combinedTopicText)
+  const keyTerms = extractObjectiveGapTerms([topicLabel, focus]).slice(0, 4)
+  const focusClause = focus
+    ? ` Your current focus is "${focus}", so treat that as the concrete question you want every definition and step to answer.`
+    : ''
+  const backgroundClause = effectiveBackground
+    ? ` Starting from "${effectiveBackground}", begin by linking the core terms in ${topicLabel} to what you already know before testing edge cases.`
+    : ''
+
+  let domainExplanation: string
+  let exampleOrAnalogy: string
+
+  switch (domain) {
+    case 'cs_js_sql_git': {
+      domainExplanation = `${topicLabel} is easiest to orient around inputs, state transitions, and the guarantees an operation preserves when data or execution order changes.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: picture a recipe card that tracks both the ingredients currently on the counter (state) and the exact order steps run (execution), so you can trace what changes at each step${focus ? ` while keeping "${focus}" in view` : ''}.`
+        : `Worked check for ${topicLabel}: pick one minimal 3-step input${focus ? ` targeting "${focus}"` : ''}, trace the intermediate state after each operation by hand, and verify where an assumption could break on an edge input.`
+      break
+    }
+    case 'math_linear_algebra_stats': {
+      domainExplanation = `${topicLabel} connects an algebraic or statistical rule to a geometric or distributional meaning: what quantities are fixed, what transforms them, and what invariant stays true.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: think of a transformation or estimator as a calibrated measuring lens—before computing numbers, ask what stays unchanged and what gets stretched or shifted${focus ? ` when examining "${focus}"` : ''}.`
+        : `Small worked example for ${topicLabel}: test the core relationship on a tiny 2-value or 2x2 case first${focus ? ` for "${focus}"` : ''}, check units and boundary values (0, 1, or extreme values), then generalize to the full form.`
+      break
+    }
+    case 'economics': {
+      domainExplanation = `${topicLabel} turns on incentives, trade-offs at the margin, and how a shift in one constraint moves equilibrium outcomes across buyers, firms, or policy actors.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: treat the system like a see-saw under a budget constraint—pushing one side (a price, rate, or policy change) triggers an offsetting behavioral response${focus ? ` around "${focus}"` : ''}.`
+        : `Concrete example for ${topicLabel}: compare a baseline scenario against a single one-variable shock${focus ? ` related to "${focus}"` : ''}, tracking who bears the marginal cost and which curve or incentive shifts first.`
+      break
+    }
+    case 'technical_writing': {
+      domainExplanation = `${topicLabel} centers on matching structure, precision, and evidence to a specific reader's decision so every sentence removes ambiguity rather than adding filler.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: treat a technical explanation like a well-marked trail map—name the destination first, keep each sign brief, and separate verified facts from background context${focus ? ` for "${focus}"` : ''}.`
+        : `Concrete example for ${topicLabel}: draft a 2-sentence summary of "${focus || topicLabel}" for your target reader, then cut any clause that does not clarify the action, constraint, or reason.`
+      break
+    }
+    case 'biology_systems': {
+      domainExplanation = `${topicLabel} works through interacting components, energy or signal flows, and feedback mechanisms that keep a biological system regulated across changing conditions.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: imagine a thermostat-controlled greenhouse where sensors detect drift, trigger a corrective pathway, and settle back toward balance${focus ? `—trace that loop for "${focus}"` : ''}.`
+        : `Concrete example for ${topicLabel}: trace one complete pathway from initial stimulus to downstream response${focus ? ` focused on "${focus}"` : ''}, noting what happens when one step is blocked or amplified.`
+      break
+    }
+    case 'physical_science': {
+      domainExplanation = `${topicLabel} links conserved quantities, governing state variables, and how physical systems respond when boundary conditions or driving forces shift.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: picture a balanced physical ledger where energy, momentum, or flux cannot vanish—every change in one state variable must show up in a coupled response${focus ? ` relevant to "${focus}"` : ''}.`
+        : `Worked check for ${topicLabel}: identify the two dominant state variables${focus ? ` in "${focus}"` : ''}, check limiting cases (zero or very large scale), and verify that the direction of change matches physical intuition.`
+      break
+    }
+    default: {
+      const termList = keyTerms.length >= 2
+        ? `${keyTerms.slice(0, -1).join(', ')} and ${keyTerms[keyTerms.length - 1]}`
+        : topicLabel
+      domainExplanation = `${topicLabel} can be approached by separating its core definitions (${termList}), the main mechanism or relationship connecting them, and the conditions where that relationship breaks down.`
+      exampleOrAnalogy = useKind === 'analogy'
+        ? `Analogy for ${topicLabel}: think of it as building a rough sketch before measuring a room—identify the main landmarks (${termList}) and how they connect${focus ? ` to "${focus}"` : ''} before checking exact source details.`
+        : `Concrete orientation exercise for ${topicLabel}: write one plain-language example illustrating ${focus || topicLabel}, then list one question you want a verified study source to confirm.`
+      break
+    }
+  }
+
+  const block: T2OrientationBlock = {
+    tier: 'T2',
+    label: T2_REQUIRED_LABEL,
+    useKind,
+    awardsMastery: false,
+    countsAsEvidence: false,
+    topicLabel,
+    explanation: `${domainExplanation}${focusClause}${backgroundClause}`,
+    exampleOrAnalogy,
+    boundaryNote: 'Model-knowledge orientation · not source-checked · never awards mastery',
+    policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+  }
+
+  const validation = validateT2TeachingBlock({
+    tier: block.tier,
+    useKind: block.useKind,
+    label: block.label,
+    awardsMastery: block.awardsMastery,
+    countsAsEvidence: block.countsAsEvidence,
+  })
+  if (!validation.ok) {
+    throw new ProvenanceTierViolationError(validation.code, validation.reason)
+  }
+  return block
+}
+
 /**
  * ADR-0011 deterministic ordered discovery waterfall stages.
  * Execution stops as soon as the coverage threshold is met.
@@ -242,6 +435,7 @@ export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
   folderlessSourceId?: string
+  sourceRevision?: number
   representationKey?: string
   rightsRevision?: number
   grants?: SourceGrant[]

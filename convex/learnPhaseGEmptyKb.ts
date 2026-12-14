@@ -1,7 +1,9 @@
 import { v } from 'convex/values'
+import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
+  internalQuery,
   mutation,
   query,
   type MutationCtx,
@@ -19,6 +21,7 @@ import {
 } from '../shared/learn-phase-g-capabilities'
 import {
   assertPromotableToT0,
+  buildT2OrientationBlock,
   canonicalizeDiscoveryUrl,
   deriveCanonicalRightsUrl,
   T2_REQUIRED_LABEL,
@@ -252,6 +255,19 @@ async function projectFolderlessWorkspace(
   )
 
   const hasReflection = Boolean(voidRow.exploratoryReflection)
+  const allowLabelledT2Teaching = !openAssessmentActive
+    && (
+      (authoritativeT0SourceIds.length === 0 && candidateT1Count === 0)
+      || voidRow.stage === 'not-measurable'
+      || voidRow.stage === 'recovery'
+    )
+  const t2OrientationBlock = allowLabelledT2Teaching
+    ? buildT2OrientationBlock({
+        topicTitle: voidRow.title,
+        focus: voidRow.focus,
+        familiarity: voidRow.familiarity,
+      })
+    : null
 
   return {
     voidId: voidRow._id,
@@ -269,6 +285,8 @@ async function projectFolderlessWorkspace(
     ...(openAssessmentActive && hasReflection ? { reflectionRedactedForAssessment: true as const } : {}),
     reflectionUpdatedAt: voidRow.reflectionUpdatedAt ?? null,
     sources: projectedSources,
+    allowLabelledT2Teaching,
+    t2OrientationBlock,
     provenance: {
       policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
       acceptedT0Count: authoritativeT0SourceIds.length,
@@ -303,8 +321,7 @@ async function loadWorkspace(
     if (await isFolderlessSourceWithdrawn(ctx, source)) withdrawnIds.add(source._id)
   }
   const openAssessmentActive = options.openAssessmentActive
-    ?? ((sources.length > 0 || Boolean(voidRow.exploratoryReflection))
-      && await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now()))
+    ?? await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now())
   return await projectFolderlessWorkspace(voidRow, sources, {
     openAssessmentActive,
     withdrawnIds,
@@ -699,6 +716,9 @@ export const promoteDiscoveredSourceToT0 = mutation({
       tier: 'T0',
       publicSourceId,
       promotedAt: now,
+      hasEntailmentVerifiedT0Block: false,
+      verifiedTeachingBlockId: undefined,
+      verifiedBlockAt: undefined,
       revision: nextSourceRevision,
       updatedAt: now,
     })
@@ -706,6 +726,18 @@ export const promoteDiscoveredSourceToT0 = mutation({
       revision: nextVoidRevision,
       updatedAt: now,
     })
+    await ctx.scheduler.runAfter(
+      0,
+      internal.learnPhaseGDiscoveryAction.verifyPromotedFolderlessSourceBlock,
+      {
+        tokenIdentifier,
+        folderlessVoidId: voidRow._id,
+        sourceId: sourceRow._id,
+        publicSourceId,
+        expectedSourceRevision: nextSourceRevision,
+        expectedContentHash: sourceRow.verifiedContentHash,
+      },
+    )
 
     const updatedVoid = await ctx.db.get(voidRow._id)
     if (!updatedVoid) throw new Error('Folderless Void unavailable')
@@ -1063,6 +1095,159 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
 })
 
 /**
+ * Loads owned folderless Void + promoted T0 source input for server-side T0
+ * entailment verification, failing closed on Phase G disablement (0 DB reads),
+ * account deletion, revoked entitlement, open assessment, canonical withdrawal,
+ * undo/demotion away from T0, revision mismatch, or content-hash mismatch.
+ */
+export const getFolderlessSourceVerificationInput = internalQuery({
+  args: {
+    tokenIdentifier: v.string(),
+    folderlessVoidId: v.id('phaseGFolderlessVoids'),
+    sourceId: v.id('phaseGFolderlessSources'),
+    publicSourceId: v.string(),
+    expectedSourceRevision: v.number(),
+    expectedContentHash: v.string(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isEmptyKbEnabled()) {
+      return {
+        ok: false as const,
+        enabled: false as const,
+        reason: 'phase_g_disabled' as const,
+      }
+    }
+    try {
+      await assertOrdinaryEmptyKbAccess(ctx, args.tokenIdentifier)
+    }
+    catch {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'ordinary_scope_denied' as const,
+      }
+    }
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'account_deletion_active' as const,
+      }
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'learn_v2_access_denied' as const,
+      }
+    }
+    if (!Number.isSafeInteger(args.expectedSourceRevision) || args.expectedSourceRevision < 1) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'invalid_revision' as const,
+      }
+    }
+    const now = args.nowMs ?? Date.now()
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'assessment_help_denied' as const,
+      }
+    }
+
+    const [voidRow, sourceRow] = await Promise.all([
+      ctx.db.get(args.folderlessVoidId),
+      resolveOwnedFolderlessSource(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        folderlessVoidId: args.folderlessVoidId,
+        sourceId: args.sourceId,
+        publicSourceId: args.publicSourceId,
+      }),
+    ])
+    if (!voidRow || voidRow.userId !== args.tokenIdentifier || voidRow.status !== 'active') {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'void_not_found' as const,
+      }
+    }
+    if (!sourceRow) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'source_not_found' as const,
+      }
+    }
+    if (sourceRow.tier !== 'T0') {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'source_not_t0' as const,
+      }
+    }
+    if (sourceRow.revision !== args.expectedSourceRevision) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'revision_mismatch' as const,
+      }
+    }
+    const normalizedExpectedHash = args.expectedContentHash.trim()
+    const normalizedSourceHash = sourceRow.verifiedContentHash.trim()
+    if (!normalizedExpectedHash || !normalizedSourceHash || normalizedSourceHash !== normalizedExpectedHash) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'content_hash_mismatch' as const,
+      }
+    }
+    if (await isFolderlessSourceWithdrawn(ctx, sourceRow)) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'rights_withdrawn' as const,
+      }
+    }
+    const excerpt = sourceRow.verifiedExcerpt.trim()
+    if (!excerpt) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'missing_verified_excerpt' as const,
+      }
+    }
+    if (sourceRow.hasEntailmentVerifiedT0Block === true) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        reason: 'already_verified' as const,
+      }
+    }
+
+    const publicSourceId = await resolvePublicSourceId(sourceRow)
+    const canonicalUrl = deriveCanonicalRightsUrl(sourceRow.canonicalUrl ?? sourceRow.publicLocator) ?? sourceRow.publicLocator
+    return {
+      ok: true as const,
+      enabled: true as const,
+      folderlessVoidId: voidRow._id,
+      sourceId: sourceRow._id,
+      publicSourceId,
+      expectedSourceRevision: sourceRow.revision,
+      canonicalUrl,
+      title: sourceRow.title,
+      attribution: sourceRow.attribution,
+      verifiedContentHash: normalizedSourceHash,
+      verifiedExcerpt: excerpt,
+      voidTitle: voidRow.title,
+      voidFocus: voidRow.focus,
+    }
+  },
+})
+
+/**
  * A13: Server-side verified-block linkage for #831.
  * Transitions an accepted, non-prohibited T0 folderless source to
  * `hasEntailmentVerifiedT0Block: true` ONLY once a server-verified T0 teaching
@@ -1076,6 +1261,7 @@ export const markFolderlessSourceBlockVerified = internalMutation({
     sourceId: v.optional(v.id('phaseGFolderlessSources')),
     publicSourceId: v.optional(v.string()),
     expectedSourceRevision: v.number(),
+    expectedContentHash: v.optional(v.string()),
     verifiedTeachingBlockId: v.string(),
     entailmentReceiptHash: v.string(),
     nowMs: v.optional(v.number()),
@@ -1130,6 +1316,12 @@ export const markFolderlessSourceBlockVerified = internalMutation({
     if (sourceRow.revision !== args.expectedSourceRevision) {
       throw new Error('Discovered source revision conflict')
     }
+    if (args.expectedContentHash !== undefined) {
+      const expectedHash = args.expectedContentHash.trim()
+      if (!expectedHash || sourceRow.verifiedContentHash.trim() !== expectedHash) {
+        throw new Error('Discovered source content hash conflict')
+      }
+    }
     if (sourceRow.tier !== 'T0') {
       throw new Error('Only accepted T0 sources can back an entailment-verified T0 teaching block')
     }
@@ -1139,12 +1331,17 @@ export const markFolderlessSourceBlockVerified = internalMutation({
 
     const publicSourceId = await resolvePublicSourceId(sourceRow)
     const nextSourceRevision = sourceRow.revision + 1
+    const nextVoidRevision = voidRow.revision + 1
     await ctx.db.patch(sourceRow._id, {
       publicSourceId,
       hasEntailmentVerifiedT0Block: true,
       verifiedTeachingBlockId: blockId,
       verifiedBlockAt: now,
       revision: nextSourceRevision,
+      updatedAt: now,
+    })
+    await ctx.db.patch(voidRow._id, {
+      revision: nextVoidRevision,
       updatedAt: now,
     })
 
@@ -1157,6 +1354,7 @@ export const markFolderlessSourceBlockVerified = internalMutation({
       sourceId: sourceRow._id,
       publicSourceId,
       sourceRevision: nextSourceRevision,
+      voidRevision: nextVoidRevision,
       verifiedTeachingBlockId: blockId,
       workspace,
     }
