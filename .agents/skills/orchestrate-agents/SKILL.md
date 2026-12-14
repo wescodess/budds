@@ -48,6 +48,33 @@ the relevant checks. Never integrate two writer branches concurrently.
 - **High effort:** subtle specification, standards, security, architecture, or
   correctness reviews where missed interactions would be costly. Use independent
   reviewers so implementer context does not bias the result.
+- **Option A — Balanced Codex Diet (`~75%` Codex cut, owner-approved `2026-12-14`):**
+  Follow [review-gate](../review-gate/SKILL.md) and the
+  [review brief template](../../../docs/agents/review-brief-template.md):
+  - **Parallel Neon Pre-Review (`0` Codex tokens):** Immediately after a committed
+    push, launch `1×` fresh read-only `antigravity / gemini-4-neon @ high`
+    Pre-Review in parallel with hosted CI (pinned to the exact head SHA; cancel
+    immediately on any replacement push), supplying one compact
+    [SHA-Bound Review Packet](../../../docs/agents/review-brief-template.md#sha-bound-review-packet)
+    per head SHA. Fix mechanical defects first. **Codex still strictly waits for
+    `20/20` green hosted CI + Neon Pre-Review triage** on the current head SHA.
+  - **One Codex model per PR (NEVER run BOTH `Sol` AND `Astra` on the same PR):**
+    `0` Codex on docs-only, `ui-design-gate` approval-record (`approved.html` +
+    `decision.md`), and pure-test PRs; `1× codex / gpt-6.1-sol @ high` (NEVER
+    `max`) on routine UI/frontend/small non-security PRs (SKIP `Astra 6.3`);
+    `1× codex / gpt-6.3-astra @ high` on high-risk PRs (backend Convex endpoints,
+    auth, `#20` privacy/isolation, schema/migrations, billing, release cutovers;
+    SKIP `Sol 6.1`). Reserve `Astra 6.3 @ xhigh/ultra` strictly for milestone-wide
+    integrated gates (`#817`).
+  - **Ultra-lean fix re-checks & incomplete-coverage guard:** Tiny `<= 15`-line P2
+    fixes verify via `1×` fresh read-only `Neon @ high` + new regression test +
+    `20/20` green CI (`0` extra Codex tokens). P1 / substantive fixes use a
+    diff-only re-check (`git diff <prev_sha> <head_sha>`) on the same single Codex
+    model (`medium` for surgical `<= 20`-line patches, `high` for larger P1 fixes,
+    `<= 20`-step cap, `0` new `/tmp` probes when proved by the new registered
+    regression test + `20/20` CI). If any reviewer hits its step ceiling without
+    finishing its checklist, it MUST report `INCOMPLETE COVERAGE at <sha>` and
+    NEVER pass by timeout.
 
 Escalate based on ambiguity and risk, not prestige. No public evidence establishes
 these tiers as Theo/T3 policy; they are this repository's routing convention.
@@ -91,6 +118,29 @@ tool-specific guidance such as Convex testing packages.
 Subagents may run bounded checks but should not launch independent long-lived dev
 servers. After integration, the primary agent owns one coherent browser or client
 validation pass when the task needs it.
+
+### `3+2` Slot Cap, Expanded Shared-Resource Integration Lock, and Per-PR State Record
+
+- **`3+2` Active Neon Slot Cap (`<= 5` total):** Cap active `antigravity / gemini-4-neon`
+  runs at **`3` builders + `2` reserved pre-review/fix slots (`<= 5` total across
+  all hosts)**.
+- **Expanded Shared-Resource Integration Lock:** PRs sitting strictly in hosted CI
+  do not block a disjoint builder slot **ONLY IF** integration is strictly
+  serialized across all shared lock files:
+  - `convex/schema.ts`
+  - `convex/_generated/api.d.ts`
+  - `convex/learnM2DailyLoop.ts`
+  - `shared/learn-m2-capabilities.ts`
+  - all shared inventory, snapshot, and cost-fixture files (including
+    `tests/fixtures/learn-v2-pilot-cost/**`, `server/api/*inventory*.test.ts`,
+    `convex/learnV2ArtifactLineage.coverage.test.ts`, and
+    `tests/capability-off-parity/**`)
+  Never run two writers concurrently that mutate any file in this lock set.
+- **Compact Per-PR State Record (for clean post-restart reconciliation):** Maintain
+  one compact state record per active PR tracking: PR number & branch, pinned head
+  SHA, hosted CI status, parallel Neon Pre-Review thread/status (cancelled on
+  replacement push), single Codex review status, shared-lock ownership, and fix
+  cycle count (`<= 2`).
 
 ## Integrate and review
 
