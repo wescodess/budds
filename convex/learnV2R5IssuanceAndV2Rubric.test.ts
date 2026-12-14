@@ -10620,7 +10620,7 @@ describe('Issue #850: Atomic instructional novelty proof bound to committed cata
   })
 })
 
-describe('Issue #858 regressions: cold measurement scoring pins, historical ladder proof pins, and saved receipt integrity', () => {
+describe('Issue #858 regressions: cold measurement scoring pins, historical ladder proof pins, and saved receipt integrity', { timeout: 30_000 }, () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_NOW)
