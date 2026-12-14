@@ -111,6 +111,7 @@ async function handleCheckReasoning() {
   localCheckDispatching.value = true
   try {
     await tutor.flushWorkingState({ force: true })
+    if (tutor.accessWithdrawn.value || !effectiveEnabled.value) return
     emit('check-reasoning', {
       draftText: tutor.draftText.value,
       freshModeActive: tutor.freshModeActive.value,

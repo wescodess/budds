@@ -383,6 +383,13 @@ watch(
   (revoked) => {
     if (!revoked) return
     retainedQueryProjection.value = null
+    tutorCheckGeneration += 1
+    if (tutorCheckPending.value) busy.value = false
+    tutorCheckPending.value = false
+    tutorCheckResult.value = null
+    tutorCheckError.value = null
+    tutorFreshPromptGeneration += 1
+    tutorLoadedFreshPrompt.value = null
   },
   { immediate: true, flush: 'sync' },
 )
@@ -1194,7 +1201,7 @@ async function resolveTutorFreshProblemPrompt(_handoff: { handoffToken: string, 
 
 async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) {
   if (isUnmounted || checkingAccess.value || tutorCheckPending.value || busy.value) return
-  if (contentRevoked.value) {
+  if (contentRevoked.value || projectionHardRevoked.value) {
     tutorCheckResult.value = null
     tutorCheckError.value = {
       kind: 'blocked',
@@ -1253,6 +1260,7 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
     || generation !== tutorCheckGeneration
     || contentGen !== contentGeneration
     || contentRevoked.value
+    || projectionHardRevoked.value
     || candidate.studySessionId !== sessionId
 
   tutorCheckPending.value = true

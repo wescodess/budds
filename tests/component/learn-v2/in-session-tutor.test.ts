@@ -2133,4 +2133,142 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     }))
     onlineReloadWrapper.unmount()
   })
+
+  it('clears cached unseen problem prompt on host revocation and keeps fresh mode cleared when submissionEvidenceWithdrawn is true', async () => {
+    const serverUnseenPrompt = 'Unseen server prompt: compute dU for an isothermal ideal gas expansion.'
+    const freshTurnBase = {
+      turnId: 'turn_fresh_revocation_1',
+      studySessionId: SESSION_ID,
+      learningVoidId: VOID_ID,
+      objectiveId: OBJECTIVE_ID,
+      stepKey: 'primary',
+      attemptCycle: 2,
+      turnSequence: 2,
+      action: 'fresh_independent_problem' as const,
+      hintTierDisclosed: null,
+      hintTierCode: null,
+      currentHintTierAfter: 0,
+      assistedAttemptContaminated: false,
+      provenanceTier: 'T0' as const,
+      provenanceLabel: 'T0',
+      t2TeachingUse: null,
+      awardsMastery: false,
+      learnerPrompt: null,
+      tutorResponse: 'Switched to independent check.',
+      mermaidSource: null,
+      mermaidDescription: null,
+      citedSourceSnapshotIds: ['snap_openstax_01'],
+      freshProblemHandoffToken: 'handoff_test_1',
+      sourceWithdrawnRedacted: false,
+      createdAt: Date.now(),
+    }
+    const freshState = {
+      stepKey: 'primary',
+      attemptCycle: 2,
+      currentHintTier: 0 as const,
+      nextHintTier: 1 as const,
+      nextHintTierCode: 'H1_question' as const,
+      assistedAttemptContaminated: false,
+      freshProblemEligible: false,
+      sealedAssessmentLocked: false,
+      lastTurnSequence: 2,
+    }
+    const session = createMockClient({
+      initialContext: makeBaseContext({
+        state: {
+          ...freshState,
+          attemptCycle: 1,
+          currentHintTier: 1,
+          nextHintTier: 2,
+          nextHintTierCode: 'H2_principle',
+          assistedAttemptContaminated: true,
+          freshProblemEligible: true,
+          lastTurnSequence: 1,
+        },
+        recentTurns: [],
+      }),
+    })
+    session.spies.requestFreshProblem.mockResolvedValue({
+      enabled: true,
+      handoffToken: 'handoff_test_1',
+      previousAttemptCycle: 1,
+      state: freshState,
+      turn: freshTurnBase,
+    })
+
+    const wrapper = mount(InSessionTutorEntry, {
+      props: {
+        studySessionId: SESSION_ID,
+        enabled: true,
+        freshPromptText: serverUnseenPrompt,
+        resolveFreshProblemPrompt: async () => serverUnseenPrompt,
+        client: session.client,
+      },
+    })
+    await flushPromises()
+
+    // Populate loadedFreshPromptText through the real fresh-problem handoff flow.
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+    const workspace = wrapper.findComponent(MarginCompanionWorkspace)
+    expect(workspace.props('freshModeActive')).toBe(true)
+    expect(workspace.props('freshPromptText')).toBe(serverUnseenPrompt)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(serverUnseenPrompt)
+
+    // 1. Host content/Phase-G revocation clears freshPromptText -> cached loadedFreshPromptText & freshModeActive clear immediately.
+    await wrapper.setProps({ freshPromptText: '' })
+    await flushPromises()
+    expect(workspace.props('freshModeActive')).toBe(false)
+    expect(workspace.props('freshPromptText')).toBe('')
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(serverUnseenPrompt)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(false)
+
+    // 2a. Authoritative context with submissionEvidenceWithdrawn: true + empty freshPromptText + existing fresh_independent_problem turn
+    // must NOT render the misleading fresh-unavailable notice or re-enable freshModeActive.
+    session.emitContext(makeBaseContext({
+      submissionEvidenceWithdrawn: true,
+      pinnedSources: [],
+      pinnedSourceSnapshotIds: [],
+      safeLessonHighlights: [],
+      state: freshState,
+      recentTurns: [
+        {
+          ...freshTurnBase,
+          tutorResponse: 'Redacted due to source withdrawal.',
+          sourceWithdrawnRedacted: true,
+        },
+      ],
+    }))
+    await flushPromises()
+
+    expect(workspace.props('freshModeActive')).toBe(false)
+    expect(workspace.props('freshPromptUnavailable')).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(false)
+
+    // 2b. Even if host still supplies a non-empty freshPromptText while submissionEvidenceWithdrawn is true,
+    // applyAuthoritativeContext must NOT re-enable freshModeActive.
+    await wrapper.setProps({ freshPromptText: serverUnseenPrompt })
+    session.emitContext(makeBaseContext({
+      submissionEvidenceWithdrawn: true,
+      pinnedSources: [],
+      pinnedSourceSnapshotIds: [],
+      safeLessonHighlights: [],
+      state: freshState,
+      recentTurns: [
+        {
+          ...freshTurnBase,
+          tutorResponse: 'Redacted due to source withdrawal.',
+          sourceWithdrawnRedacted: true,
+        },
+      ],
+    }))
+    await flushPromises()
+
+    expect(workspace.props('freshModeActive')).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(serverUnseenPrompt)
+    wrapper.unmount()
+  })
 })

@@ -167,6 +167,18 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   const preservedFreshDraft = ref<string | null>(null)
 
   const externalFreshPromptText = computed(() => (toValue(options.freshPromptText) ?? '').trim())
+  watch(
+    externalFreshPromptText,
+    (next, prev) => {
+      if (prev && prev.length > 0 && next.length === 0) {
+        loadedFreshPromptText.value = null
+        freshModeActive.value = false
+        freshPromptUnavailable.value = false
+        freshPromptError.value = null
+      }
+    },
+    { flush: 'sync' },
+  )
   const resolvedFreshPromptText = computed(() => {
     const loaded = loadedFreshPromptText.value?.trim() ?? ''
     return loaded.length > 0 ? loaded : externalFreshPromptText.value
@@ -599,7 +611,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     const latestInCycle = projected.recentTurns
       .filter(turn => turn.attemptCycle === currentCycle)
       .at(-1)
-    if (latestInCycle?.action === 'fresh_independent_problem' && latestInCycle.freshProblemHandoffToken) {
+    if (!projected.submissionEvidenceWithdrawn && latestInCycle?.action === 'fresh_independent_problem' && latestInCycle.freshProblemHandoffToken) {
       freshHandoffToken.value = latestInCycle.freshProblemHandoffToken
       if (resolvedFreshPromptText.value.length > 0) {
         freshModeActive.value = true
