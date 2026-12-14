@@ -1437,4 +1437,121 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.find('[data-testid="tutor-diagram-svg-host"] svg').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it('restores active phase, running timer, and re-exit flow when clicking Keep studying after confirming Safe Partial Exit', async () => {
+    vi.useFakeTimers()
+    try {
+      const { client, spies } = createMockClient({
+        initialContext: makeBaseContext(),
+        initialWorkingState: { enabled: true, workingState: makeWorkingState({ activeStudySeconds: 720 }) },
+      })
+
+      const wrapper = mount(InSessionTutorEntry, {
+        props: { studySessionId: SESSION_ID, enabled: true, client },
+      })
+      await flushPromises()
+
+      // Confirm Safe Partial Exit -> paused_partial, exitConfirmed = true
+      await wrapper.get('[data-testid="mc-end-session-btn"]').trigger('click')
+      await nextTick()
+      await wrapper.get('[data-testid="tutor-confirm-exit-btn"]').trigger('click')
+      await flushPromises()
+      expect(spies.endSessionPartially).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[data-testid="tutor-leave-today-btn"]').exists()).toBe(true)
+
+      // Click Keep studying -> restores active studying, un-wedges timer and future exits
+      await wrapper.get('[data-testid="tutor-cancel-exit-btn"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="tutor-exit-panel"]').exists()).toBe(false)
+
+      // Timer ticks forward again while studying
+      vi.advanceTimersByTime(60_000)
+      await nextTick()
+      expect(wrapper.get('[data-testid="mc-timer-toggle"]').text()).toContain('13 min')
+
+      // Typing & triggering autosave saves active guided_practice phase (NOT paused_partial)
+      await wrapper.get('[data-testid="mc-learner-draft"]').setValue('Continuing my Bayesian derivation after resuming')
+      vi.advanceTimersByTime(2_000)
+      await flushPromises()
+      expect(spies.saveWorkingState).toHaveBeenCalledWith(expect.objectContaining({
+        studySessionId: SESSION_ID,
+        phase: 'guided_practice',
+      }))
+
+      // Reopening End session shows fresh Save and exit CTA (NOT stuck on Return to Today)
+      await wrapper.get('[data-testid="mc-end-session-btn"]').trigger('click')
+      await nextTick()
+      expect(wrapper.find('[data-testid="tutor-confirm-exit-btn"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="tutor-leave-today-btn"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid="tutor-confirm-exit-btn"]').trigger('click')
+      await flushPromises()
+      expect(spies.endSessionPartially).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears stale hydrated tutor prose, locks controls, and refreshes context fail-closed on source_withdrawn (Invariant 2)', async () => {
+    const { client, spies } = createMockClient({
+      initialContext: makeBaseContext({
+        recentTurns: [{
+          turnId: 'turn_prior_hydrated',
+          studySessionId: SESSION_ID,
+          learningVoidId: VOID_ID,
+          objectiveId: OBJECTIVE_ID,
+          stepKey: 'primary',
+          attemptCycle: 1,
+          turnSequence: 1,
+          action: 'explain_simpler',
+          hintTierDisclosed: null,
+          hintTierCode: null,
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T0',
+          provenanceLabel: 'T0',
+          t2TeachingUse: null,
+          awardsMastery: false,
+          learnerPrompt: null,
+          tutorResponse: 'Previously hydrated grounded prose [1].',
+          mermaidSource: null,
+          mermaidDescription: null,
+          citedSourceSnapshotIds: ['snap_openstax_01'],
+          freshProblemHandoffToken: null,
+          sourceWithdrawnRedacted: false,
+          createdAt: Date.now() - 10_000,
+        }],
+      }),
+      initialWorkingState: { enabled: true, workingState: makeWorkingState() },
+    })
+
+    spies.fetchTutor.mockRejectedValueOnce({
+      statusCode: 409,
+      message: 'Pinned T0 source was withdrawn due to canonical rights update.',
+    })
+
+    const wrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="tutor-response-body"]').text()).toContain('Previously hydrated grounded prose')
+    expect(spies.subscribeTutorContext).toHaveBeenCalledTimes(1)
+
+    // Keep the re-subscription pending (no push yet) to prove stale prose clears & controls lock BEFORE server push arrives
+    spies.subscribeTutorContext.mockImplementationOnce(() => () => {})
+
+    await wrapper.get('[data-testid="tutor-mode-go_deeper"]').trigger('click')
+    await flushPromises()
+
+    // Previously hydrated prose is wiped immediately, controls lock, and authoritative context re-fetches
+    expect(wrapper.find('[data-testid="tutor-response-body"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Previously hydrated grounded prose')
+    expect((wrapper.get('[data-testid="tutor-mode-explain_simpler"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="tutor-mode-go_deeper"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(spies.subscribeTutorContext).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
 })

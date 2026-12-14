@@ -269,7 +269,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     || freshProblemPending.value
     || sealedAssessmentLocked.value
     || submissionEvidenceWithdrawn.value
-    || accessWithdrawn.value,
+    || accessWithdrawn.value
+    || tutorError.value?.shouldLockTutor,
   ))
 
   const freshProblemDisabled = computed(() => Boolean(
@@ -427,6 +428,25 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       shouldLockTutor: true,
     }
     liveAnnouncement.value = 'Tutor assistance is paused during a locked assessment.'
+  }
+
+  function applySourceWithdrawnLock(classified: TutorUiError) {
+    abortActiveTutorFetch()
+    pendingTutorCommand = null
+    recentTurns.value = []
+    activeTurnId.value = null
+    activeExplanationMode.value = null
+    revisionCheckpoints.value = []
+    if (tutorContext.value) {
+      tutorContext.value = {
+        ...tutorContext.value,
+        submissionEvidenceWithdrawn: true,
+        recentTurns: [],
+      }
+    }
+    tutorError.value = classified
+    liveAnnouncement.value = classified.title
+    void refreshContext()
   }
 
   function applyAuthoritativeContext(raw: unknown) {
@@ -1180,6 +1200,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         applySealedAssessmentLock()
         return false
       }
+      if (classified.kind === 'source_withdrawn') {
+        applySourceWithdrawnLock(classified)
+        return false
+      }
       if (classified.kind === 'conflict') {
         void refreshContext()
       }
@@ -1380,6 +1404,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         applySealedAssessmentLock()
         return false
       }
+      if (classified.kind === 'source_withdrawn') {
+        applySourceWithdrawnLock(classified)
+        return false
+      }
       tutorError.value = classified
       liveAnnouncement.value = classified.title
       return false
@@ -1415,6 +1443,13 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   function closeExitPanel() {
     exitPanelOpen.value = false
     exitError.value = null
+    if (exitConfirmed.value) {
+      exitConfirmed.value = false
+      pendingExitCommand = null
+      phase.value = resolveActiveResumePhase(phase.value, resumePhase.value)
+      timerState.value = 'running'
+      liveAnnouncement.value = 'Returned to active study session.'
+    }
   }
 
   async function confirmPartialExit(): Promise<boolean> {
