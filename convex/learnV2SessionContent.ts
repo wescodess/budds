@@ -4216,11 +4216,29 @@ export const beginSessionContentGeneration = internalMutation({
       await block(ctx, job, "input_revision_conflict");
       return { status: "blocked" as const, revision: job.revision + 1 };
     }
-    const isPhaseDBegin = !loadedInput.assessment
+    const eligibleForPhaseDBegin = !loadedInput.assessment
       && !isTestOnlyMeasurementSession(loadedInput.session)
       && !hasStoredPilotScope(loadedInput.session)
-      && !hasStoredPilotScope(job)
-      && (job.briefSnapshotId !== undefined || isPhaseDTeachingJobActive(loadedInput.session, job));
+      && !hasStoredPilotScope(job);
+    const hasPhaseDAccountCatalog = eligibleForPhaseDBegin
+      && job.briefSnapshotId === undefined
+      && loadedInput.session.teachingExecutionRef === undefined
+      && job.teachingExecutionRef === undefined
+      && isPhaseDTeachingJobActive(loadedInput.session, job)
+      ? (await ctx.db.query("learnAssessmentCatalogs").withIndex("by_userId", q => q.eq("userId", args.tokenIdentifier)).first()) !== null
+      : false;
+    const isPhaseDBegin = eligibleForPhaseDBegin
+      && (
+        job.briefSnapshotId !== undefined
+        || (
+          isPhaseDTeachingJobActive(loadedInput.session, job)
+          && (
+            loadedInput.session.teachingExecutionRef !== undefined
+            || job.teachingExecutionRef !== undefined
+            || hasPhaseDAccountCatalog
+          )
+        )
+      );
     if (
       job.teachingExecutionRef !== undefined
       || isLearnOpenWeightRoutingEnabled()

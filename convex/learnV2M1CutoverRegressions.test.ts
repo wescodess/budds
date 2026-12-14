@@ -1027,6 +1027,9 @@ describe('M1 Closed-Beta Cutover Regressions (shipped enabled flags, unmocked)',
     const startedSessionRow = await t.run(async ctx => await ctx.db.get(genJob!.studySessionId!))
     const acceptedPlanRow = await t.run(async ctx => await ctx.db.get(previewCreated._id as Id<'studyPlanRevisions'>))
     const acceptedBlueprintRow = await t.run(async ctx => await ctx.db.get(acceptedPlanRow!.blueprintRevisionId!))
+    // Unbound ordinary learner (no learnAssessmentCatalogs) stays on working v1 session content
+    // instead of entering Phase D v2 and deadlocking at retrieval_target_unknown / novelty_uncertain.
+    expect((contentAfterStart as { contentVersion?: string } | null)?.contentVersion).not.toBe(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION)
     const masteryResult = await owner.action(api.learnV2Mastery.submitMasteryAttempt, {
       studySessionId: genJob!.studySessionId!,
       expectedSessionRevision: startedSessionRow!.revision,

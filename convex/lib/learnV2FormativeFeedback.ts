@@ -1505,12 +1505,12 @@ export async function provisionPhaseDFormativeSlotsForSession(
       !targetObjective
       || targetObjective.userId !== userId
       || targetObjective.blueprintRevisionId !== blueprint._id
-      || !targetObjective.depth
       || typeof targetObjective.assessmentContract !== 'object'
       || targetObjective.assessmentContract === null
     ) {
       continue
     }
+    const targetDepth = targetObjective.depth ?? 'working'
 
     const assessmentContractDigest = await privacyDigest(targetObjective.assessmentContract)
     const targetRole = stage === 'retrieval'
@@ -1601,7 +1601,7 @@ export async function provisionPhaseDFormativeSlotsForSession(
       blueprintRecordRevision: blueprint.recordRevision,
       assessmentContractVersion: targetObjective.assessmentContract.version,
       assessmentContractDigest,
-      depth: targetObjective.depth,
+      depth: targetDepth,
       contextPins: {
         kind: 'session',
         studyPlanId: plan.studyPlanId,
