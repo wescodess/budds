@@ -1054,14 +1054,33 @@ describe('ADR-0011 ordered discovery waterfall', () => {
 
     const bridgeBlock = buildT2OrientationBlock({
       topicTitle: 'Quasigeostrophic baroclinic instability',
-      focus: 'Vertical wind shear and potential vorticity',
+      focus: 'Eady model growth rate',
       familiarity: 'Heard the terms',
     })
     expect(bridgeBlock.useKind).toBe('prerequisite_bridge')
     expect(validateT2TeachingBlock(bridgeBlock).ok).toBe(true)
     expect(bridgeBlock.explanation).toContain('Quasigeostrophic baroclinic instability')
-    expect(bridgeBlock.exampleOrAnalogy).toContain('Vertical wind shear and potential vorticity')
+    expect(bridgeBlock.explanation).toContain('conserved quantities')
+    expect(bridgeBlock.explanation).not.toMatch(/\b(incentives|buyers|firms|policy actors)\b/i)
+    expect(bridgeBlock.exampleOrAnalogy).toContain('Eady model growth rate')
+    expect(bridgeBlock.exampleOrAnalogy).not.toMatch(/\b(price|budget constraint|policy change)\b/i)
     expect(ALLOWED_T2_TEACHING_USES).toContain(bridgeBlock.useKind)
+
+    const econBlock = buildT2OrientationBlock({
+      topicTitle: 'Monetary policy and inflation targeting',
+      focus: 'How interest rates shift aggregate demand',
+      familiarity: 'First time seeing this',
+    })
+    expect(econBlock.explanation).toContain('incentives')
+    expect(econBlock.exampleOrAnalogy).toContain('budget constraint')
+
+    const generalBlock = buildT2OrientationBlock({
+      topicTitle: 'Roman concrete groin vaults',
+      focus: 'Load transfer across intersecting arches',
+      familiarity: 'Heard the terms',
+    })
+    expect(generalBlock.explanation).toContain('core definitions')
+    expect(generalBlock.explanation).not.toMatch(/\b(incentives|buyers|firms|biological)\b/i)
 
     const sanitized = buildT2OrientationBlock({
       topicTitle: 'Cellular\u0007 respiration\n\tand ATP',

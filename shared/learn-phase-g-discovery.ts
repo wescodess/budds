@@ -250,6 +250,21 @@ function sanitizeOrientationText(value: string | undefined, maxChars: number): s
   return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
 }
 
+const GENERIC_ORIENTATION_OVERLAP_TERMS = new Set([
+  'analysis', 'applied', 'basics', 'change', 'choice', 'concepts', 'control', 'cycle', 'data',
+  'design', 'equilibrium', 'flow', 'function', 'functions', 'fundamentals', 'general', 'growth',
+  'guide', 'handbook', 'introduction', 'law', 'laws', 'method', 'methods', 'model', 'models',
+  'modern', 'policy', 'practice', 'principles', 'problem', 'process', 'public', 'rate', 'rates',
+  'scale', 'state', 'structure', 'structures', 'system', 'systems', 'theory', 'value', 'values',
+])
+
+const PHYSICAL_SCIENCE_ORIENTATION_CUES = new Set([
+  'physics', 'quantum', 'thermodynamics', 'entropy', 'mechanics', 'optics', 'photonic',
+  'chemistry', 'molecule', 'reaction', 'fluid', 'baroclinic', 'geostrophic', 'quasigeostrophic',
+  'vorticity', 'atmospheric', 'meteorology', 'oceanography', 'electromagnetism', 'relativity',
+  'wave', 'energy', 'kinematics', 'dynamics', 'orbital', 'astrophysics', 'geophysics', 'instability',
+])
+
 function inferOrientationSubjectArea(
   explicit: CuratedOerSubjectArea | undefined,
   topicText: string,
@@ -257,35 +272,44 @@ function inferOrientationSubjectArea(
   if (explicit) return explicit
   const tokens = new Set(tokenizeQuery(topicText))
   if (tokens.size === 0) return 'general'
+  const normalizedText = ` ${[...tokens].join(' ')} `
 
-  const catalogScores = new Map<CuratedOerSubjectArea, number>()
+  const scores = new Map<CuratedOerSubjectArea | 'physical_science', number>()
+  let physicalScore = 0
+  for (const cue of PHYSICAL_SCIENCE_ORIENTATION_CUES) {
+    if (tokens.has(cue)) physicalScore += 2
+  }
+  if (physicalScore > 0) {
+    scores.set('physical_science', physicalScore)
+  }
+
   for (const entry of CURATED_OER_CATALOG) {
     let overlap = 0
+    for (const phrase of [...entry.topics, ...entry.keywords]) {
+      const phraseTokens = tokenizeQuery(phrase)
+      if (phraseTokens.length >= 2 && normalizedText.includes(` ${phraseTokens.join(' ')} `)) {
+        overlap += 3
+      }
+    }
     for (const term of extractObjectiveGapTerms([...entry.topics, ...entry.keywords])) {
-      if (tokens.has(term)) overlap += 1
+      if (!GENERIC_ORIENTATION_OVERLAP_TERMS.has(term) && tokens.has(term)) {
+        overlap += 1
+      }
     }
     if (overlap > 0) {
-      catalogScores.set(entry.subjectArea, (catalogScores.get(entry.subjectArea) ?? 0) + overlap)
+      scores.set(entry.subjectArea, (scores.get(entry.subjectArea) ?? 0) + overlap)
     }
   }
-  let bestArea: CuratedOerSubjectArea | null = null
+
+  let bestArea: CuratedOerSubjectArea | 'physical_science' | null = null
   let bestScore = 0
-  for (const [area, score] of catalogScores) {
+  for (const [area, score] of scores) {
     if (score > bestScore) {
       bestScore = score
       bestArea = area
     }
   }
-  if (bestArea) return bestArea
-
-  const physicalScienceCues = [
-    'physics', 'quantum', 'thermodynamics', 'entropy', 'mechanics', 'optics', 'photonic',
-    'chemistry', 'molecule', 'reaction', 'equilibrium', 'fluid', 'baroclinic', 'wave', 'energy',
-  ]
-  for (const cue of physicalScienceCues) {
-    if (tokens.has(cue)) return 'physical_science'
-  }
-  return 'general'
+  return bestArea ?? 'general'
 }
 
 function selectT2OrientationUseKind(familiarity: string, background: string): AllowedT2TeachingUse {

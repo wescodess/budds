@@ -5052,4 +5052,52 @@ describe('#845 Items #6 and #7: committed-only discovery handles, distinct learn
       t2OrientationBlock: null,
     })
   })
+
+  test('Stage A regression (#845 Item #7): assessment opened mid-flight during deadline expiry denies T2 teaching and lanes', async () => {
+    const t = convexTest(schema, modules)
+    const learner = await setupFolderlessLearner(t, {
+      title: 'Quasigeostrophic baroclinic instability',
+      focus: 'Eady model growth rate',
+    })
+    let clock = learner.now
+
+    const raw = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: learner.voidId,
+          expectedVoidRevision: learner.revision,
+        },
+        idempotencyKey: 'item7-midflight-open-plus-deadline',
+      },
+      {
+        searchWikimedia: async () => {
+          // Open a live assessment while discovery is in flight AND exceed the run deadline.
+          await t.run(async (ctx) => {
+            const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+            await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+              phase: 'test_open',
+              submissionId: undefined,
+              closeAt: clock + 120_000,
+            })
+          })
+          clock += 46_000
+          return { provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }
+        },
+        searchCrossref: async () => ({ provider: 'open_database_crossref', costMicroUsd: 0, candidates: [] }),
+        nowMs: () => clock,
+      },
+    )
+    const client = await projectPhaseGDiscoveryResultForClient(raw)
+    expect(client).toMatchObject({
+      ok: false,
+      enabled: true,
+      reason: 'assessment_help_denied',
+      executedLanes: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      t2OrientationBlock: null,
+    })
+  })
 })

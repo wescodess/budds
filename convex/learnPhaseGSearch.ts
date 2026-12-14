@@ -3424,7 +3424,28 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         return { admitted: false as const, reason: 'accepted_source_revoked_before_delivery' as const }
       }
     }
+    const openAssessment = await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)
     if (args.deadlineAt !== undefined && now >= args.deadlineAt) {
+      if (openAssessment) {
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+          const helpAdmission = await admitScopedLearnHelp(
+            ctx,
+            {
+              version: LEARN_HELP_ADMISSION_VERSION,
+              kind: 'search',
+              scope: scope.kind === 'blueprint'
+                ? { references: [{ kind: 'learning_void', id: scope.learningVoidId }] }
+                : null,
+              idempotencyKey: await helpAdmissionKey('action:search', args.idempotencyKey),
+            },
+            false,
+          )
+          if (helpAdmission.status === 'denied') {
+            return { admitted: false as const, reason: helpAdmission.reasonCode }
+          }
+        }
+        return { admitted: false as const, reason: 'assessment_help_denied' as const }
+      }
       return { admitted: false as const, reason: 'run_deadline_exceeded' as const }
     }
 
@@ -3488,8 +3509,6 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         !(entry.folderlessSourceId && suppressedFolderlessSourceIdsSet.has(entry.folderlessSourceId))
         && !(entry.reprKey && suppressedRepresentationKeysSet.has(entry.reprKey))
         && (entry.reprKey ? true : !suppressedCanonicalUrlsSet.has(entry.url)))
-
-    const openAssessment = await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)
 
     if (args.deliverHelp && LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const helpAdmission = await admitScopedLearnHelp(
