@@ -104,6 +104,11 @@ Include all seven requirements below whenever dispatching `codex / gpt-6.1-sol` 
 5. **Cross-layer payload & branch-precedence probe (explicit `N/A` if docs/policy-only):** Verify every client-to-server payload, ID, and format against the real shared server validators/regexes AND trace multi-branch state precedence (e.g. reopen, resume, fallback ordering).
 6. **Strict neutral product-correctness vocabulary (Daybreak-safe):** State all findings in neutral product-correctness terms (`invariant mismatch`, `unexpected fallback`, `unintended field visibility`, `boundary check`, `contract divergence`, `state transition defect`). If Daybreak triggers, abort and fall back immediately to `codex / gpt-6.3-astra @ high`.
 7. **Mandatory anti-short-circuit checklist output:** Emit an explicit `PASS` / `DEFECT` / `N/A` line with concrete evidence for each of the 4 Lean Beta Safety Invariants and all 7 protocol steps before emitting `CLEAN` or `NOT CLEAN`.
+
+### Convex / Learn V2 sub-checklist (Stage A `1× Tuned Sol 6.1 @ max`; mark `N/A` if non-Convex)
+- **Learn V2 access gates:** Confirm every new or modified Learn V2 Convex query/mutation enforces `requireLearnV2QueryAccess` / `requireLearnV2MutationAccess` strictly after the off-mode gate (except explicit owner-only export/deletion rollback exemptions in `docs/qa/learn-v2-access-gates.md`).
+- **Pre-bootstrap atomic owner marker stamping:** Confirm every mutation writing to a marker-gated personal table fails closed (`LearnAccessError`) when the owner `users` row is absent and atomically stamps `users.has*Records = true` so `convex/accountDeletion.ts` and owner ZIP `convex/dataExport.ts` include pre-bootstrap rows.
+- **Bounded-scan `.take(N)` caps & live canonical withdrawal:** Confirm `.take(N)` scans index-filter out historical/completed/irrelevant rows to prevent cap crowding or false `truncated` states, never trigger an unexpected v1/default fallback without an exact indexed lookup confirming no excluded/revoked v2 row sits beyond row `N`, and enforce live canonical withdrawal across both legacy `sourceSnapshotIdsJson` and bounded owner-scoped `learnResponseEvidenceLinks` for every qualifying `submissionId` regardless of capability flags.
 ```
 
 ## Checks
