@@ -161,6 +161,13 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   const freshHandoffToken = ref<string | null>(null)
   const freshModeActive = ref(false)
   const loadedFreshPromptText = ref<string | null>(null)
+  const loadedFreshPromptBinding = ref<{
+    sessionId: string
+    stepKey: string
+    handoffToken: string
+    attemptCycle: number
+  } | null>(null)
+  const lastDeliveredFreshPromptText = ref<string | null>(null)
   const freshPromptUnavailable = ref(false)
   const freshPromptError = ref<string | null>(null)
   const preservedGuidedDraft = ref<string | null>(null)
@@ -172,6 +179,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     (next, prev) => {
       if (prev && prev.length > 0 && next.length === 0) {
         loadedFreshPromptText.value = null
+        loadedFreshPromptBinding.value = null
         freshModeActive.value = false
         freshPromptUnavailable.value = false
         freshPromptError.value = null
@@ -389,6 +397,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     freshHandoffToken.value = null
     freshModeActive.value = false
     loadedFreshPromptText.value = null
+    loadedFreshPromptBinding.value = null
+    lastDeliveredFreshPromptText.value = null
     freshPromptUnavailable.value = false
     freshPromptError.value = null
     preservedGuidedDraft.value = null
@@ -444,6 +454,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     revisionCheckpoints.value = []
     freshModeActive.value = false
     loadedFreshPromptText.value = null
+    loadedFreshPromptBinding.value = null
+    lastDeliveredFreshPromptText.value = null
     freshPromptUnavailable.value = false
     freshPromptError.value = null
     stepState.value = {
@@ -484,6 +496,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     revisionCheckpoints.value = []
     freshModeActive.value = false
     loadedFreshPromptText.value = null
+    loadedFreshPromptBinding.value = null
+    lastDeliveredFreshPromptText.value = null
     freshPromptUnavailable.value = false
     freshPromptError.value = null
     // Zero all cached excerpts, pinned sources, and highlights BEFORE refreshing context (G-01).
@@ -578,6 +592,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         pendingTutorCommand = null
         revisionCheckpoints.value = []
         loadedFreshPromptText.value = null
+        loadedFreshPromptBinding.value = null
+        lastDeliveredFreshPromptText.value = null
         freshModeActive.value = false
         freshPromptUnavailable.value = false
         freshPromptError.value = null
@@ -601,6 +617,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       revisionCheckpoints.value = []
       freshModeActive.value = false
       loadedFreshPromptText.value = null
+      loadedFreshPromptBinding.value = null
+      lastDeliveredFreshPromptText.value = null
       freshPromptUnavailable.value = false
       freshPromptError.value = null
       return
@@ -612,13 +630,37 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       .filter(turn => turn.attemptCycle === currentCycle)
       .at(-1)
     if (!projected.submissionEvidenceWithdrawn && latestInCycle?.action === 'fresh_independent_problem' && latestInCycle.freshProblemHandoffToken) {
-      freshHandoffToken.value = latestInCycle.freshProblemHandoffToken
-      if (resolvedFreshPromptText.value.length > 0) {
+      const incomingToken = latestInCycle.freshProblemHandoffToken
+      const binding = loadedFreshPromptBinding.value
+      const matchesBinding = Boolean(
+        binding
+        && binding.sessionId === studySessionId.value
+        && binding.stepKey === stepKey.value
+        && binding.handoffToken === incomingToken
+        && binding.attemptCycle === currentCycle
+        && (loadedFreshPromptText.value?.trim() ?? '').length > 0,
+      )
+      freshHandoffToken.value = incomingToken
+      if (matchesBinding) {
+        freshModeActive.value = true
+        freshPromptUnavailable.value = false
+        freshPromptError.value = null
+      }
+      else if (!options.resolveFreshProblemPrompt && resolvedFreshPromptText.value.length > 0) {
+        loadedFreshPromptBinding.value = {
+          sessionId: studySessionId.value,
+          stepKey: stepKey.value,
+          handoffToken: incomingToken,
+          attemptCycle: currentCycle,
+        }
+        lastDeliveredFreshPromptText.value = resolvedFreshPromptText.value
         freshModeActive.value = true
         freshPromptUnavailable.value = false
         freshPromptError.value = null
       }
       else {
+        loadedFreshPromptText.value = null
+        loadedFreshPromptBinding.value = null
         freshModeActive.value = false
         freshPromptUnavailable.value = true
         if (options.resolveFreshProblemPrompt && !freshProblemPending.value && !projected.submissionEvidenceWithdrawn) {
@@ -1594,10 +1636,20 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     return await requestExplanation(mode)
   }
 
-  function activateFreshModeWithServerPrompt(promptText: string, opts: { preserveDraft?: boolean } = {}) {
+  function activateFreshModeWithServerPrompt(
+    promptText: string,
+    opts: { preserveDraft?: boolean, handoff?: { handoffToken: string, attemptCycle: number } } = {},
+  ) {
     const cleanPrompt = promptText.trim()
     if (!cleanPrompt) return
     loadedFreshPromptText.value = cleanPrompt
+    lastDeliveredFreshPromptText.value = cleanPrompt
+    loadedFreshPromptBinding.value = {
+      sessionId: studySessionId.value,
+      stepKey: stepKey.value,
+      handoffToken: opts.handoff?.handoffToken ?? freshHandoffToken.value ?? '',
+      attemptCycle: opts.handoff?.attemptCycle ?? stepState.value.attemptCycle,
+    }
     freshPromptUnavailable.value = false
     freshPromptError.value = null
     freshModeActive.value = true
@@ -1623,12 +1675,25 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   async function resolveServerFreshPromptForHandoff(
     handoff: { handoffToken: string, attemptCycle: number },
     guard: { token: number, capturedSourceEpoch: number, currentSession: string },
+    opts: { priorPrompt?: string | null } = {},
   ): Promise<{ stale: boolean, prompt: string }> {
-    const existing = resolvedFreshPromptText.value
-    if (existing.length > 0) {
-      return { stale: false, prompt: existing }
+    const binding = loadedFreshPromptBinding.value
+    const bindingMatches = Boolean(
+      binding
+      && binding.sessionId === guard.currentSession
+      && binding.stepKey === stepKey.value
+      && binding.handoffToken === handoff.handoffToken
+      && binding.attemptCycle === handoff.attemptCycle,
+    )
+    const boundPrompt = bindingMatches ? (loadedFreshPromptText.value?.trim() ?? '') : ''
+    if (boundPrompt.length > 0) {
+      return { stale: false, prompt: boundPrompt }
     }
     if (!options.resolveFreshProblemPrompt) {
+      const staticExternal = externalFreshPromptText.value
+      if (staticExternal.length > 0 && (!opts.priorPrompt || staticExternal !== opts.priorPrompt)) {
+        return { stale: false, prompt: staticExternal }
+      }
       return { stale: false, prompt: '' }
     }
     try {
@@ -1643,8 +1708,15 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       ) {
         return { stale: true, prompt: '' }
       }
-      const clean = (fetched ?? '').trim() || externalFreshPromptText.value
-      return { stale: false, prompt: clean }
+      const cleanFetched = (fetched ?? '').trim()
+      if (cleanFetched.length > 0 && (!opts.priorPrompt || cleanFetched !== opts.priorPrompt)) {
+        return { stale: false, prompt: cleanFetched }
+      }
+      const fallbackExternal = externalFreshPromptText.value
+      if (fallbackExternal.length > 0 && (!opts.priorPrompt || fallbackExternal !== opts.priorPrompt)) {
+        return { stale: false, prompt: fallbackExternal }
+      }
+      return { stale: false, prompt: '' }
     }
     catch {
       if (
@@ -1717,17 +1789,22 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       const handoffToken = typeof record?.handoffToken === 'string'
         ? record.handoffToken
         : turn.freshProblemHandoffToken
+      const priorPrompt = lastDeliveredFreshPromptText.value
+      loadedFreshPromptText.value = null
+      loadedFreshPromptBinding.value = null
       freshHandoffToken.value = handoffToken
       pendingTutorCommand = null
 
+      const handoff = { handoffToken: handoffToken ?? '', attemptCycle: nextState.attemptCycle }
       const handoffResult = await resolveServerFreshPromptForHandoff(
-        { handoffToken: handoffToken ?? '', attemptCycle: nextState.attemptCycle },
+        handoff,
         { token, capturedSourceEpoch, currentSession },
+        { priorPrompt },
       )
       if (handoffResult.stale) return false
 
       if (handoffResult.prompt.length > 0) {
-        activateFreshModeWithServerPrompt(handoffResult.prompt)
+        activateFreshModeWithServerPrompt(handoffResult.prompt, { handoff })
         return true
       }
 
@@ -1796,14 +1873,25 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     freshPromptError.value = null
 
     try {
+      const handoff = { handoffToken: freshHandoffToken.value, attemptCycle: stepState.value.attemptCycle }
+      const binding = loadedFreshPromptBinding.value
+      const sameBinding = Boolean(
+        binding
+        && binding.sessionId === currentSession
+        && binding.stepKey === stepKey.value
+        && binding.handoffToken === handoff.handoffToken
+        && binding.attemptCycle === handoff.attemptCycle,
+      )
+      const priorPrompt = sameBinding ? null : lastDeliveredFreshPromptText.value
       const handoffResult = await resolveServerFreshPromptForHandoff(
-        { handoffToken: freshHandoffToken.value, attemptCycle: stepState.value.attemptCycle },
+        handoff,
         { token, capturedSourceEpoch, currentSession },
+        { priorPrompt },
       )
       if (handoffResult.stale) return false
 
       if (handoffResult.prompt.length > 0) {
-        activateFreshModeWithServerPrompt(handoffResult.prompt, { preserveDraft: opts.preserveDraft })
+        activateFreshModeWithServerPrompt(handoffResult.prompt, { preserveDraft: opts.preserveDraft, handoff })
         return true
       }
 

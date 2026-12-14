@@ -2271,4 +2271,494 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(serverUnseenPrompt)
     wrapper.unmount()
   })
+
+  it('opens required delivery grant via openIndependentApplication when prompt reader withholds and forwards granted opportunity + bumped sessionRevision to submitMasteryAttempt', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    let grantedOppId: string | null = null
+    const grantedPrompt = 'Granted unseen problem: compute posterior odds for a 2% base rate with 95% sensitivity.'
+
+    const openAppSpy = vi.fn(async (request: { studySessionId: string, expectedSessionRevision: number, expectedContentRevision: number }) => {
+      grantedOppId = 'opp_grant_1'
+      return {
+        status: 'opened' as const,
+        version: 'learn-v2.open-independent-application.v1' as const,
+        policyVersion: 'learn-v2.open-independent-application.v1' as const,
+        assessmentOpportunityId: grantedOppId,
+        deliveryGrantId: 'grant_1',
+        studySessionId: request.studySessionId,
+        revision: 1,
+        openedAt: Date.now(),
+        replayed: false,
+      }
+    })
+    const readPromptSpy = vi.fn(async (input: { studySessionId: string, assessmentOpportunityId?: string, flow: 'today' | 'canvas' }) => {
+      if (!grantedOppId || input.assessmentOpportunityId !== grantedOppId) {
+        return {
+          status: 'withheld' as const,
+          reasonCode: 'delivery_grant_required',
+        }
+      }
+      return {
+        status: 'available' as const,
+        studySessionId: input.studySessionId,
+        assessmentOpportunityId: grantedOppId,
+        deliveryGrantId: 'grant_1',
+        policyVersion: 'learn-v2.open-independent-application.v1',
+        phase: 'test_open',
+        revision: 1,
+        caseId: 'case_grant_1',
+        prompt: grantedPrompt,
+        promptDigest: 'sha256:grant1',
+      }
+    })
+
+    const contextData = ref<unknown>(makeBaseContext({
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 1,
+        currentHintTier: 1,
+        nextHintTier: 2,
+        nextHintTierCode: 'H2_strategy',
+        assistedAttemptContaminated: true,
+        freshProblemEligible: true,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 1,
+      },
+      recentTurns: [],
+    }))
+    const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState({ draftText: 'Guided draft before fresh problem.' }) })
+    const requestFreshMutate = vi.fn(async () => ({
+      enabled: true,
+      handoffToken: 'handoff_c1',
+      previousAttemptCycle: 1,
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 2,
+        currentHintTier: 0,
+        nextHintTier: 1,
+        nextHintTierCode: 'H1_question',
+        assistedAttemptContaminated: false,
+        freshProblemEligible: false,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 2,
+      },
+      turn: {
+        turnId: 'turn_grant_fresh_1',
+        studySessionId: SESSION_ID,
+        learningVoidId: VOID_ID,
+        objectiveId: OBJECTIVE_ID,
+        stepKey: 'primary',
+        attemptCycle: 2,
+        turnSequence: 2,
+        action: 'fresh_independent_problem',
+        hintTierDisclosed: null,
+        hintTierCode: null,
+        currentHintTierAfter: 0,
+        assistedAttemptContaminated: false,
+        provenanceTier: 'T0',
+        provenanceLabel: 'T0',
+        t2TeachingUse: null,
+        awardsMastery: false,
+        learnerPrompt: null,
+        tutorResponse: 'Switched to independent check.',
+        mermaidSource: null,
+        mermaidDescription: null,
+        citedSourceSnapshotIds: ['snap_openstax_01'],
+        freshProblemHandoffToken: 'handoff_c1',
+        sourceWithdrawnRedacted: false,
+        createdAt: Date.now(),
+      },
+    }))
+    const saveMutate = vi.fn(async (args: Record<string, unknown>) => ({
+      enabled: true,
+      status: 'saved',
+      workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+    }))
+    const submitAction = vi.fn(async () => ({
+      status: 'completed',
+      scorePercent: 92,
+      state: 'independent',
+      nextReviewAt: Date.now() + 86_400_000,
+      replayed: false,
+      feedback: { misconceptionFeedback: [] },
+    }))
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('requestFreshIndependentProblem')) return { mutate: requestFreshMutate }
+      if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('submitMasteryAttempt')) return { mutate: submitAction }
+      return { mutate: vi.fn() }
+    })
+
+    const candidate = {
+      studySessionId: SESSION_ID,
+      status: 'in_progress',
+      sessionRevision: 3,
+      contentRevision: 2,
+      planRecordRevision: 1,
+      blueprintRecordRevision: 1,
+      objectiveTitle: 'Conditional probability and Bayes theorem',
+      capability: 'Apply Bayes theorem to rare-event screening',
+      estimatedMinutes: 25,
+      scheduledStartAt: Date.now(),
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 1, independent: 2, total: 4 },
+    }
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        flowCommands: {
+          openIndependentApplication: openAppSpy,
+          readIndependentApplicationPrompt: readPromptSpy,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect(openAppSpy).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      expectedSessionRevision: 3,
+      expectedContentRevision: 2,
+      flow: 'today',
+    }))
+    expect(readPromptSpy).toHaveBeenCalledTimes(2)
+    expect(readPromptSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      assessmentOpportunityId: 'opp_grant_1',
+      flow: 'today',
+    }))
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(grantedPrompt)
+
+    // Subsequent Check reasoning forwards the granted opportunity & bumped sessionRevision (3 -> 4).
+    await wrapper.get('[data-testid="mc-learner-draft"]').setValue('Prior odds 2/98 times likelihood ratio gives posterior.')
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(submitAction).toHaveBeenCalledTimes(1)
+    expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      assessmentOpportunityId: 'opp_grant_1',
+      expectedSessionRevision: 4,
+    }))
+    wrapper.unmount()
+  })
+
+  it('fetches a distinct server unseen problem on subsequent fresh cycles and refuses recycling the previous cycle prompt', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const promptCycle1 = 'Cycle 1 unseen case: diagnostic screening at 1% base rate.'
+    const promptCycle2 = 'Cycle 2 unseen case: quality-control defect screening at 4% base rate.'
+
+    let openCalls = 0
+    const openAppSpy = vi.fn(async (request: { studySessionId: string }) => {
+      openCalls += 1
+      return {
+        status: 'opened' as const,
+        version: 'learn-v2.open-independent-application.v1' as const,
+        policyVersion: 'learn-v2.open-independent-application.v1' as const,
+        assessmentOpportunityId: openCalls === 1 ? 'opp_c1' : 'opp_c2',
+        deliveryGrantId: openCalls === 1 ? 'grant_c1' : 'grant_c2',
+        studySessionId: request.studySessionId,
+        revision: openCalls,
+        openedAt: Date.now(),
+        replayed: false,
+      }
+    })
+    const readPromptSpy = vi.fn(async (input: { studySessionId: string, assessmentOpportunityId?: string }) => {
+      if (input.assessmentOpportunityId === 'opp_c1') {
+        return {
+          status: 'available' as const,
+          studySessionId: input.studySessionId,
+          assessmentOpportunityId: 'opp_c1',
+          deliveryGrantId: 'grant_c1',
+          policyVersion: 'learn-v2.open-independent-application.v1',
+          phase: 'test_open',
+          revision: 1,
+          caseId: 'case_c1',
+          prompt: promptCycle1,
+          promptDigest: 'sha256:c1',
+        }
+      }
+      if (input.assessmentOpportunityId === 'opp_c2') {
+        return {
+          status: 'available' as const,
+          studySessionId: input.studySessionId,
+          assessmentOpportunityId: 'opp_c2',
+          deliveryGrantId: 'grant_c2',
+          policyVersion: 'learn-v2.open-independent-application.v1',
+          phase: 'test_open',
+          revision: 2,
+          caseId: 'case_c2',
+          prompt: promptCycle2,
+          promptDigest: 'sha256:c2',
+        }
+      }
+      return { status: 'withheld' as const, reasonCode: 'delivery_grant_required' }
+    })
+
+    const contextData = ref<unknown>(makeBaseContext({
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 1,
+        currentHintTier: 1,
+        nextHintTier: 2,
+        nextHintTierCode: 'H2_strategy',
+        assistedAttemptContaminated: true,
+        freshProblemEligible: true,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 1,
+      },
+      recentTurns: [],
+    }))
+    const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState() })
+    const requestFreshMutate = vi.fn()
+      .mockResolvedValueOnce({
+        enabled: true,
+        handoffToken: 'handoff_c1',
+        previousAttemptCycle: 1,
+        state: {
+          stepKey: 'primary',
+          attemptCycle: 2,
+          currentHintTier: 0,
+          nextHintTier: 1,
+          nextHintTierCode: 'H1_question',
+          assistedAttemptContaminated: false,
+          freshProblemEligible: false,
+          sealedAssessmentLocked: false,
+          lastTurnSequence: 2,
+        },
+        turn: {
+          turnId: 'turn_cycle_1',
+          studySessionId: SESSION_ID,
+          learningVoidId: VOID_ID,
+          objectiveId: OBJECTIVE_ID,
+          stepKey: 'primary',
+          attemptCycle: 2,
+          turnSequence: 2,
+          action: 'fresh_independent_problem',
+          hintTierDisclosed: null,
+          hintTierCode: null,
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T0',
+          provenanceLabel: 'T0',
+          t2TeachingUse: null,
+          awardsMastery: false,
+          learnerPrompt: null,
+          tutorResponse: 'Cycle 1 fresh problem.',
+          mermaidSource: null,
+          mermaidDescription: null,
+          citedSourceSnapshotIds: ['snap_openstax_01'],
+          freshProblemHandoffToken: 'handoff_c1',
+          sourceWithdrawnRedacted: false,
+          createdAt: Date.now(),
+        },
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        handoffToken: 'handoff_c2',
+        previousAttemptCycle: 2,
+        state: {
+          stepKey: 'primary',
+          attemptCycle: 3,
+          currentHintTier: 0,
+          nextHintTier: 1,
+          nextHintTierCode: 'H1_question',
+          assistedAttemptContaminated: false,
+          freshProblemEligible: false,
+          sealedAssessmentLocked: false,
+          lastTurnSequence: 4,
+        },
+        turn: {
+          turnId: 'turn_cycle_2',
+          studySessionId: SESSION_ID,
+          learningVoidId: VOID_ID,
+          objectiveId: OBJECTIVE_ID,
+          stepKey: 'primary',
+          attemptCycle: 3,
+          turnSequence: 4,
+          action: 'fresh_independent_problem',
+          hintTierDisclosed: null,
+          hintTierCode: null,
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T0',
+          provenanceLabel: 'T0',
+          t2TeachingUse: null,
+          awardsMastery: false,
+          learnerPrompt: null,
+          tutorResponse: 'Cycle 2 fresh problem.',
+          mermaidSource: null,
+          mermaidDescription: null,
+          citedSourceSnapshotIds: ['snap_openstax_01'],
+          freshProblemHandoffToken: 'handoff_c2',
+          sourceWithdrawnRedacted: false,
+          createdAt: Date.now(),
+        },
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        handoffToken: 'handoff_c3',
+        previousAttemptCycle: 3,
+        state: {
+          stepKey: 'primary',
+          attemptCycle: 4,
+          currentHintTier: 0,
+          nextHintTier: 1,
+          nextHintTierCode: 'H1_question',
+          assistedAttemptContaminated: false,
+          freshProblemEligible: false,
+          sealedAssessmentLocked: false,
+          lastTurnSequence: 6,
+        },
+        turn: {
+          turnId: 'turn_cycle_3',
+          studySessionId: SESSION_ID,
+          learningVoidId: VOID_ID,
+          objectiveId: OBJECTIVE_ID,
+          stepKey: 'primary',
+          attemptCycle: 4,
+          turnSequence: 6,
+          action: 'fresh_independent_problem',
+          hintTierDisclosed: null,
+          hintTierCode: null,
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T0',
+          provenanceLabel: 'T0',
+          t2TeachingUse: null,
+          awardsMastery: false,
+          learnerPrompt: null,
+          tutorResponse: 'Cycle 3 fresh problem.',
+          mermaidSource: null,
+          mermaidDescription: null,
+          citedSourceSnapshotIds: ['snap_openstax_01'],
+          freshProblemHandoffToken: 'handoff_c3',
+          sourceWithdrawnRedacted: false,
+          createdAt: Date.now(),
+        },
+      })
+    const saveMutate = vi.fn(async (args: Record<string, unknown>) => ({
+      enabled: true,
+      status: 'saved',
+      workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+    }))
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('requestFreshIndependentProblem')) return { mutate: requestFreshMutate }
+      if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      return { mutate: vi.fn() }
+    })
+
+    const candidate = {
+      studySessionId: SESSION_ID,
+      status: 'in_progress',
+      sessionRevision: 1,
+      contentRevision: 1,
+      planRecordRevision: 1,
+      blueprintRecordRevision: 1,
+      objectiveTitle: 'Conditional probability and Bayes theorem',
+      capability: 'Apply Bayes theorem to rare-event screening',
+      estimatedMinutes: 25,
+      scheduledStartAt: Date.now(),
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 1, independent: 2, total: 4 },
+    }
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        flowCommands: {
+          openIndependentApplication: openAppSpy,
+          readIndependentApplicationPrompt: readPromptSpy,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // Cycle 1: opens grant opp_c1 and loads promptCycle1.
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(promptCycle1)
+
+    // Learner gets help again in cycle 2 -> eligible for another fresh cycle.
+    contextData.value = makeBaseContext({
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 2,
+        currentHintTier: 1,
+        nextHintTier: 2,
+        nextHintTierCode: 'H2_strategy',
+        assistedAttemptContaminated: true,
+        freshProblemEligible: true,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 3,
+      },
+      recentTurns: [],
+    })
+    await flushPromises()
+
+    // Cycle 2: must NOT short-circuit on promptCycle1; must open opp_c2 and display distinct promptCycle2.
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(openAppSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(promptCycle2)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(promptCycle1)
+
+    // Cycle 3: if server keeps returning the same promptCycle2 (no distinct problem available),
+    // must refuse silent reuse and display the truthful unavailable notice.
+    contextData.value = makeBaseContext({
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 3,
+        currentHintTier: 1,
+        nextHintTier: 2,
+        nextHintTierCode: 'H2_strategy',
+        assistedAttemptContaminated: true,
+        freshProblemEligible: true,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 5,
+      },
+      recentTurns: [],
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(promptCycle2)
+    wrapper.unmount()
+  })
 })

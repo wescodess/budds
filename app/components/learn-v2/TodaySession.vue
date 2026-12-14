@@ -12,6 +12,7 @@ import {
   LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
 } from '~/lib/learn-m2-in-session-tutor-entry'
 import {
+  buildOpenIndependentApplicationRequest,
   createSessionCommandKey,
   getSurfaceByRole,
   parseTodayTeachingProjection,
@@ -149,10 +150,12 @@ const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionC
 const ordinaryMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
 const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
 const ordinarySubmit = import.meta.client ? useConvexAction(api.learnV2Mastery.submitMasteryAttempt) : { mutate: async () => ({}) }
+const ordinaryOpenApplication = import.meta.client ? useConvexMutation(api.learnV2Mastery.openIndependentApplication) : { mutate: async () => null }
 const treatmentStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.startStudySession) : { mutate: async () => ({}) }
 const treatmentMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
 const treatmentAssistance = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordAssistanceUse) : { mutate: async () => ({}) }
 const treatmentSubmit = import.meta.client ? useConvexAction(api.learnV2Teaching.submitMasteryAttempt) : { mutate: async () => ({}) }
+const treatmentOpenApplication = import.meta.client ? useConvexMutation(api.learnV2Teaching.openIndependentApplication) : { mutate: async () => null }
 const treatmentGrantDelivery = import.meta.client ? useConvexMutation(api.learnV2Teaching.grantAssessmentDelivery) : { mutate: async () => null }
 const treatmentAcceptMasterySubmission = import.meta.client ? useConvexMutation(api.learnV2Teaching.acceptMasterySubmission) : { mutate: async () => null }
 const treatmentScoreMasterySubmission = import.meta.client ? useConvexAction(api.learnV2Teaching.scoreMasterySubmission) : { mutate: async () => null }
@@ -204,6 +207,10 @@ const tutorCheckKey = ref<string | null>(null)
 let tutorCheckUnwrittenPayload: string | null = null
 let tutorCheckGeneration = 0
 const tutorLoadedFreshPrompt = ref<string | null>(null)
+const tutorFreshPromptCache = ref<{ sessionId: string, handoffToken: string, attemptCycle: number, prompt: string } | null>(null)
+const tutorLastDeliveredFreshPrompt = ref<string | null>(null)
+const tutorLastDeliveredHandoffKey = ref<string | null>(null)
+const tutorOpenCasePendingCommand = ref<{ handoffKey: string, key: string, expectedSessionRevision: number } | null>(null)
 let tutorFreshPromptGeneration = 0
 let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
 let phaseDStartSessionId: string | null = null
@@ -228,6 +235,10 @@ watch(() => candidate.studySessionId, () => {
   tutorCheckUnwrittenPayload = null
   tutorFreshPromptGeneration += 1
   tutorLoadedFreshPrompt.value = null
+  tutorFreshPromptCache.value = null
+  tutorLastDeliveredFreshPrompt.value = null
+  tutorLastDeliveredHandoffKey.value = null
+  tutorOpenCasePendingCommand.value = null
 })
 watch(() => candidate.status, (status) => {
   if (status === 'in_progress' || status === 'completed') {
@@ -390,6 +401,10 @@ watch(
     tutorCheckError.value = null
     tutorFreshPromptGeneration += 1
     tutorLoadedFreshPrompt.value = null
+    tutorFreshPromptCache.value = null
+    tutorLastDeliveredFreshPrompt.value = null
+    tutorLastDeliveredHandoffKey.value = null
+    tutorOpenCasePendingCommand.value = null
   },
   { immediate: true, flush: 'sync' },
 )
@@ -1093,27 +1108,53 @@ function readCurrentServerFreshPrompt(): string {
   return transferBlock
 }
 
-async function resolveTutorFreshProblemPrompt(_handoff: { handoffToken: string, attemptCycle: number }): Promise<string | null> {
+async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, attemptCycle: number }): Promise<string | null> {
   if (isUnmounted || checkingAccess.value || contentRevoked.value || projectionHardRevoked.value) return null
-  const existingLoaded = tutorLoadedFreshPrompt.value?.trim() ?? ''
-  if (existingLoaded.length > 0) {
+  const sessionId = candidate.studySessionId
+  const handoffToken = handoff.handoffToken.trim()
+  const attemptCycle = handoff.attemptCycle
+  const handoffKey = `${sessionId}:${handoffToken}:${attemptCycle}`
+
+  const cached = tutorFreshPromptCache.value
+  if (
+    cached
+    && cached.sessionId === sessionId
+    && cached.handoffToken === handoffToken
+    && cached.attemptCycle === attemptCycle
+    && cached.prompt.trim().length > 0
+  ) {
+    tutorLoadedFreshPrompt.value = cached.prompt.trim()
     tutorCheckResult.value = null
     tutorCheckError.value = null
-    return existingLoaded
+    return tutorLoadedFreshPrompt.value
   }
 
-  const immediate = readCurrentServerFreshPrompt()
-  if (immediate.length > 0) {
-    tutorLoadedFreshPrompt.value = immediate
+  const isNewHandoffCycle = tutorLastDeliveredHandoffKey.value !== null && tutorLastDeliveredHandoffKey.value !== handoffKey
+  const priorPrompt = isNewHandoffCycle ? tutorLastDeliveredFreshPrompt.value : null
+  tutorLoadedFreshPrompt.value = null
+  tutorFreshPromptCache.value = null
+
+  const acceptPrompt = (rawPrompt: string | null | undefined): string | null => {
+    const trimmed = rawPrompt?.trim() ?? ''
+    if (trimmed.length === 0) return null
+    if (priorPrompt && trimmed === priorPrompt) return null
+    tutorFreshPromptCache.value = { sessionId, handoffToken, attemptCycle, prompt: trimmed }
+    tutorLoadedFreshPrompt.value = trimmed
+    tutorLastDeliveredFreshPrompt.value = trimmed
+    tutorLastDeliveredHandoffKey.value = handoffKey
     tutorCheckResult.value = null
     tutorCheckError.value = null
-    return immediate
+    return trimmed
+  }
+
+  if (!isNewHandoffCycle) {
+    const immediate = acceptPrompt(readCurrentServerFreshPrompt())
+    if (immediate) return immediate
   }
   if (!isOnline.value) return null
 
   const gen = ++tutorFreshPromptGeneration
   const contentGen = contentGeneration
-  const sessionId = candidate.studySessionId
   const isStale = () =>
     isUnmounted
     || gen !== tutorFreshPromptGeneration
@@ -1127,54 +1168,124 @@ async function resolveTutorFreshProblemPrompt(_handoff: { handoffToken: string, 
     if (isStale() || !startedRes.started) return null
   }
 
-  const promptReader = flowCommands?.readIndependentApplicationPrompt
-  if (promptReader) {
-    try {
-      const res = await promptReader({
-        studySessionId: sessionId,
-        ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value } : {}),
-        flow: 'today',
-      })
-      if (isStale()) return null
-      if (res?.status === 'available' && res.prompt.trim().length > 0) {
-        tutorLoadedFreshPrompt.value = res.prompt.trim()
-        tutorCheckResult.value = null
-        tutorCheckError.value = null
-        return tutorLoadedFreshPrompt.value
+  const readPromptFromServer = async (oppId?: string): Promise<LearnIndependentApplicationPromptResult | null> => {
+    const promptReader = flowCommands?.readIndependentApplicationPrompt
+    if (promptReader) {
+      try {
+        return await promptReader({
+          studySessionId: sessionId,
+          ...(oppId ? { assessmentOpportunityId: oppId } : {}),
+          flow: 'today',
+        })
+      }
+      catch {
+        return null
       }
     }
-    catch {
+    if (convexClient && phaseDSessionProjection.value?.status === 'available') {
+      try {
+        const activeContract = readTeachingContract(treatmentContract)
+        return activeContract
+          ? unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
+              await convexClient.query(api.learnV2Teaching.getIndependentApplicationPrompt, {
+                contract: activeContract,
+                studySessionId: sessionId as never,
+                ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
+                flow: 'today',
+              } as never),
+              'result',
+            )
+          : await convexClient.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+              studySessionId: sessionId as never,
+              ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
+              flow: 'today',
+            } as never) as LearnIndependentApplicationPromptResult
+      }
+      catch {
+        return null
+      }
+    }
+    return null
+  }
+
+  const openDeliveryGrantFromServer = async (): Promise<string | null> => {
+    const opener: NonNullable<LearnSessionFlowCommands['openIndependentApplication']> | null
+      = flowCommands?.openIndependentApplication
+        ?? (import.meta.client && convexClient
+          ? async (request) => {
+              const activeContract = readTeachingContract(treatmentContract)
+              if (!activeContract) {
+                return await ordinaryOpenApplication.mutate(request as never) as Awaited<ReturnType<NonNullable<LearnSessionFlowCommands['openIndependentApplication']>>>
+              }
+              return unwrapTeachingResult<Awaited<ReturnType<NonNullable<LearnSessionFlowCommands['openIndependentApplication']>>>>(
+                await treatmentOpenApplication.mutate({ contract: activeContract, ...request } as never),
+                'result',
+              )
+            }
+          : null)
+    if (!opener) return null
+
+    if (tutorOpenCasePendingCommand.value?.handoffKey !== handoffKey) {
+      tutorOpenCasePendingCommand.value = {
+        handoffKey,
+        key: createSessionCommandKey('learn-open-case'),
+        expectedSessionRevision: sessionRevision.value,
+      }
+    }
+    const dispatched = tutorOpenCasePendingCommand.value
+    const proj = phaseDSessionProjection.value?.status === 'available' ? phaseDSessionProjection.value : null
+    const expectedContentRev = proj?.contentRevision ?? contentRevision.value
+    const candidateCaseRef = (proj ? getSurfaceByRole(proj, 'independent_application_prompt')?.surfaceId : null)
+      ?? `case:${proj?.sessionContentId ?? sessionId}:${expectedContentRev}`
+    const teachingEpisodeId = `episode:${sessionId}:${expectedContentRev}`
+
+    try {
+      const result = await opener(buildOpenIndependentApplicationRequest({
+        idempotencyKey: dispatched.key,
+        studySessionId: sessionId,
+        expectedSessionRevision: dispatched.expectedSessionRevision,
+        expectedContentRevision: expectedContentRev,
+        teachingEpisodeId,
+        candidateCaseRef,
+        flow: 'today',
+      }))
       if (isStale()) return null
+      if (result?.status === 'opened') {
+        grantedAssessmentId.value = result.assessmentOpportunityId
+        sessionRevision.value = Math.max(sessionRevision.value, dispatched.expectedSessionRevision + 1)
+        tutorOpenCasePendingCommand.value = null
+        return result.assessmentOpportunityId
+      }
+      tutorOpenCasePendingCommand.value = null
+      return null
+    }
+    catch {
+      return null
     }
   }
-  else if (convexClient && phaseDSessionProjection.value?.status === 'available') {
-    try {
-      const activeContract = readTeachingContract(treatmentContract)
-      const raw = activeContract
-        ? unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
-            await convexClient.query(api.learnV2Teaching.getIndependentApplicationPrompt, {
-              contract: activeContract,
-              studySessionId: sessionId as never,
-              ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value as never } : {}),
-              flow: 'today',
-            } as never),
-            'result',
-          )
-        : await convexClient.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
-            studySessionId: sessionId as never,
-            ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value as never } : {}),
-            flow: 'today',
-          } as never) as LearnIndependentApplicationPromptResult
+
+  const initialOppId = assessmentOpportunityId.value ?? undefined
+  const initialRead = await readPromptFromServer(initialOppId)
+  if (isStale()) return null
+  if (initialRead?.status === 'available') {
+    const accepted = acceptPrompt(initialRead.prompt)
+    if (accepted) return accepted
+  }
+
+  const needsGrant = initialRead?.status === 'withheld'
+    || initialRead === null
+    || !initialOppId
+    || isNewHandoffCycle
+  if (needsGrant) {
+    const grantedOppId = await openDeliveryGrantFromServer()
+    if (isStale()) return null
+    if (grantedOppId) {
+      const postGrantRead = await readPromptFromServer(grantedOppId)
       if (isStale()) return null
-      if (raw?.status === 'available' && raw.prompt.trim().length > 0) {
-        tutorLoadedFreshPrompt.value = raw.prompt.trim()
-        tutorCheckResult.value = null
-        tutorCheckError.value = null
-        return tutorLoadedFreshPrompt.value
+      if (postGrantRead?.status === 'available') {
+        const accepted = acceptPrompt(postGrantRead.prompt)
+        if (accepted) return accepted
       }
-    }
-    catch {
-      if (isStale()) return null
     }
   }
 
@@ -1189,14 +1300,7 @@ async function resolveTutorFreshProblemPrompt(_handoff: { handoffToken: string, 
   }
   if (isStale()) return null
 
-  const refreshed = readCurrentServerFreshPrompt()
-  if (refreshed.length > 0) {
-    tutorLoadedFreshPrompt.value = refreshed
-    tutorCheckResult.value = null
-    tutorCheckError.value = null
-    return refreshed
-  }
-  return null
+  return acceptPrompt(readCurrentServerFreshPrompt())
 }
 
 async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) {
