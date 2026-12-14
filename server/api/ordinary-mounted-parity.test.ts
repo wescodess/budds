@@ -40,7 +40,7 @@ const routes = {
 }
 const authProxy = (await import('../middleware/auth-proxy')).default
 const e2eSession = (await import('./e2e/session.post')).default
-const learnTutor = (await import('./learn/tutor.post')).default
+const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Promise<unknown> }>('./learn/tutor.post.ts')
 
 function setup() {
   vi.useFakeTimers()
@@ -83,8 +83,12 @@ async function compare(id: string, { t, cost }: ReturnType<typeof setup>, comman
   Object.assign(cost, { ranges: 0, rows: 0, writes: 0 })
   const result = await command()
   expectOrdinaryEffects(`mounted:${id}`, before, await captureOrdinaryState(t))
-  const expected = (golden as Record<string, { result: unknown } & ParityCost>)[id]
+  const expected = (golden as Record<string, ({ result: unknown } & ParityCost) | null>)[id]
   if (recordingOrdinaryParity) recordOrdinaryParityCase(`mounted:${id}`, { ...cost, result })
+  else if (expected === null) {
+    expect(cost, id).toEqual({ ranges: 0, rows: 0, writes: 0 })
+    recordOrdinaryParityCase(`mounted:${id}`)
+  }
   else {
     expect(result, id).toEqual(expected?.result)
     assertOrdinaryParityCost(id, cost, expected!, allowance)
@@ -193,6 +197,16 @@ test(`${ORDINARY_PARITY_TEST} mounted Calendar webhook preserves its ordinary un
 })
 
 test(`${ORDINARY_PARITY_TEST} mounted Learn M2 tutor route fails closed with zero reads and writes while off`, async () => {
+  const loadLearnTutor = optionalMountedRoutes['./learn/tutor.post.ts']
+  if (recordingOrdinaryParity && !loadLearnTutor) {
+    recordOrdinaryParityCase('mounted:learn.tutor', null)
+    recordOrdinaryParityCase('effects:mounted:learn.tutor', null)
+    return
+  }
+  if (!loadLearnTutor) {
+    throw new Error('Missing mounted route ./learn/tutor.post.ts')
+  }
+  const learnTutor = (await loadLearnTutor()).default
   const fixture = setup()
   await compare('learn.tutor', fixture, async () => {
     try {
@@ -201,7 +215,9 @@ test(`${ORDINARY_PARITY_TEST} mounted Learn M2 tutor route fails closed with zer
     }
     catch (error) {
       const err = error as { statusCode?: number, message?: string }
-      return { statusCode: err.statusCode, message: err.message }
+      const outcome = { statusCode: err.statusCode, message: err.message }
+      expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
+      return outcome
     }
   })
 })

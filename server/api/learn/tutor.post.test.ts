@@ -326,6 +326,14 @@ async function seedApiFixture(options: {
       createdAt: BASE_TIME,
       publishedAt: BASE_TIME,
     })
+    const lessonHighlightText = 'WEB_DERIVED_LESSON_HIGHLIGHT_CHAIN_RULE: Differentiate the outer shell before scaling by the inner slope.'
+    await ctx.db.insert('sessionContentBlocks', {
+      userId: OWNER.tokenIdentifier,
+      sessionContentId,
+      order: 0,
+      kind: 'concept_explanation',
+      content: lessonHighlightText,
+    })
 
     return {
       learningVoidId,
@@ -339,6 +347,7 @@ async function seedApiFixture(options: {
       webSnapshotId,
       webUrl,
       canary,
+      lessonHighlightText,
     }
   })
 
@@ -522,7 +531,7 @@ describe('POST /api/learn/tutor', () => {
     }))
     await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 502 })
 
-    // 2. Model echoing DB-stored private rubric criterion key is blocked fail-closed by Convex Learn #20 guard (403).
+    // 2. Model echoing DB-stored private rubric criterion key in reply OR criterion description in revisionCheckpoints is blocked fail-closed (403) with zero persistence.
     mocks.readBody.mockResolvedValueOnce({
       studySessionId: String(ids.studySessionId),
       action: 'revise_before_answer',
@@ -533,6 +542,23 @@ describe('POST /api/learn/tutor', () => {
       provenanceTier: 'T0',
       citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
       revisionCheckpoints: ['Verify the inner derivative factor.'],
+    }))
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 403 })
+
+    // F1: Clean reply + stored private rubric criterion inside revisionCheckpoints MUST also reject with 403 and persist 0 rows.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'revise_before_answer',
+      learnerDraft: 'I multiplied outer by inner.',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Your draft is heading in the right direction — check the steps below.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+      revisionCheckpoints: [
+        'Double-check the inner function derivative.',
+        `Make sure your answer includes SECRET_DESC_${ids.canary}.`,
+      ],
     }))
     await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 403 })
 
@@ -608,5 +634,57 @@ describe('POST /api/learn/tutor', () => {
     // Zero tutor turns persisted across all rejected attempts.
     const turns = await t.run(ctx => ctx.db.query('learnSessionTutorTurns').collect())
     expect(turns).toHaveLength(0)
+  })
+
+  test('F2: canonical withdrawal suppresses derived lessonHighlights from reaching the provider prompt in POST /api/learn/tutor', async () => {
+    const { t, ids } = await seedApiFixture({ withWebSource: true })
+
+    // 1. Before withdrawal: derived lesson highlight is supplied to the provider prompt alongside the verified web source.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Start with the outer function, then multiply by the derivative of the inside.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+    }))
+    await tutorHandler(authedEvent())
+    const beforeCall = mocks.generateCompletion.mock.calls[0]?.[0] as GenerateParams
+    const beforeUserPayload = JSON.parse(String(beforeCall.messages[1]?.content ?? '{}')) as {
+      lessonHighlights: string[]
+      verifiedSources: Array<{ sourceSnapshotId: string }>
+    }
+    expect(beforeUserPayload.lessonHighlights).toContain(ids.lessonHighlightText)
+    expect(beforeUserPayload.verifiedSources.map(s => s.sourceSnapshotId)).toContain(String(ids.webSnapshotId))
+
+    // 2. Canonically withdraw the backing web source (NO withdrawn submission links).
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [ids.webUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 2_000,
+      })
+    })
+
+    // 3. After canonical withdrawal: provider prompt receives empty lessonHighlights and zero withdrawn web text.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Using your own folder notes, differentiate outer then inner.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+    }))
+    await tutorHandler(authedEvent())
+    const afterCall = mocks.generateCompletion.mock.calls[1]?.[0] as GenerateParams
+    const afterUserPayload = JSON.parse(String(afterCall.messages[1]?.content ?? '{}')) as {
+      lessonHighlights: string[]
+      verifiedSources: Array<{ sourceSnapshotId: string }>
+    }
+    expect(afterUserPayload.lessonHighlights).toEqual([])
+    expect(afterUserPayload.verifiedSources.map(s => s.sourceSnapshotId)).not.toContain(String(ids.webSnapshotId))
+    expect(JSON.stringify(afterCall.messages)).not.toContain(ids.lessonHighlightText)
   })
 })

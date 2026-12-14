@@ -5,7 +5,10 @@ import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/l
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { LEARN_DELAYED_DELIVERY_VERSION, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import { getLiveFolder } from './lib/folderAncestry'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import {
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { LearnAccessError, markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import {
   LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
@@ -46,6 +49,7 @@ const MAX_EVIDENCE_LINKS_SCAN = 64
 const MAX_CONTENT_BLOCKS_SCAN = 16
 const MAX_CONTENT_CLAIMS_SCAN = 16
 const MAX_SUPPORTS_PER_CLAIM_SCAN = 4
+const MAX_BRIEF_DEPS_SCAN = 64
 const MAX_EXCERPTS_PER_SOURCE = 2
 const MAX_EXCERPT_CHARS = 800
 const MAX_SAFE_HIGHLIGHTS = 4
@@ -178,22 +182,122 @@ export async function isSourceSnapshotCleanLiveInTx(
 }
 
 /**
- * Checks whether any source snapshot pinned/cited by a stored tutor turn has
- * been canonically withdrawn, used for live read redaction and owner export.
+ * Checks bounded owner-scoped `learnResponseEvidenceLinks` for a single
+ * submission against live canonical source authority, failing closed on
+ * missing/wrong-owner submissions, overflow (> MAX_EVIDENCE_LINKS_SCAN),
+ * invalidated/unavailable links, revision drift, deleted folders/documents,
+ * or canonical public-source withdrawal regardless of capability flags.
+ */
+async function inspectSubmissionEvidenceLinksLiveInTx(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  submissionId: Id<'learnResponses'>,
+  options: {
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+    sourceCleanCache?: Map<string, LiveSourceCleanResult>
+    verifySubmissionRow?: boolean
+  } = {},
+): Promise<{ withdrawn: boolean, withdrawnSnapshotIds: Id<'learnSourceSnapshots'>[] }> {
+  if (options.verifySubmissionRow !== false) {
+    const submissionRow = await ctx.db.get(submissionId)
+    if (
+      !submissionRow
+      || submissionRow.userId !== userId
+      || !('learningVoidId' in submissionRow)
+      || submissionRow.learningVoidId !== learningVoidId
+      || hasStoredPilotScope(submissionRow)
+    ) {
+      return { withdrawn: true, withdrawnSnapshotIds: [] }
+    }
+  }
+
+  const links = await ctx.db
+    .query('learnResponseEvidenceLinks')
+    .withIndex('by_userId_and_submissionId', q =>
+      q.eq('userId', userId).eq('submissionId', submissionId))
+    .take(MAX_EVIDENCE_LINKS_SCAN + 1)
+  if (links.length > MAX_EVIDENCE_LINKS_SCAN) {
+    return { withdrawn: true, withdrawnSnapshotIds: [] }
+  }
+
+  let withdrawn = false
+  const withdrawnSnapshotIds: Id<'learnSourceSnapshots'>[] = []
+
+  for (const link of links) {
+    if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) {
+      withdrawn = true
+      if (link.dependency.kind === 'snapshot') {
+        withdrawnSnapshotIds.push(link.dependency.sourceSnapshotId)
+      }
+      continue
+    }
+    const dep = link.dependency
+    if (dep.kind === 'snapshot') {
+      const cacheKey = `${learningVoidId}:${dep.sourceSnapshotId}`
+      let check = options.sourceCleanCache?.get(cacheKey)
+      if (!check) {
+        check = await isSourceSnapshotCleanLiveInTx(
+          ctx,
+          userId,
+          learningVoidId,
+          dep.sourceSnapshotId,
+          options.learningVoid,
+        )
+        options.sourceCleanCache?.set(cacheKey, check)
+      }
+      if (
+        !check.clean
+        || check.snapshot.revision !== dep.sourceSnapshotRevision
+        || (check.snapshot.recordRevision ?? 1) !== dep.sourceRecordRevision
+      ) {
+        withdrawn = true
+        withdrawnSnapshotIds.push(dep.sourceSnapshotId)
+      }
+    }
+    else if (dep.kind === 'document') {
+      const doc = await ctx.db.get(dep.documentId)
+      if (
+        !doc
+        || doc.userId !== userId
+        || doc.status !== 'success'
+        || hasStoredPilotScope(doc)
+        || !(await getLiveFolder(ctx, userId, doc.folderId))
+      ) {
+        withdrawn = true
+      }
+    }
+    else if (dep.kind === 'folder') {
+      if (!(await getLiveFolder(ctx, userId, dep.folderId))) {
+        withdrawn = true
+      }
+    }
+  }
+
+  return { withdrawn, withdrawnSnapshotIds }
+}
+
+/**
+ * Checks whether any source snapshot pinned/cited by a stored tutor turn OR
+ * any `learnResponseEvidenceLinks` backing its stored `submissionId` has been
+ * canonically withdrawn, invalidated, or overflowed. Used identically for live
+ * turn history redaction AND capability-off rollback owner export (G-01).
  */
 export async function isTutorTurnSourceWithdrawnInTx(
   ctx: ReadCtx,
   userId: string,
-  row: Pick<Doc<'learnSessionTutorTurns'>, 'learningVoidId' | 'citedSourceSnapshotIds' | 'pinnedSourceSnapshotIds'>,
+  row: Pick<
+    Doc<'learnSessionTutorTurns'>,
+    'learningVoidId' | 'citedSourceSnapshotIds' | 'pinnedSourceSnapshotIds' | 'submissionId'
+  >,
   cache?: Map<string, boolean>,
 ): Promise<boolean> {
   const uniqueIds = new Set<Id<'learnSourceSnapshots'>>([
     ...row.citedSourceSnapshotIds,
     ...row.pinnedSourceSnapshotIds,
   ])
-  if (uniqueIds.size === 0) return false
   for (const snapshotId of uniqueIds) {
-    const cacheKey = `${row.learningVoidId}:${snapshotId}`
+    const cacheKey = `snapshot:${row.learningVoidId}:${snapshotId}`
     const cached = cache?.get(cacheKey)
     if (cached !== undefined) {
       if (cached) return true
@@ -204,6 +308,23 @@ export async function isTutorTurnSourceWithdrawnInTx(
     cache?.set(cacheKey, withdrawn)
     if (withdrawn) return true
   }
+
+  if (row.submissionId !== undefined) {
+    const submissionCacheKey = `submission:${row.learningVoidId}:${row.submissionId}`
+    const cachedSubmission = cache?.get(submissionCacheKey)
+    if (cachedSubmission !== undefined) {
+      return cachedSubmission
+    }
+    const evidenceCheck = await inspectSubmissionEvidenceLinksLiveInTx(
+      ctx,
+      userId,
+      row.learningVoidId,
+      row.submissionId,
+    )
+    cache?.set(submissionCacheKey, evidenceCheck.withdrawn)
+    if (evidenceCheck.withdrawn) return true
+  }
+
   return false
 }
 
@@ -306,8 +427,8 @@ async function isSessionSealedAssessmentLocked(
     .query('learnAssessmentOpportunities')
     .withIndex('by_userId_and_contextPins_studySessionId', q =>
       q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
-    .take(MAX_ASSESSMENT_OPPORTUNITIES_SCAN)
-  if (bySession.length >= MAX_ASSESSMENT_OPPORTUNITIES_SCAN) {
+    .take(MAX_ASSESSMENT_OPPORTUNITIES_SCAN + 1)
+  if (bySession.length > MAX_ASSESSMENT_OPPORTUNITIES_SCAN) {
     return true
   }
   for (const row of bySession) {
@@ -383,12 +504,19 @@ async function verifySessionSubmissionEvidenceLinksLive(
     submissionIds.add(explicitRow._id)
   }
 
+  let anyWithdrawn = false
+  const withdrawnSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+
   const sessionResponses = await ctx.db
     .query('learnResponses')
     .withIndex('by_userId_and_contextPins_studySessionId', q =>
       q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
-    .take(MAX_SESSION_RESPONSES_SCAN)
-  for (const response of sessionResponses) {
+    .take(MAX_SESSION_RESPONSES_SCAN + 1)
+  if (sessionResponses.length > MAX_SESSION_RESPONSES_SCAN) {
+    // Bounded-scan overflow sentinel (G-08): uninspected session responses must fail closed.
+    anyWithdrawn = true
+  }
+  for (const response of sessionResponses.slice(0, MAX_SESSION_RESPONSES_SCAN)) {
     if (
       response.userId === userId
       && 'learningVoidId' in response
@@ -412,61 +540,23 @@ async function verifySessionSubmissionEvidenceLinksLive(
     submissionIds.add(obsId)
   }
 
-  let anyWithdrawn = false
-  const withdrawnSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
-
   for (const submissionId of submissionIds) {
-    const links = await ctx.db
-      .query('learnResponseEvidenceLinks')
-      .withIndex('by_userId_and_submissionId', q =>
-        q.eq('userId', userId).eq('submissionId', submissionId))
-      .take(MAX_EVIDENCE_LINKS_SCAN + 1)
-    if (links.length > MAX_EVIDENCE_LINKS_SCAN) {
+    const result = await inspectSubmissionEvidenceLinksLiveInTx(
+      ctx,
+      userId,
+      learningVoidId,
+      submissionId,
+      {
+        learningVoid,
+        sourceCleanCache,
+        verifySubmissionRow: true,
+      },
+    )
+    if (result.withdrawn) {
       anyWithdrawn = true
-      continue
     }
-    for (const link of links) {
-      if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) {
-        anyWithdrawn = true
-        if (link.dependency.kind === 'snapshot') {
-          withdrawnSnapshotIds.add(link.dependency.sourceSnapshotId)
-        }
-        continue
-      }
-      const dep = link.dependency
-      if (dep.kind === 'snapshot') {
-        const cacheKey = `${learningVoidId}:${dep.sourceSnapshotId}`
-        let check = sourceCleanCache?.get(cacheKey)
-        if (!check) {
-          check = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoidId, dep.sourceSnapshotId, learningVoid)
-          sourceCleanCache?.set(cacheKey, check)
-        }
-        if (
-          !check.clean
-          || check.snapshot.revision !== dep.sourceSnapshotRevision
-          || (check.snapshot.recordRevision ?? 1) !== dep.sourceRecordRevision
-        ) {
-          anyWithdrawn = true
-          withdrawnSnapshotIds.add(dep.sourceSnapshotId)
-        }
-      }
-      else if (dep.kind === 'document') {
-        const doc = await ctx.db.get(dep.documentId)
-        if (
-          !doc
-          || doc.userId !== userId
-          || doc.status !== 'success'
-          || hasStoredPilotScope(doc)
-          || !(await getLiveFolder(ctx, userId, doc.folderId))
-        ) {
-          anyWithdrawn = true
-        }
-      }
-      else if (dep.kind === 'folder') {
-        if (!(await getLiveFolder(ctx, userId, dep.folderId))) {
-          anyWithdrawn = true
-        }
-      }
+    for (const snapshotId of result.withdrawnSnapshotIds) {
+      withdrawnSnapshotIds.add(snapshotId)
     }
   }
 
@@ -537,21 +627,147 @@ async function collectSessionPinnedSourceCandidates(
   return collected
 }
 
+async function verifySessionContentHighlightsAuthorityLive(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoid: Doc<'learningVoids'>,
+  blueprintRev: Doc<'learnBlueprintRevisions'>,
+  content: Doc<'sessionContent'> | null,
+  sourceCleanCache: Map<string, LiveSourceCleanResult>,
+): Promise<{ ok: true, backingSourceSnapshotIds: Id<'learnSourceSnapshots'>[] } | { ok: false }> {
+  if (!content || content.userId !== userId || hasStoredPilotScope(content)) {
+    return { ok: false }
+  }
+
+  // 1. Canonical complete sessionContent dependency/manifest check with live canonical authority.
+  const publicAuthority = await verifySessionContentPublicSourcesLive(
+    ctx,
+    userId,
+    content,
+    learningVoid._id,
+    {
+      blueprint: blueprintRev,
+      learningVoid,
+      forceCanonicalCheck: true,
+    },
+  )
+  if (!publicAuthority.ok) {
+    return { ok: false }
+  }
+
+  // 2. Collect all backing source snapshots across manifest, claim supports, and frozen brief deps
+  //    with +1 overflow sentinels and verify every one via live source/folder/document liveness.
+  const backingIds = new Map<string, Id<'learnSourceSnapshots'>>()
+  const addBacking = (id: Id<'learnSourceSnapshots'>): boolean => {
+    const key = String(id)
+    if (!backingIds.has(key)) {
+      if (backingIds.size >= M2_TUTOR_LIMITS.maxPinnedSources) return false
+      backingIds.set(key, id)
+    }
+    return true
+  }
+
+  for (const id of content.publicSourceSnapshotIds ?? []) {
+    if (!addBacking(id)) return { ok: false }
+  }
+  for (const id of publicAuthority.publicSourceSnapshotIds) {
+    if (!addBacking(id)) return { ok: false }
+  }
+
+  const claims = await ctx.db
+    .query('sessionContentClaims')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', content._id))
+    .take(MAX_CONTENT_CLAIMS_SCAN + 1)
+  if (claims.length > MAX_CONTENT_CLAIMS_SCAN) {
+    return { ok: false }
+  }
+  for (const claim of claims) {
+    if (hasStoredPilotScope(claim)) return { ok: false }
+    const supports = await ctx.db
+      .query('learnClaimSupports')
+      .withIndex('by_userId_and_sessionContentClaimId', q =>
+        q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+      .take(MAX_SUPPORTS_PER_CLAIM_SCAN + 1)
+    if (supports.length > MAX_SUPPORTS_PER_CLAIM_SCAN) {
+      return { ok: false }
+    }
+    for (const support of supports) {
+      if (hasStoredPilotScope(support) || support.evidenceStatus === 'evidence_unavailable') {
+        return { ok: false }
+      }
+      const snapshotId = support.sourceSnapshotId
+        ?? (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
+      if (!snapshotId || !addBacking(snapshotId)) {
+        return { ok: false }
+      }
+    }
+  }
+
+  if (content.briefSnapshotId !== undefined) {
+    const brief = await ctx.db.get(content.briefSnapshotId)
+    if (
+      !brief
+      || brief.userId !== userId
+      || brief.learningVoidId !== learningVoid._id
+      || brief.studySessionId !== content.studySessionId
+      || brief.status === 'invalidated'
+      || brief.invalidatedAt !== undefined
+    ) {
+      return { ok: false }
+    }
+    for (const pin of brief.selectedPins.sourceSnapshotPins) {
+      if (!addBacking(pin.sourceSnapshotId)) return { ok: false }
+    }
+    const briefDeps = await ctx.db
+      .query('learnLearnerBriefDependencies')
+      .withIndex('by_userId_and_briefSnapshotId', q =>
+        q.eq('userId', userId).eq('briefSnapshotId', brief._id))
+      .take(MAX_BRIEF_DEPS_SCAN + 1)
+    if (briefDeps.length > MAX_BRIEF_DEPS_SCAN) {
+      return { ok: false }
+    }
+    for (const dep of briefDeps) {
+      if (dep.sourceSnapshotId !== undefined && !addBacking(dep.sourceSnapshotId)) {
+        return { ok: false }
+      }
+    }
+  }
+
+  for (const snapshotId of backingIds.values()) {
+    const cacheKey = `${learningVoid._id}:${snapshotId}`
+    let check = sourceCleanCache.get(cacheKey)
+    if (!check) {
+      check = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid._id, snapshotId, learningVoid)
+      sourceCleanCache.set(cacheKey, check)
+    }
+    if (!check.clean) {
+      return { ok: false }
+    }
+  }
+
+  return {
+    ok: true,
+    backingSourceSnapshotIds: [...backingIds.values()],
+  }
+}
+
 async function extractSessionBlockTexts(
   ctx: ReadCtx,
   userId: string,
   content: Doc<'sessionContent'> | null,
-): Promise<{ safeHighlights: string[], heldOutPrompts: string[] }> {
-  if (!content) return { safeHighlights: [], heldOutPrompts: [] }
+): Promise<{ safeHighlights: string[], heldOutPrompts: string[], truncated: boolean }> {
+  if (!content) return { safeHighlights: [], heldOutPrompts: [], truncated: false }
   const blocks = await ctx.db
     .query('sessionContentBlocks')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id))
-    .take(MAX_CONTENT_BLOCKS_SCAN)
+    .take(MAX_CONTENT_BLOCKS_SCAN + 1)
+  const truncated = blocks.length > MAX_CONTENT_BLOCKS_SCAN
 
   const safeHighlights: string[] = []
   const heldOutPrompts: string[] = []
-  for (const block of blocks) {
+  for (const block of blocks.slice(0, MAX_CONTENT_BLOCKS_SCAN)) {
     if (hasStoredPilotScope(block)) continue
     const text = block.content?.trim()
     if (!text) continue
@@ -571,7 +787,7 @@ async function extractSessionBlockTexts(
       safeHighlights.push(text.slice(0, MAX_HIGHLIGHT_CHARS))
     }
   }
-  return { safeHighlights, heldOutPrompts }
+  return { safeHighlights, heldOutPrompts, truncated }
 }
 
 function projectTutorTurnDto(
@@ -696,7 +912,7 @@ export const getSessionTutorContext = query({
       : Math.max(1, Math.min(M2_TUTOR_LIMITS.maxRecentTurnsCap, Math.floor(args.recentTurnsLimit)))
     const includeGroundingExcerpts = args.includeGroundingExcerpts === true
 
-    const { session, learningVoid, objective, content } = await requireOwnedTutorSessionScope(
+    const { session, learningVoid, objective, blueprintRev, content } = await requireOwnedTutorSessionScope(
       ctx,
       userId,
       args.studySessionId,
@@ -726,13 +942,37 @@ export const getSessionTutorContext = query({
       sourceCleanCache,
     )
 
-    const candidateSnapshotIds = await collectSessionPinnedSourceCandidates(
+    const lessonAuthority = includeGroundingExcerpts && !sealedAssessmentLocked && content !== null
+      ? await verifySessionContentHighlightsAuthorityLive(
+          ctx,
+          userId,
+          learningVoid,
+          blueprintRev,
+          content,
+          sourceCleanCache,
+        )
+      : { ok: false as const }
+
+    const rawCandidateSnapshotIds = await collectSessionPinnedSourceCandidates(
       ctx,
       userId,
       objective._id,
       content,
       activeBrief,
     )
+    // Prioritize verified lesson backing sources so every source backing a projected
+    // highlight is preserved in `pinnedSourceSnapshotIds` for downstream persistence & withdrawal.
+    const candidateSnapshotIds: Id<'learnSourceSnapshots'>[] = []
+    const seenCandidates = new Set<string>()
+    for (const id of [
+      ...(lessonAuthority.ok ? lessonAuthority.backingSourceSnapshotIds : []),
+      ...rawCandidateSnapshotIds,
+    ]) {
+      const key = String(id)
+      if (seenCandidates.has(key) || candidateSnapshotIds.length >= M2_TUTOR_LIMITS.maxPinnedSources) continue
+      seenCandidates.add(key)
+      candidateSnapshotIds.push(id)
+    }
 
     const pinnedSources: Array<{
       sourceSnapshotId: Id<'learnSourceSnapshots'>
@@ -800,18 +1040,26 @@ export const getSessionTutorContext = query({
       recentTurns.push(projectTutorTurnDto(row, { sourceWithdrawnRedacted }))
     }
 
-    // Extract safe non-held-out teaching highlights only when grounding excerpts requested (never rubrics or held-out items).
+    // Extract safe non-held-out teaching highlights ONLY after verifying complete
+    // live lesson source authority (manifest, claim supports, brief dependencies)
+    // and confirming every backing source is preserved in `pinnedSourceSnapshotIds`.
+    const pinnedIdSet = new Set(pinnedSources.map(s => String(s.sourceSnapshotId)))
+    const allLessonDepsPreserved = lessonAuthority.ok
+      && lessonAuthority.backingSourceSnapshotIds.every(id => pinnedIdSet.has(String(id)))
+
     let safeLessonHighlights: string[] = []
-    if (includeGroundingExcerpts && !sealedAssessmentLocked) {
+    if (includeGroundingExcerpts && !sealedAssessmentLocked && allLessonDepsPreserved) {
       const blocks = await extractSessionBlockTexts(ctx, userId, content)
-      const rubrics = [objective.assessmentContract, content?.assessmentRubricSnapshot]
-      safeLessonHighlights = blocks.safeHighlights.filter(text =>
-        !detectLearnStandard20Leak({
-          texts: [{ label: 'lesson:highlight', text }],
-          rubrics,
-          heldOutPrompts: blocks.heldOutPrompts,
-        }).leaked,
-      )
+      if (!blocks.truncated) {
+        const rubrics = [objective.assessmentContract, content?.assessmentRubricSnapshot]
+        safeLessonHighlights = blocks.safeHighlights.filter(text =>
+          !detectLearnStandard20Leak({
+            texts: [{ label: 'lesson:highlight', text }],
+            rubrics,
+            heldOutPrompts: blocks.heldOutPrompts,
+          }).leaked,
+        )
+      }
     }
 
     // Strict Learn Standard #20 allowlisted Learner Brief summary — zero rubrics, zero hidden guides, zero digests.
@@ -883,6 +1131,7 @@ export const recordTutorInteraction = mutation({
     tutorResponse: v.string(),
     mermaidSource: v.optional(v.string()),
     mermaidDescription: v.optional(v.string()),
+    revisionCheckpoints: v.optional(v.array(v.string())),
     pinnedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
     citedSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
     submissionId: v.optional(v.id('learnResponses')),
@@ -910,6 +1159,18 @@ export const recordTutorInteraction = mutation({
     }
 
     const tutorResponse = assertSafeTutorText(args.tutorResponse, 'Tutor response', M2_TUTOR_LIMITS.maxTutorResponseChars)
+    let validatedRevisionCheckpoints: string[] | undefined
+    if (args.revisionCheckpoints !== undefined) {
+      if (args.action !== 'revise_before_answer' && args.revisionCheckpoints.length > 0) {
+        throw new Error('revisionCheckpoints are only allowed for revise_before_answer')
+      }
+      if (args.revisionCheckpoints.length > M2_TUTOR_LIMITS.maxRevisionCheckpoints) {
+        throw new Error(`Revision checkpoint count must not exceed ${M2_TUTOR_LIMITS.maxRevisionCheckpoints}`)
+      }
+      validatedRevisionCheckpoints = args.revisionCheckpoints.map(item =>
+        assertSafeTutorText(item, 'Revision checkpoint', M2_TUTOR_LIMITS.maxRevisionCheckpointChars),
+      )
+    }
     let learnerPrompt: string | undefined
     if (args.action === 'revise_before_answer') {
       if (args.learnerPrompt === undefined) {
@@ -989,18 +1250,32 @@ export const recordTutorInteraction = mutation({
       throw new LearnAccessError('Tutor assistance is unavailable during a locked or held-out assessment')
     }
 
-    // Learn Standard #20 boundary check against real server-stored rubrics and held-out block prompts.
+    // Learn Standard #20 boundary check against real server-stored rubrics and held-out block prompts
+    // covering EVERY returned/persisted learner-visible text fragment (reply, Mermaid, revisionCheckpoints, and combined payload).
     const blockTexts = await extractSessionBlockTexts(ctx, userId, content)
+    const allReturnedFragments = [
+      tutorResponse,
+      ...(validatedMermaidSource ? [validatedMermaidSource] : []),
+      ...(validatedMermaidDescription ? [validatedMermaidDescription] : []),
+      ...(validatedRevisionCheckpoints ?? []),
+    ]
     const leakCheck = detectLearnStandard20Leak({
       texts: [
         { label: 'tutor:response', text: tutorResponse },
         ...(validatedMermaidSource ? [{ label: 'tutor:mermaidSource', text: validatedMermaidSource }] : []),
         ...(validatedMermaidDescription ? [{ label: 'tutor:mermaidDescription', text: validatedMermaidDescription }] : []),
+        ...(validatedRevisionCheckpoints ?? []).map((item, idx) => ({ label: `tutor:checkpoint_${idx}`, text: item })),
+        ...(validatedRevisionCheckpoints && validatedRevisionCheckpoints.length > 1
+          ? [{ label: 'tutor:checkpoints_combined', text: validatedRevisionCheckpoints.join(' ') }]
+          : []),
+        ...(allReturnedFragments.length > 1
+          ? [{ label: 'tutor:combined_payload', text: allReturnedFragments.join(' ') }]
+          : []),
       ],
       rubrics: [objective.assessmentContract, content?.assessmentRubricSnapshot],
       heldOutPrompts: blockTexts.heldOutPrompts,
     })
-    if (leakCheck.leaked) {
+    if (blockTexts.truncated || leakCheck.leaked) {
       throw new LearnAccessError('Tutor response blocked by Learn Standard #20 isolation policy')
     }
 
@@ -1121,6 +1396,9 @@ export const recordTutorInteraction = mutation({
       policyVersion: LEARN_M2_TUTOR_POLICY_VERSION,
       turn: projectTutorTurnDto(inserted),
       state,
+      ...(validatedRevisionCheckpoints && validatedRevisionCheckpoints.length > 0
+        ? { revisionCheckpoints: validatedRevisionCheckpoints }
+        : {}),
     }
   },
 })

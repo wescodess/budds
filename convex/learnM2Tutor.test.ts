@@ -683,6 +683,32 @@ describe('convex/learnM2Tutor — hint ladder, Mermaid, Learn #20, and fresh ind
       pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
     })).rejects.toThrow(/Learn Standard #20/i)
 
+    // F1: Learn Standard #20 blocks stored rubric criteria inside revisionCheckpoints (never persisted or returned).
+    await expect(asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'revise_before_answer',
+      learnerPrompt: 'Price moves upward when quantity demanded exceeds supply.',
+      provenanceTier: 'T0',
+      tutorResponse: 'Good intuition — now check how the curves shift.',
+      revisionCheckpoints: [
+        `Ensure your explanation satisfies SECRET_CRITERION_DESC_${fixture.canary} checks price adjustment direction.`,
+      ],
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+    })).rejects.toThrow(/Learn Standard #20/i)
+
+    // F1: Held-out assessment prompt embedded inside revisionCheckpoints is also blocked fail-closed.
+    await expect(asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'revise_before_answer',
+      learnerPrompt: 'Price moves upward when quantity demanded exceeds supply.',
+      provenanceTier: 'T0',
+      tutorResponse: 'Re-read your reasoning before committing.',
+      revisionCheckpoints: [
+        `Compare with HELD_OUT_UNSEEN_PROMPT_${fixture.canary}: Calculate the exact shortage after a binding ceiling at price twelve.`,
+      ],
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+    })).rejects.toThrow(/Learn Standard #20/i)
+
     // Locked / held-out assessment session strictly refuses hint/tutor disclosure and fresh reset.
     const locked = await seedTutorSessionFixture(t, USER_A, {
       title: 'Retained Transfer Exam',
@@ -815,6 +841,231 @@ describe('convex/learnM2Tutor — live canonical withdrawal (G-01) & bounded-sca
       pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
       submissionId,
     })).rejects.toThrow(/Submission-linked source evidence has been withdrawn/i)
+  })
+
+  test('F2: canonical withdrawal suppresses derived safeLessonHighlights from getSessionTutorContext after checking complete lesson dependencies', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A, {
+      withPublicWebSource: true,
+      webUrl: 'https://oer.example.org/econ/lesson-highlights-withdrawal',
+    })
+    const asA = t.withIdentity(USER_A)
+
+    // Before canonical withdrawal: lesson highlights are projected AND the backing web source is preserved in pinnedSourceSnapshotIds.
+    const beforeCtx = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+      includeGroundingExcerpts: true,
+    })
+    expect(beforeCtx.enabled).toBe(true)
+    if (!beforeCtx.enabled) return
+    expect(beforeCtx.safeLessonHighlights).toContain(
+      'Market equilibrium occurs where quantity supplied equals quantity demanded.',
+    )
+    expect(beforeCtx.pinnedSourceSnapshotIds).toContain(fixture.webSnapshotId)
+
+    // Canonically withdraw the backing web source.
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [fixture.webUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 5_000,
+      })
+    })
+
+    // After canonical withdrawal: both pinnedSources AND derived safeLessonHighlights are suppressed fail-closed.
+    const afterCtx = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+      includeGroundingExcerpts: true,
+    })
+    expect(afterCtx.enabled).toBe(true)
+    if (!afterCtx.enabled) return
+    expect(afterCtx.pinnedSourceSnapshotIds).not.toContain(fixture.webSnapshotId)
+    expect(afterCtx.safeLessonHighlights).toEqual([])
+  })
+
+  test('F3: withdrawing a submission-linked source redacts BOTH live getSessionTutorContext turn history AND rollback dataExport.ts even when turn pinned only clean folder sources', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A, {
+      withPublicWebSource: true,
+      webUrl: 'https://oer.example.org/econ/submission-history-redaction',
+    })
+    const asA = t.withIdentity(USER_A)
+
+    // Create a clean submission linked to the web source BEFORE withdrawal.
+    const submissionId = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseRow = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id, _creationTime, ...rest } = responseRow
+      if (!('contextPins' in rest) || rest.contextPins.kind !== 'session') {
+        throw new Error('Expected session-scoped learnResponses fixture row')
+      }
+      const linkedResponseId = await ctx.db.insert('learnResponses', {
+        ...rest,
+        learningVoidId: fixture.learningVoidId,
+        blueprintRevisionId: fixture.blueprintRevisionId,
+        objectiveId: fixture.objectiveId,
+        contextPins: {
+          ...rest.contextPins,
+          studyPlanId: fixture.studyPlanId,
+          studyPlanRevisionId: fixture.studyPlanRevisionId,
+          studySessionId: fixture.studySessionId,
+          sessionContentId: fixture.sessionContentId,
+        },
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: USER_A.tokenIdentifier,
+        submissionId: linkedResponseId,
+        learningVoidId: fixture.learningVoidId,
+        aggregate: { learningVoidId: fixture.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: fixture.webSnapshotId!,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'sha256:submission-link',
+        },
+        evidenceStatus: 'available',
+        createdAt: BASE_TIME,
+      })
+      return linkedResponseId
+    })
+
+    // Record a valid turn carrying ONLY clean folder pins PLUS the submissionId.
+    const recorded = await asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'SUBMISSION_LINKED_TURN_SECRET_TEXT: equilibrium clears excess demand.',
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+      citedSourceSnapshotIds: [fixture.folderSnapshotId],
+      submissionId,
+    })
+    expect(recorded.enabled).toBe(true)
+
+    // Before withdrawal: historical turn is unredacted.
+    const beforeCtx = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(beforeCtx.enabled).toBe(true)
+    if (!beforeCtx.enabled) return
+    expect(beforeCtx.recentTurns[0]?.sourceWithdrawnRedacted).toBe(false)
+    expect(beforeCtx.recentTurns[0]?.tutorResponse).toContain('SUBMISSION_LINKED_TURN_SECRET_TEXT')
+
+    // Canonically withdraw the submission-linked web source.
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [fixture.webUrl],
+        reason: 'noarchive',
+        now: BASE_TIME + 5_000,
+      })
+    })
+
+    // 1. Live turn history redacts even though pinned/cited snapshots are still clean folder docs.
+    const afterCtx = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(afterCtx.enabled).toBe(true)
+    if (!afterCtx.enabled) return
+    expect(afterCtx.submissionEvidenceWithdrawn).toBe(true)
+    expect(afterCtx.recentTurns[0]?.sourceWithdrawnRedacted).toBe(true)
+    expect(afterCtx.recentTurns[0]?.tutorResponse).toBe('[Redacted: source withdrawn]')
+    expect(afterCtx.recentTurns[0]?.citedSourceSnapshotIds).toEqual([])
+
+    // 2. Rollback dataExport.ts (both M2 and Learn V2 OFF!) ALSO redacts the stored turn fail-closed.
+    m2Flags.enabled = false
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const authId = await authorizeExport(asA)
+    const exportedPage = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnSessionTutorTurns',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedPage.page).toHaveLength(1)
+    const exportedRow = exportedPage.page[0] as Record<string, unknown>
+    expect(exportedRow.sourceWithdrawnRedacted).toBe(true)
+    expect(exportedRow.tutorResponse).toBeUndefined()
+    expect(exportedRow.citedSourceSnapshotIds).toBeUndefined()
+    expect(JSON.stringify(exportedPage.page)).not.toContain('SUBMISSION_LINKED_TURN_SECRET_TEXT')
+  }, 45_000)
+
+  test('F4: session response scan uses +1 overflow sentinel and fails closed when 17 responses exist and response 17 links a withdrawn source', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A, {
+      withPublicWebSource: true,
+      webUrl: 'https://oer.example.org/econ/response-17-overflow',
+    })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed 17 responses for this session where ONLY response #17 links the withdrawn web source.
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseRow = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id, _creationTime, ...rest } = responseRow
+      if (!('contextPins' in rest) || rest.contextPins.kind !== 'session') {
+        throw new Error('Expected session-scoped learnResponses fixture row')
+      }
+      let seventeenthId: Id<'learnResponses'> | undefined
+      for (let i = 1; i <= 17; i++) {
+        const insertedId = await ctx.db.insert('learnResponses', {
+          ...rest,
+          learningVoidId: fixture.learningVoidId,
+          blueprintRevisionId: fixture.blueprintRevisionId,
+          objectiveId: fixture.objectiveId,
+          contextPins: {
+            ...rest.contextPins,
+            studyPlanId: fixture.studyPlanId,
+            studyPlanRevisionId: fixture.studyPlanRevisionId,
+            studySessionId: fixture.studySessionId,
+            sessionContentId: fixture.sessionContentId,
+          },
+        })
+        if (i === 17) seventeenthId = insertedId
+      }
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: USER_A.tokenIdentifier,
+        submissionId: seventeenthId!,
+        learningVoidId: fixture.learningVoidId,
+        aggregate: { learningVoidId: fixture.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: fixture.webSnapshotId!,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'sha256:resp17',
+        },
+        evidenceStatus: 'available',
+        createdAt: BASE_TIME,
+      })
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [fixture.webUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 5_000,
+      })
+    })
+
+    // Implicit session query (NO explicit submissionId) MUST detect overflow and report submissionEvidenceWithdrawn === true.
+    const ctxResult = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(ctxResult.enabled).toBe(true)
+    if (!ctxResult.enabled) return
+    expect(ctxResult.submissionEvidenceWithdrawn).toBe(true)
+
+    // Ordinary registered write (NO explicit submissionId) MUST fail closed with zero rows written.
+    await expect(asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'Should be blocked by response-17 overflow sentinel',
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+    })).rejects.toThrow(/Submission-linked source evidence has been withdrawn/i)
+
+    const persistedTurns = await t.run(ctx =>
+      ctx.db.query('learnSessionTutorTurns').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+    )
+    expect(persistedTurns).toHaveLength(0)
   })
 
   test('bounded-scan index filtering prevents historical sessions or other steps from crowding out exact hint state and reports truthful truncated flag (G-08)', async () => {

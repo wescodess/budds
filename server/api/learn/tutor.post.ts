@@ -347,12 +347,24 @@ export default definePilotRoute(async (event) => {
     ? output.revisionCheckpoints.map(item => assertSafeTutorText(item, 'Revision checkpoint', M2_TUTOR_LIMITS.maxRevisionCheckpointChars))
     : undefined
 
+  const allPrecheckFragments = [
+    tutorReply,
+    ...(mermaidSource ? [mermaidSource] : []),
+    ...(mermaidDescription ? [mermaidDescription] : []),
+    ...(revisionCheckpoints ?? []),
+  ]
   const leakCheck = detectLearnStandard20Leak({
     texts: [
       { label: 'tutor:reply', text: tutorReply },
       ...(mermaidSource ? [{ label: 'tutor:mermaidSource', text: mermaidSource }] : []),
       ...(mermaidDescription ? [{ label: 'tutor:mermaidDescription', text: mermaidDescription }] : []),
       ...(revisionCheckpoints ?? []).map((item, idx) => ({ label: `tutor:checkpoint_${idx}`, text: item })),
+      ...(revisionCheckpoints && revisionCheckpoints.length > 1
+        ? [{ label: 'tutor:checkpoints_combined', text: revisionCheckpoints.join(' ') }]
+        : []),
+      ...(allPrecheckFragments.length > 1
+        ? [{ label: 'tutor:combined_payload', text: allPrecheckFragments.join(' ') }]
+        : []),
     ],
   })
   if (leakCheck.leaked) {
@@ -362,7 +374,7 @@ export default definePilotRoute(async (event) => {
     })
   }
 
-  // 9. Persist interaction via registered Convex mutation (re-checks withdrawal, rubrics, monotonicity, and owner marker).
+  // 9. Persist interaction via registered Convex mutation (re-checks withdrawal, stored rubrics across all fragments, monotonicity, and owner marker).
   const pinnedForMutation: Id<'learnSourceSnapshots'>[] = resolvedProvenance.provenanceTier === 'T2' && context.pinnedSourceSnapshotIds.length === 0
     ? []
     : context.pinnedSourceSnapshotIds
@@ -383,6 +395,7 @@ export default definePilotRoute(async (event) => {
       tutorResponse: tutorReply,
       ...(mermaidSource !== undefined ? { mermaidSource } : {}),
       ...(mermaidDescription !== undefined ? { mermaidDescription } : {}),
+      ...(revisionCheckpoints && revisionCheckpoints.length > 0 ? { revisionCheckpoints } : {}),
       pinnedSourceSnapshotIds: pinnedForMutation,
       citedSourceSnapshotIds: citedForMutation,
       ...(request.submissionId !== undefined ? { submissionId: request.submissionId as Id<'learnResponses'> } : {}),
@@ -397,11 +410,11 @@ export default definePilotRoute(async (event) => {
     throw createError({ statusCode: 404, message: 'Not found' })
   }
 
-  // 10. Return strictly allowlisted learner-safe payload only (G-03).
+  // 10. Return strictly allowlisted learner-safe payload only from backend-validated outputs (G-03).
   return projectSafeTutorApiResponse({
     action: request.action,
     turn: recorded.turn,
     state: recorded.state,
-    revisionCheckpoints,
+    revisionCheckpoints: recorded.revisionCheckpoints,
   })
 })
