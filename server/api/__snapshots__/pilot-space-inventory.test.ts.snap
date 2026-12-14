@@ -464,9 +464,11 @@ learnConcepts
 
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
+  verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
 
 learnPhaseGEmptyKb
   createOrResumeFolderlessVoid [shared guard]: clientDraftKey -> identifier or key
+  getFolderlessSourceVerificationInput [shared guard]: publicSourceId -> identifier or key
   getFolderlessVoidWorkspace [shared guard]: clientDraftKey -> identifier or key
   markFolderlessSourceBlockVerified [shared guard]: publicSourceId -> identifier or key, verifiedTeachingBlockId -> identifier or key
   promoteDiscoveredSourceToT0 [shared guard]: publicSourceId -> identifier or key

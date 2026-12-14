@@ -56,7 +56,7 @@ const alternateAuthority = {
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'attachWithinBudget', 'deliverCanvasWithinBudget', 'prepareCanvasSession', 'prepareCanvasWithinBudget', 'startCanvasSession', 'startCanvasWithinBudget', 'submitCanvasResponse', 'submitCanvasWithinBudget', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
-  learnPhaseGDiscoveryAction: ['discoverSources'],
+  learnPhaseGDiscoveryAction: ['discoverSources', 'verifyPromotedFolderlessSourceBlock'],
   learnPhaseGSearch: [
     'cancelUndispatchedReservation',
     'commitDiscoveryDeliveryAuthority',

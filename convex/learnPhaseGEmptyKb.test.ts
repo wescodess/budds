@@ -6,6 +6,7 @@ import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { T2_REQUIRED_LABEL, validateT2TeachingBlock } from '../shared/learn-phase-g-discovery'
 
 const phaseGFlags = vi.hoisted(() => ({
   enabled: true,
@@ -1267,4 +1268,379 @@ test('same-content CC0-1.0 -> PDM-1.0 licence refresh advances rightsRevision an
   finally {
     vi.useRealTimers()
   }
+})
+
+describe('#845 Items #3 and #7: registered T0 entailment verification pipeline and workspace T2 orientation', () => {
+  beforeEach(() => {
+    phaseGFlags.enabled = true
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    vi.stubEnv('BETTER_AUTH_SECRET', 'phase-g-empty-kb-test-secret')
+  })
+
+  afterEach(() => {
+    phaseGFlags.enabled = true
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  async function seedPromotableFolderlessSource(t: TestConvex, title = 'Thermodynamic entropy and reversible work') {
+    await seedOwner(t, OWNER_A, true)
+    const ownerA = t.withIdentity(OWNER_A)
+    const created = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: `t0-verify-${Math.random().toString(36).slice(2)}`,
+      title,
+      familiarity: 'First time seeing this',
+      focus: 'Why reversible heat transfer defines entropy change',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const canonicalUrl = 'https://openstax.org/books/university-physics-volume-2/pages/4-6-entropy'
+    const contentHash = 'sha256:4646464646464646464646464646464646464646464646464646464646464646'
+    const excerpt = 'Entropy measures the dispersal of thermal energy across microscopic states. For a reversible process, the change in entropy equals the heat transferred divided by the absolute temperature.'
+
+    const recorded = await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      expectedVoidRevision: created.revision,
+      stage: 'lesson',
+      candidates: [{
+        canonicalUrl,
+        title: 'OpenStax University Physics Vol. 2: Entropy',
+        publicLocator: canonicalUrl,
+        attribution: 'OpenStax (CC BY 4.0)',
+        publisher: 'OpenStax',
+        license: 'CC-BY-4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        verifiedContentHash: contentHash,
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: excerpt,
+      }],
+    })
+    expect(recorded.recorded).toBe(1)
+
+    const ws = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as {
+      enabled: boolean
+      workspace: {
+        voidId: Id<'phaseGFolderlessVoids'>
+        revision: number
+        allowLabelledT2Teaching: boolean
+        t2OrientationBlock: Record<string, unknown> | null
+        sources: Array<{
+          id: Id<'phaseGFolderlessSources'>
+          publicSourceId: string
+          tier: 'T0' | 'T1'
+          hasEntailmentVerifiedT0Block: boolean
+          revision: number
+        }>
+        provenance: {
+          acceptedT0Count: number
+          hasEntailmentVerifiedT0Block: boolean
+          masteryMeasurementAllowed: boolean
+          canAwardMastery: boolean
+        }
+      }
+    }
+    return {
+      ownerA,
+      voidId: created.voidId,
+      source: ws.workspace.sources[0]!,
+      canonicalUrl,
+      contentHash,
+      excerpt,
+    }
+  }
+
+  test('#845 Item #3: promoteDiscoveredSourceToT0 schedules and executes server-side entailment verification, bumps voidRevision, and undo clears verification', async () => {
+    vi.useFakeTimers()
+    const t = convexTest(schema, modules)
+    const { ownerA, voidId, source } = await seedPromotableFolderlessSource(t)
+
+    const promoted = await ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidId,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: source.revision,
+    }) as {
+      promoted: boolean
+      sourceId: Id<'phaseGFolderlessSources'>
+      publicSourceId: string
+      sourceRevision: number
+      voidRevision: number
+      workspace: {
+        revision: number
+        provenance: { hasEntailmentVerifiedT0Block: boolean, masteryMeasurementAllowed: boolean }
+      }
+    }
+
+    expect(promoted.promoted).toBe(true)
+    // Immediately after mutation, scheduled verification has not yet run.
+    expect(promoted.workspace.provenance.hasEntailmentVerifiedT0Block).toBe(false)
+    expect(promoted.workspace.provenance.masteryMeasurementAllowed).toBe(false)
+
+    // Drain scheduled verification action (registered end-to-end pipeline!).
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const verifiedWs = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidId,
+    }) as {
+      enabled: boolean
+      workspace: {
+        revision: number
+        sources: Array<{
+          id: Id<'phaseGFolderlessSources'>
+          publicSourceId: string
+          tier: 'T0' | 'T1'
+          hasEntailmentVerifiedT0Block: boolean
+          revision: number
+        }>
+        provenance: {
+          acceptedT0Count: number
+          hasEntailmentVerifiedT0Block: boolean
+          masteryMeasurementAllowed: boolean
+          canAwardMastery: boolean
+        }
+      }
+    }
+    expect(verifiedWs.workspace.revision).toBe(promoted.voidRevision + 1)
+    expect(verifiedWs.workspace.provenance).toMatchObject({
+      acceptedT0Count: 1,
+      hasEntailmentVerifiedT0Block: true,
+      masteryMeasurementAllowed: true,
+      canAwardMastery: true,
+    })
+    expect(verifiedWs.workspace.sources[0]).toMatchObject({
+      publicSourceId: source.publicSourceId,
+      tier: 'T0',
+      hasEntailmentVerifiedT0Block: true,
+      revision: promoted.sourceRevision + 1,
+    })
+
+    const dbRowAfterVerify = await t.run(ctx => ctx.db.get(promoted.sourceId))
+    expect(dbRowAfterVerify?.hasEntailmentVerifiedT0Block).toBe(true)
+    expect(dbRowAfterVerify?.verifiedTeachingBlockId).toMatch(/^[A-Za-z0-9._:-]{1,128}$/u)
+    expect(typeof dbRowAfterVerify?.verifiedBlockAt).toBe('number')
+
+    // Undo clears hasEntailmentVerifiedT0Block, verifiedTeachingBlockId, and verifiedBlockAt!
+    const undone = await ownerA.mutation(api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion, {
+      folderlessVoidId: voidId,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: verifiedWs.workspace.sources[0]!.revision,
+    }) as {
+      undone: boolean
+      workspace: {
+        provenance: { acceptedT0Count: number, hasEntailmentVerifiedT0Block: boolean, masteryMeasurementAllowed: boolean }
+      }
+    }
+    expect(undone.undone).toBe(true)
+    expect(undone.workspace.provenance).toMatchObject({
+      acceptedT0Count: 0,
+      hasEntailmentVerifiedT0Block: false,
+      masteryMeasurementAllowed: false,
+    })
+    const dbRowAfterUndo = await t.run(ctx => ctx.db.get(promoted.sourceId))
+    expect(dbRowAfterUndo?.hasEntailmentVerifiedT0Block).toBe(false)
+    expect(dbRowAfterUndo?.verifiedTeachingBlockId).toBeUndefined()
+    expect(dbRowAfterUndo?.verifiedBlockAt).toBeUndefined()
+  })
+
+  test.each([
+    'withdrawn_before_verify',
+    'undone_before_verify',
+    'revision_mismatch_before_verify',
+    'content_hash_mutated_before_verify',
+    'open_assessment_before_verify',
+    'account_deletion_before_verify',
+  ] as const)('#845 Item #3 negative control: scheduled verification fails closed on %s', async (scenario) => {
+    vi.useFakeTimers()
+    const t = convexTest(schema, modules)
+    const { ownerA, voidId, source, canonicalUrl } = await seedPromotableFolderlessSource(t)
+
+    const promoted = await ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidId,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: source.revision,
+    }) as {
+      sourceId: Id<'phaseGFolderlessSources'>
+      publicSourceId: string
+      sourceRevision: number
+      voidRevision: number
+    }
+
+    if (scenario === 'withdrawn_before_verify') {
+      await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: [canonicalUrl],
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: voidId,
+      })
+    }
+    else if (scenario === 'undone_before_verify') {
+      await ownerA.mutation(api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion, {
+        folderlessVoidId: voidId,
+        publicSourceId: promoted.publicSourceId,
+        expectedSourceRevision: promoted.sourceRevision,
+      })
+    }
+    else if (scenario === 'revision_mismatch_before_verify') {
+      await t.run(ctx => ctx.db.patch(promoted.sourceId, { revision: promoted.sourceRevision + 5 }))
+    }
+    else if (scenario === 'content_hash_mutated_before_verify') {
+      await t.run(ctx => ctx.db.patch(promoted.sourceId, { verifiedContentHash: 'sha256:9999999999999999999999999999999999999999999999999999999999999999' }))
+    }
+    else if (scenario === 'open_assessment_before_verify') {
+      await t.run(async (ctx) => {
+        const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+        await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+          phase: 'test_open',
+          submissionId: undefined,
+          closeAt: Date.now() + 60_000,
+        })
+      })
+    }
+    else if (scenario === 'account_deletion_before_verify') {
+      await t.run(ctx => ctx.db.insert('accountDeletionJobs', {
+        userId: OWNER_A.tokenIdentifier,
+        status: 'active',
+        phase: 'documents',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      }))
+    }
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const rowAfter = await t.run(ctx => ctx.db.get(promoted.sourceId))
+    expect(rowAfter?.hasEntailmentVerifiedT0Block).toBe(false)
+    expect(rowAfter?.verifiedTeachingBlockId).toBeUndefined()
+    expect(rowAfter?.verifiedBlockAt).toBeUndefined()
+  })
+
+  test('#845 Item #3 off-mode: verification query and action execute with 0 DB reads when HAS_PHASE_G_CAPABILITIES === false', async () => {
+    const t = convexTest(schema, modules)
+    const { voidId, source, contentHash } = await seedPromotableFolderlessSource(t)
+    phaseGFlags.enabled = false
+
+    const metrics = await t.run(async (ctx) => {
+      let reads = 0
+      const origGet = ctx.db.get.bind(ctx.db)
+      const origQuery = ctx.db.query.bind(ctx.db)
+      ctx.db.get = ((...args: Parameters<typeof origGet>) => {
+        reads++
+        return origGet(...args)
+      }) as typeof ctx.db.get
+      ctx.db.query = ((...args: Parameters<typeof origQuery>) => {
+        reads++
+        return origQuery(...args)
+      }) as typeof ctx.db.query
+
+      const queryRes = await ctx.runQuery(internal.learnPhaseGEmptyKb.getFolderlessSourceVerificationInput, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: voidId,
+        sourceId: source.id,
+        publicSourceId: source.publicSourceId,
+        expectedSourceRevision: source.revision,
+        expectedContentHash: contentHash,
+      })
+      return { reads, queryRes }
+    })
+
+    expect(metrics.reads).toBe(0)
+    expect(metrics.queryRes).toEqual({
+      ok: false,
+      enabled: false,
+      reason: 'phase_g_disabled',
+    })
+
+    const actionRes = await t.action(internal.learnPhaseGDiscoveryAction.verifyPromotedFolderlessSourceBlock, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: voidId,
+      sourceId: source.id,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: source.revision,
+      expectedContentHash: contentHash,
+    })
+    expect(actionRes).toEqual({
+      ok: false,
+      enabled: false,
+      verified: false,
+      reason: 'phase_g_disabled',
+    })
+  })
+
+  test('#845 Item #7 workspace T2 orientation: projects ADR-0009 validated topic-specific t2OrientationBlock on zero-source fallback and strictly null when assessment is open or disabled', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, OWNER_A, true)
+    const ownerA = t.withIdentity(OWNER_A)
+
+    const created = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 't2-orientation-ws-draft',
+      title: 'Linear regression residual diagnostics',
+      familiarity: 'First time seeing this',
+      focus: 'Detecting heteroscedasticity in residual plots',
+    }) as {
+      voidId: Id<'phaseGFolderlessVoids'>
+      workspace: {
+        allowLabelledT2Teaching: boolean
+        t2OrientationBlock: {
+          tier: 'T2'
+          label: string
+          useKind: string
+          awardsMastery: false
+          countsAsEvidence: false
+          topicLabel: string
+          explanation: string
+          exampleOrAnalogy: string
+        } | null
+      }
+    }
+
+    expect(created.workspace.allowLabelledT2Teaching).toBe(true)
+    expect(created.workspace.t2OrientationBlock).not.toBeNull()
+    expect(created.workspace.t2OrientationBlock).toMatchObject({
+      tier: 'T2',
+      label: T2_REQUIRED_LABEL,
+      useKind: 'analogy',
+      awardsMastery: false,
+      countsAsEvidence: false,
+      topicLabel: 'Linear regression residual diagnostics',
+    })
+    expect(created.workspace.t2OrientationBlock!.explanation).toContain('Linear regression residual diagnostics')
+    expect(created.workspace.t2OrientationBlock!.explanation).toContain('Detecting heteroscedasticity in residual plots')
+    expect(validateT2TeachingBlock(created.workspace.t2OrientationBlock!).ok).toBe(true)
+
+    // Opening a live assessment MUST force t2OrientationBlock === null!
+    const oppId = await t.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'test_open',
+        submissionId: undefined,
+        closeAt: Date.now() + 60_000,
+      })
+      return seeded.rows.learnAssessmentOpportunities
+    })
+    const wsOpen = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as { workspace: { allowLabelledT2Teaching: boolean, t2OrientationBlock: unknown } }
+    expect(wsOpen.workspace.allowLabelledT2Teaching).toBe(false)
+    expect(wsOpen.workspace.t2OrientationBlock).toBeNull()
+
+    await t.run(ctx => ctx.db.patch(oppId, { pilotLearnerCancelledAt: Date.now() }))
+    const wsClosed = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as { workspace: { allowLabelledT2Teaching: boolean, t2OrientationBlock: { topicLabel: string } | null } }
+    expect(wsClosed.workspace.allowLabelledT2Teaching).toBe(true)
+    expect(wsClosed.workspace.t2OrientationBlock?.topicLabel).toBe('Linear regression residual diagnostics')
+
+    // Disabled mode returns workspace: null with 0 DB reads
+    phaseGFlags.enabled = false
+    const wsDisabled = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    })
+    expect(wsDisabled).toEqual({
+      enabled: false,
+      reason: 'phase_g_disabled',
+      workspace: null,
+    })
+  })
 })

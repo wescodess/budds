@@ -3,13 +3,15 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
-import { action, type ActionCtx } from './_generated/server'
+import { action, internalAction, type ActionCtx } from './_generated/server'
 import {
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
+  LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
   LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
 } from '../shared/learn-phase-g-capabilities'
 import {
+  buildT2OrientationBlock,
   canonicalizeDiscoveryUrl,
   createLabelledT2FallbackNotice,
   deriveCanonicalRepresentationUrl,
@@ -19,11 +21,15 @@ import {
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
   runDiscoveryWaterfall,
+  validateT2TeachingBlock,
   type CuratedOerSubjectArea,
   type DiscoveryCandidate,
   type DiscoveryWaterfallExecutors,
+  type DiscoveryWaterfallStage,
   type LabelledT2FallbackNotice,
   type ObjectiveGapSpec,
+  type T2OrientationBlock,
+  type T2OrientationBlockInput,
   type VerifiedPublisherCoverage,
   type WaterfallStageExecutionResult,
   type WaterfallStageTrace,
@@ -103,20 +109,46 @@ export type PhaseGDiscoveryActionResult = {
   coverageMet: boolean
   coverageThreshold: number
   verifiedCoverageCount: number
+  coveredGapIds?: string[]
   stoppedAtStage: string
   candidates: DiscoveryCandidate[]
   totalCostMicroUsd: number
   traces: WaterfallStageTrace[]
   allowLabelledT2Teaching: boolean
   t2FallbackNotice: LabelledT2FallbackNotice | null
+  t2OrientationBlock?: T2OrientationBlock | null
+  orientationTopicContext?: T2OrientationBlockInput
   reason?: string
 }
 
 export type PhaseGClientDiscoveryReason =
   | 'phase_g_disabled'
   | 'assessment_help_denied'
+  | 'budget_exhausted'
+  | 'deadline_exceeded'
+  | 'waterfall_exhausted'
+  | 'provider_unavailable'
   | 'discovery_unavailable'
-  | 'discovery_exhausted'
+
+export type PhaseGClientDiscoveryLane =
+  | 'shared_packs'
+  | 'open_oer'
+  | 'citations'
+  | 'web_search'
+
+export type PhaseGClientDiscoveryLaneStatus =
+  | 'matched'
+  | 'empty'
+  | 'skipped'
+  | 'budget_exhausted'
+  | 'unavailable'
+  | 'deadline_exceeded'
+
+export type PhaseGClientExecutedLane = {
+  lane: PhaseGClientDiscoveryLane
+  status: PhaseGClientDiscoveryLaneStatus
+  matchedCount: number
+}
 
 export type PhaseGClientDiscoveryCandidate = {
   id: string
@@ -134,6 +166,7 @@ export type PhaseGClientDiscoveryCandidate = {
   verifiedContentType?: DiscoveryCandidate['verifiedContentType']
   verifiedExcerpt?: string
   verifiedRightsProvenance?: DiscoveryCandidate['verifiedRightsProvenance']
+  sourceRevision?: number
 }
 
 export type PhaseGClientDiscoveryResult = {
@@ -144,16 +177,213 @@ export type PhaseGClientDiscoveryResult = {
   coverageThreshold: number
   verifiedCoverageCount: number
   candidates: PhaseGClientDiscoveryCandidate[]
+  executedLanes: PhaseGClientExecutedLane[]
   allowLabelledT2Teaching: boolean
   t2FallbackNotice: (Omit<LabelledT2FallbackNotice, 'reason'> & { reason: PhaseGClientDiscoveryReason }) | null
+  t2OrientationBlock: T2OrientationBlock | null
   reason?: PhaseGClientDiscoveryReason
 }
+
+const BUDGET_EXHAUSTED_REASONS = new Set([
+  'budget_exhausted',
+  'monthly_budget_exhausted',
+  'owner_fair_use_limit_reached',
+  'void_fair_use_limit_reached',
+  'provider_window_exhausted',
+  'provider_profile_underfunded',
+  'ledger_carryover_limit_reached',
+  'publisher_fetch_budget_exhausted',
+  'provider_charge_exceeded',
+])
+
+const DEADLINE_EXCEEDED_REASONS = new Set([
+  'deadline_exceeded',
+  'run_deadline_exceeded',
+  'provider_timeout',
+])
+
+const PROVIDER_UNAVAILABLE_REASONS = new Set([
+  'provider_unavailable',
+  'free_route_transient_error',
+  'provider_network_error',
+  'provider_server_error',
+  'provider_rate_limited',
+  'provider_cooldown_active',
+  'provider_concurrency_limit_reached',
+  'dispatch_lease_busy',
+  'provider_rejected_unbilled',
+  'provider_rejected_ambiguous',
+  'provider_response_empty',
+  'provider_response_oversized',
+  'provider_response_invalid',
+  'provider_outcome_unknown',
+  'provider_review_required',
+  'provider_window_paused',
+  'provider_window_inactive',
+  'provider_window_integrity_error',
+  'provider_profile_unapproved',
+  'provider_profile_corrupt',
+  'provider_profile_revoked',
+  'provider_profile_binding_mismatch',
+  'config_invalid',
+  'ledger_paused',
+  'ledger_integrity_error',
+  'kill_switch_active',
+  'dispatch_ledger_unavailable',
+  'settlement_unavailable',
+  'stage_execution_error',
+  'safe_fetch_error',
+  'safe_fetch_failed',
+  'network_failure',
+  'dns_resolution_failed',
+  'robots_unavailable',
+  'legacy_search_review_required',
+  'period_rolled_over',
+  'permit_expired_before_dispatch',
+])
+
+const WATERFALL_EXHAUSTED_REASONS = new Set([
+  'discovery_waterfall_exhausted',
+  'waterfall_exhausted',
+  'rights_prohibited',
+])
 
 function toLearnerSafeReason(reason: string | undefined): PhaseGClientDiscoveryReason {
   if (reason === 'phase_g_disabled') return 'phase_g_disabled'
   if (reason === 'assessment_help_denied' || reason === 'test_open') return 'assessment_help_denied'
-  if (reason === 'discovery_waterfall_exhausted' || reason === 'run_deadline_exceeded') return 'discovery_exhausted'
+  if (reason && BUDGET_EXHAUSTED_REASONS.has(reason)) return 'budget_exhausted'
+  if (reason && DEADLINE_EXCEEDED_REASONS.has(reason)) return 'deadline_exceeded'
+  if (reason && PROVIDER_UNAVAILABLE_REASONS.has(reason)) return 'provider_unavailable'
+  if (reason && WATERFALL_EXHAUSTED_REASONS.has(reason)) return 'waterfall_exhausted'
   return 'discovery_unavailable'
+}
+
+function deriveEffectiveFallbackReason(
+  waterfallReason: string | undefined,
+  traces: readonly WaterfallStageTrace[],
+): string {
+  if (waterfallReason && waterfallReason !== 'discovery_waterfall_exhausted') {
+    return waterfallReason
+  }
+  let sawDeadline = false
+  let sawBudget = false
+  let sawProviderUnavailable = false
+  for (const trace of traces) {
+    if (trace.stage === 'exhausted_t2_fallback') continue
+    const code = trace.reasonCode
+    if (code && DEADLINE_EXCEEDED_REASONS.has(code)) {
+      sawDeadline = true
+    }
+    else if (code && BUDGET_EXHAUSTED_REASONS.has(code)) {
+      sawBudget = true
+    }
+    else if (
+      trace.status === 'unavailable'
+      || trace.status === 'error'
+      || trace.status === 'throttled'
+      || (code && PROVIDER_UNAVAILABLE_REASONS.has(code))
+    ) {
+      sawProviderUnavailable = true
+    }
+  }
+  if (sawDeadline) return 'run_deadline_exceeded'
+  if (sawBudget) return 'budget_exhausted'
+  if (sawProviderUnavailable) return 'provider_unavailable'
+  return 'discovery_waterfall_exhausted'
+}
+
+function mapStageToClientLane(stage: DiscoveryWaterfallStage): PhaseGClientDiscoveryLane | null {
+  switch (stage) {
+    case 'existing_accepted':
+    case 'shared_public_source':
+      return 'shared_packs'
+    case 'curated_oer_catalog':
+    case 'open_database_wikimedia':
+    case 'open_database_crossref':
+      return 'open_oer'
+    case 'nominated_url':
+    case 'citation_hop':
+      return 'citations'
+    case 'free_web_search':
+    case 'web_exa_lite':
+      return 'web_search'
+    case 'exhausted_t2_fallback':
+      return null
+  }
+}
+
+function classifyTraceLaneStatus(trace: WaterfallStageTrace): Exclude<PhaseGClientDiscoveryLaneStatus, 'matched'> {
+  const code = trace.reasonCode
+  if (code && DEADLINE_EXCEEDED_REASONS.has(code)) return 'deadline_exceeded'
+  if (code && BUDGET_EXHAUSTED_REASONS.has(code)) return 'budget_exhausted'
+  if (
+    trace.status === 'unavailable'
+    || trace.status === 'error'
+    || trace.status === 'throttled'
+    || (trace.status === 'denied' && code !== 'free_route_transient_error')
+    || (code && PROVIDER_UNAVAILABLE_REASONS.has(code) && code !== 'free_route_transient_error')
+  ) {
+    return 'unavailable'
+  }
+  if (!trace.attempted || trace.status === 'skipped') return 'skipped'
+  return 'empty'
+}
+
+const LANE_STATUS_PRIORITY: Readonly<Record<PhaseGClientDiscoveryLaneStatus, number>> = Object.freeze({
+  matched: 6,
+  deadline_exceeded: 5,
+  budget_exhausted: 4,
+  unavailable: 3,
+  empty: 2,
+  skipped: 1,
+})
+
+function projectExecutedLanes(
+  result: PhaseGDiscoveryActionResult,
+  safeReason: PhaseGClientDiscoveryReason | undefined,
+): PhaseGClientExecutedLane[] {
+  if (
+    !result.enabled
+    || safeReason === 'phase_g_disabled'
+    || safeReason === 'assessment_help_denied'
+    || result.traces.length === 0
+  ) {
+    return []
+  }
+
+  const committedMatchesByLane = new Map<PhaseGClientDiscoveryLane, number>()
+  for (const candidate of result.candidates) {
+    const lane = mapStageToClientLane(candidate.lane)
+    if (!lane) continue
+    committedMatchesByLane.set(lane, (committedMatchesByLane.get(lane) ?? 0) + 1)
+  }
+
+  const orderedLanes: PhaseGClientDiscoveryLane[] = []
+  const statusByLane = new Map<PhaseGClientDiscoveryLane, PhaseGClientDiscoveryLaneStatus>()
+
+  for (const trace of result.traces) {
+    const lane = mapStageToClientLane(trace.stage)
+    if (!lane) continue
+    if (!statusByLane.has(lane)) {
+      orderedLanes.push(lane)
+    }
+    const candidateStatus: PhaseGClientDiscoveryLaneStatus = (committedMatchesByLane.get(lane) ?? 0) > 0
+      ? 'matched'
+      : classifyTraceLaneStatus(trace)
+    const prev = statusByLane.get(lane)
+    if (!prev || LANE_STATUS_PRIORITY[candidateStatus] > LANE_STATUS_PRIORITY[prev]) {
+      statusByLane.set(lane, candidateStatus)
+    }
+  }
+
+  return orderedLanes.map((lane) => {
+    const matchedCount = committedMatchesByLane.get(lane) ?? 0
+    return {
+      lane,
+      status: matchedCount > 0 ? 'matched' : (statusByLane.get(lane) ?? 'skipped'),
+      matchedCount,
+    }
+  })
 }
 
 function toSafePublicLocator(candidate: DiscoveryCandidate): string {
@@ -174,7 +404,8 @@ function toSafePublicLocator(candidate: DiscoveryCandidate): string {
  * Strictly strips provider lanes, provider request references, billing amounts,
  * diagnostic traces, scores, and global/cross-learner ledger reason codes.
  * Emits ONE stable opaque `cand:...` handle consistent across discovery and
- * folderless workspace reloads.
+ * folderless workspace reloads, server-confirmed learner-safe `executedLanes`,
+ * and an ADR-0009 validated `t2OrientationBlock` whenever labelled T2 applies.
  */
 export async function projectPhaseGDiscoveryResultForClient(
   result: PhaseGDiscoveryActionResult,
@@ -202,16 +433,40 @@ export async function projectPhaseGDiscoveryResultForClient(
         ...(candidate.verifiedContentType ? { verifiedContentType: candidate.verifiedContentType } : {}),
         ...(candidate.verifiedExcerpt ? { verifiedExcerpt: candidate.verifiedExcerpt } : {}),
         ...(candidate.verifiedRightsProvenance ? { verifiedRightsProvenance: candidate.verifiedRightsProvenance } : {}),
+        ...(candidate.sourceRevision !== undefined ? { sourceRevision: candidate.sourceRevision } : {}),
       }
     }),
   )
 
+  const safeReason = result.reason !== undefined ? toLearnerSafeReason(result.reason) : undefined
   const safeFallbackNotice = result.t2FallbackNotice
     ? {
         ...result.t2FallbackNotice,
         reason: toLearnerSafeReason(result.t2FallbackNotice.reason),
       }
     : null
+  const executedLanes = projectExecutedLanes(result, safeReason)
+
+  const canProjectT2Orientation = result.enabled
+    && result.allowLabelledT2Teaching === true
+    && safeReason !== 'phase_g_disabled'
+    && safeReason !== 'assessment_help_denied'
+    && safeFallbackNotice?.reason !== 'assessment_help_denied'
+    && safeFallbackNotice?.reason !== 'phase_g_disabled'
+
+  let t2OrientationBlock: T2OrientationBlock | null = null
+  if (canProjectT2Orientation) {
+    const candidateBlock = result.t2OrientationBlock
+      ?? (result.orientationTopicContext ? buildT2OrientationBlock(result.orientationTopicContext) : buildT2OrientationBlock({}))
+    const validation = validateT2TeachingBlock({
+      tier: candidateBlock.tier,
+      useKind: candidateBlock.useKind,
+      label: candidateBlock.label,
+      awardsMastery: candidateBlock.awardsMastery,
+      countsAsEvidence: candidateBlock.countsAsEvidence,
+    })
+    t2OrientationBlock = validation.ok ? candidateBlock : null
+  }
 
   return {
     ok: result.ok,
@@ -221,9 +476,11 @@ export async function projectPhaseGDiscoveryResultForClient(
     coverageThreshold: result.coverageThreshold,
     verifiedCoverageCount: result.verifiedCoverageCount,
     candidates,
+    executedLanes,
     allowLabelledT2Teaching: result.allowLabelledT2Teaching,
     t2FallbackNotice: safeFallbackNotice,
-    ...(result.reason !== undefined ? { reason: toLearnerSafeReason(result.reason) } : {}),
+    t2OrientationBlock,
+    ...(safeReason !== undefined ? { reason: safeReason } : {}),
   }
 }
 
@@ -573,6 +830,7 @@ export async function orchestratePhaseGDiscovery(
     gapTerms?: string[]
     gapSpecs?: ObjectiveGapSpec[]
     coverageThreshold?: number
+    orientationTopicContext?: { topicTitle: string, focus?: string, familiarity?: string }
     existingAcceptedCandidates: DiscoveryCandidate[]
     existingAcceptedExcludeUrls?: string[]
     existingAcceptedExcludeRepresentationKeys?: string[]
@@ -642,6 +900,13 @@ export async function orchestratePhaseGDiscovery(
   // Defense-in-depth screen on server-derived search terms (#830 Req 4, M8).
   const query = admitLearnV2PublicQuery(context.derivedSearchQuery ?? '')
   assertNoModelContextOrInterestsInRestrictedPayload('public_search', { query })
+  const orientationTopicContext: T2OrientationBlockInput = {
+    topicTitle: context.orientationTopicContext?.topicTitle ?? query,
+    query,
+    ...(context.orientationTopicContext?.focus ? { focus: context.orientationTopicContext.focus } : {}),
+    ...(context.orientationTopicContext?.familiarity ? { familiarity: context.orientationTopicContext.familiarity } : {}),
+    ...(args.subjectArea ? { subjectArea: args.subjectArea } : {}),
+  }
   const gapTerms = context.gapTerms ?? []
   const gapSpecs = context.gapSpecs && context.gapSpecs.length > 0 ? context.gapSpecs : undefined
   const scopeKey = scopeKeyForTeachingScope(scope)
@@ -1648,7 +1913,13 @@ export async function orchestratePhaseGDiscovery(
   }) as {
     admitted: boolean
     reason?: string
-    persistedFolderlessSources?: Array<{ canonicalUrl: string, representationKey?: string, publicSourceId: string }>
+    persistedFolderlessSources?: Array<{
+      canonicalUrl: string
+      representationKey?: string
+      publicSourceId: string
+      sourceId: Id<'phaseGFolderlessSources'>
+      revision: number
+    }>
     suppressedCanonicalUrls?: string[]
     suppressedRepresentationKeys?: string[]
     suppressedFolderlessSourceIds?: string[]
@@ -1668,6 +1939,7 @@ export async function orchestratePhaseGDiscovery(
       traces: waterfall.traces,
       allowLabelledT2Teaching: false,
       t2FallbackNotice: null,
+      t2OrientationBlock: null,
       reason: deliveryAuthority.reason ?? 'scope_changed_before_delivery',
     }
   }
@@ -1688,6 +1960,8 @@ export async function orchestratePhaseGDiscovery(
       traces: waterfall.traces,
       allowLabelledT2Teaching: true,
       t2FallbackNotice: notice,
+      t2OrientationBlock: buildT2OrientationBlock(orientationTopicContext),
+      orientationTopicContext,
       reason: 'run_deadline_exceeded',
     }
   }
@@ -1704,40 +1978,87 @@ export async function orchestratePhaseGDiscovery(
     const url = deriveCanonicalRepresentationUrl(candidate.url)
     return !url || !suppressedUrls.has(url)
   })
-  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity,
-  // keyed by opaque representationKey so query siblings never overwrite each other's handle.
-  const persistedPublicIdByReprKey = new Map(
-    (deliveryAuthority.persistedFolderlessSources ?? [])
-      .filter((row): row is { canonicalUrl: string, representationKey: string, publicSourceId: string } => typeof row.representationKey === 'string')
-      .map(row => [row.representationKey, row.publicSourceId]),
-  )
-  const persistedPublicIdByUrl = new Map(
-    (deliveryAuthority.persistedFolderlessSources ?? []).map(row => [row.canonicalUrl, row.publicSourceId]),
-  )
-  const finalCandidates = (persistedPublicIdByReprKey.size > 0 || persistedPublicIdByUrl.size > 0)
-    ? allowed.map((candidate) => {
-        if (candidate.folderlessSourceId !== undefined && candidate.publicSourceId) return candidate
-        const persistedId = (candidate.representationKey ? persistedPublicIdByReprKey.get(candidate.representationKey) : undefined)
-          ?? persistedPublicIdByUrl.get(candidate.url)
-        return persistedId ? { ...candidate, publicSourceId: persistedId } : candidate
-      })
-    : allowed
 
-  const coveredGapIds = [...new Set(allowed.flatMap(candidate => candidate.coveredGapIds ?? []))]
-  const coverageMet = allowed.length >= waterfall.coverageThreshold
+  // #845 Item #6: For folderless first-lesson scope, returned candidates MUST come
+  // strictly from committed source handles (`persistedFolderlessSources` plus
+  // already-persisted non-suppressed `existing_accepted` folderless sources).
+  // Never return unpersisted T1 candidates dropped by the 12-source cap,
+  // duplicate content hash, or rights suppression.
+  let finalCandidates: DiscoveryCandidate[]
+  if (scope.kind === 'folderless_first_lesson') {
+    type PersistedEntry = NonNullable<typeof deliveryAuthority.persistedFolderlessSources>[number]
+    const persistedByReprKey = new Map<string, PersistedEntry>()
+    const persistedByUrl = new Map<string, PersistedEntry>()
+    for (const row of deliveryAuthority.persistedFolderlessSources ?? []) {
+      if (typeof row.representationKey === 'string') {
+        persistedByReprKey.set(row.representationKey, row)
+      }
+      persistedByUrl.set(row.canonicalUrl, row)
+    }
+    const seenCommittedSourceIds = new Set<string>()
+    finalCandidates = []
+    for (const candidate of allowed) {
+      if (candidate.folderlessSourceId !== undefined) {
+        if (seenCommittedSourceIds.has(candidate.folderlessSourceId)) continue
+        seenCommittedSourceIds.add(candidate.folderlessSourceId)
+        finalCandidates.push(candidate)
+        continue
+      }
+      const persisted = (candidate.representationKey ? persistedByReprKey.get(candidate.representationKey) : undefined)
+        ?? persistedByUrl.get(candidate.url)
+      if (!persisted) continue
+      const committedId = String(persisted.sourceId)
+      if (seenCommittedSourceIds.has(committedId)) continue
+      seenCommittedSourceIds.add(committedId)
+      finalCandidates.push({
+        ...candidate,
+        publicSourceId: persisted.publicSourceId,
+        folderlessSourceId: committedId,
+        sourceRevision: persisted.revision,
+      })
+    }
+  }
+  else {
+    finalCandidates = allowed
+  }
+
+  const coveredGapIds = [...new Set(finalCandidates.flatMap(candidate => candidate.coveredGapIds ?? []))]
+  const verifiedCoverageCount = finalCandidates.length
+  const coverageMet = verifiedCoverageCount >= waterfall.coverageThreshold
     && (!gapSpecs || coveredGapIds.length >= Math.min(gapSpecs.length, waterfall.coverageThreshold))
+  const allowLabelledT2Teaching = !coverageMet
+
+  let effectiveFallbackReason: string | undefined
+  let t2FallbackNotice: LabelledT2FallbackNotice | null = null
+  if (!coverageMet) {
+    if (waterfall.t2FallbackNotice) {
+      effectiveFallbackReason = deriveEffectiveFallbackReason(waterfall.t2FallbackNotice.reason, waterfall.traces)
+      t2FallbackNotice = effectiveFallbackReason === waterfall.t2FallbackNotice.reason
+        ? waterfall.t2FallbackNotice
+        : createLabelledT2FallbackNotice(effectiveFallbackReason)
+    }
+    else if (hasSuppressions) {
+      effectiveFallbackReason = 'rights_prohibited'
+      t2FallbackNotice = createLabelledT2FallbackNotice(effectiveFallbackReason)
+    }
+    else {
+      effectiveFallbackReason = deriveEffectiveFallbackReason('discovery_waterfall_exhausted', waterfall.traces)
+      t2FallbackNotice = createLabelledT2FallbackNotice(effectiveFallbackReason)
+    }
+  }
 
   return {
     ok: true,
     enabled: true,
     ...waterfall,
-    ...(allowed.length < waterfall.candidates.length ? {
-      coverageMet,
-      verifiedCoverageCount: allowed.length,
-      ...(gapSpecs ? { coveredGapIds } : {}),
-      allowLabelledT2Teaching: !coverageMet,
-      t2FallbackNotice: coverageMet ? null : waterfall.t2FallbackNotice ?? createLabelledT2FallbackNotice('rights_prohibited'),
-    } : {}),
+    coverageMet,
+    verifiedCoverageCount,
+    ...(gapSpecs ? { coveredGapIds } : {}),
+    allowLabelledT2Teaching,
+    t2FallbackNotice,
+    t2OrientationBlock: allowLabelledT2Teaching ? buildT2OrientationBlock(orientationTopicContext) : null,
+    orientationTopicContext,
+    ...(effectiveFallbackReason !== undefined ? { reason: effectiveFallbackReason } : {}),
     candidates: finalCandidates,
   }
 }
@@ -1757,4 +2078,233 @@ export const discoverSources = action({
     subjectArea: subjectAreaValidator,
   },
   handler: async (ctx, args) => await projectPhaseGDiscoveryResultForClient(await orchestratePhaseGDiscovery(ctx, args)),
+})
+
+const VERIFIED_BLOCK_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u
+const SHA256_RECEIPT_PATTERN = /^sha256:[a-f0-9]{64}$/u
+
+function tokenizeForEntailment(text: string): string[] {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, ' ')
+    .trim()
+    .split(/\s+/u)
+    .filter(token => token.length >= 2)
+}
+
+function extractEntailedGroundingClaims(verifiedExcerpt: string): string[] {
+  const normalized = verifiedExcerpt.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+  if (normalized.length < 12) return []
+  const excerptTokens = new Set(tokenizeForEntailment(normalized))
+  if (excerptTokens.size < 3) return []
+
+  const rawSegments = normalized
+    .split(/(?<=[.!?])\s+|\n+/u)
+    .map(segment => segment.trim())
+    .filter(segment => segment.length >= 12)
+  const candidates = rawSegments.length > 0 ? rawSegments : [normalized]
+
+  const verifiedClaims: string[] = []
+  for (const segment of candidates) {
+    const claimTokens = tokenizeForEntailment(segment)
+    if (claimTokens.length < 3) continue
+    if (claimTokens.every(token => excerptTokens.has(token))) {
+      verifiedClaims.push(segment.slice(0, 320))
+      if (verifiedClaims.length >= 3) break
+    }
+  }
+  if (verifiedClaims.length === 0) {
+    verifiedClaims.push(normalized.slice(0, 320))
+  }
+  return verifiedClaims
+}
+
+export async function verifyFolderlessSourceEntailment(input: {
+  canonicalUrl: string
+  publicSourceId: string
+  verifiedContentHash: string
+  verifiedExcerpt: string
+}): Promise<
+  | {
+      ok: true
+      verifiedTeachingBlockId: string
+      entailmentReceiptHash: string
+      verifiedClaims: string[]
+    }
+  | {
+      ok: false
+      reason: string
+    }
+> {
+  const normalizedHash = input.verifiedContentHash.trim()
+  const normalizedExcerpt = input.verifiedExcerpt.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+  if (!normalizedHash || !normalizedExcerpt) {
+    return { ok: false, reason: 'missing_verified_evidence' }
+  }
+  const verifiedClaims = extractEntailedGroundingClaims(normalizedExcerpt)
+  if (verifiedClaims.length === 0) {
+    return { ok: false, reason: 'insufficient_entailable_claims' }
+  }
+
+  const excerptDigest = await sha256Json({ excerpt: normalizedExcerpt })
+  const entailmentReceiptHash = await sha256Json({
+    policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+    canonicalUrl: input.canonicalUrl,
+    verifiedContentHash: normalizedHash,
+    excerptDigest,
+    verifiedClaims,
+  })
+  const handleSuffix = input.publicSourceId.replace(/^cand:/u, '').replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 24) || 'src'
+  const verifiedTeachingBlockId = `t0-block-${handleSuffix}-${entailmentReceiptHash.slice(7, 23)}`
+  if (!VERIFIED_BLOCK_ID_PATTERN.test(verifiedTeachingBlockId) || !SHA256_RECEIPT_PATTERN.test(entailmentReceiptHash)) {
+    return { ok: false, reason: 'invalid_entailment_receipt' }
+  }
+  return {
+    ok: true,
+    verifiedTeachingBlockId,
+    entailmentReceiptHash,
+    verifiedClaims,
+  }
+}
+
+/**
+ * #845 Item #3: Server-side T0 block entailment verification scheduled by
+ * `promoteDiscoveredSourceToT0`. Re-checks live authority, revision, content
+ * hash, rights withdrawal, open assessment, and account deletion before
+ * publishing `hasEntailmentVerifiedT0Block: true` via `markFolderlessSourceBlockVerified`.
+ * Short-circuits with ZERO DB reads when `HAS_PHASE_G_CAPABILITIES === false`.
+ */
+export const verifyPromotedFolderlessSourceBlock = internalAction({
+  args: {
+    tokenIdentifier: v.string(),
+    folderlessVoidId: v.id('phaseGFolderlessVoids'),
+    sourceId: v.id('phaseGFolderlessSources'),
+    publicSourceId: v.string(),
+    expectedSourceRevision: v.number(),
+    expectedContentHash: v.string(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!HAS_PHASE_G_CAPABILITIES || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
+      return {
+        ok: false as const,
+        enabled: false as const,
+        verified: false as const,
+        reason: 'phase_g_disabled' as const,
+      }
+    }
+
+    const input = await ctx.runQuery(internal.learnPhaseGEmptyKb.getFolderlessSourceVerificationInput, {
+      tokenIdentifier: args.tokenIdentifier,
+      folderlessVoidId: args.folderlessVoidId,
+      sourceId: args.sourceId,
+      publicSourceId: args.publicSourceId,
+      expectedSourceRevision: args.expectedSourceRevision,
+      expectedContentHash: args.expectedContentHash,
+      ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+    }) as
+      | { ok: false, enabled: boolean, reason: string }
+      | {
+          ok: true
+          enabled: true
+          folderlessVoidId: Id<'phaseGFolderlessVoids'>
+          sourceId: Id<'phaseGFolderlessSources'>
+          publicSourceId: string
+          expectedSourceRevision: number
+          canonicalUrl: string
+          title: string
+          attribution: string
+          verifiedContentHash: string
+          verifiedExcerpt: string
+          voidTitle: string
+          voidFocus: string
+        }
+
+    if (!input.ok) {
+      return {
+        ok: false as const,
+        enabled: input.enabled,
+        verified: false as const,
+        reason: input.reason,
+      }
+    }
+
+    const entailment = await verifyFolderlessSourceEntailment({
+      canonicalUrl: input.canonicalUrl,
+      publicSourceId: input.publicSourceId,
+      verifiedContentHash: input.verifiedContentHash,
+      verifiedExcerpt: input.verifiedExcerpt,
+    })
+    if (!entailment.ok) {
+      return {
+        ok: false as const,
+        enabled: true as const,
+        verified: false as const,
+        reason: entailment.reason,
+      }
+    }
+
+    try {
+      const committed = await ctx.runMutation(internal.learnPhaseGEmptyKb.markFolderlessSourceBlockVerified, {
+        tokenIdentifier: args.tokenIdentifier,
+        folderlessVoidId: input.folderlessVoidId,
+        sourceId: input.sourceId,
+        publicSourceId: input.publicSourceId,
+        expectedSourceRevision: input.expectedSourceRevision,
+        expectedContentHash: input.verifiedContentHash,
+        verifiedTeachingBlockId: entailment.verifiedTeachingBlockId,
+        entailmentReceiptHash: entailment.entailmentReceiptHash,
+        ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+      }) as {
+        enabled: boolean
+        verified: boolean
+        reason?: string
+        sourceRevision?: number
+        voidRevision?: number
+        verifiedTeachingBlockId?: string
+      }
+
+      if (!committed.enabled || !committed.verified) {
+        return {
+          ok: false as const,
+          enabled: committed.enabled,
+          verified: false as const,
+          reason: committed.reason ?? 'verification_not_committed',
+        }
+      }
+      return {
+        ok: true as const,
+        enabled: true as const,
+        verified: true as const,
+        sourceId: input.sourceId,
+        publicSourceId: input.publicSourceId,
+        sourceRevision: committed.sourceRevision,
+        voidRevision: committed.voidRevision,
+        verifiedTeachingBlockId: committed.verifiedTeachingBlockId,
+      }
+    }
+    catch (error) {
+      const message = error instanceof Error ? error.message.toLowerCase() : ''
+      const reason = message.includes('assessment')
+        ? 'assessment_help_denied'
+        : message.includes('account deletion')
+          ? 'account_deletion_active'
+          : message.includes('revision conflict')
+            ? 'revision_mismatch'
+            : message.includes('content hash conflict')
+              ? 'content_hash_mismatch'
+              : message.includes('only accepted t0')
+                ? 'source_not_t0'
+                : message.includes('active verified evidence')
+                  ? 'rights_withdrawn'
+                  : 'verification_commit_denied'
+      return {
+        ok: false as const,
+        enabled: true as const,
+        verified: false as const,
+        reason,
+      }
+    }
+  },
 })

@@ -3,6 +3,7 @@ import {
   ALLOWED_T2_TEACHING_USES,
   assertMasteryProvenance,
   assertPromotableToT0,
+  buildT2OrientationBlock,
   canCountAsEvidence,
   canPromoteToT0,
   canSatisfyMasteryOrAssessment,
@@ -1019,5 +1020,77 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     )
     expect(existingUnknownNoExcerpt.coverageMet).toBe(false)
     expect(existingUnknownNoExcerpt.verifiedCoverageCount).toBe(0)
+  })
+
+  test('buildT2OrientationBlock produces ADR-0009 validated, topic-specific orientation across domains and familiarity levels (#845 Item #7)', () => {
+    const analogyBlock = buildT2OrientationBlock({
+      topicTitle: 'PostgreSQL MVCC and transaction isolation',
+      focus: 'How snapshots prevent dirty reads',
+      familiarity: 'First time seeing this',
+    })
+    expect(analogyBlock).toMatchObject({
+      tier: 'T2',
+      label: T2_REQUIRED_LABEL,
+      useKind: 'analogy',
+      awardsMastery: false,
+      countsAsEvidence: false,
+      topicLabel: 'PostgreSQL MVCC and transaction isolation',
+    })
+    expect(validateT2TeachingBlock(analogyBlock).ok).toBe(true)
+    expect(analogyBlock.explanation).toContain('PostgreSQL MVCC and transaction isolation')
+    expect(analogyBlock.explanation).toContain('How snapshots prevent dirty reads')
+    expect(analogyBlock.exampleOrAnalogy).toContain('PostgreSQL MVCC and transaction isolation')
+
+    const exampleBlock = buildT2OrientationBlock({
+      topicTitle: 'Eigenvalues and diagonalization',
+      focus: 'Geometric interpretation of eigenvectors',
+      familiarity: 'Applying in class',
+      subjectArea: 'math_linear_algebra_stats',
+    })
+    expect(exampleBlock.useKind).toBe('example')
+    expect(validateT2TeachingBlock(exampleBlock).ok).toBe(true)
+    expect(exampleBlock.explanation).toContain('Eigenvalues and diagonalization')
+    expect(exampleBlock.exampleOrAnalogy).toContain('2x2')
+
+    const bridgeBlock = buildT2OrientationBlock({
+      topicTitle: 'Quasigeostrophic baroclinic instability',
+      focus: 'Eady model growth rate',
+      familiarity: 'Heard the terms',
+    })
+    expect(bridgeBlock.useKind).toBe('prerequisite_bridge')
+    expect(validateT2TeachingBlock(bridgeBlock).ok).toBe(true)
+    expect(bridgeBlock.explanation).toContain('Quasigeostrophic baroclinic instability')
+    expect(bridgeBlock.explanation).toContain('conserved quantities')
+    expect(bridgeBlock.explanation).not.toMatch(/\b(incentives|buyers|firms|policy actors)\b/i)
+    expect(bridgeBlock.exampleOrAnalogy).toContain('Eady model growth rate')
+    expect(bridgeBlock.exampleOrAnalogy).not.toMatch(/\b(price|budget constraint|policy change)\b/i)
+    expect(ALLOWED_T2_TEACHING_USES).toContain(bridgeBlock.useKind)
+
+    const econBlock = buildT2OrientationBlock({
+      topicTitle: 'Monetary policy and inflation targeting',
+      focus: 'How interest rates shift aggregate demand',
+      familiarity: 'First time seeing this',
+    })
+    expect(econBlock.explanation).toContain('incentives')
+    expect(econBlock.exampleOrAnalogy).toContain('budget constraint')
+
+    const generalBlock = buildT2OrientationBlock({
+      topicTitle: 'Roman concrete groin vaults',
+      focus: 'Load transfer across intersecting arches',
+      familiarity: 'Heard the terms',
+    })
+    expect(generalBlock.explanation).toContain('core definitions')
+    expect(generalBlock.explanation).not.toMatch(/\b(incentives|buyers|firms|biological)\b/i)
+
+    const sanitized = buildT2OrientationBlock({
+      topicTitle: 'Cellular\u0007 respiration\n\tand ATP',
+      focus: 'Oxidative\u0000 phosphorylation',
+    })
+    expect(sanitized.topicLabel).toBe('Cellular respiration and ATP')
+    expect([...sanitized.explanation].some((ch) => {
+      const code = ch.codePointAt(0) ?? 0
+      return code <= 31 || code === 127
+    })).toBe(false)
+    expect(validateT2TeachingBlock(sanitized).ok).toBe(true)
   })
 })
