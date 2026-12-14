@@ -511,6 +511,9 @@ describe('Balanced CI workflow topology, <= 18 leaf-job cap, and branch-protecti
     expect(classify.body).toContain('timeout-minutes: 5')
     expect(classify.body).toContain('node scripts/ci-change-scope.mjs')
     expect(classify.body).toContain('inert_docs_only: ${{ steps.scope.outputs.inert_docs_only }}')
+    expect(classify.body).toContain('PARITY_REQUIRE_EFFORT: ${{ contains(github.event.pull_request.labels.*.name, \'learn-dark-merge\') }}')
+    const workflowRaw = readFileSync(WORKFLOW_PATH, 'utf8')
+    expect(workflowRaw).toMatch(/types:\s*\[[^\]]*synchronize[^\]]*labeled[^\]]*unlabeled[^\]]*\]/u)
 
     // Strictly <= 18 concurrent leaf jobs (both Stage-1 fan-out and total leaf jobs incl. security).
     expect(stage1RunnerCount).toBeLessThanOrEqual(18)

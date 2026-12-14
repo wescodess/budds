@@ -187,6 +187,48 @@ describe('CI change-scope classifier (branch-protection-safe inert-doc fast path
       })
       expect(docOnlyPush.inertDocsOnly).toBe(false)
 
+      // 1b. Adding `learn-dark-merge` label forces full CI so PARITY_REQUIRE_EFFORT runs;
+      // removing the label restores fast path; synchronizing another inert doc commit while labeled stays full CI.
+      const labeledPr = evaluateGitHubActionScope({
+        root: repo,
+        env: {
+          GITHUB_EVENT_NAME: 'pull_request',
+          PR_BASE_SHA: baseSha,
+          PR_HEAD_SHA: docOnlyHead,
+          PARITY_REQUIRE_EFFORT: 'true',
+        },
+      })
+      expect(labeledPr.inertDocsOnly).toBe(false)
+      expect(labeledPr.reason).toBe('learn_dark_merge_label_present')
+
+      const unlabeledPr = evaluateGitHubActionScope({
+        root: repo,
+        env: {
+          GITHUB_EVENT_NAME: 'pull_request',
+          PR_BASE_SHA: baseSha,
+          PR_HEAD_SHA: docOnlyHead,
+          PARITY_REQUIRE_EFFORT: 'false',
+        },
+      })
+      expect(unlabeledPr.inertDocsOnly).toBe(true)
+
+      await writeFile(join(repo, 'docs/agents/notes.md'), '# Notes v2\n')
+      git('add', 'docs/agents/notes.md')
+      git('commit', '-m', 'docs: synchronize notes while dark-merge labeled')
+      const syncedDocHead = git('rev-parse', 'HEAD')
+
+      const syncedLabeledPr = evaluateGitHubActionScope({
+        root: repo,
+        env: {
+          GITHUB_EVENT_NAME: 'pull_request',
+          PR_BASE_SHA: baseSha,
+          PR_HEAD_SHA: syncedDocHead,
+          PARITY_REQUIRE_EFFORT: 'true',
+        },
+      })
+      expect(syncedLabeledPr.inertDocsOnly).toBe(false)
+      expect(syncedLabeledPr.reason).toBe('learn_dark_merge_label_present')
+
       // 2. Rename code -> docs MUST surface original code path via --no-renames and fail closed.
       git('mv', 'app/sample.ts', 'docs/agents/sample.md')
       git('commit', '-m', 'docs: move sample file')

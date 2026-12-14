@@ -81,6 +81,7 @@ export function isInertDocPath(filePath) {
  *   eventName?: string | null,
  *   changedFiles?: readonly unknown[] | null,
  *   diffError?: string | null,
+ *   requireParityEffort?: boolean | string | null,
  * }} input
  */
 export function classifyChangeScope(input = {}) {
@@ -90,6 +91,17 @@ export function classifyChangeScope(input = {}) {
     return {
       inertDocsOnly: false,
       reason: `non_pull_request_event:${eventName || 'unknown'}`,
+      matchedInertFiles: [],
+      nonInertFiles: [],
+    }
+  }
+
+  const requireParityEffort = input.requireParityEffort === true
+    || (typeof input.requireParityEffort === 'string' && input.requireParityEffort.trim().toLowerCase() === 'true')
+  if (requireParityEffort) {
+    return {
+      inertDocsOnly: false,
+      reason: 'learn_dark_merge_label_present',
       matchedInertFiles: [],
       nonInertFiles: [],
     }
@@ -203,6 +215,10 @@ export function evaluateGitHubActionScope(options = {}) {
     return classifyChangeScope({ eventName })
   }
 
+  if (typeof env.PARITY_REQUIRE_EFFORT === 'string' && env.PARITY_REQUIRE_EFFORT.trim().toLowerCase() === 'true') {
+    return classifyChangeScope({ eventName, requireParityEffort: true })
+  }
+
   const diff = readChangedFilesFromGit({
     baseSha: env.PR_BASE_SHA ?? env.GITHUB_BASE_SHA,
     headSha: env.PR_HEAD_SHA ?? env.GITHUB_HEAD_SHA,
@@ -213,6 +229,7 @@ export function evaluateGitHubActionScope(options = {}) {
     eventName,
     changedFiles: diff.files,
     diffError: diff.error,
+    requireParityEffort: env.PARITY_REQUIRE_EFFORT,
   })
 }
 
