@@ -10,7 +10,6 @@ import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../shared/learn-v2-schedu
 import { LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '../shared/learn-v2-formative'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import {
-  LEARN_V2_LEARNER_BRIEF_VERSION,
   buildLearnerBrief,
   sha256LearnDigest,
 } from '../shared/learn-v2-learner-brief'
@@ -177,6 +176,8 @@ async function seedD3Graph(
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: `https://source.example.org/${name}`,
+      contentHash: sha256LearnDigest(`source-content-${name}`),
       createdAt: NOW,
     })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -445,20 +446,20 @@ async function seedD3Graph(
   })
 }
 
-describe('Phase D3 default-off gates, epoch registry, and schema/manifest index integrity', () => {
-  test('Phase D teaching stays strictly default-off with empty approved epochs', async () => {
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
-    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
+describe('Phase D3 gates, epoch registry, and schema/manifest index integrity', () => {
+  test('Phase D teaching ships enabled with the initial M1 closed-beta epoch', async () => {
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
-    expect(isPhaseDTeachingEnabled('today')).toBe(false)
-    expect(isPhaseDTeachingEnabled('canvas')).toBe(false)
-    expect(isAnyPhaseDTeachingEnabled()).toBe(false)
-    expect(resolvePhaseDTeachingGate('today')).toMatchObject({ status: 'unavailable', reasonCode: 'phase_d_teaching_disabled' })
-    expect(resolvePhaseDTeachingGate('canvas')).toMatchObject({ status: 'unavailable', reasonCode: 'phase_d_teaching_disabled' })
+    expect(isPhaseDTeachingEnabled('today')).toBe(true)
+    expect(isPhaseDTeachingEnabled('canvas')).toBe(true)
+    expect(isAnyPhaseDTeachingEnabled()).toBe(true)
+    expect(resolvePhaseDTeachingGate('today')).toEqual({ status: 'enabled' })
+    expect(resolvePhaseDTeachingGate('canvas')).toEqual({ status: 'enabled' })
 
     const t = convexTest(schema, modules)
     const g = await seedD3Graph(t, OWNER.tokenIdentifier, 'Gate')
@@ -536,13 +537,9 @@ describe('Phase D3 default-off gates, epoch registry, and schema/manifest index 
         providerModel: 'openrouter/model-a',
       },
     }))
-    expect(result).toEqual({
-      status: 'unavailable',
-      policyVersion: LEARN_V2_LEARNER_BRIEF_VERSION,
-      reasonCode: 'phase_d_teaching_disabled',
-    })
+    expect(result).toMatchObject({ status: 'frozen' })
     const snapshotCount = await t.run(async ctx => (await ctx.db.query('learnLearnerBriefSnapshots').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).take(8)).length)
-    expect(snapshotCount).toBe(0)
+    expect(snapshotCount).toBe(1)
   })
 
   test('schema, storage manifest, and LEARN_V2_CONTRACT agree with zero v.any() and every index executes over seeded rows', async () => {

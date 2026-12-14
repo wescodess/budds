@@ -156,6 +156,8 @@ describe('registered server-derived help admission', () => {
       await ctx.db.patch(other.rows.learnAssessmentOpportunities, { phase: 'cancelled' })
       for (const id of [other.sourceIdentityId, s.f.sourceIdentityId]) await ctx.db.patch(id, {
         origin: 'user_url', folderDocumentId: undefined, externalKey: 'https://shared.example/rule', canonicalUrl: 'https://shared.example/rule' })
+      for (const snapshotId of [other.sourceSnapshotId, s.f.sourceSnapshotId]) await ctx.db.patch(snapshotId, {
+        privateLocator: 'https://shared.example/rule' })
     })
     expect(await s.admit([{ kind: 'source_snapshot', id: other.sourceSnapshotId }])).toMatchObject({ status: 'denied', reasonCode: 'test_open' })
   })

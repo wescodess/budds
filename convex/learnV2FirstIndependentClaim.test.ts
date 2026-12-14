@@ -595,9 +595,9 @@ test('round-trips unresolved and linked claims through normalized report storage
   expect((await f.t.run(ctx => ctx.db.get(f.f.rows.learnMeasurementReportRows)))?.snapshot).toEqual(linked)
 })
 
-test('records the ordinary first Independent basis without a delayed opportunity or cold pair, with all capabilities off', async () => {
+test('records the ordinary first Independent basis without a delayed opportunity or cold pair', async () => {
   const f = await fixture()
-  expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(value => value === false)).toBe(true)
+  expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(Boolean)).toBe(true)
   expect(await f.write(f.claim)).toBe(2)
   const rows = await f.facts()
   expect(resolveLearnReportFirstSlotV2(envelope(rows[1]!))).toEqual(f.claim)

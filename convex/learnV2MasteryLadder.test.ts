@@ -73,9 +73,12 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-      get responses() {
-        return flags.responses
-      },
+      get enrollment() { return flags.responses },
+      get delivery() { return flags.responses },
+      get responses() { return flags.responses },
+      get scoring() { return flags.responses },
+      get reports() { return flags.responses },
+      get todayCanvasChecks() { return flags.responses },
     },
   }
 })
@@ -91,10 +94,24 @@ vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
     },
     LEARN_PHASE_E_CAPABILITIES: {
       ...actual.LEARN_PHASE_E_CAPABILITIES,
-      get masteryLadder() {
-        return flags.masteryLadder
-      },
+      conceptIdentity: false,
+      fsrsReviewClock: false,
+      get masteryLadder() { return flags.masteryLadder },
+      learnerModel: false,
+      learnerBriefModelContext: false,
+      proofOfLearningUi: false,
     },
+  }
+})
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_G_CAPABILITIES: false,
+    LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(
+      Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false]),
+    ),
   }
 })
 
@@ -103,6 +120,10 @@ vi.mock('./lib/learnV2TeachingEpochRegistry', async (importOriginal) => {
   flags.actualPhaseEAdmission = actual.LEARN_TEACHING_ADMISSION_CONTROLS.phaseEAdmission
   return {
     ...actual,
+    LEARN_TEACHING_ADMISSION_CONTROLS: {
+      ...actual.LEARN_TEACHING_ADMISSION_CONTROLS,
+      get phaseEAdmission() { return flags.hasPhaseE && flags.masteryLadder },
+    },
     getFrozenLearnTeachingEpoch: (epochId: string, digest: string) => {
       const mocked = flags.epochs.get(`${epochId}:${digest}`)
       if (mocked) return mocked
@@ -315,6 +336,7 @@ async function seedScope(
     learningVoidId,
     origin: 'user_url',
     externalKey: 'doc:physics-ch7',
+    canonicalUrl: 'https://physics.example.invalid/ch7',
     title: 'Classical Mechanics Ch. 7',
   })
 
@@ -331,6 +353,7 @@ async function seedScope(
       recordRevision: 1,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      privateLocator: 'https://physics.example.invalid/ch7',
       contentHash: DIGEST_64,
       sourceRevision: `rev-${i + 1}`,
       rightsStatus: 'permitted',
@@ -839,10 +862,10 @@ async function seedScoredAssessment(
 }
 
 describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () => {
-  test('enforces #642 flag-off parity with zero DB reads and zero DB writes when Phase E flags are off', async () => {
-    expect(flags.actualHasPhaseE).toBe(false)
-    expect(flags.actualMasteryLadder).toBe(false)
-    expect(flags.actualPhaseEAdmission).toBe(false)
+  test('enforces #642 flag-off rollback parity with zero DB reads and zero DB writes when Phase E flags are off (while shipped M1 defaults are ON)', async () => {
+    expect(flags.actualHasPhaseE).toBe(true)
+    expect(flags.actualMasteryLadder).toBe(true)
+    expect(flags.actualPhaseEAdmission).toBe(true)
 
     const throwingDb = new Proxy({}, {
       get(_target, prop) {

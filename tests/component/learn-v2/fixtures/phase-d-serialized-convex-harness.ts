@@ -471,6 +471,7 @@ export async function seedD15PhaseDGraph(
       blueprintRevisionId,
       objectiveId: targetObjectiveId,
       revision: 1,
+      publicSourceAuditStatus: 'folder_only',
       status: 'published',
       contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
       proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,

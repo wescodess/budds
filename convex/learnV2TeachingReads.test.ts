@@ -23,7 +23,13 @@ const policy = vi.hoisted(() => ({ responses: true }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return policy.responses } } }
+})
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+vi.mock('../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(k => [k, false])) }
 })
 const modules = import.meta.glob('./**/*.ts')
 beforeEach(() => { policy.responses = true; vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'teaching-read-signal-fixture'); vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN','fixture-worker-token-000000000000000000000'); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001) })

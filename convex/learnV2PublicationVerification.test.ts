@@ -1319,6 +1319,7 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
         learningVoidId,
         origin: 'user_url',
         externalKey: 'https://physics.example.org/textbook-ch4',
+        canonicalUrl: 'https://physics.example.org/textbook-ch4',
       })
       const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
         userId,
@@ -1331,6 +1332,8 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://physics.example.org/textbook-ch4',
+        contentHash: 'a'.repeat(64),
         createdAt: now,
       })
       // Two excerpts for the SAME snapshot — verify the helper reads the EXACT pinned 2nd excerpt!

@@ -72,7 +72,7 @@ afterEach(() => {
 
 describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)', () => {
   test('all 6 public endpoints short-circuit with literally 0 DB reads and 0 writes when HAS_PHASE_G_CAPABILITIES === false', async () => {
-    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+    expect(phaseGFlags.actualHasPhaseG).toBe(true)
     phaseGFlags.enabled = false
 
     const t = convexTest(schema, modules)

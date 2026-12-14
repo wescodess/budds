@@ -12,11 +12,11 @@ import {
   LEARN_PHASE_G_STORAGE_VERSION,
 } from './learn-phase-g-capabilities'
 
-describe('Phase G default-off capability boundary (#642 dark-merge bar)', () => {
-  test('ships every Phase G capability flag off and locks HAS_PHASE_G_CAPABILITIES', () => {
+describe('Phase G M1 Closed-Beta capability boundary (#817)', () => {
+  test('ships every Phase G capability flag on and locks HAS_PHASE_G_CAPABILITIES', () => {
     expect(Object.isFrozen(LEARN_PHASE_G_CAPABILITIES)).toBe(true)
-    expect(Object.values(LEARN_PHASE_G_CAPABILITIES).every(flag => flag === false)).toBe(true)
-    expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
+    expect(Object.values(LEARN_PHASE_G_CAPABILITIES).every(flag => flag === true)).toBe(true)
+    expect(HAS_PHASE_G_CAPABILITIES).toBe(true)
     expect(HAS_PHASE_G_CAPABILITIES).toBe(Object.values(LEARN_PHASE_G_CAPABILITIES).some(Boolean))
   })
 

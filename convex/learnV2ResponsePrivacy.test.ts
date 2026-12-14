@@ -12,6 +12,7 @@ const policy = vi.hoisted(() => ({ responses: true }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return policy.responses } } }
 })
 
@@ -70,7 +71,8 @@ async function fixture(kind: 'ordinary' | 'measurement' | 'calibration' = 'ordin
     await ctx.db.patch(context.studyPlanRevisionId, { status: 'accepted', blueprintRevisionId: capability.blueprintRevisionId, blueprintRecordRevision: 1 })
     await ctx.db.patch(context.studySessionId, { status: 'in_progress', startedSessionContentId: context.sessionContentId, startedSessionContentRevision: 1, assistanceRevision: 0 })
     await ctx.db.patch(context.sessionContentId, { blueprintRevisionId: capability.blueprintRevisionId, objectiveId: capability.objectiveId,
-      studyPlanRevisionId: context.studyPlanRevisionId, inputDigest: HASH, generatorVersion: context.generatorVersion, assessmentRubricSnapshot: JSON.stringify(rubric) })
+      studyPlanRevisionId: context.studyPlanRevisionId, inputDigest: HASH, generatorVersion: context.generatorVersion, assessmentRubricSnapshot: JSON.stringify(rubric),
+      publicSourceAuditStatus: 'folder_only' })
     await ctx.db.insert('sessionContentBlocks', { userId: OWNER.tokenIdentifier, sessionContentId: context.sessionContentId, order: 0, kind: 'transfer_challenge', content: prompt })
     const claim = await ctx.db.insert('sessionContentClaims', { userId: OWNER.tokenIdentifier, sessionContentId: context.sessionContentId, order: 0, claim: 'A verified rule' })
     await ctx.db.insert('learnClaimSupports', { userId: OWNER.tokenIdentifier, sessionContentClaimId: claim, sourceExcerptId: f.sourceExcerptId,

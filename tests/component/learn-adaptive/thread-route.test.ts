@@ -9,6 +9,11 @@ const capabilities = vi.hoisted(() => ({ responses: false }) as Record<string, b
 vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
   Object.assign(capabilities, { ...actual.LEARN_MEASUREMENT_CAPABILITIES, responses: capabilities.responses })
+  Object.defineProperty(capabilities, 'todayCanvasChecks', {
+    configurable: true,
+    enumerable: true,
+    get: () => capabilities.responses,
+  })
   return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: capabilities }
 })
 

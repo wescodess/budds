@@ -34,14 +34,20 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
       return phaseGFlags.enabled
     },
     get LEARN_PHASE_G_CAPABILITIES() {
-      return {
-        ...actual.LEARN_PHASE_G_CAPABILITIES,
-        sharedReservationLedger: phaseGFlags.enabled,
-        discoveryWaterfall: phaseGFlags.enabled,
-        sharedPublicSourceCache: phaseGFlags.enabled,
-      }
+      return Object.fromEntries(
+        Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(key => [key, phaseGFlags.enabled]),
+      )
     },
   }
+})
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: Object.fromEntries(Object.keys(value.LEARN_MEASUREMENT_CAPABILITIES).map(k => [k, false])) }
+})
+vi.mock('../shared/learn-phase-e-capabilities', async original => {
+  const value = await original<typeof import('../shared/learn-phase-e-capabilities')>()
+  return { ...value, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: Object.fromEntries(Object.keys(value.LEARN_PHASE_E_CAPABILITIES).map(k => [k, false])) }
 })
 
 const modules = import.meta.glob('./**/*.ts')
@@ -3652,8 +3658,9 @@ describe('Learn V2 source lifecycle', () => {
     const afterUnrelated = await measureUnrelated()
     expect(afterUnrelated.res).toEqual(baselineUnrelated.res)
     // R3b #1: exact post-backfill rollback cost parity (zero duplicate live public-rights check in canReadSourceEvidence;
-    // +19 bytes vs pre-#867 3065 from additive `rightsKeysIndexed: true` on the backfilled snapshot, 17 queries / 7 docs unchanged).
-    expect(afterUnrelated.cost).toEqual([17, 7, 3084])
+    // +19 bytes vs pre-#867 3065 from additive `rightsKeysIndexed: true` on the backfilled snapshot,
+    // and -4 DB queries from transaction-scoped phaseGSharedPublicSources read dedup, 7 docs unchanged).
+    expect(afterUnrelated.cost).toEqual([13, 7, 3084])
 
     // Verify listSources (both status-filtered and unfiltered) also avoids duplicate live public-rights checks.
     const listFilteredFirstPage = await owner.query(api.learnV2Sources.listSources, {
@@ -3676,7 +3683,7 @@ describe('Learn V2 source lifecycle', () => {
     })
     expect(listFilteredCost.firstId).toBe(firstUnrelated.sourceSnapshotId)
     expect(listFilteredCost.firstLocator).toBeDefined()
-    expect(listFilteredCost.cost).toEqual([17, 7, 3084])
+    expect(listFilteredCost.cost).toEqual([13, 7, 3084])
 
     const listUnfilteredCost = await owner.query(async (ctx) => {
       const res = await ctx.runQuery(api.learnV2Sources.listSources, {
@@ -3692,7 +3699,7 @@ describe('Learn V2 source lifecycle', () => {
     })
     expect(listUnfilteredCost.firstId).toBe(firstUnrelated.sourceSnapshotId)
     expect(listUnfilteredCost.firstLocator).toBeDefined()
-    expect(listUnfilteredCost.cost).toEqual([17, 7, 3084])
+    expect(listUnfilteredCost.cost).toEqual([13, 7, 3084])
 
     // 4. Overflow case: 10 matching unkeyed snapshots for the SAME withdrawn URL exceed the 8-row sync purge budget;
     //    rows #9 and #10 MUST ALREADY withhold hash/locator/excerpt BEFORE continuations drain AND stay suppressed after!

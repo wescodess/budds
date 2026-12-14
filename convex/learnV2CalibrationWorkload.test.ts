@@ -718,10 +718,10 @@ afterAll(() => {
 })
 
 describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex integration', { timeout: 20_000 }, () => {
-  test('1. Default-off baseline parity: production controls stay off and v1 scheduling runs with zero discount or D7 audit writes', async () => {
-    expect(flags.actualEpochCount).toBe(0)
-    expect(flags.actualControls.phaseDAdmission).toBe(false)
-    expect(flags.actualControls.phaseDCanvasAdmission).toBe(false)
+  test('1. Rollback baseline parity: production controls reflect M1 Closed-Beta and off-mode v1 scheduling runs with zero discount or D7 audit writes', async () => {
+    expect(flags.actualEpochCount).toBe(1)
+    expect(flags.actualControls.phaseDAdmission).toBe(true)
+    expect(flags.actualControls.phaseDCanvasAdmission).toBe(true)
 
     const fx = await seedCalibrationVoid()
     await seedCanonicalCalibrationAttempt(fx, 'A', { scorePercent: 95 })

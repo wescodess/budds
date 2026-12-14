@@ -115,6 +115,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
         if (prop === 'scoring') return registryControl.measurement.scoring
         if (prop === 'delivery') return registryControl.measurement.delivery
         if (prop === 'enrollment') return registryControl.measurement.enrollment
+        if (prop === 'todayCanvasChecks') return false
         return Reflect.get(target, prop, receiver)
       },
     }),
@@ -130,7 +131,7 @@ vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
     },
     LEARN_PHASE_E_CAPABILITIES: new Proxy({ ...actual.LEARN_PHASE_E_CAPABILITIES }, {
       get(target, prop, receiver) {
-        if (registryControl.phaseEEnabled && typeof Reflect.get(target, prop, receiver) === 'boolean') return true
+        if (typeof Reflect.get(target, prop, receiver) === 'boolean') return registryControl.phaseEEnabled
         return Reflect.get(target, prop, receiver)
       },
     }),
@@ -297,9 +298,10 @@ afterEach(() => {
 })
 
 describe('#817 treatment routing signal on learnV2Access.status', () => {
-  test('default controls stay closed and every account receives the exact unchanged allowed status', async () => {
+  test('M1 closed-beta controls are open by default, and closed admission gives every account the exact unchanged allowed status', async () => {
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
-    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(false)
+    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(true)
+    registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }
     const t = convexTest(schema, modules)
     const ordinary = await setupUser(t, ORDINARY)
     const treatment = await setupUser(t, TREATMENT, treatmentEpoch)
@@ -308,6 +310,7 @@ describe('#817 treatment routing signal on learnV2Access.status', () => {
   })
 
   test('only approved treatment members see the signal while admission is open, with zero extra reads', async () => {
+    registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }
     const t = convexTest(schema, modules)
     const ordinary = await setupUser(t, ORDINARY)
     const treatment = await setupUser(t, TREATMENT, treatmentEpoch)
@@ -929,6 +932,7 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
         objectiveId: seeded.targetObjectiveId,
         revision: 1,
         status: 'published',
+        publicSourceAuditStatus: 'folder_only',
         assessmentPurpose: 'retained_transfer',
         inputDigest: sha256LearnDigest('fc1-delayed-content'),
         generatorVersion: 'learn-v2.session-content-generator.v2',

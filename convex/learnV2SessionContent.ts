@@ -4216,11 +4216,29 @@ export const beginSessionContentGeneration = internalMutation({
       await block(ctx, job, "input_revision_conflict");
       return { status: "blocked" as const, revision: job.revision + 1 };
     }
-    const isPhaseDBegin = !loadedInput.assessment
+    const eligibleForPhaseDBegin = !loadedInput.assessment
       && !isTestOnlyMeasurementSession(loadedInput.session)
       && !hasStoredPilotScope(loadedInput.session)
-      && !hasStoredPilotScope(job)
-      && (job.briefSnapshotId !== undefined || isPhaseDTeachingJobActive(loadedInput.session, job));
+      && !hasStoredPilotScope(job);
+    const hasPhaseDAccountCatalog = eligibleForPhaseDBegin
+      && job.briefSnapshotId === undefined
+      && loadedInput.session.teachingExecutionRef === undefined
+      && job.teachingExecutionRef === undefined
+      && isPhaseDTeachingJobActive(loadedInput.session, job)
+      ? (await ctx.db.query("learnAssessmentCatalogs").withIndex("by_userId", q => q.eq("userId", args.tokenIdentifier)).first()) !== null
+      : false;
+    const isPhaseDBegin = eligibleForPhaseDBegin
+      && (
+        job.briefSnapshotId !== undefined
+        || (
+          isPhaseDTeachingJobActive(loadedInput.session, job)
+          && (
+            loadedInput.session.teachingExecutionRef !== undefined
+            || job.teachingExecutionRef !== undefined
+            || hasPhaseDAccountCatalog
+          )
+        )
+      );
     if (
       job.teachingExecutionRef !== undefined
       || isLearnOpenWeightRoutingEnabled()
@@ -4733,6 +4751,7 @@ async function handleDispatchMarkerRefusal(
     useGuardedBlock?: boolean;
     now: number;
     revoked?: boolean;
+    evidenceUnavailable?: boolean;
     reconciliationStateOnFresh?: "not_required";
     invalidateBriefOnInFlightReplay?: boolean;
   },
@@ -4747,6 +4766,15 @@ async function handleDispatchMarkerRefusal(
         options.now,
       );
     }
+    return;
+  }
+  if (options.evidenceUnavailable) {
+    await settleEvidenceUnavailableSessionContentJob(
+      ctx,
+      job,
+      options.guard,
+      options.reconciliationStateOnFresh,
+    );
     return;
   }
   if (options.revoked) {
@@ -5196,7 +5224,15 @@ export async function markSessionContentDispatchStartedInTx(
     && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
   ) {
     if (args.dispatchProtocolVersion === 2) {
-      await settleEvidenceUnavailableSessionContentJob(ctx, job, guard);
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isCall1InFlightReplay,
+        reason: "evidence_unavailable",
+        guard,
+        now,
+        evidenceUnavailable: true,
+        reconciliationStateOnFresh: "not_required",
+        invalidateBriefOnInFlightReplay: true,
+      });
       return { status: "blocked" as const, reason: "evidence_unavailable" as const };
     }
     throw new LearnSessionContentInputError("evidence_unavailable");
@@ -5560,7 +5596,15 @@ export async function markSessionContentHeldOutDispatchStartedInTx(
     (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === "web_tracked")
     && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
   ) {
-    await settleEvidenceUnavailableSessionContentJob(ctx, job, guard, "not_required");
+    await handleDispatchMarkerRefusal(ctx, job, {
+      isInFlightReplay: isHeldOutInFlightReplay,
+      reason: "evidence_unavailable",
+      guard,
+      now,
+      evidenceUnavailable: true,
+      reconciliationStateOnFresh: "not_required",
+      invalidateBriefOnInFlightReplay: true,
+    });
     return { status: "blocked" as const, reason: "evidence_unavailable" as const };
   }
 
@@ -5780,7 +5824,14 @@ export const markSessionContentDispatchStarted = internalMutation({
       && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
     ) {
       if (args.dispatchProtocolVersion === 2) {
-        await settleEvidenceUnavailableSessionContentJob(ctx, job);
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: isCall1InFlightReplay,
+          reason: "evidence_unavailable",
+          now,
+          evidenceUnavailable: true,
+          reconciliationStateOnFresh: "not_required",
+          invalidateBriefOnInFlightReplay: true,
+        });
         return { status: "blocked" as const, reason: "evidence_unavailable" as const };
       }
       throw new LearnSessionContentInputError("evidence_unavailable");
@@ -6040,7 +6091,15 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
   ) {
     if (args.dispatchProtocolVersion === 2) {
-      await settleEvidenceUnavailableSessionContentJob(ctx, job, guard);
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isVerifierInFlightReplay,
+        reason: "evidence_unavailable",
+        guard,
+        now,
+        evidenceUnavailable: true,
+        reconciliationStateOnFresh: "not_required",
+        invalidateBriefOnInFlightReplay: true,
+      });
       return { status: "blocked" as const, reason: "evidence_unavailable" as const };
     }
     throw new LearnSessionContentInputError("evidence_unavailable");
@@ -6269,7 +6328,14 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
     ) {
       if (args.dispatchProtocolVersion === 2) {
-        await settleEvidenceUnavailableSessionContentJob(ctx, job);
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: verifierTransition === "replay" || (isVerifierInFlightReplay && job.briefSnapshotId !== undefined),
+          reason: "evidence_unavailable",
+          now,
+          evidenceUnavailable: true,
+          reconciliationStateOnFresh: "not_required",
+          invalidateBriefOnInFlightReplay: true,
+        });
         return { status: "blocked" as const, reason: "evidence_unavailable" as const };
       }
       throw new LearnSessionContentInputError("evidence_unavailable");
@@ -10324,8 +10390,42 @@ export const retrySessionContentGeneration = mutation({
     const { priorJob } = eligibility;
     const trackRetryPublicSources = priorJob.publicSourceAuditStatus === "web_tracked"
       || ((HAS_PHASE_G_CAPABILITIES || (priorJob.publicSourceAuditStatus === undefined && isVoidDownstreamAuditPending(learningVoid))) && blueprint.sourcePolicy !== "folder_only");
-    if (trackRetryPublicSources && !(await verifySessionContentJobPublicSourcesLive(ctx, userId, priorJob, learningVoid))) {
-      throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+    let retrySupportingSourceIds = priorJob.dispatchSupportingSourceSnapshotIds;
+    if (trackRetryPublicSources) {
+      if (priorJob.status === "blocked" && priorJob.terminalReason === "evidence_unavailable") {
+        const forceCanonicalCheck = priorJob.publicSourceAuditStatus === "web_tracked"
+          || (priorJob.publicSourceAuditStatus === undefined && isVoidDownstreamAuditPending(learningVoid));
+        const surviving: Id<"learnSourceSnapshots">[] = [];
+        for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
+          const snapshot = await ctx.db.get(sourceId);
+          if (
+            !snapshot
+            || snapshot.userId !== userId
+            || snapshot.learningVoidId !== learningVoid._id
+            || snapshot.status !== "user_accepted"
+            || (snapshot.effectiveStatus !== undefined && snapshot.effectiveStatus !== "user_accepted")
+            || snapshot.conflictStatus !== "clear"
+            || snapshot.evidencePurgedAt !== undefined
+            || snapshot.rightsStatus === "prohibited"
+          ) {
+            continue;
+          }
+          const identity = await ctx.db.get(snapshot.sourceIdentityId);
+          if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoid._id) {
+            continue;
+          }
+          if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { forceCanonicalCheck })) {
+            continue;
+          }
+          surviving.push(sourceId);
+        }
+        if (surviving.length === 0) {
+          throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+        }
+        retrySupportingSourceIds = surviving;
+      } else if (!(await verifySessionContentJobPublicSourcesLive(ctx, userId, priorJob, learningVoid))) {
+        throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+      }
     }
     const retryJobPublicSourceAuditStatus = trackRetryPublicSources
       ? ("web_tracked" as const)
@@ -10490,7 +10590,7 @@ export const retrySessionContentGeneration = mutation({
       sessionId: String(session._id),
       sessionRevision,
       objectiveId: String(session.primaryObjectiveId),
-      sourceIds: priorJob.dispatchSupportingSourceSnapshotIds.map(String).sort(),
+      sourceIds: retrySupportingSourceIds.map(String).sort(),
     });
     if (priorJob.status === "blocked") await ctx.db.patch(priorJob._id, {
       status: "failed",
@@ -10519,7 +10619,7 @@ export const retrySessionContentGeneration = mutation({
       expectedBlueprintRecordRevision: blueprint.recordRevision,
       expectedSessionRevision: sessionRevision,
       attempts: 0,
-      dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+      dispatchSupportingSourceSnapshotIds: retrySupportingSourceIds,
       ...(retryJobPublicSourceAuditStatus ? { publicSourceAuditStatus: retryJobPublicSourceAuditStatus } : {}),
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
       providerModel: isLearnOpenWeightRoutingEnabled()
@@ -10621,6 +10721,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     ) {
       await closeUnplayableTodayChecks(ctx, userId, lesson);
     }
+    let recordedMeasurementExclusion = false;
     if (resolved && resolved.kind !== 'ordinary') {
       if (!Number.isSafeInteger(args.expectedSessionRevision) || args.expectedSessionRevision < 1
         || !Number.isSafeInteger(args.expectedContentRevision) || args.expectedContentRevision < 1) throw new LearnSessionContentInputError('Expected session revision is invalid');
@@ -10673,9 +10774,11 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
           }
         }
       }
-      const assessment = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' && !precheckedPrior
+      const preparedUnpreparedLesson = lesson?.own.kind === 'unprepared' && resolved.kind !== 'blocked' && !precheckedPrior;
+      const assessment = preparedUnpreparedLesson
         ? await prepareTodayLesson(ctx, userId, session, args.entryPoint ?? 'today')
         : resolved;
+      recordedMeasurementExclusion = preparedUnpreparedLesson && assessment.kind === 'ordinary';
       const receipt = (current: Exclude<TodayAssessment, { kind: 'ordinary' }>, reasonCode?: string,
         deliveryGrant: Awaited<ReturnType<typeof grantLearnAssessmentDeliveryForOwner>> | null = null) => ({ status: 'assessment' as const,
         sessionContentId: content._id, sessionContentRevision: content.revision, assessment: todayAssessmentSummary(current, reasonCode), deliveryGrant });
@@ -10956,6 +11059,9 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         throw new LearnSessionContentInputError("Study session is not ready");
       }
       if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true, undefined, false, blueprint, learningVoid)) {
+        if (recordedMeasurementExclusion) {
+          return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
+        }
         throw new LearnSessionContentInputError("Published session content evidence is unavailable");
       }
     }
@@ -10966,6 +11072,9 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         learningVoid,
       });
       if (!livePublic.ok) {
+        if (recordedMeasurementExclusion) {
+          return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
+        }
         throw new LearnSessionContentInputError("Published session content evidence is unavailable");
       }
       verifiedPublicSourceIds = livePublic.publicSourceSnapshotIds;

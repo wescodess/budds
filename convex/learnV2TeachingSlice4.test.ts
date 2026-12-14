@@ -326,12 +326,12 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('D1 Slice 4: schema classification and default-off controls', () => {
-  test('adds optional teachingExecutionRef to the exact 7 Slice 4 tables and keeps controls default-off', () => {
+describe('D1 Slice 4: schema classification and M1 closed-beta controls', () => {
+  test('adds optional teachingExecutionRef to the exact 7 Slice 4 tables and reflects M1 closed-beta controls', () => {
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
 
     const slice4Tables = Object.entries(LEARN_TEACHING_FIELD_CLASSIFICATION)
@@ -426,6 +426,7 @@ describe('D1 Slice 4: end-to-end treatment propagation, rollback continuation, a
         learningVoidId,
         origin: 'user_url',
         externalKey: 's4-thermo-src',
+        canonicalUrl: 'https://physics.example/thermo',
         publicLocator: 'https://physics.example/thermo',
         title: 'First Law Notes',
       })
@@ -441,6 +442,8 @@ describe('D1 Slice 4: end-to-end treatment propagation, rollback continuation, a
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
         publicLocator: 'https://physics.example/thermo',
+        privateLocator: 'https://physics.example/thermo',
+        contentHash: sha256LearnDigest('s4-thermo-src'),
         createdAt: BASE_NOW,
       })
       const excerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -1670,17 +1673,17 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
       const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
         userId: LEARNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'ret-src',
-        publicLocator: 'https://example.test/ret', title: 'Ret Source',
+        canonicalUrl: 'https://example.test/ret', publicLocator: 'https://example.test/ret', title: 'Ret Source',
       })
       const purgedSourceId = await ctx.db.insert('learnSourceSnapshots', {
         userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
         revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
-        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+        rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.test/ret', contentHash: sha256LearnDigest('ret-src-1'), createdAt: BASE_NOW,
       })
       const keptSourceId = await ctx.db.insert('learnSourceSnapshots', {
         userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
         revision: 2, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
-        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+        rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.test/ret', contentHash: sha256LearnDigest('ret-src-2'), createdAt: BASE_NOW,
       })
       const s1 = await ctx.db.insert('studySessions', {
         userId: LEARNER.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId,
@@ -1814,23 +1817,27 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       })
       const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
         userId: LEARNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'r1-src-key',
-        publicLocator: 'https://physics.example/r1', title: 'R1 Notes',
+        canonicalUrl: 'https://physics.example/r1', publicLocator: 'https://physics.example/r1', title: 'R1 Notes',
       })
       const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
         userId: LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId,
         revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted', conflictStatus: 'clear', publicLocator: 'https://physics.example/r1',
+        privateLocator: 'https://physics.example/r1', contentHash: sha256LearnDigest('r1-src-key'),
         createdAt: BASE_NOW,
       })
       const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
         userId: LEARNER.tokenIdentifier, sourceSnapshotId, locator: 'p:1',
         excerpt: 'Energy is conserved in closed systems.', rightsStatus: 'permitted',
       })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: LEARNER.tokenIdentifier, objectiveId, sourceSnapshotId, coverage: 'strong',
+      })
       // P1-1: Unstamped learnJobs pointing to D-stamped learningVoid + blueprint!
       const splitBpJobId = await ctx.db.insert('learnJobs', {
         userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, type: 'blueprint_generation',
         status: 'leased', revision: 2, leaseToken: 'split-bp-lease', leaseExpiresAt: BASE_NOW - 5_000,
-        idempotencyKey: 'r1_split_bp_job', attempts: 0, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        idempotencyKey: 'r1_split_bp_job', attempts: 0, publicSourceAuditStatus: 'not_web', createdAt: BASE_NOW, updatedAt: BASE_NOW,
       })
       const studyPlanId = await ctx.db.insert('studyPlans', {
         userId: LEARNER.tokenIdentifier, learningVoidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW,
@@ -1870,6 +1877,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
         userId: LEARNER.tokenIdentifier, studySessionId: carriedSessionId, studyPlanRevisionId: oldPlanRevId,
         blueprintRevisionId, objectiveId, revision: 1, status: 'published', inputDigest: 'sha256:r1-input',
         generatorVersion: 'learn-v2.session-content.v1', teachingExecutionRef: stampA,
+        publicSourceSnapshotIds: [sourceSnapshotId], publicSourceAuditStatus: 'web_tracked',
         createdAt: BASE_NOW, publishedAt: BASE_NOW,
       })
       for (const [order, kind] of LEARN_V2_MASTERY_LOOP_BLOCKS.entries()) {
@@ -1919,13 +1927,13 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
         await ctx.db.insert('learnJobs', {
           userId: LEARNER.tokenIdentifier, learningVoidId, blueprintRevisionId, type: 'blueprint_generation',
           status: 'leased', revision: 2, leaseToken: `stuck-split-${i}`, leaseExpiresAt: BASE_NOW - 20_000 + i,
-          idempotencyKey: `r1_stuck_split_${i}`, attempts: 0, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+          idempotencyKey: `r1_stuck_split_${i}`, attempts: 0, publicSourceAuditStatus: 'not_web', createdAt: BASE_NOW, updatedAt: BASE_NOW,
         })
       }
       const ordinaryExpiredBpJobId = await ctx.db.insert('learnJobs', {
         userId: BASELINE_LEARNER.tokenIdentifier, learningVoidId: baseVoid._id, blueprintRevisionId: baseBp._id,
         type: 'blueprint_generation', status: 'leased', revision: 2, leaseToken: 'ord-bp-lease',
-        leaseExpiresAt: BASE_NOW - 1_000, idempotencyKey: 'r1_ord_bp_job', attempts: 0,
+        leaseExpiresAt: BASE_NOW - 1_000, idempotencyKey: 'r1_ord_bp_job', attempts: 0, publicSourceAuditStatus: 'not_web',
         createdAt: BASE_NOW, updatedAt: BASE_NOW,
       })
 
@@ -2359,6 +2367,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
           learningVoidId: voidId,
           origin: 'user_url',
           externalKey: 'treatment-ow-src',
+          canonicalUrl: 'https://example.edu/momentum',
           publicLocator: 'https://example.edu/momentum',
           title: 'Momentum Notes',
         })
@@ -2372,6 +2381,8 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
           effectiveStatus: 'user_accepted',
           conflictStatus: 'clear',
           rightsStatus: 'permitted',
+          privateLocator: 'https://example.edu/momentum',
+          contentHash: sha256LearnDigest('treatment-ow-src'),
           createdAt: BASE_NOW,
         })
         await ctx.db.insert('learnObjectiveSources', {
@@ -2786,6 +2797,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
           learningVoidId: voidId,
           origin: 'user_url',
           externalKey: `phase-d-treat-src-${suffix}`,
+          canonicalUrl: `https://example.edu/momentum-${suffix}`,
           publicLocator: `https://example.edu/momentum-${suffix}`,
           title: 'Momentum Notes',
         })
@@ -2800,6 +2812,8 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
           effectiveStatus: 'user_accepted',
           conflictStatus: 'clear',
           rightsStatus: 'permitted',
+          privateLocator: `https://example.edu/momentum-${suffix}`,
+          contentHash: sha256LearnDigest(`phase-d-treat-src-${suffix}`),
           createdAt: BASE_NOW,
         })
         await ctx.db.insert('learnObjectiveSources', {

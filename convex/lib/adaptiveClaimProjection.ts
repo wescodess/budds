@@ -204,17 +204,29 @@ export async function loadAdaptiveClaimProjection(
           : null,
       },
     })
-    if (manifestWithdrawn || (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: resolvedLearningVoid }))) {
+    if (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: resolvedLearningVoid })) {
       return {
         ...projected,
         claimText: null,
         claimStatus: 'unknown' as const,
-        integrityState: 'unavailable' as const,
+        integrityState: projected.integrityState === 'accepted' ? 'unavailable' as const : projected.integrityState,
         source: { ...projected.source, locator: null },
       }
     }
     return projected
   }))
+
+  if (manifestWithdrawn) {
+    const hasSpecificFailure = claims.some(claim => claim.integrityState !== 'accepted')
+    const redactedClaims = claims.map(claim => ({
+      ...claim,
+      claimText: null,
+      claimStatus: 'unknown' as const,
+      integrityState: hasSpecificFailure ? claim.integrityState : 'unavailable' as const,
+      source: { ...claim.source, locator: null },
+    }))
+    return { claims: redactedClaims, integrityState: aggregateIntegrity(redactedClaims.map(claim => claim.integrityState)) }
+  }
 
   return { claims, integrityState: aggregateIntegrity(claims.map(claim => claim.integrityState)) }
 }

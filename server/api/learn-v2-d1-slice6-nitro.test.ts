@@ -37,7 +37,7 @@ const modules = import.meta.glob('../../convex/**/*.ts')
 const registryControl = vi.hoisted(() => ({
   approvedEpochs: [] as LearnTeachingEpoch[],
   lookup: vi.fn<(epochId: string, digest: string) => LearnTeachingEpoch | null>(),
-  controls: undefined as undefined | { phaseDAdmission?: boolean, phaseDCanvasAdmission?: boolean },
+  controls: undefined as undefined | { phaseDAdmission?: boolean, phaseDCanvasAdmission?: boolean, phaseEAdmission?: boolean },
   protocol: null as ReturnType<typeof syntheticDeliveryProtocol> | null,
 }))
 
@@ -48,6 +48,7 @@ const measurementCapControl = vi.hoisted(() => ({
   scoring: false,
   dueWork: false,
   todayAdmission: false,
+  todayCanvasChecks: false,
   reports: false,
 }))
 
@@ -62,10 +63,13 @@ vi.mock('../../convex/lib/learnV2TeachingEpochRegistry', async (importOriginal) 
         : actual.getFrozenLearnTeachingEpoch(epochId, digest),
     LEARN_TEACHING_ADMISSION_CONTROLS: {
       get phaseDAdmission() {
-        return (registryControl.controls ?? actual.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDAdmission
+        return registryControl.controls?.phaseDAdmission ?? false
       },
       get phaseDCanvasAdmission() {
-        return (registryControl.controls ?? actual.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDCanvasAdmission
+        return registryControl.controls?.phaseDCanvasAdmission ?? false
+      },
+      get phaseEAdmission() {
+        return registryControl.controls?.phaseEAdmission ?? false
       },
     },
   }

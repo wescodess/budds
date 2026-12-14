@@ -24,7 +24,36 @@ import {
 } from './lib/learnV2TeachingExecution'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
-import { seedOrdinaryCanvas } from '../tests/fixtures/learn-v2-ordinary-canvas'
+import { seedOrdinaryCanvas as seedBaseOrdinaryCanvas } from '../tests/fixtures/learn-v2-ordinary-canvas'
+
+async function seedOrdinaryCanvas(...args: Parameters<typeof seedBaseOrdinaryCanvas>) {
+  const seeded = await seedBaseOrdinaryCanvas(...args)
+  const ctx = args[0]
+  const content = await ctx.db.get(seeded.sessionContentId)
+  if (content) {
+    const snapshots = await ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', content.userId).eq('learningVoidId', seeded.learningVoidId))
+      .collect()
+    const webIds: Id<'learnSourceSnapshots'>[] = []
+    for (const snap of snapshots) {
+      const identity = await ctx.db.get(snap.sourceIdentityId)
+      if (identity && identity.origin !== 'folder_document') {
+        const url = identity.canonicalUrl ?? `https://ordinary-canvas.example/${encodeURIComponent(identity.externalKey)}`
+        if (!identity.canonicalUrl) await ctx.db.patch(identity._id, { canonicalUrl: url })
+        await ctx.db.patch(snap._id, {
+          privateLocator: snap.privateLocator ?? url,
+          contentHash: snap.contentHash ?? `sha256:ordinary-canvas-${String(snap._id)}`,
+        })
+        webIds.push(snap._id)
+      }
+    }
+    await ctx.db.patch(content._id, webIds.length > 0
+      ? { publicSourceSnapshotIds: webIds, publicSourceAuditStatus: 'web_tracked' }
+      : { publicSourceAuditStatus: 'folder_only' })
+  }
+  return seeded
+}
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -33,6 +62,12 @@ const registryControl = vi.hoisted(() => ({
   approvedEpochs: [] as unknown[],
   controls: undefined as { phaseDAdmission?: boolean, phaseDCanvasAdmission?: boolean } | undefined,
   omitObservedOwner: false,
+}))
+
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
+  get HAS_APPROVED_LEARN_TEACHING_EPOCHS() {
+    return registryControl.approvedEpochs.length > 0
+  },
 }))
 
 vi.mock('./lib/learnV2TeachingEpochRegistry', async (importOriginal) => {
@@ -298,12 +333,12 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('D1 Slice 3 schema & default-off invariants', () => {
-  test('schema declares teachingExecutionRef on exactly the 6 Slice 3 tables and keeps controls default-off and approved epochs empty', () => {
+describe('D1 Slice 3 schema & M1 closed-beta control invariants', () => {
+  test('schema declares teachingExecutionRef on exactly the 6 Slice 3 tables and reflects M1 closed-beta admission controls', () => {
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
 
     const tableNames = Object.keys(schema.tables) as Array<keyof typeof schema.tables>
@@ -935,7 +970,7 @@ describe('D1 Slice 3 treatment stamping, versioned reads, rollback, and legacy s
       confidence: 4,
       idempotencyKey: 'reg_legacy_submit_d_01',
     })
-    expect(canvasSubmit).toMatchObject({ kind: 'blocked', code: 'unavailable' })
+    expect(canvasSubmit).toMatchObject({ kind: 'rejected', reasonCode: 'unavailable' })
   }, 120_000)
 
   test('checks teachingExecutionRef before idempotency fingerprint mismatch and pilot-guards versioned blueprint replay', async () => {

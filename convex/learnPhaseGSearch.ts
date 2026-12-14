@@ -20,7 +20,7 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  cacheRevision, canDeliverSource, commitVerifiedPublicAccess, deriveOriginPrefixes, ensurePhaseGProvenanceBackfilled, hasPendingPhaseGProvenanceBackfillOverflow, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGMetaKey, isPhaseGSnapshotWithdrawn, latestObservation,
+  cacheRevision, canDeliverSource, commitVerifiedPublicAccess, deriveOriginPrefixes, ensurePhaseGProvenanceBackfilled, hasPendingPhaseGProvenanceBackfillOverflow, invalidatePhaseGSharedRowCache, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGMetaKey, isPhaseGSnapshotWithdrawn, latestObservation,
   loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, PHASE_G_PERMIT_BRIDGE_KEY_HASH, PHASE_G_PERMIT_BRIDGE_USER_ID, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, stampActivePreEnablementFetchLeases, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
@@ -34,7 +34,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
 import { isLiveLearnPlanWork } from './lib/learnV2PlanPins'
-import { admitScopedLearnHelp } from './lib/learnV2HelpAdmission'
+import { admitScopedLearnHelpForOwner } from './lib/learnV2HelpAdmission'
 import {
   helpAdmissionKey,
   LEARN_HELP_ADMISSION_VERSION,
@@ -2381,6 +2381,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
 
     if (existing) await ctx.db.replace(existing._id, doc)
     const sourceId = existing?._id ?? await ctx.db.insert('phaseGSharedPublicSources', doc)
+    invalidatePhaseGSharedRowCache(ctx)
     return { kind, sourceId, rightsRevision, representationKey, grants: committed.grants }
   },
 })
@@ -3428,8 +3429,9 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     if (args.deadlineAt !== undefined && now >= args.deadlineAt) {
       if (openAssessment) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
-          const helpAdmission = await admitScopedLearnHelp(
+          const helpAdmission = await admitScopedLearnHelpForOwner(
             ctx,
+            args.tokenIdentifier,
             {
               version: LEARN_HELP_ADMISSION_VERSION,
               kind: 'search',
@@ -3511,8 +3513,9 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         && (entry.reprKey ? true : !suppressedCanonicalUrlsSet.has(entry.url)))
 
     if (args.deliverHelp && LEARN_MEASUREMENT_CAPABILITIES.responses) {
-      const helpAdmission = await admitScopedLearnHelp(
+      const helpAdmission = await admitScopedLearnHelpForOwner(
         ctx,
+        args.tokenIdentifier,
         {
           version: LEARN_HELP_ADMISSION_VERSION,
           kind: 'search',
@@ -5980,6 +5983,7 @@ async function runExpireUndispatchedReservations(
     else {
       await ctx.db.delete(source._id)
     }
+    invalidatePhaseGSharedRowCache(ctx)
     purgedSharedSources++
   }
 

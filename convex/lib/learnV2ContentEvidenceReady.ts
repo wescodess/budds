@@ -475,7 +475,7 @@ export async function readLearnV2ContentEvidence(
           }
         }
       }
-      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: resolvedLearningVoid })) return null
+      if (!sourceIds.has(source._id) && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: resolvedLearningVoid })) return null
       if (pinnedSourceByExcerptId !== null) {
         const pin = pinnedSourceByExcerptId.get(String(excerpt._id))
         const enforceSourceRevisionPin = supportManifestDigest !== undefined || requireVerificationPins

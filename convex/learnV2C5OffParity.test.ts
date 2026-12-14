@@ -25,9 +25,22 @@ import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses
 const rollout = vi.hoisted(() => ({ responses: false, delivery: false, enrollment: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return rollout.responses }, get delivery() { return rollout.delivery }, get enrollment() { return rollout.enrollment } } }
 })
+vi.mock('../shared/learn-phase-e-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
+  return { ...original, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: { conceptIdentity: false, fsrsReviewClock: false, masteryLadder: false, learnerModel: false, learnerBriefModelContext: false, proofOfLearningUi: false } }
+})
+vi.mock('../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false])) }
+})
+vi.mock('./lib/learnV2TeachingEpochRegistry', async importOriginal => {
+  const original = await importOriginal<typeof import('./lib/learnV2TeachingEpochRegistry')>()
+  return { ...original, APPROVED_LEARN_TEACHING_EPOCHS: [], LEARN_TEACHING_ADMISSION_CONTROLS: { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }, getFrozenLearnTeachingEpoch: () => null }
+})
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 
 const pin = '427bd0fa7f0542732a6597f89da89763d7faf57f'
 const modules = import.meta.glob('./**/*.ts')

@@ -34,9 +34,10 @@ const due = makeFunctionReference<'mutation', { userId: string, through?: number
 const policy = vi.hoisted(() => ({ responses: true, enrollment: true, delivery: true, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, scoring: true, get delivery() { return policy.delivery },
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, scoring: true, reports: false, todayCanvasChecks: false, get delivery() { return policy.delivery },
     get responses() { return policy.responses }, get enrollment() { return policy.enrollment } } }
 })
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
   return { ...value, getFrozenLearnMeasurementProtocol: () => policy.protocol }

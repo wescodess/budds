@@ -75,16 +75,16 @@ async function assertDomZeroLeak(page: Page, contextLabel: string) {
 }
 
 test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip E2E & WCAG 2.1 AA', () => {
-  test('default-off production /app/learn/create enforces #642 off-parity with zero folderless provenance DOM', async ({ page, request }) => {
+  test('M1 closed-beta /app/learn/create renders folderless empty-KB entry and switches cleanly to folder-grounded creation with WCAG 2.1 AA', async ({ page, request }) => {
     await applyTheme(page, 'dark')
     await page.setViewportSize({ width: 1280, height: 832 })
 
     const bootstrap = await request.post('/api/e2e/session', {
       headers: { 'x-budds-e2e-token': e2eToken },
       data: {
-        email: `m1c-off-parity-${Date.now()}@e2e.budds.invalid`,
+        email: `m1c-beta-entry-${Date.now()}@e2e.budds.invalid`,
         password: 'disposable-e2e-password',
-        name: 'M1-C Off Parity Learner',
+        name: 'M1-C Closed Beta Learner',
       },
     })
     expect(bootstrap.ok()).toBeTruthy()
@@ -101,10 +101,22 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
     await page.goto('/app/learn/create', { waitUntil: 'domcontentloaded' })
     await expect(page).not.toHaveTitle(/500 - Internal Server Error/)
     await expect(page).toHaveURL(/\/app\/learn\/create/)
+    await expect(page.getByTestId('learn-v2-folderless-empty-kb')).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByTestId('empty-kb-provenance-workspace')).toBeVisible()
+    await expect(page.getByTestId('empty-kb-stage-empty')).toBeVisible()
+    await assertDomZeroLeak(page, 'live-create-folderless')
+    const axe = await new AxeBuilder({ page })
+      .include('[data-testid="learn-v2-folderless-empty-kb"]')
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze()
+    expect(axe.violations).toEqual([])
+
+    await page.getByTestId('empty-kb-add-file-toggle').click()
+    await expect(page.getByTestId('empty-kb-upload-drawer')).toBeVisible()
+    await page.getByTestId('empty-kb-link-folder-btn').click()
     await waitForView(page, 'learn-v2-outcome-canvas')
     await expect(page.getByTestId('learn-v2-create-folder')).toBeVisible({ timeout: 30_000 })
     await expect(page.getByTestId('learn-v2-folderless-empty-kb')).toHaveCount(0)
-    await expect(page.getByTestId('empty-kb-provenance-workspace')).toHaveCount(0)
   })
 
   test('covers full interactive flow across States 1-5: scoping, 4-lane discovery, live T1->T0 sync, Void Intent edit, not-measurable, and recovery', async ({ page }) => {

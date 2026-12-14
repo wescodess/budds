@@ -535,6 +535,7 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: 'd4-source',
+      canonicalUrl: 'https://d4-source.example.invalid/source',
     })
     const sourceId = await ctx.db.insert('learnSourceSnapshots', {
       userId: OWNER.tokenIdentifier,
@@ -546,8 +547,11 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: 'https://d4-source.example.invalid/source',
+      contentHash: 'a'.repeat(64),
       createdAt: NOW,
     })
+    await ctx.db.patch(contentId, { publicSourceAuditStatus: 'web_tracked', publicSourceSnapshotIds: [sourceId] })
     await ctx.db.insert('learnObjectiveSources', {
       userId: OWNER.tokenIdentifier,
       objectiveId,
@@ -2444,6 +2448,8 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
         teachingAvailability: 't0_backed',
         assessmentEligibility: 'eligible_t0',
+        publicSourceAuditStatus: 'web_tracked',
+        publicSourceSnapshotIds: [recoverySetup.ids.sourceId],
         createdAt: NOW + 10_000,
         publishedAt: NOW + 10_000,
       })
@@ -3129,6 +3135,7 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         learningVoidId: ids.voidId,
         origin: 'user_url',
         externalKey: 'manual:root-prereq',
+        canonicalUrl: 'https://d4-source.example.invalid/root-prereq',
       })
       const rSourceId = await ctx.db.insert('learnSourceSnapshots', {
         userId: OWNER.tokenIdentifier,
@@ -3140,6 +3147,8 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://d4-source.example.invalid/root-prereq',
+        contentHash: 'b'.repeat(64),
         createdAt: NOW,
       })
       const rObjId = await ctx.db.insert('learnObjectives', {

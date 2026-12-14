@@ -21,7 +21,7 @@ const policy = vi.hoisted(() => ({ responses: true, protocol: null as unknown })
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    enrollment: true, delivery: true, scoring: true, get responses() { return policy.responses } } }
+    enrollment: true, delivery: true, scoring: true, todayCanvasChecks: false, get responses() { return policy.responses } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -161,7 +161,7 @@ test.each(['score_first', 'practice_first', 'concurrent'] as const)('public seal
       const result = await ctx.runMutation(api.learnV2PostSealTeaching.openPractice, f.reference)
       const metrics = await ctx.meta.getTransactionMetrics()
       expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
-        .toEqual({ ranges: 183, rows: 158, writes: 6 })
+        .toEqual({ ranges: 211, rows: 173, writes: 6 })
       return result
     })
     expect(practice).toMatchObject({ status: 'available', feedback: null, lesson: null, practice: { revision: 1 } })

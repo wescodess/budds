@@ -2201,6 +2201,7 @@ export async function isAdmittedSessionContinuationValid(
     sessionContent: Doc<'sessionContent'>
     expectedContentId?: Id<'sessionContent'>
     expectedContentRevision?: number
+    allowCompleted?: boolean
   },
 ): Promise<boolean> {
   const {
@@ -2212,7 +2213,7 @@ export async function isAdmittedSessionContinuationValid(
     sessionContent,
   } = args
 
-  if (studySession.status !== 'in_progress') return false
+  if (studySession.status !== 'in_progress' && !(args.allowCompleted && studySession.status === 'completed')) return false
   if (learningVoid.userId !== userId || learningVoid.status === 'archived' || learningVoid.status === 'failed') return false
   if (hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return false
   if (!await getLiveFolder(ctx, userId, learningVoid.folderId)) return false

@@ -1,9 +1,24 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest } from 'convex-test'
-import { afterAll, beforeAll, expect, test } from 'vitest'
+import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      enrollment: false,
+      delivery: false,
+      responses: false,
+      scoring: false,
+      reports: false,
+      todayCanvasChecks: false,
+    }),
+  }
+})
 
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = 'https://auth.example.com|experiment-v2-owner'
@@ -106,13 +121,14 @@ async function readyMissionFixture() {
       content: 'Explain why an apple falls.', claimOrdersJson: '[0]',
     })
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
-      userId, learningVoidId, origin: 'user_url', externalKey: 'gravity-source',
+      userId, learningVoidId, origin: 'user_url', externalKey: 'gravity-source', canonicalUrl: 'https://gravity.example.invalid/source',
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1,
       status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
-      conflictStatus: 'clear', createdAt: now,
+      conflictStatus: 'clear', privateLocator: 'https://gravity.example.invalid/source', contentHash: 'a'.repeat(64), createdAt: now,
     })
+    await ctx.db.patch(sessionContentId, { publicSourceAuditStatus: 'web_tracked', publicSourceSnapshotIds: [sourceSnapshotId] })
     await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
       userId, sourceSnapshotId, locator: 'p:1', excerpt: 'Gravity attracts masses.', rightsStatus: 'permitted',

@@ -18,6 +18,7 @@ test('identity tombstone stops calibration before byte cleanup finishes', async 
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
   const f = await t.run(ctx => seedMeasurementStorage(ctx, userId))
   const jobId = await t.run(async ctx => {
+    await ctx.db.delete(f.rows.learnAssessmentOpportunities)
     await ctx.db.patch(f.learningVoidId, { status: 'calibration', activeBlueprintRevisionId: f.scope.blueprintRevisionId })
     await ctx.db.patch(f.scope.blueprintRevisionId, { status: 'accepted' })
     await ctx.db.patch(f.documentId, { status: 'success' })
@@ -44,6 +45,7 @@ test('completed purge prevents calibration from recreating a raw fingerprint', a
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
   const f = await t.run(ctx => seedMeasurementStorage(ctx, userId))
   await t.run(async ctx => {
+    await ctx.db.delete(f.rows.learnAssessmentOpportunities)
     await ctx.db.patch(f.learningVoidId, { status: 'calibration', activeBlueprintRevisionId: f.scope.blueprintRevisionId })
     await ctx.db.patch(f.scope.blueprintRevisionId, { status: 'accepted' })
     await ctx.db.patch(f.documentId, { status: 'success' })
@@ -75,6 +77,7 @@ async function calibrationFixture() {
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
   const f = await t.run(ctx => seedMeasurementStorage(ctx, userId))
   await t.run(async ctx => {
+    await ctx.db.delete(f.rows.learnAssessmentOpportunities)
     await ctx.db.patch(f.learningVoidId, { status: 'calibration', activeBlueprintRevisionId: f.scope.blueprintRevisionId })
     await ctx.db.patch(f.scope.blueprintRevisionId, { status: 'accepted' })
     await ctx.db.patch(f.documentId, { status: 'success' })

@@ -98,6 +98,9 @@ vi.mock('../../../convex/lib/learnV2TeachingEpochRegistry', async (importOrigina
       get phaseDCanvasAdmission() {
         return flags.phaseDCanvasAdmission
       },
+      get phaseEAdmission() {
+        return false
+      },
     },
   }
 })
@@ -112,6 +115,8 @@ vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async (importOr
         if (prop === 'scoring') return flags.scoring
         if (prop === 'delivery') return flags.delivery
         if (prop === 'enrollment') return flags.enrollment
+        if (prop === 'reports') return false
+        if (prop === 'todayCanvasChecks') return false
         return Reflect.get(target, prop)
       },
     }),

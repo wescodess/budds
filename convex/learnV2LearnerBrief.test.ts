@@ -27,6 +27,30 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { insertLearnSession, patchLearnSession, promoteLearnSession } from './lib/learnV2SessionStates'
 import { retrieveLearnV2TargetedFolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 
+const phaseDControl = vi.hoisted(() => ({
+  enabled: true,
+}))
+
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
+  get HAS_APPROVED_LEARN_TEACHING_EPOCHS() {
+    return phaseDControl.enabled
+  },
+}))
+
+vi.mock('./lib/learnV2TeachingEpochRegistry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2TeachingEpochRegistry')>()
+  return {
+    ...actual,
+    get LEARN_TEACHING_ADMISSION_CONTROLS() {
+      return {
+        phaseDAdmission: phaseDControl.enabled,
+        phaseDCanvasAdmission: phaseDControl.enabled,
+        phaseEAdmission: phaseDControl.enabled,
+      }
+    },
+  }
+})
+
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = 'https://auth.example.com|d8-owner'
 const FOREIGN = 'https://auth.example.com|d8-foreign'
@@ -259,6 +283,8 @@ async function seedD8Workspace(
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: `https://physics.example.org/${name}/impulse`,
+      contentHash: 'a'.repeat(64),
       createdAt: NOW - 100 * DAY_MS,
     })
     const sourceExcerptAId = await ctx.db.insert('learnSourceExcerpts', {
@@ -288,6 +314,8 @@ async function seedD8Workspace(
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: `https://physics.example.org/${name}/momentum`,
+      contentHash: 'b'.repeat(64),
       createdAt: NOW - 100 * DAY_MS,
     })
     const sourceExcerptBId = await ctx.db.insert('learnSourceExcerpts', {
@@ -392,36 +420,42 @@ async function seedD8Workspace(
 }
 
 describe('Phase D8 authenticated Convex Learner Brief, retrieval writer, measurement holdout & reconstruction', () => {
-  test('Phase D default-off gate refuses freezeLearnerBriefForSessionJob with zero writes on Today and Canvas', async () => {
-    const t = convexTest(schema, modules)
-    const w = await seedD8Workspace(t)
+  test('Phase D disabled gate refuses freezeLearnerBriefForSessionJob with zero writes on Today and Canvas', async () => {
+    phaseDControl.enabled = false
+    try {
+      const t = convexTest(schema, modules)
+      const w = await seedD8Workspace(t)
 
-    for (const flow of ['today', 'canvas'] as const) {
-      const res = await t.run(ctx => freezeLearnerBriefForSessionJob(ctx, OWNER, {
-        flow,
-        learningVoidId: w.learningVoidId,
-        blueprintRevisionId: w.blueprintRevisionId,
-        studyPlanRevisionId: w.studyPlanRevisionId,
-        studySessionId: w.sessionBId,
-        generationJobId: w.generationJobId,
-        purpose: 'first_lesson',
-        followUpReason: 'initial_sequence',
-        asOfUtcMs: NOW,
-        ...DEFAULT_GEN_PINS,
-      }))
-      expect(res).toEqual({
-        status: 'unavailable',
-        policyVersion: LEARN_V2_LEARNER_BRIEF_VERSION,
-        reasonCode: 'phase_d_teaching_disabled',
-      })
+      for (const flow of ['today', 'canvas'] as const) {
+        const res = await t.run(ctx => freezeLearnerBriefForSessionJob(ctx, OWNER, {
+          flow,
+          learningVoidId: w.learningVoidId,
+          blueprintRevisionId: w.blueprintRevisionId,
+          studyPlanRevisionId: w.studyPlanRevisionId,
+          studySessionId: w.sessionBId,
+          generationJobId: w.generationJobId,
+          purpose: 'first_lesson',
+          followUpReason: 'initial_sequence',
+          asOfUtcMs: NOW,
+          ...DEFAULT_GEN_PINS,
+        }))
+        expect(res).toEqual({
+          status: 'unavailable',
+          policyVersion: LEARN_V2_LEARNER_BRIEF_VERSION,
+          reasonCode: 'phase_d_teaching_disabled',
+        })
+      }
+
+      const [snaps, links] = await t.run(async ctx => [
+        await ctx.db.query('learnLearnerBriefSnapshots').withIndex('by_userId', q => q.eq('userId', OWNER)).take(8),
+        await ctx.db.query('studySessionRetrievalObjectives').withIndex('by_userId', q => q.eq('userId', OWNER)).take(8),
+      ] as const)
+      expect(snaps).toHaveLength(0)
+      expect(links).toHaveLength(0)
     }
-
-    const [snaps, links] = await t.run(async ctx => [
-      await ctx.db.query('learnLearnerBriefSnapshots').withIndex('by_userId', q => q.eq('userId', OWNER)).take(8),
-      await ctx.db.query('studySessionRetrievalObjectives').withIndex('by_userId', q => q.eq('userId', OWNER)).take(8),
-    ] as const)
-    expect(snaps).toHaveLength(0)
-    expect(links).toHaveLength(0)
+    finally {
+      phaseDControl.enabled = true
+    }
   })
 
   test('A retrieval inside B with disjoint support: persists the one retrieval link via production writer, binds disjoint sources, and fails on missing retrieval evidence', async () => {

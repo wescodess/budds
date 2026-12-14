@@ -178,10 +178,10 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     }
   })
 
-  it('enforces #642 default-off capability parity on /app/learn/create when HAS_PHASE_G_CAPABILITIES is false', async () => {
-    expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
-    expect(isEmptyKbProvenanceEnabled()).toBe(false)
-    createRoute.query.folderlessVoidId = 'void_should_be_ignored_when_off'
+  it('enables M1 Closed-Beta Phase G empty-KB entry on /app/learn/create when no folderId is selected and preserves folder-mode switching', async () => {
+    expect(HAS_PHASE_G_CAPABILITIES).toBe(true)
+    expect(isEmptyKbProvenanceEnabled()).toBe(true)
+    createRoute.query = {}
 
     const CreatePage = await import('~/pages/app/learn/create.vue')
     const wrapper = await mountSuspended(CreatePage.default, {
@@ -194,16 +194,25 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="learn-v2-folderless-empty-kb"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="empty-kb-provenance-workspace"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="learn-v2-create-folder"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="legacy-outcome-canvas"]').exists()).toBe(true)
-
-    const phaseGCalls = convexCallLog.filter(
-      call => call.name.startsWith('learnPhaseGEmptyKb:') || call.name.startsWith('learnPhaseGDiscoveryAction:'),
-    )
-    expect(phaseGCalls).toEqual([])
+    expect(wrapper.find('[data-testid="learn-v2-folderless-empty-kb"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="empty-kb-provenance-workspace"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="legacy-outcome-canvas"]').exists()).toBe(false)
     wrapper.unmount()
+
+    createRoute.query = { folderId: 'folder_1' }
+    const folderWrapper = await mountSuspended(CreatePage.default, {
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: { template: '<div data-testid="legacy-outcome-canvas" />' },
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    await flushPromises()
+    expect(folderWrapper.find('[data-testid="learn-v2-folderless-empty-kb"]').exists()).toBe(false)
+    expect(folderWrapper.find('[data-testid="learn-v2-create-folder"]').exists()).toBe(true)
+    expect(folderWrapper.find('[data-testid="legacy-outcome-canvas"]').exists()).toBe(true)
+    folderWrapper.unmount()
   })
 
   it('supports State 1 folderless cold-start scoping and persists Void Intent into Discovery and Lesson', async () => {

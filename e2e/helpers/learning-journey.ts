@@ -52,6 +52,10 @@ export async function runLearningJourney(page: Page, request: APIRequestContext,
 
   const folderName = `Learn V2 E2E ${Date.now()}`
   await page.goto('/app/learn/create', { waitUntil: 'domcontentloaded' })
+  await expect(page.getByTestId('empty-kb-add-file-toggle')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('empty-kb-add-file-toggle').click()
+  await expect(page.getByTestId('empty-kb-link-folder-btn')).toBeVisible()
+  await page.getByTestId('empty-kb-link-folder-btn').click()
   await waitForView(page, 'learn-v2-outcome-canvas')
   await page.getByTestId('new-root-folder-button').click()
   await expect(page.getByTestId('folder-form-modal')).toBeVisible()
@@ -76,7 +80,7 @@ export async function runLearningJourney(page: Page, request: APIRequestContext,
   await expect(page).not.toHaveTitle(/500 - Internal Server Error/)
   await expect(page.locator('body')).not.toContainText('useLearnV2Journey is not defined')
 
-  await page.goto('/app/learn/create')
+  await page.goto(`/app/learn/create?folderId=${encodeURIComponent(folderId!)}`)
   await waitForView(page, 'learn-v2-outcome-canvas')
   await page.getByTestId('learn-v2-create-folder').selectOption(folderId!)
   await page.getByTestId('learn-v2-outcome-input').fill('Explain orbital mechanics well enough to reason about a transfer orbit.')

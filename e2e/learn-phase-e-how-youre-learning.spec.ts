@@ -29,17 +29,6 @@ const FORBIDDEN_WIRE_PAYLOAD_PATTERNS: ReadonlyArray<{ label: string, pattern: R
   { label: 'perLearnerGainScore', pattern: /"perLearnerGainScore"|"gainScore"/ },
 ]
 
-type ConvexWireFrame = {
-  type?: string
-  udfPath?: string
-  modifications?: Array<{
-    type?: string
-    udfPath?: string
-    queryId?: number
-    value?: unknown
-  }>
-}
-
 async function applyTheme(page: Page, theme: 'dark' | 'light') {
   await page.emulateMedia({ colorScheme: theme })
   await page.addInitScript((mode: 'dark' | 'light') => {
@@ -102,35 +91,15 @@ async function assertDomZeroLeak(page: Page, contextLabel: string) {
 }
 
 test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & zero-leak verification', () => {
-  test('default-off production route enforces #642 off-parity with zero nav link and zero Phase E wire calls', async ({ page, request }) => {
+  test('M1 closed-beta production route exposes How you\'re learning nav and shell with zero private wire leaks and WCAG 2.1 AA', async ({ page, request }) => {
     await applyTheme(page, 'dark')
     await page.setViewportSize({ width: 1280, height: 800 })
 
-    const observedPhaseECalls: string[] = []
     const observedWireFrames: string[] = []
     const observedJsonPayloads: string[] = []
     const pendingResponseReads: Promise<void>[] = []
 
     page.on('websocket', (socket) => {
-      socket.on('framesent', ({ payload }) => {
-        if (typeof payload !== 'string') return
-        try {
-          const frame = JSON.parse(payload) as ConvexWireFrame
-          const paths: string[] = []
-          if (typeof frame.udfPath === 'string') paths.push(frame.udfPath)
-          for (const mod of frame.modifications ?? []) {
-            if (typeof mod.udfPath === 'string') paths.push(mod.udfPath)
-          }
-          for (const udfPath of paths) {
-            if (/learnV2HowYoureLearning|learnV2LearnerModelControls|learnConcepts|learnV2MasteryLadderReports|learnV2LearnerModelEval/u.test(udfPath)) {
-              observedPhaseECalls.push(udfPath)
-            }
-          }
-        }
-        catch {
-          // Ignore non-JSON frames
-        }
-      })
       socket.on('framereceived', ({ payload }) => {
         if (typeof payload === 'string') observedWireFrames.push(payload)
       })
@@ -150,9 +119,9 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
     })
 
     const identity = {
-      email: `phase-e16-off-${Date.now()}@e2e.budds.invalid`,
+      email: `phase-e16-beta-${Date.now()}@e2e.budds.invalid`,
       password: 'disposable-e2e-password',
-      name: 'Phase E16 Off Parity Learner',
+      name: 'Phase E16 Closed Beta Learner',
     }
     const bootstrap = await request.post('/api/e2e/session', {
       headers: { 'x-budds-e2e-token': e2eToken },
@@ -173,39 +142,40 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
       }])
     }
 
-    // Visit /app/learn — assert the authenticated shell & sidebar actually mounted (not redirected to /login)
-    // before verifying the dark-gated How you're learning nav link is absent.
+    // Visit /app/learn — assert the authenticated shell, sidebar, and How you're learning nav link mount cleanly.
     await page.goto('/app/learn', { waitUntil: 'domcontentloaded' })
     await expect(page).not.toHaveTitle(/500 - Internal Server Error/)
     await expect(page).toHaveURL(/\/app\/learn/)
     await expect(page.getByTestId('app-sidebar')).toBeVisible({ timeout: 20_000 })
     await expect(page.getByTestId('main-content')).toBeVisible()
     await expect(page.getByTestId('sidebar-user-name')).toContainText(identity.name)
-    await expect(page.getByTestId('sidebar-how-youre-learning-group')).toHaveCount(0)
-    await expect(page.getByTestId('sidebar-how-youre-learning')).toHaveCount(0)
+    await expect(page.getByTestId('sidebar-how-youre-learning-group')).toBeVisible()
+    await expect(page.getByTestId('sidebar-how-youre-learning')).toBeVisible()
 
-    // Visit /app/learn/how-youre-learning directly — must show clean default-off fallback with zero Phase E RPCs.
-    await page.goto('/app/learn/how-youre-learning', { waitUntil: 'domcontentloaded' })
+    // Navigate to /app/learn/how-youre-learning — must mount the SplitNotebookShell cleanly with zero private leaks.
+    await page.getByTestId('sidebar-how-youre-learning').click()
     await expect(page).toHaveURL(/\/app\/learn\/how-youre-learning/)
-    await expect(page.getByTestId('how-youre-learning-disabled')).toBeVisible({ timeout: 20_000 })
-    await expect(page.getByTestId('how-youre-learning-disabled')).toContainText('This view is not available yet.')
-    await expect(page.getByTestId('split-notebook-shell')).toHaveCount(0)
-    await expect(page.getByTestId('sidebar-how-youre-learning')).toHaveCount(0)
+    await expect(page.getByTestId('split-notebook-shell')).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByTestId('how-youre-learning-disabled')).toHaveCount(0)
+    await expect(page.getByTestId('how-youre-learning-denied')).toHaveCount(0)
 
     // Allow client effects and in-flight response body reads to settle before scanning wire/JSON payloads.
     await page.waitForTimeout(500)
     await Promise.all(pendingResponseReads)
-    expect(observedPhaseECalls).toEqual([])
+
+    const shellText = await page.getByTestId('split-notebook-shell').innerText()
+    for (const { label, pattern } of FORBIDDEN_BROWSER_TEXT_PATTERNS) {
+      expect(shellText, `Forbidden ${label} leaked in DOM (live how-youre-learning)`).not.toMatch(pattern)
+    }
 
     for (const payload of [...observedWireFrames, ...observedJsonPayloads]) {
       for (const { label, pattern } of FORBIDDEN_WIRE_PAYLOAD_PATTERNS) {
-        expect(payload, `Forbidden ${label} leaked over network while off`).not.toMatch(pattern)
+        expect(payload, `Forbidden ${label} leaked over network`).not.toMatch(pattern)
       }
     }
 
-    // Even the default-off fallback screen meets WCAG 2.1 AA.
     const axe = await new AxeBuilder({ page })
-      .include('[data-testid="how-youre-learning-disabled"]')
+      .include('[data-testid="split-notebook-shell"]')
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
       .analyze()
     expect(axe.violations).toEqual([])

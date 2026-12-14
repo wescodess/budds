@@ -1,7 +1,10 @@
 // These transport tests isolate admission; help-admission.test.ts exercises the real boundary.
 import { vi, describe, test, expect, beforeEach } from 'vitest'
 
-vi.mock('../../utils/learn-v2-help-admission', () => ({ createHelpAdmissionGuard: () => async () => {} }))
+vi.mock('../../utils/learn-v2-help-admission', () => ({
+  createHelpAdmissionGuard: () => async () => {},
+  createFileChatHelpGuard: () => async () => {},
+}))
 vi.mock('../../utils/teaching-source-scope', async importOriginal => ({
   ...await importOriginal<typeof import('../../utils/teaching-source-scope')>(),
   loadTeachingScope: async () => [],

@@ -269,8 +269,8 @@ afterEach(() => {
 })
 
 describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0014)', () => {
-  test('ships default-off and incurs ZERO reads/writes when HAS_PHASE_G_CAPABILITIES === false (#642 parity)', async () => {
-    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+  test('ships enabled for M1 closed beta and incurs ZERO reads/writes when HAS_PHASE_G_CAPABILITIES === false (#642 parity)', async () => {
+    expect(phaseGFlags.actualHasPhaseG).toBe(true)
     phaseGFlags.enabled = false
 
     const t = convexTest(schema, modules)
@@ -7363,4 +7363,106 @@ test('#866 Item 2(a): carried paid Exa Lite dispatch permit sealed before rollba
   const providerWindows = await t.run(ctx => ctx.db.query('phaseGSearchProviderWindows').collect())
   expect(providerWindows.every(w => w.reservedMicroUsd === 0 && w.reservedRequests === 0)).toBe(true)
   expect(await t.run(ctx => ctx.db.query('phaseGProviderDispatchLeases').collect())).toHaveLength(0)
+})
+
+test('M1 closed-beta cutover operator provider profile payloads (Exa Starter + Wikimedia) are accepted by upsertApprovedProviderProfile', async () => {
+  phaseGFlags.enabled = true
+  const t = convexTest(schema, modules)
+  const dec2026Start = Date.UTC(2026, 11, 1, 0, 0, 0)
+  const dec2026End = Date.UTC(2027, 0, 1, 0, 0, 0)
+  expect(dec2026Start).toBe(1_796_083_200_000)
+  expect(dec2026End).toBe(1_798_761_600_000)
+
+  const exa = await t.mutation(internal.learnPhaseGSearch.upsertApprovedProviderProfile, {
+    provider: 'web_exa_lite',
+    providerAccountKey: 'exa-starter-dev-primary',
+    profileVersion: 'm1-closed-beta.v1',
+    approvalStatus: 'approved',
+    approvedBy: 'owner',
+    billingMode: 'paid',
+    windowKind: 'utc_month',
+    windowStartsAt: dec2026Start,
+    windowEndsAt: dec2026End,
+    providerWindowKey: '2026-12',
+    maxRequestsPerWindow: 6250,
+    maxSpendMicroUsdPerWindow: 25_000_000,
+    maxChargeMicroUsdPerRequest: 4_000,
+    costHeadroomMicroUsd: 0,
+    maxConcurrentDispatches: 1,
+    rateLimitRequests: 10,
+    rateLimitWindowMs: 60_000,
+    requireDispatchLease: true,
+    credentialRef: 'env:EXA_API_KEY',
+    endpointOrigin: 'https://api.exa.ai',
+    supersedeActive: true,
+    enabled: true,
+  })
+  expect(exa).toMatchObject({ kind: 'created' })
+  if (exa.kind !== 'created') throw new Error('Expected created Exa profile')
+  expect(await t.run(ctx => ctx.db.get(exa.profileId))).toMatchObject({
+    approvalStatus: 'approved',
+    enabled: true,
+    maxSpendMicroUsdPerWindow: 25_000_000,
+    maxChargeMicroUsdPerRequest: 4_000,
+    maxConcurrentDispatches: 1,
+  })
+
+  const wikimedia = await t.mutation(internal.learnPhaseGSearch.upsertApprovedProviderProfile, {
+    provider: 'open_database_wikimedia',
+    providerAccountKey: 'wikimedia-free-dev',
+    profileVersion: 'm1-closed-beta.v1',
+    approvalStatus: 'approved',
+    approvedBy: 'owner',
+    billingMode: 'free',
+    windowKind: 'utc_month',
+    windowStartsAt: dec2026Start,
+    windowEndsAt: dec2026End,
+    providerWindowKey: '2026-12',
+    maxRequestsPerWindow: 50_000,
+    maxSpendMicroUsdPerWindow: 0,
+    maxChargeMicroUsdPerRequest: 0,
+    costHeadroomMicroUsd: 0,
+    maxConcurrentDispatches: 3,
+    rateLimitRequests: 60,
+    rateLimitWindowMs: 60_000,
+    requireDispatchLease: true,
+    credentialRef: 'keyless',
+    endpointOrigin: 'https://en.wikipedia.org',
+    supersedeActive: true,
+    enabled: true,
+  })
+  expect(wikimedia).toMatchObject({ kind: 'created' })
+  if (wikimedia.kind !== 'created') throw new Error('Expected created Wikimedia profile')
+  expect(await t.run(ctx => ctx.db.get(wikimedia.profileId))).toMatchObject({
+    approvalStatus: 'approved',
+    enabled: true,
+    maxSpendMicroUsdPerWindow: 0,
+    maxChargeMicroUsdPerRequest: 0,
+    maxConcurrentDispatches: 3,
+  })
+
+  await expect(t.mutation(internal.learnPhaseGSearch.upsertApprovedProviderProfile, {
+    provider: 'open_database_wikimedia',
+    providerAccountKey: 'wikimedia-free-dev',
+    profileVersion: 'm1-closed-beta.v2',
+    approvalStatus: 'approved',
+    approvedBy: 'owner',
+    billingMode: 'free',
+    windowKind: 'utc_month',
+    windowStartsAt: dec2026Start,
+    windowEndsAt: dec2026End,
+    providerWindowKey: '2026-12',
+    maxRequestsPerWindow: 50_000,
+    maxSpendMicroUsdPerWindow: 0,
+    maxChargeMicroUsdPerRequest: 0,
+    costHeadroomMicroUsd: 0,
+    maxConcurrentDispatches: 4,
+    rateLimitRequests: 60,
+    rateLimitWindowMs: 60_000,
+    requireDispatchLease: true,
+    credentialRef: 'keyless',
+    endpointOrigin: 'https://en.wikipedia.org',
+    supersedeActive: true,
+    enabled: true,
+  })).rejects.toThrow('Wikimedia concurrency exceeds hard limit of 3')
 })

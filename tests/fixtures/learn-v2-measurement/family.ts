@@ -58,14 +58,18 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
       ...(pilot ? { pilotScoped: true as const } : {}) })
+    const sourceUrl = options.equalGroups
+      ? undefined
+      : `https://synthetic-rule.example.invalid/${encodeURIComponent(`v1${options.fixtureKey ?? ''}`)}`
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url',
-      externalKey: options.equalGroups ? EQUAL_GROUPS_SOURCE.externalKey : `synthetic-rule.v1${options.fixtureKey ?? ''}` })
+      externalKey: options.equalGroups ? EQUAL_GROUPS_SOURCE.externalKey : `synthetic-rule.v1${options.fixtureKey ?? ''}`,
+      ...(sourceUrl ? { canonicalUrl: sourceUrl } : {}) })
     const sourceContentHash = await measurementDigest(options.equalGroups ? EQUAL_GROUPS_SOURCE.text : 'Synthetic source: total = groups * members.')
     const sourceRevision = options.equalGroups ? EQUAL_GROUPS_SOURCE.revision : 'source.v1'
     const locator = options.equalGroups ? EQUAL_GROUPS_SOURCE.locator : 'rule:1'
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId, blueprintRevisionId, sourceIdentityId,
       revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
-      contentHash: sourceContentHash, sourceRevision, createdAt: now })
+      ...(sourceUrl ? { privateLocator: sourceUrl } : {}), contentHash: sourceContentHash, sourceRevision, createdAt: now })
     const excerpt = options.equalGroups ? EQUAL_GROUPS_SOURCE.text : 'Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.'
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId, locator, excerpt, rightsStatus: 'permitted' })
     await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })

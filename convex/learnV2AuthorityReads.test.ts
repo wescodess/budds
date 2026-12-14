@@ -2,10 +2,25 @@
 import { convexTest } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import { v } from 'convex/values'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { internal } from './_generated/api'
 import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
 import schema from './schema'
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      enrollment: false,
+      delivery: false,
+      responses: false,
+      scoring: false,
+      reports: false,
+      todayCanvasChecks: false,
+    }),
+  }
+})
 
 const modules = import.meta.glob('./**/*.ts')
 

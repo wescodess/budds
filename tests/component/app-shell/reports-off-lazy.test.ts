@@ -3,6 +3,14 @@ import { flushPromises } from '@vue/test-utils'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '~~/shared/learn-v2-measurement-storage-manifest'
 
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, reports: false },
+  }
+})
+
 const loaded = vi.hoisted(() => ({ sidebar: false, toJSONSchema: 0 }))
 vi.mock('zod', async (importOriginal) => {
   const actual = await importOriginal<typeof import('zod')>()
