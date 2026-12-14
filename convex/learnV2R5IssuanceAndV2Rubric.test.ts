@@ -18,6 +18,7 @@ import { sealOpenWeightR5ScorerConfiguration } from '../server/utils/learn-open-
 import { LEARN_V2_ASSESSMENT_V2_VERSION, LEARN_PHASE_E_POLICY_VERSIONS } from '../shared/learn-phase-e-capabilities'
 import { LEARN_RICH_CONTENT_VERSION, type LearnRichContentBody } from '../shared/learn-rich-content'
 import {
+  LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
   LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
   LEARN_V2_OPEN_APPLICATION_VERSION,
 } from '../shared/learn-v2-assistance'
@@ -70,11 +71,8 @@ import { LEARN_TEACHING_CONVEX_ADAPTER_VERSION, type StoredLearnTeachingExecutio
 import { buildSessionGenerationQueueBinding } from './lib/learnV2CalibrationWorkload'
 import { readBriefPrerequisiteSummaryForOwner } from './lib/learnV2LearnerBrief'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
-import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
-import { openIndependentApplicationForOwner } from './lib/learnV2ApplicationAuthority'
 import { readSessionPrerequisiteReadiness } from './lib/learnV2PrerequisiteReadiness'
-import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
 import {
   MEASUREMENT_HARNESS_VERSION,
@@ -83,7 +81,12 @@ import {
   computeMeasurementCorpusDigest,
   measurementDigest,
   measurementItemAdapters,
+  readMeasurementCorpusDigestForCatalog,
 } from './lib/learnV2MeasurementItems'
+import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
+import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import { equalGroupsTeachingSolution } from './lib/learnV2EqualGroupsPack'
+import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../shared/learn-v2-artifact-lineage'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
@@ -355,6 +358,7 @@ function makePhaseDCandidate(opts: {
   primarySourceAlias: string
   rubric: LearnV2AssessmentContractV2 | typeof CONTRACT_V1 | null
   omitApplicationSurface?: boolean
+  practicePromptText?: string
   includeServerMetadata?: boolean
   injectRubric?: unknown
   injectExtraTopLevel?: Record<string, unknown>
@@ -453,7 +457,11 @@ function makePhaseDCandidate(opts: {
       targetObjectiveAlias: opts.primaryObjectiveAlias,
       caseAlias: `case_practice_${tag}`,
       claimOrders: [0],
-      body: makeMarkdownBody(`Faded Practice P (${tag}): A 4 kg harbor sled sliding at 4.5 m/s links with a 2 kg resting sled on ice. Step 1 gives 18 kg m/s initial momentum; Step 2 gives 6 kg combined mass. Complete Step 3 to determine the shared velocity.`, [0]),
+      body: makeMarkdownBody(
+        opts.practicePromptText
+          ?? `Faded Practice P (${tag}): A 4 kg harbor sled sliding at 4.5 m/s links with a 2 kg resting sled on ice. Step 1 gives 18 kg m/s initial momentum; Step 2 gives 6 kg combined mass. Complete Step 3 to determine the shared velocity.`,
+        [0],
+      ),
       fadedPractice: { totalSteps: 3, suppliedStepCount: 2, omittedStepIndexes: [2], finalStepSummary },
       includeCanonicalTextDigest,
     }),
@@ -889,204 +897,196 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
 }
 
 /**
- * Transitions a published Phase D session to `in_progress` with completed formative
- * practice tasks so `openIndependentApplication` can open the novel application case.
+ * Completes all applicable pre-application formative stages on a started Phase D
+ * session using ONLY registered public endpoints (`getFormativeStageState` ->
+ * `acceptResponse` -> `deliverFormativeFeedback` -> `getFormativeFeedback`) on
+ * the real server-provisioned `learnResponseSlots`, with zero synthetic slot,
+ * feedback-grant, or case DB inserts.
  */
-async function seedSyntheticFormativeAndNoveltyPrerequisites(
-  t: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['t'],
-  ids: {
-    voidId: Id<'learningVoids'>
-    planId: Id<'studyPlans'>
-    sessionId: Id<'studySessions'>
-    planRevisionId: Id<'studyPlanRevisions'>
-    blueprintRevisionId: Id<'learnBlueprintRevisions'>
-    objectiveId: Id<'learnObjectives'>
+async function invokeGetFormativeStageState(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  args: {
+    version: typeof LEARN_V2_FORMATIVE_PRACTICE_VERSION
+    studySessionId: Id<'studySessions'>
+    flow: 'today' | 'canvas'
   },
-  contentId: Id<'sessionContent'>,
+  treatment?: boolean,
 ) {
-  return await t.run(async (ctx) => {
-    const session = (await ctx.db.get(ids.sessionId))!
-    const content = (await ctx.db.get(contentId))!
-    const objective = (await ctx.db.get(ids.objectiveId))!
-    const blocks = await ctx.db.query('sessionContentBlocks')
-      .withIndex('by_userId_and_sessionContentId_and_order', q =>
-        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', contentId))
-      .take(16)
-    const appBlock = blocks.find(b => b.kind === 'independent_application' || b.kind === 'transfer_challenge')!
-    const now = Date.now()
-    const epoch = session.teachingExecutionRef ? { teachingExecutionRef: session.teachingExecutionRef } : {}
-    const hasRetrieval = blocks.some(b => b.surfaceRole === 'retrieval_prompt')
-    const nextRevision = session.status === 'in_progress' ? session.revision : session.revision + 1
-    await ctx.db.patch(ids.sessionId, {
-      status: 'in_progress',
-      revision: nextRevision,
-      startedSessionContentId: contentId,
-      startedSessionContentRevision: content.revision,
-      formativeStageState: {
-        stage: 'practice',
-        retrieval: hasRetrieval ? 'released' : 'na',
-        prediction: 'released',
-        practice: 'released',
-        teachBack: 'seal_wait',
-        sealed: false,
-      },
-    })
-    const contractDigest = await privacyDigest(objective.assessmentContract)
-    const contractVersion = typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null
-      ? objective.assessmentContract.version
-      : 'learn-v2.assessment.v1'
-    const catalog = (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).unique())!
-    const fp = await normalizedInstructionalCaseFingerprints(appBlock.content!, appBlock.content!)
-    const caseId = await ctx.db.insert('learnAssessmentCases', {
-      userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
-      caseKey: appBlock.caseAlias!, ...fp, identityPolicyVersion: 'learn-v2.case-identity.v1', usageClass: 'unknown',
-    })
-    const existingCases = await ctx.db.query('learnAssessmentCases')
-      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
-      .take(64)
-    const corpusDigest = await computeMeasurementCorpusDigest(
-      catalog,
-      existingCases.map(row => row._id === caseId ? { ...row, usageClass: 'instructional' as const } : row),
-    )
-    const harnessArtifactDigest = await measurementDigest({
-      policy: MEASUREMENT_NOVELTY_VERSION,
-      corpus: corpusDigest,
-    })
-    const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
-      userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
-      learningVoidId: ids.voidId, blueprintRevisionId: ids.blueprintRevisionId, objectiveId: ids.objectiveId,
-      blueprintRecordRevision: 1, assessmentContractVersion: contractVersion, assessmentContractDigest: contractDigest,
-      depth: 'working', subject: { kind: 'case', caseId }, subjectRevision: 1, subjectDigest: await measurementDigest(fp),
-      check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
-      validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
-      harnessArtifactDigest, comparedCatalogRevision: catalog.catalogRevision,
-      corpusDigest, coverageWatermark: catalog.historyCoverageWatermark!, evidenceStatus: 'available',
-    })
-    await ctx.db.patch(caseId, { identityValidationId, usageClass: 'instructional' })
-    const contextPins = {
-      kind: 'session' as const,
-      studyPlanId: ids.planId,
-      studyPlanRevisionId: ids.planRevisionId,
-      planRevision: 1,
-      planRecordRevision: 1,
-      studySessionId: ids.sessionId,
-      sessionRevision: nextRevision,
-      sessionContentId: contentId,
-      contentRevision: content.revision,
-      contentInputDigest: content.inputDigest!,
-      generatorVersion: content.generatorVersion!,
-    }
-    for (const stage of (hasRetrieval ? ['retrieval', 'prediction', 'practice'] : ['prediction', 'practice']) as ReadonlyArray<'retrieval' | 'prediction' | 'practice'>) {
-      const promptBlock = blocks.find(b => b.surfaceRole === `${stage}_prompt`)
-      if (!promptBlock) continue
-      const promptDigest = await privacyDigest(promptBlock.content ?? '')
-      const exposureId = await ctx.db.insert('learnAssessmentExposures', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        serverTime: now - 5_000,
-        learningVoidId: ids.voidId,
-        blueprintRevisionId: ids.blueprintRevisionId,
-        objectiveId: ids.objectiveId,
-        studySessionId: ids.sessionId,
-        purpose: 'practice',
-        status: 'granted',
-        projectionDigest: promptDigest,
-        deliveryReceiptHash: await privacyDigest([stage, ids.sessionId, now]),
-        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-        provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-      })
-      const slotId = await ctx.db.insert('learnResponseSlots', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        evidenceStatus: 'available',
-        scopeKind: 'v2',
-        learningVoidId: ids.voidId,
-        blueprintRevisionId: ids.blueprintRevisionId,
-        objectiveId: ids.objectiveId,
-        blueprintRecordRevision: 1,
-        assessmentContractVersion: contractVersion,
-        assessmentContractDigest: contractDigest,
-        depth: 'working',
-        contextPins,
-        stage,
-        slotKey: `${stage}:${ids.sessionId}:1`,
-        blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
-        promptDigest,
-        promptRevision: 1,
-        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        deliveryExposureId: exposureId,
-        revision: 2,
-        status: 'accepted',
-      })
-      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 4_000,
-        learningVoidId: ids.voidId,
-        idempotencyKeyHash: await privacyDigest([stage, 'receipt', ids.sessionId]),
-        requestDigest: await privacyDigest([stage, 'submission', ids.sessionId]),
-        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+  if (treatment) {
+    const wrapped = await owner.query(api.learnV2Teaching.getFormativeStageState, { contract, ...args })
+    expect(wrapped.status, JSON.stringify(wrapped)).toBe('ok')
+    if (wrapped.status !== 'ok') throw new Error(JSON.stringify(wrapped))
+    return wrapped.result
+  }
+  return await owner.query(api.learnV2Responses.getFormativeStageState, args)
+}
+
+async function invokeDeliverFormativeFeedback(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  args: {
+    version: typeof LEARN_V2_FORMATIVE_FEEDBACK_VERSION
+    idempotencyKey: string
+    responseSlotId: Id<'learnResponseSlots'>
+    expectedSlotRevision: number
+    flow: 'today' | 'canvas'
+  },
+  treatment?: boolean,
+) {
+  if (treatment) {
+    const wrapped = await owner.mutation(api.learnV2Teaching.deliverFormativeFeedback, { contract, ...args })
+    expect(wrapped.status, JSON.stringify(wrapped)).toBe('ok')
+    if (wrapped.status !== 'ok') throw new Error(JSON.stringify(wrapped))
+    return wrapped.result
+  }
+  return await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, args)
+}
+
+async function invokeGetFormativeFeedback(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  args: {
+    version: typeof LEARN_V2_FORMATIVE_FEEDBACK_VERSION
+    responseSlotId: Id<'learnResponseSlots'>
+    flow: 'today' | 'canvas'
+  },
+  treatment?: boolean,
+) {
+  if (treatment) {
+    const wrapped = await owner.query(api.learnV2Teaching.getFormativeFeedback, { contract, ...args })
+    expect(wrapped.status, JSON.stringify(wrapped)).toBe('ok')
+    if (wrapped.status !== 'ok') throw new Error(JSON.stringify(wrapped))
+    return wrapped.result
+  }
+  return await owner.query(api.learnV2Responses.getFormativeFeedback, args)
+}
+
+async function invokeOpenIndependentApplication(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  args: {
+    version: typeof LEARN_V2_OPEN_APPLICATION_VERSION
+    idempotencyKey: string
+    studySessionId: Id<'studySessions'>
+    expectedSessionRevision: number
+    expectedContentRevision: number
+    teachingEpisodeId: string
+    candidateCaseRef: string
+    flow: 'today' | 'canvas'
+  },
+  treatment?: boolean,
+) {
+  if (treatment) {
+    const wrapped = await owner.mutation(api.learnV2Teaching.openIndependentApplication, { contract, ...args })
+    expect(wrapped.status, JSON.stringify(wrapped)).toBe('ok')
+    if (wrapped.status !== 'ok') throw new Error(JSON.stringify(wrapped))
+    return wrapped.result
+  }
+  return await owner.mutation(api.learnV2Mastery.openIndependentApplication, args)
+}
+
+async function invokeGetIndependentApplicationPrompt(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  args: {
+    studySessionId: Id<'studySessions'>
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+    flow: 'today' | 'canvas'
+  },
+  treatment?: boolean,
+) {
+  if (treatment) {
+    const wrapped = await owner.query(api.learnV2Teaching.getIndependentApplicationPrompt, { contract, ...args })
+    expect(wrapped.status, JSON.stringify(wrapped)).toBe('ok')
+    if (wrapped.status !== 'ok') throw new Error(JSON.stringify(wrapped))
+    return wrapped.result
+  }
+  return await owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, args)
+}
+
+async function completeRegisteredFormativeStages(
+  owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+  params: {
+    studySessionId: Id<'studySessions'>
+    sessionContentId: Id<'sessionContent'>
+    sessionRevision: number
+    contentRevision: number
+    treatment?: boolean
+    tag: string
+  },
+) {
+  const initialStageState = await invokeGetFormativeStageState(owner, {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: params.studySessionId,
+    flow: 'today',
+  }, params.treatment)
+  expect(initialStageState.status, JSON.stringify(initialStageState)).toBe('available')
+  if (initialStageState.status !== 'available') {
+    throw new Error(`Expected available formative stage state: ${JSON.stringify(initialStageState)}`)
+  }
+  expect(initialStageState.applicationReady).toBe(false)
+
+  const preApplicationStages: ReadonlyArray<'retrieval' | 'prediction' | 'practice'> =
+    initialStageState.retrievalApplicability === 'selected'
+      ? ['retrieval', 'prediction', 'practice']
+      : ['prediction', 'practice']
+
+  for (const stage of preApplicationStages) {
+    const slotId = initialStageState.formativeSlots.find(s => s.stage === stage)?.responseSlotId
+    expect(slotId, `missing server-provisioned ${stage} slot`).toBeDefined()
+    if (!slotId) throw new Error(`Missing provisioned ${stage} slot`)
+
+    const submission = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `reg-formative-accept-${params.tag}-${stage}`.slice(0, 128),
+      response: {
         target: { responseSlotId: slotId },
-        result: { kind: 'rejected', reasonCode: 'unavailable' },
-        expiresAt: now + 86_400_000,
-      })
-      const submissionId = await ctx.db.insert('learnResponses', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 4_000,
-        evidenceStatus: 'available',
-        acceptedAt: now - 4_000,
-        payloadDigest: await privacyDigest(`Learner formative work for ${stage}`),
-        assistanceSnapshot: {
-          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
-          state: 'unassisted',
-          assistanceRevision: 0,
-          substantiveHintUsedAt: null,
-          answerRevealedAt: null,
-          priorExposure: 'prospectively_unexposed',
-          outsideHelp: 'not_reported',
-          pasteObserved: false,
-          focusLossObserved: false,
-          instrumentationVersion: 'learn-v2.instrumentation.v1',
-          instrumentationProvenance: 'client_observation.v1',
-        },
-        validitySnapshot: {
-          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
-          status: 'excluded',
-          measurementEligible: false,
-          masteryEligible: false,
-          exclusionReasons: ['formative'],
-        },
-        bodyAvailability: 'available',
-        currentEligibility: 'excluded',
-        responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-        receiptId,
-        scopeKind: 'v2',
-        learningVoidId: ids.voidId,
-        blueprintRevisionId: ids.blueprintRevisionId,
-        objectiveId: ids.objectiveId,
-        blueprintRecordRevision: 1,
-        assessmentContractVersion: contractVersion,
-        assessmentContractDigest: contractDigest,
-        depth: 'working',
-        contextPins,
-        responseSlotId: slotId,
-      })
-      await ctx.db.patch(slotId, { submissionId })
+        expectedRevision: 1,
+        payload: { kind: 'text' as const, text: `Registered learner formative response for ${stage} (${params.tag}).` },
+      },
     }
-    return {
-      sessionRevision: nextRevision,
-      contentRevision: content.revision,
-      candidateCaseRef: appBlock.caseAlias ?? `case:${contentId}:${content.revision}`,
+    if (params.treatment) {
+      const accepted = await owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+      expect(accepted, JSON.stringify(accepted)).toMatchObject({ status: 'ok', receipt: { kind: 'accepted', revision: 2 } })
     }
-  })
+    else {
+      const accepted = await owner.mutation(api.learnV2Responses.acceptResponse, submission)
+      expect(accepted, JSON.stringify(accepted)).toMatchObject({ kind: 'accepted', revision: 2 })
+    }
+
+    const delivered = await invokeDeliverFormativeFeedback(owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: `reg-formative-grant-${params.tag}-${stage}`.slice(0, 128),
+      responseSlotId: slotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }, params.treatment)
+    expect(delivered, JSON.stringify(delivered)).toMatchObject({ status: 'granted', receipt: { stage, responseSlotId: slotId } })
+
+    const readBack = await invokeGetFormativeFeedback(owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: slotId,
+      flow: 'today',
+    }, params.treatment)
+    expect(readBack.status, JSON.stringify(readBack)).toBe('available')
+  }
+
+  const closedStageState = await invokeGetFormativeStageState(owner, {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: params.studySessionId,
+    flow: 'today',
+  }, params.treatment)
+  expect(closedStageState.status).toBe('available')
+  if (closedStageState.status !== 'available') {
+    throw new Error(`Expected closed formative stage state: ${JSON.stringify(closedStageState)}`)
+  }
+  expect(closedStageState.applicationReady).toBe(true)
+
+  // Advance virtual clock strictly past formative acceptance timestamps so subsequent
+  // application submissions sort strictly newer than formative responses in Brief observations.
+  vi.advanceTimersByTime(1_000)
+
+  return {
+    sessionRevision: params.sessionRevision,
+    contentRevision: params.contentRevision,
+    candidateCaseRef: `case:${params.sessionContentId}:${params.contentRevision}`,
+  }
 }
 
 beforeEach(() => {
@@ -1126,6 +1126,8 @@ function simulateProviders(
     tagCounter?: { value: number }
     mutateCandidate?: (candidate: ReturnType<typeof makePhaseDCandidate>) => void
     mutateTeachingResponse?: (response: GenerateResponse) => void
+    practicePromptText?: string
+    heldOutPromptText?: string
     mutateHeldOutApplication?: (appCandidate: ReturnType<typeof makeHeldOutApplicationCandidate>) => void
     mutateHeldOutResponse?: (response: GenerateResponse, lastTeachingResponseId: string | null) => void
     mutateVerifierEnvelope?: (envelope: Record<string, unknown>) => void
@@ -1175,6 +1177,7 @@ function simulateProviders(
         primarySourceAlias: appPayload.primarySources[0]!.alias,
         purpose: appPayload.purpose ?? 'first_lesson',
         tag: lastEffectiveTag,
+        ...(options?.heldOutPromptText !== undefined ? { promptText: options.heldOutPromptText } : {}),
       })
       options?.mutateHeldOutApplication?.(appCandidate)
       const appResponse: GenerateResponse = {
@@ -1216,6 +1219,7 @@ function simulateProviders(
       primarySourceAlias: payload.primarySources[0]!.alias,
       tag: effectiveTag,
       omitApplicationSurface: isSeparatedV2 && !options?.includeApplicationInCall1,
+      ...(options?.practicePromptText !== undefined ? { practicePromptText: options.practicePromptText } : {}),
       // On v2, teaching generation physically separates the held-out assessment rubric (null) and independent_application_prompt.
       rubric: isSeparatedV2 ? null : rubric,
       injectRubric: options?.injectRubric,
@@ -1280,8 +1284,15 @@ async function publishAndStart(rubric: Rubric, tag: string, options: { treatment
 }
 
 async function publish(rubric: Rubric, tag: string, options: { treatment?: boolean, missEssential?: boolean } = {}) {
-  const { t, owner, ids, published } = await publishAndStart(rubric, tag, options)
-  const started = await seedSyntheticFormativeAndNoveltyPrerequisites(t, ids, published._id)
+  const { t, owner, ids, published, session } = await publishAndStart(rubric, tag, options)
+  const started = await completeRegisteredFormativeStages(owner, {
+    studySessionId: ids.sessionId,
+    sessionContentId: published._id,
+    sessionRevision: session.revision,
+    contentRevision: published.revision,
+    treatment: options.treatment,
+    tag,
+  })
   const request = {
     version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: `open-application-${tag}`,
     studySessionId: ids.sessionId, expectedSessionRevision: started.sessionRevision,
@@ -1640,7 +1651,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     }
   })
 
-  test('v2 remediation uses server-issued opaque criterion IDs, strips primary criterionOutcomes, and hides criterionResults after responses rollback', async () => {
+  test('v2 remediation uses server-issued opaque criterion IDs, strips primary criterionOutcomes, and hides criterionResults after responses rollback', { timeout: 15_000 }, async () => {
     const { t, owner, ids, published, request } = await publish(CONTRACT_V2, 'v2-remediation', { missEssential: true })
     const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, request)
     if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
@@ -2037,7 +2048,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     assertNoV2RubricDisclosure(scored)
   })
 
-  test('publishes and scores the v2 rubric end-to-end under the Phase E ladder policy with ladder-authoritative readiness across admission, Brief, and open', async () => {
+  test('publishes and scores the v2 rubric end-to-end under the Phase E ladder policy with ladder-authoritative readiness across admission, Brief, and open', { timeout: 20_000 }, async () => {
     const { t, owner, ids, request, published } = await publish(CONTRACT_V2, 'ladder-0', { treatment: true })
     expect(published.teachingExecutionRef).toEqual(PHASE_E_EPOCH.ref)
     const userId = OWNER.tokenIdentifier
@@ -2121,7 +2132,14 @@ describe('Certified R5 application issuance with the production scorer inventory
           contract, studySessionId: sessionId, expectedSessionRevision: 2,
           expectedContentRevision: followupContent.revision, idempotencyKey: `start-ladder-followup-${index}`,
         })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
-        const started = await seedSyntheticFormativeAndNoveltyPrerequisites(t, { ...ids, sessionId }, followupContent._id)
+        const started = await completeRegisteredFormativeStages(owner, {
+          studySessionId: sessionId,
+          sessionContentId: followupContent._id,
+          sessionRevision: 3,
+          contentRevision: followupContent.revision,
+          treatment: true,
+          tag: `ladder-followup-${index}`,
+        })
         if (index === 2) {
           vi.setSystemTime(BASE_NOW + hours * HOUR_MS)
           await t.run(ctx => ctx.db.patch(sessionId, {
@@ -2136,7 +2154,7 @@ describe('Certified R5 application issuance with the production scorer inventory
           teachingEpisodeId: `episode-followup-${index}`,
         }
       }
-      const opened = await t.run(ctx => openIndependentApplicationForOwner(ctx, userId, current, createVersionedTeachingTxGuard(contract)))
+      const opened = await invokeOpenIndependentApplication(owner, current, true)
       if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
       const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
         contract,
@@ -2189,9 +2207,14 @@ describe('Certified R5 application issuance with the production scorer inventory
       contract, studySessionId: dep.depSessionId, expectedSessionRevision: 2,
       expectedContentRevision: depContent.revision, idempotencyKey: 'start-dep-ladder',
     })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
-    const depStarted = await seedSyntheticFormativeAndNoveltyPrerequisites(t, {
-      ...ids, objectiveId: dep.depObjectiveId, sessionId: dep.depSessionId,
-    }, depContent._id)
+    const depStarted = await completeRegisteredFormativeStages(owner, {
+      studySessionId: dep.depSessionId,
+      sessionContentId: depContent._id,
+      sessionRevision: 3,
+      contentRevision: depContent.revision,
+      treatment: true,
+      tag: 'dep-ladder',
+    })
 
     // Mutate live evidence on basis attempt #2 -> Admission, Brief, AND openIndependentApplication ALL immediately block!
     const basis2Support = (await t.run(async (ctx) => {
@@ -2205,23 +2228,23 @@ describe('Certified R5 application issuance with the production scorer inventory
     await t.run(ctx => ctx.db.patch(basis2Support._id, { verifierVersion: 'revoked.verifier.v9' }))
     expect((await readAdmission()).readiness.status).toBe('blocked')
     expect((await readBriefSummary()).prerequisites).toMatchObject([{ proofAvailability: 'unavailable', proofRevision: null }])
-    const depBlockedOpen = await t.run(ctx => openIndependentApplicationForOwner(ctx, userId, {
+    const depBlockedOpen = await invokeOpenIndependentApplication(owner, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: 'open-dep-ladder-blocked',
       studySessionId: dep.depSessionId, expectedSessionRevision: depStarted.sessionRevision,
       expectedContentRevision: depStarted.contentRevision, teachingEpisodeId: 'ep-dep-blocked',
       candidateCaseRef: depStarted.candidateCaseRef, flow: 'today',
-    }, createVersionedTeachingTxGuard(contract)))
+    }, true)
     expect(depBlockedOpen).toMatchObject({ status: 'blocked', code: 'prerequisites_not_ready' })
 
     // Restore basis attempt #2 -> Admission, Brief, AND openIndependentApplication ALL succeed!
     await t.run(ctx => ctx.db.patch(basis2Support._id, { verifierVersion: basis2Support.verifierVersion }))
     expect((await readAdmission()).readiness.status).toBe('ready')
-    const depOpened = await t.run(ctx => openIndependentApplicationForOwner(ctx, userId, {
+    const depOpened = await invokeOpenIndependentApplication(owner, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: 'open-dep-ladder-ok',
       studySessionId: dep.depSessionId, expectedSessionRevision: depStarted.sessionRevision,
       expectedContentRevision: depStarted.contentRevision, teachingEpisodeId: 'ep-dep-ok',
       candidateCaseRef: depStarted.candidateCaseRef, flow: 'today',
-    }, createVersionedTeachingTxGuard(contract)))
+    }, true)
     expect(depOpened).toMatchObject({ status: 'opened' })
   })
 
@@ -3217,7 +3240,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(committed.execution.allEssentialCriteriaMet).toBe(false)
   })
 
-  test('R1b #2 regression: mutating claim text, excerpt text, or surface richBodyJson after acceptance or scoring immediately invalidates scoring and readiness', async () => {
+  test('R1b #2 regression: mutating claim text, excerpt text, or surface richBodyJson after acceptance or scoring immediately invalidates scoring and readiness', { timeout: 15_000 }, async () => {
     const { t, owner, ids, published, request } = await publish(CONTRACT_V2, 'evidence-mutation', { missEssential: false })
     const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, request)
     if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
@@ -3278,6 +3301,9 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(scored).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
 
     // Part B: Post-scoring mutations MUST immediately invalidate Admission, Brief, AND guarded Open!
+    // Advance frozen fake clock past session 1's scoring feedback exposure so session 2's
+    // retrieval slot is strictly newer than the selected prior exposure.
+    vi.advanceTimersByTime(1_000)
     const dep = await t.run(async (ctx) => {
       const now = Date.now()
       const depObjectiveId = await ctx.db.insert('learnObjectives', {
@@ -3312,9 +3338,14 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
       studySessionId: dep.depSessionId, expectedSessionRevision: 2, expectedContentRevision: depContent.revision, idempotencyKey: 'start-dep-mut',
     })).toMatchObject({ status: 'in_progress' })
-    const depStarted = await seedSyntheticFormativeAndNoveltyPrerequisites(t, {
-      ...ids, objectiveId: dep.depObjectiveId, sessionId: dep.depSessionId,
-    }, depContent._id)
+    const depStarted = await completeRegisteredFormativeStages(owner, {
+      studySessionId: dep.depSessionId,
+      sessionContentId: depContent._id,
+      sessionRevision: 3,
+      contentRevision: depContent.revision,
+      treatment: false,
+      tag: 'dep-mut-post',
+    })
 
     const checkAllThree = async (tag: string) => {
       const [admission, brief, openRes] = await Promise.all([
@@ -3326,12 +3357,12 @@ describe('Certified R5 application issuance with the production scorer inventory
           studySessionId: dep.depSessionId, learningVoidId: ids.voidId,
           blueprintRevisionId: ids.blueprintRevisionId, primaryObjectiveId: dep.depObjectiveId,
         })),
-        t.run(ctx => openIndependentApplicationForOwner(ctx, OWNER.tokenIdentifier, {
+        owner.mutation(api.learnV2Mastery.openIndependentApplication, {
           version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: `open-mut-post-check-${tag}`,
           studySessionId: dep.depSessionId, expectedSessionRevision: depStarted.sessionRevision,
           expectedContentRevision: depStarted.contentRevision, teachingEpisodeId: `ep-mut-${tag}`,
           candidateCaseRef: depStarted.candidateCaseRef, flow: 'today',
-        })),
+        }),
       ])
       return { admission, brief, openRes }
     }
@@ -3367,7 +3398,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(restored.openRes).toMatchObject({ status: 'opened' })
   })
 
-  test('R1b #3 regression: blocks historical basis revision/objective/source-pin drift, middle 40% score, and calibration kind identically across Admission, Brief, and Open', async () => {
+  test('R1b #3 regression: blocks historical basis revision/objective/source-pin drift, middle 40% score, and calibration kind identically across Admission, Brief, and Open', { timeout: 20_000 }, async () => {
     const { t, owner, ids, request, published } = await publish(CONTRACT_V2, 'ladder-parity-0', { treatment: true })
     const userId = OWNER.tokenIdentifier
     const epoch = { teachingExecutionRef: PHASE_E_EPOCH.ref }
@@ -3434,7 +3465,14 @@ describe('Certified R5 application issuance with the production scorer inventory
           contract, studySessionId: sessionId, expectedSessionRevision: 2,
           expectedContentRevision: followupContent.revision, idempotencyKey: `lp-start-${index}`,
         })
-        const started = await seedSyntheticFormativeAndNoveltyPrerequisites(t, { ...ids, sessionId }, followupContent._id)
+        const started = await completeRegisteredFormativeStages(owner, {
+          studySessionId: sessionId,
+          sessionContentId: followupContent._id,
+          sessionRevision: 3,
+          contentRevision: followupContent.revision,
+          treatment: true,
+          tag: `lp-followup-${index}`,
+        })
         if (index === 2) {
           vi.setSystemTime(BASE_NOW + hours * HOUR_MS)
           await t.run(ctx => ctx.db.patch(sessionId, {
@@ -3449,7 +3487,7 @@ describe('Certified R5 application issuance with the production scorer inventory
           teachingEpisodeId: `lp-ep-${index}`,
         }
       }
-      const opened = await t.run(ctx => openIndependentApplicationForOwner(ctx, userId, current, createVersionedTeachingTxGuard(contract)))
+      const opened = await invokeOpenIndependentApplication(owner, current, true)
       if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
       const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
         contract,
@@ -3482,9 +3520,14 @@ describe('Certified R5 application issuance with the production scorer inventory
       contract, studySessionId: dep.depSessionId, expectedSessionRevision: 2,
       expectedContentRevision: depContent.revision, idempotencyKey: 'lp-dep-start',
     })
-    const depStarted = await seedSyntheticFormativeAndNoveltyPrerequisites(t, {
-      ...ids, objectiveId: dep.depObjectiveId, sessionId: dep.depSessionId,
-    }, depContent._id)
+    const depStarted = await completeRegisteredFormativeStages(owner, {
+      studySessionId: dep.depSessionId,
+      sessionContentId: depContent._id,
+      sessionRevision: 3,
+      contentRevision: depContent.revision,
+      treatment: true,
+      tag: 'lp-dep',
+    })
 
     const assertAllThreeBlocked = async (label: string) => {
       const [admission, brief, openRes] = await Promise.all([
@@ -3498,12 +3541,12 @@ describe('Certified R5 application issuance with the production scorer inventory
           blueprintRevisionId: ids.blueprintRevisionId, primaryObjectiveId: dep.depObjectiveId,
           expectedTeachingExecutionRef: PHASE_E_EPOCH.ref,
         })),
-        t.run(ctx => openIndependentApplicationForOwner(ctx, userId, {
+        invokeOpenIndependentApplication(owner, {
           version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: `ladder-parity-blocked-${label}`,
           studySessionId: dep.depSessionId, expectedSessionRevision: depStarted.sessionRevision,
           expectedContentRevision: depStarted.contentRevision, teachingEpisodeId: `lp-ep-blocked-${label}`,
           candidateCaseRef: depStarted.candidateCaseRef, flow: 'today',
-        }, createVersionedTeachingTxGuard(contract))),
+        }, true),
       ])
       expect(admission.readiness.status, `${label} admission`).toBe('blocked')
       expect(brief.prerequisites, `${label} brief`).toMatchObject([{ proofAvailability: 'unavailable', proofRevision: null }])
@@ -3589,12 +3632,12 @@ describe('Certified R5 application issuance with the production scorer inventory
       blueprintRevisionId: ids.blueprintRevisionId, primaryObjectiveId: dep.depObjectiveId,
       expectedTeachingExecutionRef: PHASE_E_EPOCH.ref,
     }))).prerequisites).toMatchObject([{ proofAvailability: 'available' }])
-    expect(await t.run(ctx => openIndependentApplicationForOwner(ctx, userId, {
+    expect(await invokeOpenIndependentApplication(owner, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: 'ladder-parity-restored-ok',
       studySessionId: dep.depSessionId, expectedSessionRevision: depStarted.sessionRevision,
       expectedContentRevision: depStarted.contentRevision, teachingEpisodeId: 'lp-ep-restored',
       candidateCaseRef: depStarted.candidateCaseRef, flow: 'today',
-    }, createVersionedTeachingTxGuard(contract)))).toMatchObject({ status: 'opened' })
+    }, true)).toMatchObject({ status: 'opened' })
   })
 
   test('R1b #4 regression: readSavedLearnScoringState fails closed when saved attempt contradicts execution essential evidence, opportunity phase, or scorerVersion', async () => {
@@ -5889,9 +5932,15 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
     })).toMatchObject({ status: 'ready' })
 
-    // Start session and seed open prediction & practice formative slots pinned to published v2 blocks.
+    // Start session via registered startStudySession so real server-provisioned formative slots advance cleanly.
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: `${tag}-start`,
+    })).toMatchObject({ status: 'in_progress' })
+
     const seeded = await t.run(async (ctx) => {
-      const session = (await ctx.db.get(ids.sessionId))!
       const content = (await ctx.db.query('sessionContent')
         .withIndex('by_userId_and_studySessionId_and_revision', q =>
           q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId))
@@ -5903,21 +5952,6 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
           verifierRequestDigest: undefined,
         })
       }
-      const nextRev = session.revision + 1
-      await ctx.db.patch(ids.sessionId, {
-        status: 'in_progress',
-        revision: nextRev,
-        startedSessionContentId: content._id,
-        startedSessionContentRevision: content.revision,
-        formativeStageState: {
-          stage: 'prediction',
-          retrieval: 'na',
-          prediction: 'open',
-          practice: 'open',
-          teachBack: 'open',
-          sealed: false,
-        },
-      })
       const blocks = await ctx.db.query('sessionContentBlocks')
         .withIndex('by_userId_and_sessionContentId_and_order', q =>
           q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
@@ -5926,78 +5960,12 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       const predGuide = blocks.find(b => b.surfaceRole === 'prediction_guide')!
       const pracPrompt = blocks.find(b => b.surfaceRole === 'practice_prompt')!
       const pracGuide = blocks.find(b => b.surfaceRole === 'practice_guide')!
-      const now = Date.now()
-      const contextPins = {
-        kind: 'session' as const,
-        studyPlanId: ids.planId,
-        studyPlanRevisionId: ids.planRevisionId,
-        planRevision: 1,
-        planRecordRevision: 1,
-        studySessionId: ids.sessionId,
-        sessionRevision: nextRev,
-        sessionContentId: content._id,
-        contentRevision: content.revision,
-        contentInputDigest: content.inputDigest!,
-        generatorVersion: content.generatorVersion!,
-      }
-      const makeSlot = async (
-        stage: 'prediction' | 'practice',
-        promptBlock: typeof predPrompt,
-        guideBlock: typeof predGuide,
-      ) => {
-        const deliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
-          userId: OWNER.tokenIdentifier,
-          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-          createdAt: now - 5_000,
-          serverTime: now - 5_000,
-          learningVoidId: ids.voidId,
-          blueprintRevisionId: ids.blueprintRevisionId,
-          objectiveId: ids.objectiveId,
-          studySessionId: ids.sessionId,
-          purpose: stage === 'practice' ? 'practice' : 'teaching',
-          status: 'granted',
-          projectionDigest: promptBlock.canonicalTextDigest!,
-          deliveryReceiptHash: await privacyDigest([`opt1-p1-exp`, tag, stage]),
-          policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-          provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
-        })
-        return await ctx.db.insert('learnResponseSlots', {
-          userId: OWNER.tokenIdentifier,
-          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-          createdAt: now - 4_000,
-          evidenceStatus: 'available',
-          scopeKind: 'v2',
-          learningVoidId: ids.voidId,
-          blueprintRevisionId: ids.blueprintRevisionId,
-          objectiveId: ids.objectiveId,
-          blueprintRecordRevision: 1,
-          assessmentContractVersion: CONTRACT_V2.version,
-          assessmentContractDigest: sha256LearnDigest(CONTRACT_V2),
-          depth: 'working',
-          contextPins,
-          stage,
-          slotKey: `formative:${stage}:1`,
-          blockId: promptBlock.surfaceId!,
-          targetObjectiveId: ids.objectiveId,
-          targetRole: 'primary_objective',
-          formativePolicyVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-          promptDigest: promptBlock.canonicalTextDigest!,
-          promptRevision: 1,
-          guideDigest: guideBlock.canonicalTextDigest!,
-          guideRevision: 1,
-          deliveryExposureId,
-          revision: 1,
-          status: 'open',
-          confidenceRequested: false,
-          feedbackMode: 'reference_comparison',
-          evaluationStatus: 'not_evaluated',
-          promptSurfaceRole: `${stage}_prompt`,
-          guideSurfaceRole: `${stage}_guide`,
-          responseFormatVersion: 'learn-v2.short-text.v1',
-        })
-      }
-      const predSlotId = await makeSlot('prediction', predPrompt, predGuide)
-      const pracSlotId = await makeSlot('practice', pracPrompt, pracGuide)
+      const slots = await ctx.db.query('learnResponseSlots')
+        .withIndex('by_userId_and_contextPins_studySessionId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('contextPins.studySessionId', ids.sessionId))
+        .collect()
+      const predSlotId = slots.find(s => s.stage === 'prediction')!._id
+      const pracSlotId = slots.find(s => s.stage === 'practice')!._id
       return { contentId: content._id, predPromptId: predPrompt._id, predGuideId: predGuide._id, pracPromptId: pracPrompt._id, pracGuideId: pracGuide._id, predSlotId, pracSlotId }
     })
 
@@ -6735,6 +6703,1025 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       await expect(
         invokePublicRetry(owner, ids.sessionId, after1.revision, `${tag}-retry-withdrawn`),
       ).rejects.toThrow('stale_brief_input')
+    }
+  })
+
+  test.each([
+    { label: 'ordinary v1', rubric: CONTRACT_V1, treatment: false },
+    { label: 'ordinary v2', rubric: CONTRACT_V2, treatment: false },
+    { label: 'treatment v2', rubric: CONTRACT_V2, treatment: true },
+  ])('#851 E2E registered Phase D publication -> start -> real formative slots & acceptance -> public openIndependentApplication ($label)', async ({ rubric, treatment }) => {
+    const tag = `i851-e2e-${rubric.version.slice(-2)}-${treatment ? 'treat' : 'ord'}`
+    const { t, owner, ids, published, session } = await publishAndStart(rubric, tag, { treatment })
+
+    // 1. Verify real server-pinned formative learnResponseSlots were provisioned during publication/start
+    //    with server-issued srv_surface_* blockIds and matching sessionRevision & teachingExecutionRef!
+    const provisionedSlots = await t.run(ctx => ctx.db.query('learnResponseSlots')
+      .withIndex('by_userId_and_contextPins_studySessionId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('contextPins.studySessionId', ids.sessionId))
+      .collect())
+    const stages = provisionedSlots.map(s => s.stage).sort()
+    expect(stages).toEqual(['practice', 'prediction', 'teach_back'])
+    for (const slot of provisionedSlots) {
+      expect(slot.status).toBe('open')
+      expect(slot.blockId).toBe(issueServerLearnV2SurfaceId(`${slot.stage}_prompt` as LearnTeachingSurfaceRole))
+      expect(slot.scopeKind).toBe('v2')
+      if (slot.scopeKind === 'v2' && slot.contextPins.kind === 'session') {
+        expect(slot.contextPins.sessionRevision).toBe(session.revision)
+        expect(slot.contextPins.sessionContentId).toBe(published._id)
+      }
+      if (treatment) {
+        expect(slot.teachingExecutionRef).toEqual(PHASE_E_EPOCH.ref)
+      }
+      else {
+        expect(slot.teachingExecutionRef).toBeUndefined()
+      }
+    }
+
+    const canonicalCaseRef = `case:${published._id}:${published.revision}`
+
+    // 2. Negative control: BEFORE any formative closure, registered openIndependentApplication MUST fail teaching_not_closed!
+    expect(await invokeOpenIndependentApplication(owner, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `${tag}-open-before-formative`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: session.revision,
+      expectedContentRevision: published.revision,
+      teachingEpisodeId: `${tag}-ep-0`,
+      candidateCaseRef: canonicalCaseRef,
+      flow: 'today',
+    }, treatment)).toMatchObject({
+      status: 'blocked',
+      code: 'teaching_not_closed',
+    })
+
+    // 3. Query real provisioned slots through registered getFormativeStageState (zero DB reads needed by client!).
+    const stageState0 = await invokeGetFormativeStageState(owner, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    }, treatment)
+    expect(stageState0.status).toBe('available')
+    if (stageState0.status !== 'available') throw new Error('expected available')
+    expect(stageState0.applicationReady).toBe(false)
+    const predSlotId = stageState0.formativeSlots.find(s => s.stage === 'prediction')?.responseSlotId
+    const pracSlotId = stageState0.formativeSlots.find(s => s.stage === 'practice')?.responseSlotId
+    expect(predSlotId).toBeDefined()
+    expect(pracSlotId).toBeDefined()
+    if (!predSlotId || !pracSlotId) throw new Error('expected prediction and practice slots')
+
+    // Negative control: out-of-order practice before prediction AND confidence on formative slot MUST both be rejected!
+    const acceptSlot = async (slotId: Id<'learnResponseSlots'>, key: string, text: string, confidence?: number) => {
+      const submission = {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: key,
+        response: {
+          target: { responseSlotId: slotId },
+          expectedRevision: 1,
+          payload: { kind: 'text' as const, text },
+          ...(confidence !== undefined ? { confidence } : {}),
+        },
+      }
+      if (treatment) {
+        const res = await owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+        expect(res.status).toBe('ok')
+        if (res.status !== 'ok') throw new Error('expected ok')
+        return res.receipt
+      }
+      return await owner.mutation(api.learnV2Responses.acceptResponse, submission)
+    }
+
+    expect(await acceptSlot(pracSlotId, `${tag}-prac-early-0001`, 'Too early practice response.')).toMatchObject({
+      kind: 'rejected',
+      reasonCode: 'stale_revision',
+    })
+    expect(await acceptSlot(predSlotId, `${tag}-pred-conf-0001`, 'Prediction with disallowed confidence.', 4)).toMatchObject({
+      kind: 'rejected',
+      reasonCode: 'confidence_not_requested',
+    })
+
+    // 4. Complete prediction via registered acceptance + feedback delivery; practice still open -> openIndependentApplication STILL blocked!
+    expect(await acceptSlot(predSlotId, `${tag}-pred-ok-00001`, 'Total linear momentum is conserved in an isolated system.')).toMatchObject({
+      kind: 'accepted',
+      revision: 2,
+    })
+    expect(await invokeDeliverFormativeFeedback(owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: `${tag}-pred-grant-0001`,
+      responseSlotId: predSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }, treatment)).toMatchObject({ status: 'granted', receipt: { stage: 'prediction' } })
+    expect(await invokeGetFormativeFeedback(owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: predSlotId,
+      flow: 'today',
+    }, treatment)).toMatchObject({ status: 'available', stage: 'prediction' })
+
+    expect(await invokeOpenIndependentApplication(owner, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `${tag}-open-after-pred-only`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: session.revision,
+      expectedContentRevision: published.revision,
+      teachingEpisodeId: `${tag}-ep-1`,
+      candidateCaseRef: canonicalCaseRef,
+      flow: 'today',
+    }, treatment)).toMatchObject({
+      status: 'blocked',
+      code: 'teaching_not_closed',
+    })
+
+    // 5. Complete practice via registered acceptance + feedback delivery -> applicationReady becomes true!
+    expect(await acceptSlot(pracSlotId, `${tag}-prac-ok-00001`, 'Divide combined momentum by combined mass for final speed.')).toMatchObject({
+      kind: 'accepted',
+      revision: 2,
+    })
+    expect(await invokeDeliverFormativeFeedback(owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: `${tag}-prac-grant-0001`,
+      responseSlotId: pracSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }, treatment)).toMatchObject({ status: 'granted', receipt: { stage: 'practice' } })
+
+    // Held-out prompt remains strictly withheld BEFORE openIndependentApplication!
+    expect(await invokeGetIndependentApplicationPrompt(owner, {
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    }, treatment)).toMatchObject({ status: 'withheld', reasonCode: 'delivery_grant_required' })
+
+    // 6. Registered public openIndependentApplication SUCCEEDS directly with ZERO helper bypasses!
+    const opened = await invokeOpenIndependentApplication(owner, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `${tag}-open-final-0001`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: session.revision,
+      expectedContentRevision: published.revision,
+      teachingEpisodeId: `${tag}-ep-2`,
+      candidateCaseRef: canonicalCaseRef,
+      flow: 'today',
+    }, treatment)
+    expect(opened, JSON.stringify(opened)).toMatchObject({
+      status: 'opened',
+      phase: 'test_open',
+      revision: 1,
+      replayed: false,
+    })
+    if (opened.status !== 'opened') throw new Error('expected opened')
+
+    // 7. Registered getIndependentApplicationPrompt now reveals the held-out prompt cleanly!
+    const promptRead = await invokeGetIndependentApplicationPrompt(owner, {
+      studySessionId: ids.sessionId,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      flow: 'today',
+    }, treatment)
+    expect(promptRead).toMatchObject({
+      status: 'available',
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      deliveryGrantId: opened.deliveryGrantId,
+    })
+
+    // 8. Seal & score through registered public mastery endpoints with zero v2 rubric disclosure!
+    const masterySubmission = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `${tag}-mastery-accept-0001`,
+      response: {
+        target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+        expectedRevision: opened.revision,
+        payload: { kind: 'text' as const, text: 'Zero net external force acts on the isolated system. Combined speed is 1 m/s.' },
+        confidence: 5,
+      },
+    }
+    if (treatment) {
+      const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, { contract, submission: masterySubmission })
+      expect(accepted).toMatchObject({ status: 'ok', receipt: { kind: 'accepted' } })
+      if (accepted.status !== 'ok' || accepted.receipt.kind !== 'accepted') throw new Error('expected accepted')
+      const scored = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+        contract,
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.receipt.submissionId,
+        idempotencyKey: `${tag}-mastery-score-0001`,
+      })
+      expect(scored).toMatchObject({ status: 'ok', scoring: { status: 'scored' } })
+      if (rubric.version === CONTRACT_V2.version) assertNoV2RubricDisclosure(scored)
+    }
+    else {
+      const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: masterySubmission })
+      expect(accepted).toMatchObject({ kind: 'accepted' })
+      if (accepted.kind !== 'accepted') throw new Error('expected accepted')
+      const scored = await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `${tag}-mastery-score-0001`,
+      })
+      expect(scored).toMatchObject({ status: 'scored' })
+      if (rubric.version === CONTRACT_V2.version) assertNoV2RubricDisclosure(scored)
+    }
+  })
+
+  test('#851 paired registered negative controls: closed-legacy isolation, wrong-scope, wrong-owner, unauthenticated, stale, withdrawn, and tampered surfaceId stay blocked', async () => {
+    // Part A: Treatment v2 session with real completed formative stages
+    const treat = await publish(CONTRACT_V2, 'i851-neg-treat', { treatment: true })
+    const foreign = treat.t.withIdentity({ tokenIdentifier: 'https://auth.example.com|i851-foreign', name: 'Foreign User' })
+    await foreign.mutation(api.users.upsertUser, {})
+    await treat.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: 'https://auth.example.com|i851-foreign', enabled: true })
+
+    const treatSlots = await treat.t.run(ctx => ctx.db.query('learnResponseSlots')
+      .withIndex('by_userId_and_contextPins_studySessionId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('contextPins.studySessionId', treat.ids.sessionId))
+      .collect())
+    const treatPredSlot = treatSlots.find(s => s.stage === 'prediction')!
+
+    // 1. Closed-legacy cohort isolation: legacy endpoints on a treatment session MUST fail closed across ALL registered endpoints!
+    expect(await treat.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-legacy-open-on-treat',
+    })).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['session_scope_unavailable'] })
+    expect(await treat.owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      studySessionId: treat.ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+    expect(await treat.owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: treat.ids.sessionId,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+    expect(await treat.owner.query(api.learnV2Responses.getFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: treatPredSlot._id,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(await treat.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'i851-neg-legacy-grant-on-treat',
+      responseSlotId: treatPredSlot._id,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(await treat.owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'i851-neg-legacy-accept-on-treat',
+      response: {
+        target: { responseSlotId: treatPredSlot._id },
+        expectedRevision: 2,
+        payload: { kind: 'text', text: 'Should be rejected on legacy path.' },
+      },
+    })).toMatchObject({ kind: 'rejected', reasonCode: 'unavailable' })
+
+    // 2. Wrong owner & unauthenticated caller MUST fail closed on versioned learnV2Teaching endpoint!
+    expect(await invokeOpenIndependentApplication(foreign, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-foreign-open-treat',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['session_scope_unavailable'] })
+    expect(await treat.t.mutation(api.learnV2Teaching.openIndependentApplication, {
+      contract,
+      ...treat.request,
+      idempotencyKey: 'i851-neg-unauth-open-treat',
+    })).toEqual({ status: 'unavailable' })
+
+    // 3. Stale session revision & stale content revision MUST fail closed!
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-stale-session-rev',
+      expectedSessionRevision: treat.request.expectedSessionRevision - 1,
+    }, true)).toMatchObject({ status: 'blocked', code: 'stale_revision', reasonCodes: ['expected_revision_mismatch'] })
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-stale-content-rev',
+      expectedContentRevision: treat.request.expectedContentRevision + 1,
+    }, true)).toMatchObject({ status: 'blocked', code: 'stale_revision', reasonCodes: ['expected_revision_mismatch'] })
+
+    // 4. Wrong flow (canvas on a today session when canvas progression is off) MUST fail closed!
+    expect(await treat.owner.mutation(api.learnV2Teaching.openIndependentApplication, {
+      contract,
+      ...treat.request,
+      idempotencyKey: 'i851-neg-wrong-flow-canvas',
+      flow: 'canvas',
+    })).toEqual({ status: 'unavailable' })
+
+    // 5. Mismatched teachingExecutionRef on content & pilot-scoped contamination MUST fail closed!
+    await treat.t.run(ctx => ctx.db.patch(treat.published._id, { teachingExecutionRef: undefined }))
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-ref-mismatch',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['teaching_cohort_unavailable'] })
+    await treat.t.run(ctx => ctx.db.patch(treat.published._id, { teachingExecutionRef: PHASE_E_EPOCH.ref }))
+
+    // 6. Withdrawn source rights MUST block opening immediately!
+    await treat.t.run(ctx => ctx.db.patch(treat.ids.sourceSnapshotId, { rightsStatus: 'prohibited', effectiveStatus: 'unavailable' }))
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-withdrawn-source',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable' })
+    await treat.t.run(ctx => ctx.db.patch(treat.ids.sourceSnapshotId, { rightsStatus: 'permitted', effectiveStatus: 'user_accepted' }))
+
+    // 7. Tampered server-issued surfaceId (G-03) MUST fail closed on getFormativeStageState & openIndependentApplication!
+    const predBlock = await treat.t.run(async ctx => (await ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', treat.published._id))
+      .collect()).find(b => b.surfaceRole === 'prediction_prompt')!)
+    await treat.t.run(ctx => ctx.db.patch(predBlock._id, { surfaceId: 'tampered_provider_surface_id' }))
+    expect(await invokeGetFormativeStageState(treat.owner, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: treat.ids.sessionId,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-tampered-surface',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable' })
+    await treat.t.run(ctx => ctx.db.patch(predBlock._id, { surfaceId: predBlock.surfaceId }))
+
+    // 8. Archived void / superseded plan MUST fail closed!
+    await treat.t.run(ctx => ctx.db.patch(treat.ids.voidId, { status: 'archived' }))
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-archived-void',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['session_scope_unavailable'] })
+    await treat.t.run(ctx => ctx.db.patch(treat.ids.voidId, { status: 'scheduled' }))
+
+    // Restored treatment session still opens cleanly through registered versioned endpoint!
+    expect(await invokeOpenIndependentApplication(treat.owner, {
+      ...treat.request,
+      idempotencyKey: 'i851-neg-treat-restored-open',
+    }, true)).toMatchObject({ status: 'opened', phase: 'test_open' })
+
+    // Part B: Wrong-scope (calling versioned learnV2Teaching endpoints on an ORDINARY unstamped session) MUST fail closed!
+    const ord = await publish(CONTRACT_V2, 'i851-neg-ord', { treatment: false })
+    const ordPredSlot = (await ord.t.run(ctx => ctx.db.query('learnResponseSlots')
+      .withIndex('by_userId_and_contextPins_studySessionId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('contextPins.studySessionId', ord.ids.sessionId))
+      .collect())).find(s => s.stage === 'prediction')!
+
+    expect(await invokeOpenIndependentApplication(ord.owner, {
+      ...ord.request,
+      idempotencyKey: 'i851-neg-contract-on-ord',
+    }, true)).toMatchObject({ status: 'blocked', code: 'evidence_unavailable', reasonCodes: ['teaching_cohort_unavailable'] })
+    expect(await invokeGetIndependentApplicationPrompt(ord.owner, {
+      studySessionId: ord.ids.sessionId,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+    expect(await invokeGetFormativeStageState(ord.owner, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ord.ids.sessionId,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'unavailable', reasonCode: 'session_unavailable' })
+    expect(await invokeGetFormativeFeedback(ord.owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: ordPredSlot._id,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'withheld', reasonCode: 'unauthorized' })
+    expect(await invokeDeliverFormativeFeedback(ord.owner, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'i851-neg-contract-grant-ord',
+      responseSlotId: ordPredSlot._id,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'denied', reasonCode: 'unauthorized' })
+  })
+
+  test('Stage A Finding #1 (#642 R1b #1): legacy endpoints reject extra contract at argument validation while versioned learnV2Teaching endpoints serve treatment and return unavailable when off', async () => {
+    const { owner, ids, request } = await publish(CONTRACT_V2, 'stage-a-f1', { treatment: true })
+    const slotId = (await owner.query(api.learnV2Teaching.getFormativeStageState, {
+      contract,
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    }))
+    expect(slotId.status).toBe('ok')
+    if (slotId.status !== 'ok' || slotId.result.status !== 'available') throw new Error('expected ok/available')
+    const predSlotId = slotId.result.formativeSlots.find(s => s.stage === 'prediction')!.responseSlotId
+
+    // Variant: legacy endpoints MUST reject unexpected `contract` at Convex argument validation (even with Phase D off!).
+    control.phaseDAdmission = false
+    await expect(owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      ...request,
+      contract,
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    await expect(owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+      contract,
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'f1-legacy-assist',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: request.expectedSessionRevision,
+      supportKind: 'progressive_hint',
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    await expect(owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+      contract,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    await expect(owner.query(api.learnV2Responses.getFormativeStageState, {
+      contract,
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    await expect(owner.query(api.learnV2Responses.getFormativeFeedback, {
+      contract,
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: predSlotId,
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    await expect(owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      contract,
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'f1-legacy-fb',
+      responseSlotId: predSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+
+    // Control: versioned learnV2Teaching endpoints return `{ status: 'unavailable' }` when Phase D is off or epochs are empty.
+    expect(await owner.mutation(api.learnV2Teaching.openIndependentApplication, { contract, ...request })).toEqual({ status: 'unavailable' })
+    expect(await owner.query(api.learnV2Teaching.getFormativeStageState, {
+      contract,
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })).toEqual({ status: 'unavailable' })
+
+    // Re-enable Phase D and verify versioned treatment open + terminalize succeed cleanly.
+    control.phaseDAdmission = true
+    const opened = await invokeOpenIndependentApplication(owner, request, true)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
+    if (opened.status !== 'opened') throw new Error('expected opened')
+    await expect(owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      contract,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      expectedRevision: opened.revision,
+      disposition: 'cancelled',
+      reasonCode: 'learner_cancelled',
+      idempotencyKey: 'f1-legacy-term',
+      flow: 'today',
+    } as never)).rejects.toThrow(/Unexpected field `contract`|ArgumentValidationError/i)
+    const termRes = await owner.mutation(api.learnV2Teaching.terminalizeOpportunityAuthority, {
+      contract,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      expectedRevision: opened.revision,
+      disposition: 'cancelled',
+      reasonCode: 'learner_cancelled',
+      idempotencyKey: 'f1-versioned-term',
+      flow: 'today',
+    })
+    expect(termRes).toMatchObject({ status: 'ok', contract, result: { status: 'terminalized', phase: 'cancelled' } })
+  })
+
+  test('Stage A Finding #2 (#851 R1a #1): previously delivered formative practice prompt blocks opening identical text as independent application in a later lesson (paired control vs exposed variant)', async () => {
+    const tag1 = 'stage-a-f2-lesson1'
+    const distinctPracticeText = 'An 80 kg astronaut floating at rest catches a 4 kg telemetry canister moving at 10.5 m/s in microgravity. Step 1 gives 42 kg m/s initial momentum; Step 2 gives 84 kg combined mass. Determine the shared recoil speed and boundary condition.'
+    const lesson1Seed = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: tag1, treatment: true })
+    simulateProviders(CONTRACT_V2, tag1, false, undefined, 'surface', {
+      practicePromptText: distinctPracticeText,
+    })
+    expect(await lesson1Seed.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: lesson1Seed.ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const lesson1Content = (await lesson1Seed.t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', lesson1Seed.ids.sessionId)).unique()))!
+    expect(await lesson1Seed.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract,
+      studySessionId: lesson1Seed.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: lesson1Content.revision,
+      idempotencyKey: `start-${tag1}`,
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    const lesson1 = { t: lesson1Seed.t, owner: lesson1Seed.owner, ids: lesson1Seed.ids, published: lesson1Content }
+    const practicePromptText = await lesson1.t.run(async (ctx) => {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', lesson1.published._id))
+        .collect()
+      return blocks.find(b => b.surfaceRole === 'practice_prompt')!.content
+    })
+    expect(practicePromptText).toBe(distinctPracticeText)
+
+    // Helper to seed & publish a second lesson in the same owner account with custom held-out application prompt text.
+    let prevSessionId = lesson1.ids.sessionId
+    const publishLesson2WithPrompt = async (tag2: string, heldOutText?: string) => {
+      vi.advanceTimersByTime(HOUR_MS)
+      const { session2Id, job2Id } = await lesson1.t.run(async (ctx) => {
+        const now = Date.now()
+        await ctx.db.patch(prevSessionId, { status: 'completed' })
+        await ctx.db.patch(lesson1.ids.catalogId, { historyCoverageWatermark: `wm-${tag2}-${now}` })
+        const session2Id = await ctx.db.insert('studySessions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanRevisionId: lesson1.ids.planRevisionId,
+          primaryObjectiveId: lesson1.ids.objectiveId,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: now + 60_000,
+          scheduledEndAt: now + 60_000 + 30 * 60_000,
+          timezone: 'UTC',
+          placementKind: 'learning',
+          teachingPurpose: 'first_lesson',
+          workloadTreatment: 'standard',
+          effectiveDurationMinutes: 30,
+          originalEstimatedMinutes: 30,
+          teachingExecutionRef: PHASE_E_EPOCH.ref,
+        })
+        const job2Id = await seedGenerationJob(ctx, { ...lesson1.ids, sessionId: session2Id }, tag2, {
+          teachingExecutionRef: PHASE_E_EPOCH.ref,
+        })
+        return { session2Id, job2Id }
+      })
+      prevSessionId = session2Id
+      simulateProviders(CONTRACT_V2, tag2, false, undefined, 'surface', {
+        ...(heldOutText ? { heldOutPromptText: heldOutText } : {}),
+      })
+      expect(await lesson1.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: job2Id, expectedRevision: 1,
+      })).toMatchObject({ status: 'ready' })
+      const content2 = (await lesson1.t.run(ctx => ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', session2Id)).unique()))!
+      expect(await lesson1.owner.mutation(api.learnV2Teaching.startStudySession, {
+        contract,
+        studySessionId: session2Id,
+        expectedSessionRevision: 2,
+        expectedContentRevision: content2.revision,
+        idempotencyKey: `start-${tag2}`,
+      })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+      const session2 = (await lesson1.t.run(ctx => ctx.db.get(session2Id)))!
+      const started2 = await completeRegisteredFormativeStages(lesson1.owner, {
+        studySessionId: session2Id,
+        sessionContentId: content2._id,
+        sessionRevision: session2.revision,
+        contentRevision: content2.revision,
+        treatment: true,
+        tag: tag2,
+      })
+      return {
+        session2Id,
+        request2: {
+          version: LEARN_V2_OPEN_APPLICATION_VERSION,
+          idempotencyKey: `open-${tag2}`,
+          studySessionId: session2Id,
+          expectedSessionRevision: started2.sessionRevision,
+          expectedContentRevision: started2.contentRevision,
+          teachingEpisodeId: `ep-${tag2}`,
+          candidateCaseRef: started2.candidateCaseRef,
+          flow: 'today' as const,
+        },
+      }
+    }
+
+    // Variant (exposed): Lesson 2 publishes Lesson 1's exact practice_prompt text as its held-out application -> MUST block with candidate_case_previously_exposed!
+    const exposedRun = await publishLesson2WithPrompt('stage-a-f2-exposed', practicePromptText)
+    expect(await invokeOpenIndependentApplication(lesson1.owner, exposedRun.request2, true)).toMatchObject({
+      status: 'blocked',
+      code: 'case_exposed',
+      reasonCodes: ['candidate_case_previously_exposed'],
+      canRetryCleanApplication: false,
+    })
+
+    // Control (novel): Lesson 3 publishes a genuinely fresh held-out application prompt -> opens cleanly as test_open!
+    const freshRun = await publishLesson2WithPrompt('stage-a-f2-fresh')
+    expect(await invokeOpenIndependentApplication(lesson1.owner, freshRun.request2, true)).toMatchObject({
+      status: 'opened',
+      phase: 'test_open',
+    })
+  })
+
+  test('Stage A Finding #3 (#851 R1a #2 + R1b #1): held-out case validation binds to FINAL committed catalogue revision & real live corpus digest (measurement off, measurement on, and stale existing unexposed case)', async () => {
+    // Part A: measurementCapability disabled -> validation uses real live corpus digest (NEVER surfaceManifestDigest) & instructional_holdout_checked.
+    const offRun = await publish(CONTRACT_V2, 'stage-a-f3-meas-off', { treatment: true })
+    const offCheck = await offRun.t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(offRun.ids.catalogId))!
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', offRun.published._id))
+        .collect()
+      const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+      const appPromptContent = appBlock.content!
+      const caseRow = (await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_caseKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('caseKey', appBlock.caseAlias!))
+        .unique())!
+      const val = (await ctx.db.get(caseRow.identityValidationId!))!
+      const expectedCorpus = await readMeasurementCorpusDigestForCatalog(ctx, OWNER.tokenIdentifier, catalog, undefined)
+      const fp = await normalizedInstructionalCaseFingerprints(
+        appPromptContent,
+        equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appPromptContent),
+      )
+      return {
+        catalog,
+        caseRow,
+        val,
+        expectedDigest: expectedCorpus.status === 'ok' ? expectedCorpus.digest : null,
+        expectedSubjectDigest: await measurementDigest(fp),
+        expectedHarnessDigest: expectedCorpus.status === 'ok'
+          ? await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpus.digest })
+          : null,
+      }
+    })
+    expect(offCheck.val.corpusDigest).not.toBe(offRun.published.surfaceManifestDigest)
+    expect(offCheck.val.corpusDigest).toBe(offCheck.expectedDigest)
+    expect(offCheck.val.comparedCatalogRevision).toBe(offCheck.catalog.catalogRevision)
+    expect(offCheck.val.reasonCode).toBe('instructional_holdout_checked')
+    expect(offCheck.val.subjectDigest).toBe(offCheck.expectedSubjectDigest)
+    expect(offCheck.val.harnessArtifactDigest).toBe(offCheck.expectedHarnessDigest)
+    expect(await invokeOpenIndependentApplication(offRun.owner, offRun.request, true)).toMatchObject({
+      status: 'opened',
+      phase: 'test_open',
+    })
+
+    // Part B: measurementCapability ENABLED -> publishInstructionalSessionCases advances catalogRevision 1 -> 2,
+    // and unified Step 10 revalidates the held-out case at FINAL revision 2 so openIndependentApplication SUCCEEDS!
+    const measSeed = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'stage-a-f3-meas-on', treatment: true })
+    await measSeed.t.run(ctx => ctx.db.patch(measSeed.ids.catalogId, { measurementCapability: { enabled: true } }))
+    simulateProviders(CONTRACT_V2, 'stage-a-f3-meas-on', false)
+    expect(await measSeed.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: measSeed.ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const measState = await measSeed.t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(measSeed.ids.catalogId))!
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', measSeed.ids.sessionId)).unique())!
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id)).collect()
+      const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+      const appPromptContent = appBlock.content!
+      const fp = await normalizedInstructionalCaseFingerprints(
+        appPromptContent,
+        equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appPromptContent),
+      )
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_scenarioFingerprint', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('scenarioFingerprint', fp.scenarioFingerprint)).collect()
+      const appCase = cases[0]!
+      const val = (await ctx.db.get(appCase.identityValidationId!))!
+      return { catalog, content, appCase, val }
+    })
+    expect(measState.catalog.catalogRevision).toBe(2)
+    expect(measState.val.comparedCatalogRevision).toBe(2)
+    expect(measState.val.reasonCode).toBe('instructional_holdout_checked')
+    expect(await measSeed.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract,
+      studySessionId: measSeed.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: measState.content.revision,
+      idempotencyKey: 'start-stage-a-f3-meas-on',
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    const measStarted = await completeRegisteredFormativeStages(measSeed.owner, {
+      studySessionId: measSeed.ids.sessionId,
+      sessionContentId: measState.content._id,
+      sessionRevision: 3,
+      contentRevision: measState.content.revision,
+      treatment: true,
+      tag: 'stage-a-f3-meas-on',
+    })
+    expect(await invokeOpenIndependentApplication(measSeed.owner, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'open-stage-a-f3-meas-on',
+      studySessionId: measSeed.ids.sessionId,
+      expectedSessionRevision: measStarted.sessionRevision,
+      expectedContentRevision: measStarted.contentRevision,
+      teachingEpisodeId: 'ep-stage-a-f3-meas-on',
+      candidateCaseRef: measStarted.candidateCaseRef,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'opened', phase: 'test_open' })
+  })
+
+  test('Stage A Finding #4 (#851 R1a #3): bounded held-out case registration never pushes a 256-case owner over LEARN_V2_CATALOGUE_CORPUS_LIMIT', async () => {
+    const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'stage-a-f4-cap-1', treatment: true })
+    // Seed 256 schema-valid existing learnAssessmentCases rows for the owner.
+    await seeded.t.run(async (ctx) => {
+      for (let i = 0; i < 256; i++) {
+        await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: BASE_NOW - 10_000 + i,
+          caseKey: `seed-case-${i}`,
+          scenarioFingerprint: sha256LearnDigest(`seed-scenario-${i}`),
+          solutionFingerprint: sha256LearnDigest(`seed-solution-${i}`),
+          identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+          usageClass: 'unknown',
+        })
+      }
+    })
+
+    // Publication #1 at 256 cases MUST succeed AND keep total cases at 256 (not 257)!
+    simulateProviders(CONTRACT_V2, 'stage-a-f4-cap-1', false)
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: seeded.ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const countAfter1 = await seeded.t.run(async ctx => (await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()).length)
+    expect(countAfter1).toBe(256)
+
+    // Publication #2 MUST ALSO succeed (never fail with generation_failed / candidate_invalid from corpus overflow)!
+    const { session2Id, job2Id } = await seeded.t.run(async (ctx) => {
+      const now = Date.now() + HOUR_MS
+      await ctx.db.patch(seeded.ids.catalogId, { historyCoverageWatermark: `wm-f4-cap-2-${now}` })
+      const session2Id = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: seeded.ids.planRevisionId,
+        primaryObjectiveId: seeded.ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 60_000,
+        scheduledEndAt: now + 60_000 + 30 * 60_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+      })
+      const job2Id = await seedGenerationJob(ctx, { ...seeded.ids, sessionId: session2Id }, 'stage-a-f4-cap-2', {
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+      })
+      return { session2Id, job2Id }
+    })
+    simulateProviders(CONTRACT_V2, 'stage-a-f4-cap-2', false)
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: job2Id, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    expect(await seeded.t.run(ctx => ctx.db.get(session2Id))).toMatchObject({ status: 'ready' })
+    const countAfter2 = await seeded.t.run(async ctx => (await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()).length)
+    expect(countAfter2).toBe(256)
+  })
+
+  test('Stage A Finding #5 (#851 R1a #4): same-key open and assistance replays recheck live content, grant, and source authority and fail closed after source withdrawal', async () => {
+    const run = await publish(CONTRACT_V2, 'stage-a-f5-replay', { treatment: true })
+    const opened = await invokeOpenIndependentApplication(run.owner, run.request, true)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open', replayed: false })
+    if (opened.status !== 'opened') throw new Error('expected opened')
+
+    const assistArgs = {
+      contract,
+      version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+      idempotencyKey: 'stage-a-f5-assist-key-1',
+      studySessionId: run.ids.sessionId,
+      expectedSessionRevision: run.request.expectedSessionRevision + 1,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      supportKind: 'progressive_hint' as const,
+      flow: 'today' as const,
+    }
+    const assist1 = await run.owner.mutation(api.learnV2Teaching.deliverOpportunityAssistance, assistArgs)
+    expect(assist1).toMatchObject({ status: 'ok', result: { status: 'delivered', replayed: false } })
+
+    // Control: while source is live, same-key replays succeed with replayed: true!
+    expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+      status: 'opened',
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      replayed: true,
+    })
+    expect(await run.owner.mutation(api.learnV2Teaching.deliverOpportunityAssistance, assistArgs)).toMatchObject({
+      status: 'ok',
+      result: { status: 'delivered', replayed: true },
+    })
+
+    // Variant: withdraw backing source -> prompt read withholds AND same-key open & assistance replays BOTH fail closed with evidence_unavailable!
+    await run.t.run(ctx => ctx.db.patch(run.ids.sourceSnapshotId, {
+      rightsStatus: 'prohibited',
+      effectiveStatus: 'unavailable',
+    }))
+    expect(await invokeGetIndependentApplicationPrompt(run.owner, {
+      studySessionId: run.ids.sessionId,
+      assessmentOpportunityId: opened.assessmentOpportunityId,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'withheld', reasonCode: 'evidence_unavailable' })
+    expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+      status: 'blocked',
+      code: 'evidence_unavailable',
+    })
+    expect(await run.owner.mutation(api.learnV2Teaching.deliverOpportunityAssistance, assistArgs)).toMatchObject({
+      status: 'ok',
+      result: { status: 'denied', kind: 'requested_denied', reasonCode: 'evidence_unavailable' },
+    })
+  })
+
+  test('Stage A Finding #6 (#851 R1b #2): Void cleanup detaches learnAssessmentCases.identityValidationId and resets usageClass to unknown, and subsequent publication revalidates cleanly for reuse', async () => {
+    // Publish an UNSTARTED session so its held-out case C is registered & unexposed.
+    const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'stage-a-f6-void1', treatment: true })
+    simulateProviders(CONTRACT_V2, 'stage-a-f6-void1', false)
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: seeded.ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const beforeDelete = await seeded.t.run(async (ctx) => {
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', seeded.ids.sessionId)).unique())!
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id)).collect()
+      const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+      const caseRow = (await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_caseKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('caseKey', appBlock.caseAlias!))
+        .unique())!
+      return { appText: appBlock.content, caseId: caseRow._id, oldValidationId: caseRow.identityValidationId! }
+    })
+    expect(beforeDelete.oldValidationId).toBeDefined()
+
+    // Run deleteMeasurementVoidBatch until Void 1's measurement descendants are drained.
+    await seeded.t.run(async (ctx) => {
+      for (let i = 0; i < 20; i++) {
+        const more = await deleteMeasurementVoidBatch(ctx, OWNER.tokenIdentifier, seeded.ids.voidId)
+        if (!more) break
+      }
+    })
+
+    // Variant check: old validation is deleted AND caseRow has NO dangling identityValidationId & usageClass === 'unknown'!
+    const afterDelete = await seeded.t.run(async ctx => ({
+      oldVal: await ctx.db.get(beforeDelete.oldValidationId),
+      caseRow: (await ctx.db.get(beforeDelete.caseId))!,
+    }))
+    expect(afterDelete.oldVal).toBeNull()
+    expect(afterDelete.caseRow.identityValidationId).toBeUndefined()
+    expect(afterDelete.caseRow.usageClass).toBe('unknown')
+
+    // Subsequent publication in a fresh session reuses the unexposed case AND revalidates it cleanly so openIndependentApplication succeeds!
+    const { session2Id, job2Id } = await seeded.t.run(async (ctx) => {
+      const now = Date.now() + HOUR_MS
+      await ctx.db.patch(seeded.ids.catalogId, { historyCoverageWatermark: `wm-f6-reuse-${now}` })
+      const session2Id = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: seeded.ids.planRevisionId,
+        primaryObjectiveId: seeded.ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 60_000,
+        scheduledEndAt: now + 60_000 + 30 * 60_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+      })
+      const job2Id = await seedGenerationJob(ctx, { ...seeded.ids, sessionId: session2Id }, 'stage-a-f6-void2', {
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+      })
+      return { session2Id, job2Id }
+    })
+    simulateProviders(CONTRACT_V2, 'stage-a-f6-void2', false, undefined, 'surface', {
+      heldOutPromptText: beforeDelete.appText,
+    })
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: job2Id, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const revalidated = await seeded.t.run(async (ctx) => {
+      const caseRow = (await ctx.db.get(beforeDelete.caseId))!
+      const val = caseRow.identityValidationId ? await ctx.db.get(caseRow.identityValidationId) : null
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', session2Id)).unique())!
+      return { caseRow, val, content }
+    })
+    expect(revalidated.caseRow.usageClass).toBe('instructional')
+    expect(revalidated.caseRow.identityValidationId).toBeDefined()
+    expect(revalidated.caseRow.identityValidationId).not.toBe(beforeDelete.oldValidationId)
+    expect(revalidated.val).toMatchObject({ check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked' })
+
+    expect(await seeded.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract,
+      studySessionId: session2Id,
+      expectedSessionRevision: 2,
+      expectedContentRevision: revalidated.content.revision,
+      idempotencyKey: 'start-stage-a-f6-void2',
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    const started2 = await completeRegisteredFormativeStages(seeded.owner, {
+      studySessionId: session2Id,
+      sessionContentId: revalidated.content._id,
+      sessionRevision: 3,
+      contentRevision: revalidated.content.revision,
+      treatment: true,
+      tag: 'stage-a-f6-void2',
+    })
+    expect(await invokeOpenIndependentApplication(seeded.owner, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'open-stage-a-f6-void2',
+      studySessionId: session2Id,
+      expectedSessionRevision: started2.sessionRevision,
+      expectedContentRevision: started2.contentRevision,
+      teachingEpisodeId: 'ep-stage-a-f6-void2',
+      candidateCaseRef: started2.candidateCaseRef,
+      flow: 'today',
+    }, true)).toMatchObject({ status: 'opened', phase: 'test_open' })
+  })
+
+  test('Stage A R2 Finding #2 (#851/#817): same-key learnV2Teaching:acceptResponse replay succeeds while T0 source is intact and fails closed after T0 source withdrawal', async () => {
+    const seeded = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: 'r2-f2-accept-replay',
+      treatment: true,
+    })
+    simulateProviders(CONTRACT_V2, 'r2-f2-accept-replay', false)
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const content = await seeded.t.run(async ctx => (await ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', seeded.ids.sessionId)).unique())!)
+
+    expect(await seeded.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract,
+      studySessionId: seeded.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content.revision,
+      idempotencyKey: 'start-r2-f2-accept-replay',
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+
+    const stageState = await invokeGetFormativeStageState(seeded.owner, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: seeded.ids.sessionId,
+      flow: 'today',
+    }, true)
+    expect(stageState.status).toBe('available')
+    if (stageState.status !== 'available') throw new Error('expected available formative stage state')
+    const predictionSlot = stageState.formativeSlots.find(s => s.stage === 'prediction')
+    expect(predictionSlot).toBeDefined()
+    if (!predictionSlot) throw new Error('expected prediction slot')
+
+    const submission = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'r2-f2-same-key-accept-replay',
+      response: {
+        target: { responseSlotId: predictionSlot.responseSlotId },
+        expectedRevision: 1,
+        payload: { kind: 'text' as const, text: 'Initial valid prediction response backed by T0 source.' },
+      },
+    }
+
+    // Initial acceptance succeeds.
+    const initial = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(initial).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'accepted', revision: 2, bodyAvailability: 'available' },
+    })
+
+    // Control: intact T0 source -> same-key replay succeeds with identical accepted receipt.
+    const controlReplay = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(controlReplay).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'accepted', revision: 2, bodyAvailability: 'available' },
+    })
+
+    // Variant: withdraw T0 source rights -> same-key replay MUST fail closed!
+    await seeded.t.run(ctx => ctx.db.patch(seeded.ids.sourceSnapshotId, {
+      rightsStatus: 'prohibited',
+      effectiveStatus: 'unavailable',
+    }))
+    const variantReplay = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(variantReplay).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'rejected', reasonCode: 'evidence_unavailable' },
+    })
+  })
+
+  test('Stage A R2 Finding #3 (#851/#817): same-key openIndependentApplication replay succeeds at closeAt - 1 ms and fails closed at closeAt and closeAt + 1 ms', async () => {
+    const run = await publish(CONTRACT_V2, 'r2-f3-close-at-replay', { treatment: true })
+    const opened = await invokeOpenIndependentApplication(run.owner, run.request, true)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open', replayed: false })
+    if (opened.status !== 'opened') throw new Error('expected opened')
+
+    const opportunity = await run.t.run(ctx => ctx.db.get(opened.assessmentOpportunityId))
+    expect(opportunity).not.toBeNull()
+    const closeAt = opportunity!.closeAt
+
+    vi.useFakeTimers()
+    try {
+      // Control: closeAt - 1 ms -> same-key replay succeeds.
+      vi.setSystemTime(closeAt - 1)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'opened',
+        phase: 'test_open',
+        replayed: true,
+        assessmentOpportunityId: opened.assessmentOpportunityId,
+      })
+
+      // Variant 1: exact closeAt (exclusive boundary) -> fails closed.
+      vi.setSystemTime(closeAt)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'blocked',
+        code: 'already_sealed',
+        reasonCodes: ['application_window_closed'],
+      })
+
+      // Variant 2: closeAt + 1 ms -> fails closed.
+      vi.setSystemTime(closeAt + 1)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'blocked',
+        code: 'already_sealed',
+        reasonCodes: ['application_window_closed'],
+      })
+    }
+    finally {
+      vi.useRealTimers()
     }
   })
 
@@ -8137,52 +9124,64 @@ async function seedFormativeTasksOnly(
       contentInputDigest: content.inputDigest!,
       generatorVersion: content.generatorVersion!,
     }
+    const existingSlots = await ctx.db.query('learnResponseSlots')
+      .withIndex('by_userId_and_contextPins_studySessionId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('contextPins.studySessionId', ids.sessionId))
+      .take(16)
     for (const stage of (hasRetrieval ? ['retrieval', 'prediction', 'practice'] : ['prediction', 'practice']) as ReadonlyArray<'retrieval' | 'prediction' | 'practice'>) {
       const promptBlock = blocks.find(b => b.surfaceRole === `${stage}_prompt`)
       if (!promptBlock) continue
       const promptDigest = await privacyDigest(promptBlock.content ?? '')
-      const exposureId = await ctx.db.insert('learnAssessmentExposures', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        serverTime: now - 5_000,
-        learningVoidId: ids.voidId,
-        blueprintRevisionId: ids.blueprintRevisionId,
-        objectiveId: ids.objectiveId,
-        studySessionId: ids.sessionId,
-        purpose: 'practice',
-        status: 'granted',
-        projectionDigest: promptDigest,
-        deliveryReceiptHash: await privacyDigest([stage, ids.sessionId, now]),
-        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-        provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-      })
-      const slotId = await ctx.db.insert('learnResponseSlots', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        evidenceStatus: 'available',
-        scopeKind: 'v2',
-        learningVoidId: ids.voidId,
-        blueprintRevisionId: ids.blueprintRevisionId,
-        objectiveId: ids.objectiveId,
-        blueprintRecordRevision: 1,
-        assessmentContractVersion: contractVersion,
-        assessmentContractDigest: contractDigest,
-        depth: 'working',
-        contextPins,
-        stage,
-        slotKey: `${stage}:${ids.sessionId}:1`,
-        blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
-        promptDigest,
-        promptRevision: 1,
-        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        deliveryExposureId: exposureId,
-        revision: 2,
-        status: 'accepted',
-      })
+      const existingSlot = existingSlots.find(s => s.stage === stage && s.contextPins.kind === 'session' && s.contextPins.sessionContentId === contentId)
+      let slotId: Id<'learnResponseSlots'>
+      if (existingSlot) {
+        slotId = existingSlot._id
+        await ctx.db.patch(slotId, { status: 'accepted', revision: Math.max(existingSlot.revision, 2) })
+      }
+      else {
+        const exposureId = await ctx.db.insert('learnAssessmentExposures', {
+          ...epoch,
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now - 5_000,
+          serverTime: now - 5_000,
+          learningVoidId: ids.voidId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.objectiveId,
+          studySessionId: ids.sessionId,
+          purpose: 'practice',
+          status: 'granted',
+          projectionDigest: promptDigest,
+          deliveryReceiptHash: await privacyDigest([stage, ids.sessionId, now]),
+          policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+          provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        })
+        slotId = await ctx.db.insert('learnResponseSlots', {
+          ...epoch,
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now - 5_000,
+          evidenceStatus: 'available',
+          scopeKind: 'v2',
+          learningVoidId: ids.voidId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.objectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: contractVersion,
+          assessmentContractDigest: contractDigest,
+          depth: 'working',
+          contextPins,
+          stage,
+          slotKey: `${stage}:${ids.sessionId}:1`,
+          blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
+          promptDigest,
+          promptRevision: 1,
+          responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          deliveryExposureId: exposureId,
+          revision: 2,
+          status: 'accepted',
+        })
+      }
       const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
         ...epoch,
         userId: OWNER.tokenIdentifier,
@@ -8343,9 +9342,7 @@ describe('Issue #850: Atomic instructional novelty proof bound to committed cata
       candidateCaseRef: started.candidateCaseRef,
       flow: 'today' as const,
     }
-    const opened = treatment
-      ? await t.run(ctx => openIndependentApplicationForOwner(ctx, OWNER.tokenIdentifier, openRequest, createVersionedTeachingTxGuard(contract)))
-      : await owner.mutation(api.learnV2Mastery.openIndependentApplication, openRequest)
+    const opened = await invokeOpenIndependentApplication(owner, openRequest, treatment)
     expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
     if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
 
