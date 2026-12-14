@@ -2079,10 +2079,8 @@ export const learnGenerationProviderPayloadSchema = z.strictObject({
     z.strictObject({
       version: z.literal('learn-v2.assessment.v1'),
       ...generationAssessmentFields,
-      instructions: learnTextSchema(1_000),
-      passingScorePercent: z.literal(80),
-      criteriaKeys: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,63}$/)).min(1).max(8),
-    }),
+      instructions: z.enum(GENERATION_RESPONSE_INSTRUCTIONS),
+    }).refine(value => value.instructions === GENERATION_RESPONSE_INSTRUCTIONS[value.responseFormat]),
     z.strictObject({
       version: z.literal('learn-v2.assessment.v2'),
       ...generationAssessmentFields,
@@ -2194,26 +2192,24 @@ export function validateLearnGenerationProviderPayload(
     return { allowed: false, code: 'protected_payload_blocked', message: 'Generation payload contains protected content' }
   }
 
-  // Structural separation check for held-out v2 rubrics: primary observations must
-  // never carry criterionOutcomes, and remediation failedCriterionKeys must use
+  // Structural separation check for held-out v1 and v2 rubrics: primary observations must
+  // never carry raw criterionOutcomes, and remediation failedCriterionKeys must use
   // server-issued opaque criterion slot IDs rather than raw private criterion keys.
-  if (payload.assessmentContract.version === 'learn-v2.assessment.v2') {
-    if (payload.brief.recentObservations.some(obs => obs.targetRole === 'primary' && obs.criterionOutcomes.length > 0)) {
-      return {
-        allowed: false,
-        code: 'protected_payload_blocked',
-        message: 'Held-out v2 assessment criterion outcomes cannot cross the teaching generation boundary',
-      }
+  if (payload.brief.recentObservations.some(obs => obs.targetRole === 'primary' && obs.criterionOutcomes.length > 0)) {
+    return {
+      allowed: false,
+      code: 'protected_payload_blocked',
+      message: 'Private assessment criterion outcomes cannot cross the teaching generation boundary',
     }
-    if (
-      payload.brief.remediationDirective
-      && payload.brief.remediationDirective.failedCriterionKeys.some(key => !OPAQUE_V2_CRITERION_ID_RE.test(key))
-    ) {
-      return {
-        allowed: false,
-        code: 'protected_payload_blocked',
-        message: 'Held-out v2 remediation must use server-issued opaque criterion identifiers',
-      }
+  }
+  if (
+    payload.brief.remediationDirective
+    && payload.brief.remediationDirective.failedCriterionKeys.some(key => !OPAQUE_V2_CRITERION_ID_RE.test(key))
+  ) {
+    return {
+      allowed: false,
+      code: 'protected_payload_blocked',
+      message: 'Remediation must use server-issued opaque criterion identifiers',
     }
   }
 

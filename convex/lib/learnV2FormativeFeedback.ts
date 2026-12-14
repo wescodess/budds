@@ -31,6 +31,10 @@ import {
 } from '../../shared/learn-v2-formative'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
+  detectPrivateRubricEcho,
+  type LearnRubricEchoTextEntry,
+} from '../../shared/learn-v2-rubric-echo-guard'
+import {
   LEARN_MEASUREMENT_CAPABILITIES,
   LEARN_MEASUREMENT_STORAGE_VERSION,
 } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -2631,6 +2635,86 @@ export async function grantFormativeFeedbackForOwner(
   }
 }
 
+async function resolveSessionRetrievalObjectiveIds(
+  ctx: ReadCtx,
+  userId: string,
+  input: {
+    session: Doc<'studySessions'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    content: Doc<'sessionContent'>
+    blocks: ReadonlyArray<Doc<'sessionContentBlocks'>>
+    extraCandidateObjectiveIds?: ReadonlyArray<Id<'learnObjectives'> | null | undefined>
+  },
+): Promise<Id<'learnObjectives'>[]> {
+  const distinctIds: Id<'learnObjectives'>[] = []
+  const seen = new Set<string>([String(input.session.primaryObjectiveId)])
+  const push = (id: Id<'learnObjectives'> | null | undefined) => {
+    if (!id || distinctIds.length >= 3) return
+    const key = String(id)
+    if (seen.has(key)) return
+    seen.add(key)
+    distinctIds.push(id)
+  }
+
+  for (const id of input.extraCandidateObjectiveIds ?? []) {
+    push(id)
+  }
+  for (const block of input.blocks) {
+    push(block.targetObjectiveId)
+  }
+
+  if (
+    input.content.briefSnapshotId
+    && (distinctIds.length === 0 || input.content.retrievalApplicability === 'selected')
+  ) {
+    const briefSnapshot = await ctx.db.get(input.content.briefSnapshotId)
+    if (briefSnapshot && briefSnapshot.userId === userId) {
+      push(briefSnapshot.retrievalObjectiveId)
+    }
+  }
+
+  if (distinctIds.length === 0 && input.content.retrievalApplicability === 'selected') {
+    const retrievalLinks = await ctx.db.query('studySessionRetrievalObjectives')
+      .withIndex('by_userId_and_studySessionId_and_order', q =>
+        q.eq('userId', userId).eq('studySessionId', input.session._id))
+      .take(MAX_RETRIEVAL_LINKS_READ)
+    for (const link of retrievalLinks) {
+      if (link.userId !== userId) continue
+      if (link.blueprintRevisionId !== undefined && link.blueprintRevisionId !== input.blueprint._id) continue
+      push(link.objectiveId)
+    }
+  }
+
+  return distinctIds
+}
+
+async function loadDistinctRetrievalObjectiveRubrics(
+  ctx: ReadCtx,
+  userId: string,
+  primaryObjectiveId: Id<'learnObjectives'>,
+  candidateObjectiveIds: ReadonlyArray<Id<'learnObjectives'> | null | undefined>,
+): Promise<unknown[]> {
+  const distinctIds: Id<'learnObjectives'>[] = []
+  const seen = new Set<string>([String(primaryObjectiveId)])
+  for (const id of candidateObjectiveIds) {
+    if (!id) continue
+    const key = String(id)
+    if (seen.has(key)) continue
+    seen.add(key)
+    distinctIds.push(id)
+    if (distinctIds.length >= 3) break
+  }
+  if (distinctIds.length === 0) return []
+  const rubrics: unknown[] = []
+  for (const id of distinctIds) {
+    const obj = await ctx.db.get(id)
+    if (obj && obj.userId === userId && obj.assessmentContract !== undefined) {
+      rubrics.push(obj.assessmentContract)
+    }
+  }
+  return rubrics
+}
+
 /**
  * Default-deny read query for an explicitly granted formative comparison guide.
  * Never mints grants; rechecks present evidence, cohort, and open-check phase on every read;
@@ -2696,7 +2780,7 @@ export async function readFormativeFeedbackForOwner(
   if (!scope) {
     return unavailable('evidence_unavailable')
   }
-  const { session, blueprint, voidRow, content, teachingRef } = scope
+  const { session, blueprint, objective, voidRow, content, teachingRef } = scope
 
   if (!isProspectivePhaseDSession(session, content)) {
     return unavailable('legacy_session_frozen')
@@ -2821,6 +2905,47 @@ export async function readFormativeFeedbackForOwner(
   }
 
   const guideSurfaceRole = slot.guideSurfaceRole as Extract<GetFormativeFeedbackResult, { status: 'available' }>['guide']['role']
+  const guidePlainText = learnRichContentToPlainText(validated.guideBody)
+  const feedbackEchoTexts: LearnRubricEchoTextEntry[] = [
+    { label: `guide:${guideSurfaceRole}:plain`, text: guidePlainText },
+    ...(validated.guideComparison?.essentialPoints ?? []).map((point, index) => ({
+      label: `guide:${guideSurfaceRole}:guidePoint:${index}`,
+      text: point,
+    })),
+    ...(validated.guideFadedPractice?.finalStepSummary
+      ? [{ label: `guide:${guideSurfaceRole}:finalStepSummary`, text: validated.guideFadedPractice.finalStepSummary }]
+      : []),
+    ...validated.guideClaims.map(claim => ({
+      label: `claim:${claim.order}`,
+      text: claim.claim,
+    })),
+  ]
+  if (feedbackEchoTexts.length > 0) {
+    const retrievalObjectiveIds = await resolveSessionRetrievalObjectiveIds(ctx, userId, {
+      session,
+      blueprint,
+      content,
+      blocks,
+      extraCandidateObjectiveIds: [
+        slot.targetObjectiveId,
+        ...validated.guideClaims.map(claim => claim.targetObjectiveId),
+      ],
+    })
+    const retrievalRubrics = await loadDistinctRetrievalObjectiveRubrics(
+      ctx,
+      userId,
+      session.primaryObjectiveId,
+      retrievalObjectiveIds,
+    )
+    const feedbackRubrics: unknown[] = [
+      ...(content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : []),
+      ...(objective.assessmentContract !== undefined ? [objective.assessmentContract] : []),
+      ...retrievalRubrics,
+    ]
+    if (detectPrivateRubricEcho({ rubrics: feedbackRubrics, texts: feedbackEchoTexts }).leaked) {
+      return unavailable(slot.stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'feedback_unavailable', retainedWork)
+    }
+  }
   return {
     status: 'available',
     version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
@@ -2842,7 +2967,7 @@ export async function readFormativeFeedbackForOwner(
       guideRevision: slot.guideRevision!,
       richContentVersion: LEARN_RICH_CONTENT_VERSION,
       body: validated.guideBody,
-      plainText: learnRichContentToPlainText(validated.guideBody),
+      plainText: guidePlainText,
       comparisonGuide: validated.guideComparison,
       fadedPracticeGuide: validated.guideFadedPractice,
       claimOrders: validated.guideClaimOrders,
@@ -2896,7 +3021,7 @@ export async function readFormativeStageStateForOwner(
   if (!scope) {
     return unavailable('session_unavailable')
   }
-  const { session, blueprint, voidRow, content, teachingRef } = scope
+  const { session, blueprint, objective, voidRow, content, teachingRef } = scope
 
   if (!isProspectivePhaseDSession(session, content)) {
     return unavailable('legacy_session_frozen')
@@ -3364,6 +3489,48 @@ export async function readFormativeStageStateForOwner(
         targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
         sourceCount: new Set(supports.map(s => s.sourceSnapshotId)).size,
       })
+    }
+  }
+
+  const formativeEchoTexts: LearnRubricEchoTextEntry[] = []
+  for (const surface of surfaces) {
+    formativeEchoTexts.push({ label: `surface:${surface.role}:plain`, text: surface.plainText })
+    if (surface.comparisonGuide?.essentialPoints) {
+      for (let i = 0; i < surface.comparisonGuide.essentialPoints.length; i++) {
+        formativeEchoTexts.push({ label: `surface:${surface.role}:guidePoint:${i}`, text: surface.comparisonGuide.essentialPoints[i]! })
+      }
+    }
+    if (surface.fadedPracticeGuide?.finalStepSummary) {
+      formativeEchoTexts.push({ label: `surface:${surface.role}:finalStepSummary`, text: surface.fadedPracticeGuide.finalStepSummary })
+    }
+  }
+  for (const claim of safeClaims) {
+    formativeEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
+  }
+  if (formativeEchoTexts.length > 0) {
+    const retrievalObjectiveIds = await resolveSessionRetrievalObjectiveIds(ctx, userId, {
+      session,
+      blueprint,
+      content,
+      blocks,
+      extraCandidateObjectiveIds: [
+        ...surfaces.map(surface => surface.targetObjectiveId),
+        ...safeClaims.map(claim => claim.targetObjectiveId),
+      ],
+    })
+    const retrievalRubrics = await loadDistinctRetrievalObjectiveRubrics(
+      ctx,
+      userId,
+      session.primaryObjectiveId,
+      retrievalObjectiveIds,
+    )
+    const rubricsToCheck: unknown[] = [
+      ...(content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : []),
+      ...(objective.assessmentContract !== undefined ? [objective.assessmentContract] : []),
+      ...retrievalRubrics,
+    ]
+    if (detectPrivateRubricEcho({ rubrics: rubricsToCheck, texts: formativeEchoTexts }).leaked) {
+      return unavailable('evidence_unavailable')
     }
   }
 

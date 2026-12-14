@@ -11,6 +11,7 @@ import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder } from './lib/folderAncestry'
 import { advanceLearnSessionBinding, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
+import { detectPrivateRubricEcho } from '../shared/learn-v2-rubric-echo-guard'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInputError } from '../shared/learn-v2-errors'
@@ -1081,6 +1082,12 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
+    if (detectPrivateRubricEcho({
+      rubrics: [scope.content.assessmentRubricSnapshot, scope.objective.assessmentContract],
+      texts: [{ label: `assistance:${blockKind}`, text: assistance.content }],
+    }).leaked) {
+      return assistanceDenied(scope.session.revision)
+    }
     if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))
@@ -3258,6 +3265,12 @@ export async function recordAssistanceUseInTx(
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
     if (matches.length !== 1) throw new Error('Requested assistance is unavailable')
     const assistance = { kind: args.kind, content: matches[0]!.content! }
+    if (detectPrivateRubricEcho({
+      rubrics: [scope.content.assessmentRubricSnapshot, scope.objective.assessmentContract],
+      texts: [{ label: `assistance:${blockKind}`, text: assistance.content }],
+    }).leaked) {
+      return assistanceDenied(scope.session.revision)
+    }
     if ((isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')) && isProspectivePhaseDSession(scope.session, scope.content)) {
       const openApp = assessments.find((row): row is Doc<'learnAssessmentOpportunities'> =>
         !!row && !row.submissionId && row.purpose.kind === 'independent_application' && row.phase === 'test_open' && isLiveLearnPlanWork(row))

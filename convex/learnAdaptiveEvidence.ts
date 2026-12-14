@@ -23,6 +23,7 @@ import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
+import { detectPrivateRubricEcho } from '../shared/learn-v2-rubric-echo-guard'
 import { getLiveFolder } from './lib/folderAncestry'
 import { readLearnSessionPlanAuthority } from './lib/learnV2FixedChecks'
 import {
@@ -417,6 +418,30 @@ async function readActivityEvidence(
     preloadedSessionContent: preloadedContent,
     ...(evidenceBlueprint ? { blueprint: evidenceBlueprint } : {}),
   })
+  const legacyClaimEchoTexts = claims.flatMap(claim =>
+    claim.claimText ? [{ label: `claim:${claim.claimId}`, text: claim.claimText }] : [],
+  )
+  if (legacyClaimEchoTexts.length > 0) {
+    const rubricsToCheck: unknown[] = []
+    if (preloadedContent?.assessmentRubricSnapshot !== undefined) {
+      rubricsToCheck.push(preloadedContent.assessmentRubricSnapshot)
+    }
+    else {
+      const fallbackObjectiveId = preloadedContent?.objectiveId ?? activity.objectiveId
+      if (fallbackObjectiveId) {
+        const fallbackObjective = await ctx.db.get(fallbackObjectiveId)
+        if (fallbackObjective && fallbackObjective.userId === userId && fallbackObjective.assessmentContract !== undefined) {
+          rubricsToCheck.push(fallbackObjective.assessmentContract)
+        }
+      }
+    }
+    if (detectPrivateRubricEcho({
+      rubrics: rubricsToCheck,
+      texts: legacyClaimEchoTexts,
+    }).leaked) {
+      return blockedResult('unavailable')
+    }
+  }
   const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
   if (sourceState !== 'ready') {
     const sourceIntegrity: AdaptiveEvidenceIntegrityState = sourceState === 'invalidated' ? 'deleted'

@@ -1764,7 +1764,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     { instructions: 'Compute coupled velocity with strict grading note.', responseFormat: 'short_text' as const, legacy: false },
     { instructions: 'Fill in velocity and boundary fields strictly.', responseFormat: 'structured' as const, legacy: false },
     { instructions: CONTRACT_V1.instructions, responseFormat: 'short_text' as const, legacy: true },
-  ])('projects allowlisted generation contract for v2 and preserves v1 compatibility ($responseFormat, legacy=$legacy)', async ({ instructions, responseFormat, legacy }) => {
+  ])('projects allowlisted generation contract without rubric disclosure for both v2 and v1 ($responseFormat, legacy=$legacy)', async ({ instructions, responseFormat, legacy }) => {
     const rubric = legacy ? CONTRACT_V1 : { ...CONTRACT_V2, instructions, responseFormat }
     const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric, tag: `proj-${responseFormat}-${legacy}` })
     simulateProviders(rubric, `proj-${responseFormat}-${legacy}`, false, 'provider')
@@ -1779,22 +1779,18 @@ describe('Certified R5 application issuance with the production scorer inventory
     const journey = await owner.query(api.learnV2Journey.getSessionCandidate, { studySessionId: ids.sessionId, learningVoidId: ids.voidId })
     for (const projection of [content, journey]) {
       expect(JSON.stringify(projection)).toContain('Before checking the rule')
-      if (legacy) expect(JSON.stringify(projection)).toContain(instructions + ' accuracy application')
-      else {
-        expect(JSON.stringify(projection)).not.toContain(instructions)
-        assertNoV2RubricDisclosure(projection)
-      }
+      expect(JSON.stringify(projection)).not.toContain(instructions)
+      expect(JSON.stringify(projection)).not.toContain('accuracy application')
+      assertNoV2RubricDisclosure(projection)
     }
     expect(payload.assessmentContract).toEqual({
       version: rubric.version, kind: rubric.kind, responseFormat: rubric.responseFormat,
-      instructions: legacy ? instructions : responseFormat === 'structured' ? 'Respond using the requested structured fields.' : 'Respond in a short text answer.',
-      ...(legacy ? { passingScorePercent: 80, criteriaKeys: rubric.criteria.map(c => c.key) } : {}),
+      instructions: responseFormat === 'structured' ? 'Respond using the requested structured fields.' : 'Respond in a short text answer.',
     })
-    if (!legacy) {
-      for (const [params] of control.generateCompletionMock.mock.calls) {
-        expect(params.messages[1]!.content).not.toContain(instructions)
-        assertNoV2RubricDisclosure(JSON.parse(params.messages[1]!.content))
-      }
+    for (const [params] of control.generateCompletionMock.mock.calls) {
+      expect(params.messages[1]!.content).not.toContain(instructions)
+      expect(params.messages[1]!.content).not.toContain('criteriaKeys')
+      assertNoV2RubricDisclosure(JSON.parse(params.messages[1]!.content))
     }
   })
 

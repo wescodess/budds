@@ -1610,9 +1610,7 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
         version: 'learn-v2.assessment.v1',
         kind: 'bounded_rubric',
         responseFormat: 'short_text',
-        instructions: 'Compute the dot product.',
-        passingScorePercent: 80,
-        criteriaKeys: ['dot_product'],
+        instructions: 'Respond in a short text answer.',
       },
     })
     expect(instructionPayload.allowed).toBe(true)
@@ -1913,9 +1911,7 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
       version: 'learn-v2.assessment.v1' as const,
       kind: 'bounded_rubric' as const,
       responseFormat: 'short_text' as const,
-      instructions: 'Compute the orthogonal projection.',
-      passingScorePercent: 80 as const,
-      criteriaKeys: ['dot-product'],
+      instructions: 'Respond in a short text answer.' as const,
     }
     const baseline = buildLearnGenerationProviderPayload({
       brief: built.brief,
