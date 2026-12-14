@@ -1211,7 +1211,7 @@ export const beginMasteryScoring = internalMutation({
       throw new Error('Learn V2 access denied')
     }
     validateAttemptRequest(args)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses || LEARN_MEASUREMENT_CAPABILITIES.scoring) {
       const boundOpportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()
       if (boundOpportunity) {
         if (!isLegacyTeachingAllowed([boundOpportunity.teachingExecutionRef])) throw new Error('Study session not found')
@@ -1773,7 +1773,7 @@ export const getMasteryScoringInput = internalQuery({
   handler: async (ctx, args) => {
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     validateAttemptRequest(args)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses || LEARN_MEASUREMENT_CAPABILITIES.scoring) {
       const boundOpportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()
       if (boundOpportunity) {
         if (!isLegacyTeachingAllowed([boundOpportunity.teachingExecutionRef])) throw new Error('Study session not found')
@@ -1882,6 +1882,16 @@ export const masteryAttemptReturnValidator = v.union(
       productPolicyVersion: v.literal(PRODUCT_POLICY_VERSION), rollbackPolicyVersion: v.literal(ROLLBACK_POLICY_VERSION), retryAfterMs: v.optional(v.number()) })) }),
 )
 
+function isConvexMutationErrorMessage(error: unknown, expectedMessage: string): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.message === expectedMessage) return true
+  const marker = `Uncaught Error: ${expectedMessage}`
+  const index = error.message.indexOf(marker)
+  if (index === -1) return false
+  const after = error.message[index + marker.length]
+  return after === undefined || after === '\n' || after === '\r'
+}
+
 /** One orchestration helper owns reservation, evidence loading, provider I/O, and commit for both public wrappers. */
 export async function submitMasteryAttemptForOwner(
   ctx: ActionCtx,
@@ -1896,7 +1906,15 @@ export async function submitMasteryAttemptForOwner(
       ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptStoredTodayMasterySubmission,
         { ...submission, assessmentOpportunityId }) }
       : LEARN_MEASUREMENT_CAPABILITIES.scoring
-        ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
+        ? await (async () => {
+            try {
+              return { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
+            }
+            catch (error) {
+              if (!isConvexMutationErrorMessage(error, 'Learn assessment opportunity unavailable')) throw error
+              return await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+            }
+          })()
         : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
     if (reservation.kind === 'sealed' || reservation.kind === 'stored_today') {
       const accepted = reservation.receipt
@@ -3220,8 +3238,7 @@ export const recordMasteryAttempt = internalMutation({
   args: legacyMasteryAttemptValidator.fields,
   handler: async (ctx, args) => {
     if (!args.scoringJobId || !args.scoringLeaseToken) throw new Error('Saved submission and verified execution receipt required')
-    if (LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Saved submission and verified execution receipt required')
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) throw new Error('Saved submission and verified execution receipt required')
+    if ((LEARN_MEASUREMENT_CAPABILITIES.responses || LEARN_MEASUREMENT_CAPABILITIES.scoring) && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) throw new Error('Saved submission and verified execution receipt required')
     return await recordLegacyMasteryAttemptForOwner(ctx, args)
   },
 })

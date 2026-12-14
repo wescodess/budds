@@ -96,7 +96,7 @@ import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment
 import { canonicalizeMeasurementItemPins } from '../tests/fixtures/learn-v2-measurement-storage'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
-// all tests execute against the real production empty baseline inventory.
+// all tests execute against the real production closed M1 baseline inventory.
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
 const OWNER = {
@@ -1981,7 +1981,8 @@ describe('Certified R5 application issuance with the production scorer inventory
     const bind = () => owner.run(async ctx => bindSessionApplication(ctx, OWNER.tokenIdentifier,
       (await ctx.db.get(ids.sessionId))!, (await ctx.db.get(published._id))!, 'today'))
     vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
-    await t.run(ctx => ctx.db.patch(published._id, { providerModel: 'openai/gpt-4o-mini', modelRoutingVersion: undefined }))
+    // Unreviewed proprietary/arbitrary models stay rejected by the closed M1 baseline inventory.
+    await t.run(ctx => ctx.db.patch(published._id, { providerModel: 'openai/gpt-4.1-unreviewed', modelRoutingVersion: undefined }))
     await expect(owner.mutation(api.learnV2Mastery.openIndependentApplication, request))
       .rejects.toThrow('Published scorer is outside the closed baseline inventory')
     vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'true')
@@ -1989,6 +1990,22 @@ describe('Certified R5 application issuance with the production scorer inventory
     vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'true')
     const id = await bind()
     expect(await t.run(ctx => ctx.db.get(id!))).toMatchObject({ scoringBinding: (await sealOpenWeightR5ScorerConfiguration())!.binding })
+
+    // Reviewed closed M1 baseline proprietary scorer (openai/gpt-4o-mini) opens cleanly when R5 certification is off.
+    const baseline = await publish(CONTRACT_V1, 'closed-m1-baseline')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+    await baseline.t.run(ctx => ctx.db.patch(baseline.published._id, { providerModel: 'openai/gpt-4o-mini', modelRoutingVersion: undefined }))
+    const opened = await baseline.owner.mutation(api.learnV2Mastery.openIndependentApplication, baseline.request)
+    expect(opened).toMatchObject({ status: 'opened' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+    expect(await baseline.t.run(ctx => ctx.db.get(opened.assessmentOpportunityId))).toMatchObject({
+      scoringBinding: {
+        kind: 'model',
+        configurationId: 'learn-v2.m1-closed-beta.openai-gpt-4o-mini.v1',
+        requestedModel: 'openai/gpt-4o-mini',
+      },
+    })
   })
 
   test('rejects an undeclared essential key before dispatch', async () => {

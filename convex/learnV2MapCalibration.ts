@@ -651,8 +651,18 @@ async function ensureActiveCalibrationProtectedWorkLink(
   })
 }
 
+function isConvexMutationErrorMessage(error: unknown, expectedMessage: string): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.message === expectedMessage) return true
+  const marker = `Uncaught Error: ${expectedMessage}`
+  const index = error.message.indexOf(marker)
+  if (index === -1) return false
+  const after = error.message[index + marker.length]
+  return after === undefined || after === '\n' || after === '\r'
+}
+
 async function requireLegacyCalibrationScope(ctx: MutationCtx | QueryCtx, userId: string, objectiveId: Id<'learnObjectives'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !LEARN_MEASUREMENT_CAPABILITIES.scoring) return
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
     q.eq('userId', userId).eq('objectiveId', objectiveId)).take(3)
   if (rows.length > 2 || rows.some(row => row.purpose.kind === 'calibration')) throw new Error('Saved submission and verified execution receipt required')
@@ -879,8 +889,7 @@ export const recordCalibrationAttempt = internalMutation({
   args: legacyCalibrationAttemptValidator.fields,
   handler: async (ctx, args) => {
     if (!args.scoringJobId || !args.scoringLeaseToken) throw new Error('Saved submission and verified execution receipt required')
-    if (LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Saved submission and verified execution receipt required')
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q => q.eq('userId', args.tokenIdentifier).eq('objectiveId', args.objectiveId)).first()) throw new Error('Saved submission and verified execution receipt required')
+    if ((LEARN_MEASUREMENT_CAPABILITIES.responses || LEARN_MEASUREMENT_CAPABILITIES.scoring) && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q => q.eq('userId', args.tokenIdentifier).eq('objectiveId', args.objectiveId)).first()) throw new Error('Saved submission and verified execution receipt required')
     return await recordLegacyCalibrationAttemptForOwner(ctx, args)
   },
 })
@@ -927,11 +936,19 @@ export const submitCalibrationAttempt = action({
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')
     if (LEARN_MEASUREMENT_CAPABILITIES.scoring) {
-      const accepted = await ctx.runMutation(internal.learnV2MapCalibration.acceptCalibrationSubmission, { tokenIdentifier: identity.tokenIdentifier, ...args })
-      if (accepted.kind === 'retryable') return { status: 'retryable_failure', reasonCode: accepted.reasonCode }
-      if (accepted.kind !== 'accepted') return { status: 'invalid', reasonCode: accepted.reasonCode }
-      return await scoreMasterySubmissionForOwner(ctx, identity.tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION,
-        submissionId: accepted.submissionId, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })
+      let accepted: Awaited<ReturnType<typeof acceptMasterySubmissionForOwner>> | null = null
+      try {
+        accepted = await ctx.runMutation(internal.learnV2MapCalibration.acceptCalibrationSubmission, { tokenIdentifier: identity.tokenIdentifier, ...args })
+      }
+      catch (error) {
+        if (!isConvexMutationErrorMessage(error, 'Calibration opportunity unavailable')) throw error
+      }
+      if (accepted !== null) {
+        if (accepted.kind === 'retryable') return { status: 'retryable_failure', reasonCode: accepted.reasonCode }
+        if (accepted.kind !== 'accepted') return { status: 'invalid', reasonCode: accepted.reasonCode }
+        return await scoreMasterySubmissionForOwner(ctx, identity.tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION,
+          submissionId: accepted.submissionId, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })
+      }
     }
     const command = { ...args, usedHint: false, usedReveal: false }
     const reservation: { kind: 'replay', attemptId: string, result?: string } | { kind: 'pending', status: 'blocked' | 'in_progress' } | { kind: 'acquired', jobId: Id<'learnJobs'>, leaseToken: string, revision: number } = await ctx.runMutation(internal.learnV2MapCalibration.reserveCalibrationScoring, { tokenIdentifier: identity.tokenIdentifier, ...command })
