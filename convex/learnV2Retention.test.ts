@@ -4,6 +4,13 @@ import { describe, expect, test } from 'vitest'
 import schema from './schema'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../shared/learn-v2-artifact-lineage'
+import {
+  MEASUREMENT_PUBLICATION_VERSION,
+  PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION,
+  measurementItemAdapters,
+} from './lib/learnV2MeasurementItems'
 
 const modules = import.meta.glob('./**/*.ts')
 const userId = 'https://auth.example.com|retention-owner'
@@ -367,5 +374,99 @@ describe('Learn V2 source retention seam', () => {
     }))
     expect(afterVoidPurge.voidNegLease).toBeNull()
     expect(afterVoidPurge.phaseGLease).not.toBeNull()
+  })
+
+  test('Stage A R2 Finding #1 (#642): off-mode folder cleanup preserves exact #850 parity for inherited proofs while detaching #851 proofs', async () => {
+    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(v => v === false)).toBe(true)
+
+    const seedFolderWithProof = async (promptVersion: string, tag: string) => {
+      const t = convexTest(schema, modules)
+      const ids = await t.run(async (ctx) => {
+        const now = 1_750_000_000_000
+        const folderId = await ctx.db.insert('folders', { userId, name: `Folder ${tag}`, documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', {
+          userId, folderId, title: `Void ${tag}`, status: 'active', revision: 1, createdAt: now, updatedAt: now,
+        })
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'active', createdAt: now, updatedAt: now,
+        })
+        const objectiveId = await ctx.db.insert('learnObjectives', {
+          userId, blueprintRevisionId, order: 1, title: `Objective ${tag}`,
+        })
+        const caseId = await ctx.db.insert('learnAssessmentCases', {
+          userId,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: `case-${tag}`,
+          scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+          solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+          identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+          usageClass: 'unknown',
+        })
+        const validationId = await ctx.db.insert('learnMeasurementValidations', {
+          userId,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          learningVoidId,
+          blueprintRevisionId,
+          objectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: 'learn-v2.assessment.v2',
+          assessmentContractDigest: `sha256:${'c'.repeat(64)}`,
+          depth: 'working',
+          subject: { kind: 'case', caseId },
+          subjectRevision: 1,
+          subjectDigest: `sha256:${'d'.repeat(64)}`,
+          check: 'same_case_novelty',
+          decision: 'pass',
+          reasonCode: 'instructional_holdout_checked',
+          validatorVersion: measurementItemAdapters.version,
+          validatorModel: null,
+          promptVersion,
+          harnessArtifactDigest: `sha256:${'e'.repeat(64)}`,
+          comparedCatalogRevision: 1,
+          corpusDigest: `sha256:${'f'.repeat(64)}`,
+          coverageWatermark: `wm-${tag}`,
+          evidenceStatus: 'available',
+        })
+        await ctx.db.patch(caseId, {
+          usageClass: 'instructional',
+          identityValidationId: validationId,
+        })
+        return { folderId, learningVoidId, caseId, validationId }
+      })
+      return { t, ids }
+    }
+
+    // Control: inherited #850 proof with all 22 capability flags false and measurement capability disabled ->
+    // deletes validation row with zero extra case read/patch (exact base parity).
+    const control = await seedFolderWithProof(MEASUREMENT_PUBLICATION_VERSION, 'r2-f1-control-850')
+    expect(await control.t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+      userId,
+      folderId: control.ids.folderId,
+    })).toMatchObject({ deleted: 1, hasMore: true })
+    const controlAfter = await control.t.run(async ctx => ({
+      val: await ctx.db.get(control.ids.validationId),
+      caseRow: (await ctx.db.get(control.ids.caseId))!,
+    }))
+    expect(controlAfter.val).toBeNull()
+    expect(controlAfter.caseRow.identityValidationId).toBe(control.ids.validationId)
+    expect(controlAfter.caseRow.usageClass).toBe('instructional')
+
+    // Variant: #851-created proof under folder cleanup ->
+    // deletes validation row AND detaches identityValidationId + resets usageClass to unknown.
+    const variant = await seedFolderWithProof(PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION, 'r2-f1-variant-851')
+    expect(await variant.t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+      userId,
+      folderId: variant.ids.folderId,
+    })).toMatchObject({ deleted: 1, hasMore: true })
+    const variantAfter = await variant.t.run(async ctx => ({
+      val: await ctx.db.get(variant.ids.validationId),
+      caseRow: (await ctx.db.get(variant.ids.caseId))!,
+    }))
+    expect(variantAfter.val).toBeNull()
+    expect(variantAfter.caseRow.identityValidationId).toBeUndefined()
+    expect(variantAfter.caseRow.usageClass).toBe('unknown')
   })
 })

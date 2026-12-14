@@ -1,4 +1,4 @@
-import { v, type Infer, type ObjectType } from 'convex/values'
+import type { Infer, ObjectType } from 'convex/values'
 import { z } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -9,6 +9,7 @@ import {
   validateLearnRichContent,
   type LearnRichContentBody,
 } from '../../shared/learn-rich-content'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -63,24 +64,20 @@ import {
   learnPublicFadedPracticeGuideSchema,
   learnPublicFadedPracticePromptSchema,
 } from '../../shared/learn-v2-teaching-api'
-import {
-  learnClaimEvidenceGroupValidator,
-  learnClaimProvenanceTierValidator,
-  learnCompactFormativeStageStatusValidator,
-  learnFormativeStageNameValidator,
-  learnRetrievalStatusValidator,
-  learnSurfaceCaseRoleValidator,
-  learnSurfaceReleaseBoundaryValidator,
-  learnSurfaceRoleValidator,
-} from '../../shared/learn-v2-teaching-storage-manifest'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getLiveFolder } from './folderAncestry'
 import { findCurrentAdaptiveActivityForSessionContent } from './learnAdaptiveEvents'
 import { hasLearnV2Access } from './learnV2Access'
 import {
+  computeFormativePromptScenarioReceiptHash,
   deliverOpportunityAssistanceForOwner,
   isProspectivePhaseDSession,
 } from './learnV2ApplicationAuthority'
+import {
+  assessmentCasesForPair,
+  normalizedInstructionalCaseFingerprints,
+} from './learnV2ArtifactLineage'
+import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
@@ -104,6 +101,21 @@ import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredT
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import {
+  deliverFormativeFeedbackArgs,
+  deliverFormativeFeedbackResultValidator,
+  getFormativeFeedbackArgs,
+  getFormativeFeedbackResultValidator,
+  getFormativeStageStateArgs,
+  getFormativeStageStateResultValidator,
+  type DeliverFormativeFeedbackResult,
+  type GetFormativeFeedbackResult,
+  type GetFormativeStageStateResult,
+  type fadedPracticePromptValidator,
+  type projectedFormativeSlotSummaryValidator,
+  type retainedWorkValidator,
+  type safeGuideClaimValidator,
+} from './learnV2FormativeRegistrationValidators'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -124,73 +136,16 @@ const MAX_OPPORTUNITY_EXPOSURES_READ = 32
 
 const FORMATIVE_STAGE_SET = new Set<string>(LEARN_V2_FORMATIVE_STAGES)
 
-const guideSurfaceRoleValidator = v.union(
-  v.literal('retrieval_guide'),
-  v.literal('prediction_guide'),
-  v.literal('practice_guide'),
-  v.literal('teach_back_guide'),
-)
-
-const learnRichContentSegmentValidator = v.union(
-  v.object({
-    kind: v.literal('markdown'),
-    source: v.string(),
-    claimOrders: v.array(v.number()),
-  }),
-  v.object({
-    kind: v.literal('mermaid'),
-    source: v.string(),
-    description: v.string(),
-    claimOrders: v.array(v.number()),
-  }),
-)
-
-const learnRichContentBodyValidator = v.object({
-  version: v.literal(LEARN_RICH_CONTENT_VERSION),
-  segments: v.array(learnRichContentSegmentValidator),
-})
-
-const comparisonGuideValidator = v.object({
-  feedbackMode: v.literal('reference_comparison'),
-  evaluationStatus: v.literal('not_evaluated'),
-  essentialPoints: v.array(v.string()),
-})
-
-const fadedPracticePromptValidator = v.object({
-  totalSteps: v.number(),
-  suppliedStepCount: v.number(),
-  omittedStepIndexes: v.array(v.number()),
-})
-
-const fadedPracticeGuideValidator = v.object({
-  totalSteps: v.number(),
-  suppliedStepCount: v.number(),
-  omittedStepIndexes: v.array(v.number()),
-  finalStepSummary: v.string(),
-})
-
-const safeGuideClaimValidator = v.object({
-  order: v.number(),
-  claim: v.string(),
-  provenanceTier: learnClaimProvenanceTierValidator,
-  evidenceGroup: learnClaimEvidenceGroupValidator,
-  targetObjectiveId: v.id('learnObjectives'),
-  sourceCount: v.number(),
-})
-
-const retainedWorkValidator = v.object({
-  submissionId: v.id('learnResponses'),
-  acceptedAt: v.number(),
-  bodyAvailability: v.union(v.literal('available'), v.literal('purged'), v.literal('unavailable')),
-  submittedText: v.optional(v.string()),
-})
-
-export const deliverFormativeFeedbackArgs = {
-  version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-  idempotencyKey: v.string(),
-  responseSlotId: v.id('learnResponseSlots'),
-  expectedSlotRevision: v.number(),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
+export {
+  deliverFormativeFeedbackArgs,
+  deliverFormativeFeedbackResultValidator,
+  getFormativeFeedbackArgs,
+  getFormativeFeedbackResultValidator,
+  getFormativeStageStateArgs,
+  getFormativeStageStateResultValidator,
+  type DeliverFormativeFeedbackResult,
+  type GetFormativeFeedbackResult,
+  type GetFormativeStageStateResult,
 }
 
 const deliverFormativeFeedbackRequestSchema = z.strictObject({
@@ -200,209 +155,6 @@ const deliverFormativeFeedbackRequestSchema = z.strictObject({
   expectedSlotRevision: learnRevisionSchema,
   flow: z.enum(['today', 'canvas']),
 })
-
-export const deliverFormativeFeedbackResultValidator = v.union(
-  v.object({
-    status: v.literal('granted'),
-    receipt: v.object({
-      version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-      stage: learnFormativeStageNameValidator,
-      responseSlotId: v.id('learnResponseSlots'),
-      submissionId: v.id('learnResponses'),
-      guideSurfaceRole: guideSurfaceRoleValidator,
-      guideDigest: v.string(),
-      guideRevision: v.number(),
-      feedbackMode: v.literal('reference_comparison'),
-      evaluationStatus: v.literal('not_evaluated'),
-      deliveryExposureId: v.id('learnAssessmentExposures'),
-      releasedAt: v.number(),
-    }),
-    assistedOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
-    assistanceDeliveryExposureId: v.union(v.id('learnAssessmentExposures'), v.null()),
-    replayed: v.boolean(),
-  }),
-  v.object({
-    status: v.literal('denied'),
-    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-    responseSlotId: v.id('learnResponseSlots'),
-    reasonCode: v.union(
-      v.literal('response_required_before_guide'),
-      v.literal('application_not_sealed'),
-      v.literal('guide_withheld_test_open'),
-      v.literal('guide_pins_mismatch'),
-      v.literal('retrieval_not_applicable'),
-      v.literal('retrieval_target_unknown'),
-      v.literal('retrieval_evidence_unavailable'),
-      v.literal('stage_not_delivered'),
-      v.literal('stale_stage_state'),
-      v.literal('idempotency_conflict'),
-      v.literal('unauthorized'),
-    ),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-    responseSlotId: v.id('learnResponseSlots'),
-    reasonCode: v.union(
-      v.literal('phase_d_teaching_disabled'),
-      v.literal('feedback_unavailable'),
-      v.literal('evidence_unavailable'),
-      v.literal('retrieval_evidence_unavailable'),
-      v.literal('legacy_session_frozen'),
-    ),
-  }),
-)
-export type DeliverFormativeFeedbackResult = Infer<typeof deliverFormativeFeedbackResultValidator>
-
-export const getFormativeFeedbackArgs = {
-  version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-  responseSlotId: v.id('learnResponseSlots'),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
-}
-
-export const getFormativeFeedbackResultValidator = v.union(
-  v.object({
-    status: v.literal('available'),
-    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-    stage: learnFormativeStageNameValidator,
-    responseSlotId: v.id('learnResponseSlots'),
-    submissionId: v.id('learnResponses'),
-    deliveryExposureId: v.id('learnAssessmentExposures'),
-    releasedAt: v.number(),
-    feedbackMode: v.literal('reference_comparison'),
-    evaluationStatus: v.literal('not_evaluated'),
-    guide: v.object({
-      surfaceId: v.string(),
-      role: guideSurfaceRoleValidator,
-      targetObjectiveId: v.id('learnObjectives'),
-      caseRole: learnSurfaceCaseRoleValidator,
-      provenanceTier: v.literal('T0_accepted_evidence'),
-      provenanceLabel: v.literal('source_checked'),
-      guideDigest: v.string(),
-      guideRevision: v.number(),
-      richContentVersion: v.literal(LEARN_RICH_CONTENT_VERSION),
-      body: learnRichContentBodyValidator,
-      plainText: v.string(),
-      comparisonGuide: comparisonGuideValidator,
-      fadedPracticeGuide: v.union(fadedPracticeGuideValidator, v.null()),
-      claimOrders: v.array(v.number()),
-    }),
-    claims: v.array(safeGuideClaimValidator),
-    retainedWork: retainedWorkValidator,
-  }),
-  v.object({
-    status: v.literal('withheld'),
-    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-    responseSlotId: v.id('learnResponseSlots'),
-    reasonCode: v.union(
-      v.literal('response_required_before_guide'),
-      v.literal('application_not_sealed'),
-      v.literal('guide_withheld_test_open'),
-      v.literal('stage_not_delivered'),
-      v.literal('guide_pins_mismatch'),
-      v.literal('retrieval_not_applicable'),
-      v.literal('retrieval_target_unknown'),
-      v.literal('unauthorized'),
-    ),
-    retainedWork: v.union(retainedWorkValidator, v.null()),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
-    responseSlotId: v.id('learnResponseSlots'),
-    reasonCode: v.union(
-      v.literal('phase_d_teaching_disabled'),
-      v.literal('feedback_unavailable'),
-      v.literal('evidence_unavailable'),
-      v.literal('retrieval_evidence_unavailable'),
-      v.literal('legacy_session_frozen'),
-    ),
-    retainedWork: v.union(retainedWorkValidator, v.null()),
-  }),
-)
-export type GetFormativeFeedbackResult = Infer<typeof getFormativeFeedbackResultValidator>
-
-export const getFormativeStageStateArgs = {
-  version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
-  studySessionId: v.id('studySessions'),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
-}
-
-const projectedFormativeSurfaceValidator = v.object({
-  surfaceId: v.string(),
-  role: learnSurfaceRoleValidator,
-  targetObjectiveId: v.id('learnObjectives'),
-  caseRole: learnSurfaceCaseRoleValidator,
-  releaseBoundary: learnSurfaceReleaseBoundaryValidator,
-  provenanceTier: learnClaimProvenanceTierValidator,
-  provenanceLabel: v.union(v.literal('source_checked'), v.literal('fetched_attributed'), v.literal('not_source_checked')),
-  richContentVersion: v.literal(LEARN_RICH_CONTENT_VERSION),
-  body: learnRichContentBodyValidator,
-  plainText: v.string(),
-  claimOrders: v.array(v.number()),
-  comparisonGuide: v.union(comparisonGuideValidator, v.null()),
-  fadedPracticePrompt: v.union(fadedPracticePromptValidator, v.null()),
-  fadedPracticeGuide: v.union(fadedPracticeGuideValidator, v.null()),
-})
-
-const withheldFormativeSurfaceValidator = v.object({
-  role: learnSurfaceRoleValidator,
-  releaseBoundary: learnSurfaceReleaseBoundaryValidator,
-  reasonCode: v.union(
-    v.literal('test_open'),
-    v.literal('not_delivered'),
-    v.literal('retrieval_target_unknown'),
-    v.literal('retrieval_evidence_unavailable'),
-    v.literal('unavailable'),
-  ),
-})
-
-export const getFormativeStageStateResultValidator = v.union(
-  v.object({
-    status: v.literal('available'),
-    version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
-    studySessionId: v.id('studySessions'),
-    sessionContentId: v.id('sessionContent'),
-    contentRevision: v.number(),
-    retrievalApplicability: learnRetrievalStatusValidator,
-    applicationReady: v.boolean(),
-    applicationBlockingReasons: v.array(v.string()),
-    applicationSealed: v.boolean(),
-    activeTestOpen: v.boolean(),
-    compactStageState: v.object({
-      stage: v.union(
-        v.literal('retrieval'),
-        v.literal('prediction'),
-        v.literal('explanation'),
-        v.literal('worked_example'),
-        v.literal('practice'),
-        v.literal('independent_application'),
-        v.literal('teach_back'),
-        v.literal('completed'),
-      ),
-      sealed: v.boolean(),
-      retrieval: learnCompactFormativeStageStatusValidator,
-      prediction: learnCompactFormativeStageStatusValidator,
-      practice: learnCompactFormativeStageStatusValidator,
-      teachBack: learnCompactFormativeStageStatusValidator,
-    }),
-    surfaces: v.array(projectedFormativeSurfaceValidator),
-    withheldSurfaces: v.array(withheldFormativeSurfaceValidator),
-    claims: v.array(safeGuideClaimValidator),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
-    studySessionId: v.id('studySessions'),
-    reasonCode: v.union(
-      v.literal('phase_d_teaching_disabled'),
-      v.literal('legacy_session_frozen'),
-      v.literal('evidence_unavailable'),
-      v.literal('session_unavailable'),
-    ),
-  }),
-)
-export type GetFormativeStageStateResult = Infer<typeof getFormativeStageStateResultValidator>
 
 function rejectedReceipt(reasonCode: ResponseRejectionCode): LearnResponseReceipt {
   return {
@@ -1616,6 +1368,262 @@ async function validateFormativeSlotAndBlocks(
   }
 }
 
+/**
+ * Atomically provisions real server-pinned formative `learnResponseSlots` and
+ * prompt-delivery `learnAssessmentExposures` for a published Phase D v2 lesson.
+ *
+ * Idempotently skips any formative stage that already has a live slot bound to
+ * the same `(sessionContentId, contentRevision, teachingExecutionRef)`.
+ * Strictly enforces server-issued `srv_surface_*` / `srv_case_*` IDs, exact
+ * canonical prompt/guide digests, and T0 reference-comparison pins.
+ */
+export async function provisionPhaseDFormativeSlotsForSession(
+  ctx: MutationCtx,
+  userId: string,
+  params: {
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    plan: Doc<'studyPlanRevisions'>
+    session: Doc<'studySessions'>
+    sessionRevision: number
+    content: Doc<'sessionContent'>
+    blocks: readonly Doc<'sessionContentBlocks'>[]
+    teachingExecutionRef?: StoredLearnTeachingExecutionRef
+    now: number
+  },
+): Promise<{ provisionedStageSlots: Partial<Record<LearnV2FormativeStage, Id<'learnResponseSlots'>>> }> {
+  const provisionedStageSlots: Partial<Record<LearnV2FormativeStage, Id<'learnResponseSlots'>>> = {}
+  const { learningVoid, blueprint, plan, session, sessionRevision, content, blocks, teachingExecutionRef, now } = params
+  if (content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    return { provisionedStageSlots }
+  }
+  if (hasStoredPilotScope(learningVoid) || hasStoredPilotScope(session) || hasStoredPilotScope(content)) {
+    return { provisionedStageSlots }
+  }
+  const contentInputDigest = content.inputDigest?.trim()
+  const generatorVersion = content.generatorVersion?.trim()
+  if (!contentInputDigest || !generatorVersion) {
+    return { provisionedStageSlots }
+  }
+
+  const existingSlots = await loadSessionFormativeSlots(ctx, userId, session._id)
+  if (!existingSlots) {
+    return { provisionedStageSlots }
+  }
+  const existingStageSet = new Set<LearnV2FormativeStage>()
+  for (const slot of existingSlots) {
+    if (
+      slot.scopeKind === 'v2'
+      && isFormativeStage(slot.stage)
+      && slot.contextPins.kind === 'session'
+      && slot.contextPins.sessionContentId === content._id
+      && slot.contextPins.contentRevision === content.revision
+      && sameStoredTeachingRef(teachingExecutionRef, slot.teachingExecutionRef)
+    ) {
+      existingStageSet.add(slot.stage)
+    }
+  }
+
+  const practicePromptBlock = findBlockByRole(blocks, 'practice_prompt')
+  const practicePromptBody = practicePromptBlock ? parseBlockRichBody(practicePromptBlock) : null
+  const practicePromptDigest = practicePromptBody
+    ? sha256LearnDigest(canonicalLearnV2SurfaceText(practicePromptBody, null))
+    : null
+
+  for (const stage of LEARN_V2_FORMATIVE_STAGES) {
+    if (existingStageSet.has(stage)) continue
+    if (stage === 'retrieval' && content.retrievalApplicability !== 'selected') continue
+
+    const expectedSurfaces = LEARN_V2_FORMATIVE_STAGE_SURFACES[stage]
+    const promptBlock = findBlockByRole(blocks, expectedSurfaces.prompt)
+    const guideBlock = findBlockByRole(blocks, expectedSurfaces.guide)
+    if (!promptBlock || !guideBlock) continue
+
+    const promptBody = parseBlockRichBody(promptBlock)
+    const guideBody = parseBlockRichBody(guideBlock)
+    const guideComparison = parseBlockComparisonGuide(guideBlock)
+    if (!promptBody || !guideBody || !guideComparison) continue
+
+    const promptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(promptBody, null))
+    const guideDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(guideBody, guideComparison))
+    if (
+      promptBlock.canonicalTextDigest !== promptDigest
+      || guideBlock.canonicalTextDigest !== guideDigest
+      || !promptBlock.surfaceId
+      || !guideBlock.surfaceId
+      || guideBlock.provenanceTier !== 'T0_accepted_evidence'
+      || guideBlock.feedbackMode !== 'reference_comparison'
+      || guideBlock.evaluationStatus !== 'not_evaluated'
+    ) {
+      continue
+    }
+
+    const stagePracticeDigest = stage === 'practice' ? promptDigest : practicePromptDigest
+    if (
+      !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.prompt,
+        surfaceId: promptBlock.surfaceId,
+        caseAlias: promptBlock.caseAlias,
+        canonicalTextDigest: promptDigest,
+        practicePromptCanonicalTextDigest: stagePracticeDigest,
+      })
+      || !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.guide,
+        surfaceId: guideBlock.surfaceId,
+        caseAlias: guideBlock.caseAlias,
+        canonicalTextDigest: guideDigest,
+        practicePromptCanonicalTextDigest: stagePracticeDigest,
+      })
+    ) {
+      continue
+    }
+
+    const targetObjectiveId = promptBlock.targetObjectiveId
+    if (!targetObjectiveId || guideBlock.targetObjectiveId !== targetObjectiveId) continue
+    if (stage !== 'retrieval' && targetObjectiveId !== session.primaryObjectiveId) continue
+
+    const targetObjective = await ctx.db.get(targetObjectiveId)
+    if (
+      !targetObjective
+      || targetObjective.userId !== userId
+      || targetObjective.blueprintRevisionId !== blueprint._id
+      || !targetObjective.depth
+      || typeof targetObjective.assessmentContract !== 'object'
+      || targetObjective.assessmentContract === null
+    ) {
+      continue
+    }
+
+    const assessmentContractDigest = await privacyDigest(targetObjective.assessmentContract)
+    const targetRole = stage === 'retrieval'
+      ? (targetObjective._id === session.primaryObjectiveId ? 'primary_objective' as const : 'prior_objective' as const)
+      : 'primary_objective' as const
+    const slotKey = `formative:${stage}:r${content.revision}`
+    const promptCanonicalText = canonicalLearnV2SurfaceText(promptBody, null)
+    const promptFingerprints = await normalizedInstructionalCaseFingerprints(
+      promptCanonicalText,
+      equalGroupsTeachingSolution(generatorVersion, promptCanonicalText),
+    )
+    let matchedCase: Doc<'learnAssessmentCases'> | null = null
+    if (promptBlock.caseAlias) {
+      const byKey = await ctx.db
+        .query('learnAssessmentCases')
+        .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', promptBlock.caseAlias!))
+        .unique()
+      if (
+        byKey
+        && byKey.pilotSpaceId === content.pilotSpaceId
+        && byKey.usageClass !== 'measurement_reserved'
+        && byKey.reservedAt === undefined
+        && byKey.scenarioFingerprint === promptFingerprints.scenarioFingerprint
+        && byKey.solutionFingerprint === promptFingerprints.solutionFingerprint
+      ) {
+        matchedCase = byKey
+      }
+    }
+    if (!matchedCase) {
+      const byPair = await assessmentCasesForPair(ctx, userId, promptFingerprints, content.pilotSpaceId)
+      const eligible = byPair.filter(row => row.usageClass !== 'measurement_reserved' && row.reservedAt === undefined)
+      if (eligible.length === 1) {
+        matchedCase = eligible[0]!
+      }
+    }
+    const deliveryReceiptHash = await computeFormativePromptScenarioReceiptHash(promptFingerprints.scenarioFingerprint)
+
+    const promptDeliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      serverTime: now,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      objectiveId: targetObjective._id,
+      studySessionId: session._id,
+      ...(matchedCase ? { caseId: matchedCase._id } : {}),
+      purpose: stage === 'practice' ? 'practice' : 'teaching',
+      status: 'granted',
+      projectionDigest: promptDigest,
+      deliveryReceiptHash,
+      policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+      provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
+    })
+
+    learnFormativeSlotTargetPinsSchema.parse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      stage,
+      slotKey,
+      blockId: promptBlock.surfaceId,
+      targetObjectiveId: targetObjective._id,
+      targetRole,
+      promptSurfaceRole: expectedSurfaces.prompt,
+      guideSurfaceRole: expectedSurfaces.guide,
+      promptDigest,
+      promptRevision: content.revision,
+      guideDigest,
+      guideRevision: content.revision,
+      responseFormatVersion: 'learn-v2.short-text.v1',
+      deliveryExposureId: promptDeliveryExposureId,
+      revision: 1,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      confidenceRequested: false,
+      requiresApplicationSealedBeforeGuide: stage === 'teach_back',
+    })
+
+    const slotId = await ctx.db.insert('learnResponseSlots', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      evidenceStatus: 'available',
+      scopeKind: 'v2',
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      objectiveId: targetObjective._id,
+      blueprintRecordRevision: blueprint.recordRevision,
+      assessmentContractVersion: targetObjective.assessmentContract.version,
+      assessmentContractDigest,
+      depth: targetObjective.depth,
+      contextPins: {
+        kind: 'session',
+        studyPlanId: plan.studyPlanId,
+        studyPlanRevisionId: plan._id,
+        planRevision: plan.revision,
+        planRecordRevision: plan.recordRevision ?? 1,
+        studySessionId: session._id,
+        sessionRevision,
+        sessionContentId: content._id,
+        contentRevision: content.revision,
+        contentInputDigest,
+        generatorVersion,
+      },
+      stage,
+      slotKey,
+      blockId: promptBlock.surfaceId,
+      promptDigest,
+      promptRevision: content.revision,
+      responseFormatVersion: 'learn-v2.short-text.v1',
+      deliveryExposureId: promptDeliveryExposureId,
+      revision: 1,
+      status: 'open',
+      confidenceRequested: false,
+      targetObjectiveId: targetObjective._id,
+      targetRole,
+      promptSurfaceRole: expectedSurfaces.prompt,
+      guideSurfaceRole: expectedSurfaces.guide,
+      guideDigest,
+      guideRevision: content.revision,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      formativePolicyVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
+    })
+    provisionedStageSlots[stage] = slotId
+  }
+
+  return { provisionedStageSlots }
+}
+
 async function isPhaseDFormativeSlotRow(
   ctx: ReadCtx,
   slot: Doc<'learnResponseSlots'> | null,
@@ -1959,6 +1967,62 @@ export async function acceptPhaseDFormativeResponseForOwner(
       }
       if (textError) {
         return rejectedReceipt('idempotency_conflict')
+      }
+      if (
+        liveReceipt.commandVersion !== LEARN_V2_RESPONSE_CONTRACT_VERSION
+        || liveReceipt.requestDigest !== requestDigest
+      ) {
+        return rejectedReceipt('idempotency_conflict')
+      }
+      if (slot.evidenceStatus !== 'available' || slot.invalidatedAt !== undefined) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      const replayDeliveryExposure = await ctx.db.get(slot.deliveryExposureId)
+      if (
+        !replayDeliveryExposure
+        || replayDeliveryExposure.userId !== tokenIdentifier
+        || !['granted', 'acknowledged', 'known'].includes(replayDeliveryExposure.status)
+        || replayDeliveryExposure.purpose === 'assistance_requested_denied'
+        || replayDeliveryExposure.learningVoidId !== voidRow._id
+        || replayDeliveryExposure.blueprintRevisionId !== blueprint._id
+        || replayDeliveryExposure.objectiveId !== slot.objectiveId
+        || replayDeliveryExposure.projectionDigest !== slot.promptDigest
+        || replayDeliveryExposure.assessmentOpportunityId !== undefined
+        || !sameStoredTeachingRef(teachingRef, replayDeliveryExposure.teachingExecutionRef)
+      ) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      if (slot.submissionId !== undefined) {
+        const replayResponse = await ctx.db.get(slot.submissionId)
+        if (
+          !replayResponse
+          || replayResponse.userId !== tokenIdentifier
+          || replayResponse.evidenceStatus !== 'available'
+          || replayResponse.invalidatedAt !== undefined
+          || replayResponse.bodyAvailability !== 'available'
+          || !sameStoredTeachingRef(teachingRef, replayResponse.teachingExecutionRef)
+        ) {
+          return rejectedReceipt('evidence_unavailable')
+        }
+      }
+      const replayBlocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', tokenIdentifier).eq('sessionContentId', content._id))
+        .take(MAX_SESSION_BLOCKS_READ + 1)
+      if (!replayBlocks.length || replayBlocks.length > MAX_SESSION_BLOCKS_READ) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      const replayValidated = await validateFormativeSlotAndBlocks(ctx, tokenIdentifier, {
+        slot,
+        session,
+        blueprint,
+        voidRow,
+        content,
+        blocks: replayBlocks,
+        teachingRef,
+      })
+      if (!replayValidated.ok) {
+        return rejectedReceipt(mapFormativeReasonToResponseRejection(replayValidated.reasonCode))
       }
       return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
     }
@@ -3310,6 +3374,30 @@ export async function readFormativeStageStateForOwner(
     }
   }
 
+  const formativeSlots: Infer<typeof projectedFormativeSlotSummaryValidator>[] = []
+  for (const stage of LEARN_V2_FORMATIVE_STAGES) {
+    if (stage === 'retrieval' && content.retrievalApplicability !== 'selected') continue
+    for (const slot of readiness.slotsByStage.get(stage) ?? []) {
+      if (
+        slot.scopeKind !== 'v2'
+        || slot.evidenceStatus !== 'available'
+        || slot.invalidatedAt !== undefined
+        || slot.contextPins.kind !== 'session'
+        || slot.contextPins.sessionContentId !== content._id
+        || slot.contextPins.contentRevision !== content.revision
+        || !sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)
+      ) {
+        continue
+      }
+      formativeSlots.push({
+        stage,
+        responseSlotId: slot._id,
+        revision: slot.revision,
+        status: slot.status,
+      })
+    }
+  }
+
   return {
     status: 'available',
     version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
@@ -3324,6 +3412,7 @@ export async function readFormativeStageStateForOwner(
     applicationSealed,
     activeTestOpen: activeTestOnly.blocked,
     compactStageState: compact,
+    formativeSlots,
     surfaces,
     withheldSurfaces,
     claims: safeClaims,

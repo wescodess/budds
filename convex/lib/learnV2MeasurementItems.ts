@@ -33,6 +33,7 @@ import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMember
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
+export const PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION = 'learn-v2.phase-d-instructional-case-validation.v1' as const
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
 export const MEASUREMENT_HARNESS_VERSION = 'learn-v2.measurement-harness.v1'
 export const MEASUREMENT_JOB_TYPE = 'measurement_family_generation'
@@ -166,40 +167,43 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
 export async function computeMeasurementCorpusDigest(
   catalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'instrumentationEpoch' | 'historyBasisVersion' | 'historyCoverageWatermark'>,
   cases: ReadonlyArray<Pick<Doc<'learnAssessmentCases'>, '_id' | 'scenarioFingerprint' | 'solutionFingerprint' | 'identityPolicyVersion' | 'usageClass' | 'reservedAt'>>,
-) {
+): Promise<string> {
   return await measurementDigest({
     revision: catalog.catalogRevision,
     instrumentationEpoch: catalog.instrumentationEpoch,
     historyBasisVersion: catalog.historyBasisVersion,
     watermark: catalog.historyCoverageWatermark,
-    cases: cases.map(row => ({
-      id: row._id,
-      scenario: row.scenarioFingerprint,
-      solution: row.solutionFingerprint,
-      policy: row.identityPolicyVersion,
-      usage: row.usageClass,
-      reservedAt: row.reservedAt ?? null,
-    })).sort((a, b) => a.id.localeCompare(b.id)),
+    cases: cases
+      .map(row => ({
+        id: row._id,
+        scenario: row.scenarioFingerprint,
+        solution: row.solutionFingerprint,
+        policy: row.identityPolicyVersion,
+        usage: row.usageClass,
+        reservedAt: row.reservedAt ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
   })
 }
+
 export async function readMeasurementCorpusDigestForCatalog(
   ctx: ReadCtx,
   userId: string,
   catalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'instrumentationEpoch' | 'historyBasisVersion' | 'historyCoverageWatermark'>,
   pilotSpaceId?: Id<'learningVoids'>,
-): Promise<{ status: 'ok', digest: string } | { status: 'overflow' }> {
+  exclude: ReadonlySet<string> = new Set(),
+): Promise<{ status: 'ok', cases: Doc<'learnAssessmentCases'>[], digest: string } | { status: 'overflow' }> {
   const all = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId', q =>
     q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(MAX_CORPUS + 1)
   if (all.length > MAX_CORPUS) return { status: 'overflow' }
-  return { status: 'ok', digest: await computeMeasurementCorpusDigest(catalog, all) }
+  const cases = exclude.size > 0 ? all.filter(row => !exclude.has(row._id)) : all
+  return { status: 'ok', cases, digest: await computeMeasurementCorpusDigest(catalog, cases) }
 }
+
 async function corpus(ctx: ReadCtx, userId: string, catalog: Doc<'learnAssessmentCatalogs'>, exclude: Set<string>, pilotSpaceId?: Id<'learningVoids'>) {
-  const all = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId', q =>
-    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(MAX_CORPUS + 1)
-  if (all.length > MAX_CORPUS) fail('comparison_coverage_unknown')
-  const cases = all.filter(row => !exclude.has(row._id))
-  const digest = await computeMeasurementCorpusDigest(catalog, cases)
-  return { cases, digest }
+  const result = await readMeasurementCorpusDigestForCatalog(ctx, userId, catalog, pilotSpaceId, exclude)
+  if (result.status !== 'ok') fail('comparison_coverage_unknown')
+  return { cases: result.cases, digest: result.digest }
 }
 async function familyGenerationSession(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, revision: number | undefined) {
   if (session.userId !== userId || session.revision !== revision) return false
