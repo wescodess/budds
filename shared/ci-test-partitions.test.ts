@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,10 +12,17 @@ import {
   POST_SEAL_TEST_FILE,
   TODAY_POINTERS_SLICES,
   TODAY_POINTERS_TEST_FILE,
+  UNIT_TEST_EXCLUDES,
+  UNIT_TEST_SHARD_COUNT,
+  discoverUnitTestFiles,
+  estimateUnitTestWeight,
   getTodayPointersSlice,
   matchTodayPointersSlices,
+  packUnitTestShards,
+  parseUnitShardIndex,
   resolveLearnV2BetaUnitPartitions,
   resolveLearnV2BetaUnitScope,
+  resolveUnitTestShards,
 } from '../scripts/ci-test-partitions.mjs'
 import {
   ordinaryParitySuites,
@@ -92,6 +99,27 @@ function parseWorkflowJobs(yamlText: string): Map<string, WorkflowJobBlock> {
   return jobs
 }
 
+function countMatrixCombinations(jobBody: string): number {
+  const inlineMatrix = /^ {8}[a-z0-9_-]+:\s*\[([^\]]+)\]/mu.exec(jobBody)
+  if (inlineMatrix) {
+    return inlineMatrix[1]!.split(',').map(item => item.trim()).filter(Boolean).length
+  }
+  const includeMatches = [...jobBody.matchAll(/^ {10}- [a-z0-9_-]+:/gmu)]
+  if (includeMatches.length > 0) {
+    return includeMatches.length
+  }
+  return 1
+}
+
+function extractReportRunScript(reportJobBody: string): string {
+  const match = /^ {8}run: \|\n([\s\S]+)$/mu.exec(reportJobBody)
+  if (!match) throw new Error('Could not extract report run script')
+  return match[1]!
+    .split('\n')
+    .map(line => (line.startsWith('          ') ? line.slice(10) : line))
+    .join('\n')
+}
+
 function multisetCounts(items: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>()
   for (const item of items) {
@@ -115,6 +143,153 @@ async function listVitestCases(file: string, pattern?: string): Promise<VitestLi
     await rm(dir, { recursive: true, force: true })
   }
 }
+
+async function listVitestFiles(extraArgs: readonly string[] = []): Promise<string[]> {
+  const { stdout } = await execFileAsync(process.execPath, [VITEST_CLI, 'list', '--filesOnly', ...extraArgs], {
+    cwd: ROOT,
+    maxBuffer: 8 * 1024 * 1024,
+  })
+  return stdout.trim().split(/\r?\n/u).filter(Boolean).sort()
+}
+
+describe('Weighted 4-way unit test shard balancer', () => {
+  test('exact 1-to-1 completeness against all discovered Vitest unit files with zero drops, duplicates, or skew', async () => {
+    const vitestFiles = await listVitestFiles()
+    const resolved = resolveUnitTestShards(ROOT)
+
+    expect(resolved.shardCount).toBe(UNIT_TEST_SHARD_COUNT)
+    expect(resolved.excludedFiles).toEqual([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE])
+    expect(UNIT_TEST_EXCLUDES).toEqual([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE])
+
+    // Dynamic discovery from vitest.config.ts must match real Vitest file discovery 1-to-1.
+    expect(resolved.allConfigFiles).toEqual(vitestFiles)
+
+    const expectedFromVitest = vitestFiles.filter(
+      file => file !== TODAY_POINTERS_TEST_FILE && file !== POST_SEAL_TEST_FILE,
+    )
+    expect(resolved.expectedFiles).toEqual(expectedFromVitest)
+
+    // Verify all 4 shards are non-empty, disjoint, and cover every expected unit file.
+    const assignedFiles: string[] = []
+    const shardWeights: number[] = []
+    for (let shard = 1; shard <= UNIT_TEST_SHARD_COUNT; shard++) {
+      const entry = resolved.shards[shard]!
+      expect(entry, `missing shard ${shard}`).toBeDefined()
+      expect(entry.files.length).toBeGreaterThan(0)
+      expect(entry.totalWeight).toBeGreaterThan(0)
+      expect(entry.files).not.toContain(TODAY_POINTERS_TEST_FILE)
+      expect(entry.files).not.toContain(POST_SEAL_TEST_FILE)
+      assignedFiles.push(...entry.files)
+      shardWeights.push(entry.totalWeight)
+    }
+
+    expect(assignedFiles.length).toBe(expectedFromVitest.length)
+    expect(new Set(assignedFiles).size).toBe(expectedFromVitest.length)
+    expect([...assignedFiles].sort()).toEqual(expectedFromVitest)
+
+    // The 3 heaviest suites must land on 3 distinct shards.
+    const heavySuites = [
+      'convex/learnV2Measurement.e2e.test.ts',
+      'convex/learnV2Separation.test.ts',
+      'scripts/learn-v2-scorer-harness.test.ts',
+    ]
+    const heavyOwners = heavySuites.map(file =>
+      Object.values(resolved.shards).find(shard => shard.files.includes(file))?.shard,
+    )
+    expect(new Set(heavyOwners).size).toBe(3)
+
+    // Balanced total weight across all 4 shards (no single shard grossly skewed).
+    const minWeight = Math.min(...shardWeights)
+    const maxWeight = Math.max(...shardWeights)
+    expect(maxWeight / minWeight).toBeLessThanOrEqual(1.25)
+
+    // Deterministic across repeated invocations.
+    expect(resolveUnitTestShards(ROOT)).toEqual(resolved)
+
+    // Passing `--shard=1/1` with shard 1's explicit file list runs 100% of those files in Vitest.
+    const shard1VitestList = await listVitestFiles(['--shard=1/1', ...resolved.shards[1]!.files])
+    expect(shard1VitestList).toEqual([...resolved.shards[1]!.files].sort())
+  }, 60_000)
+
+  test('newly added synthetic unit test files are automatically discovered and balanced without manifest edits', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'budds-unit-shards-'))
+    try {
+      await mkdir(join(tempRoot, 'convex'), { recursive: true })
+      await mkdir(join(tempRoot, 'shared'), { recursive: true })
+      await mkdir(join(tempRoot, 'scripts'), { recursive: true })
+
+      await writeFile(
+        join(tempRoot, 'vitest.config.ts'),
+        `import { defineConfig } from 'vitest/config'
+export default defineConfig({
+  test: {
+    // comment with /* glob */ mention
+    include: ['convex/**/*.test.ts', 'shared/**/*.test.ts', 'scripts/custom.test.mjs'],
+  },
+})
+`,
+      )
+
+      const syntheticFiles = [
+        'convex/alpha.test.ts',
+        'convex/beta.test.ts',
+        'convex/learnV2TodayPointers.test.ts',
+        'convex/learnV2PostSealTransitions.test.ts',
+        'convex/brandNewFeature.test.ts',
+        'shared/gamma.test.ts',
+        'shared/delta.test.ts',
+        'scripts/custom.test.mjs',
+      ]
+      for (const rel of syntheticFiles) {
+        await writeFile(join(tempRoot, rel), `// ${rel}\n`.repeat(rel.includes('brandNewFeature') ? 4000 : 10))
+      }
+
+      const discovered = discoverUnitTestFiles(tempRoot)
+      expect(discovered).toEqual([...syntheticFiles].sort())
+
+      const resolved = resolveUnitTestShards(tempRoot, { measuredWeights: {} })
+      expect(resolved.expectedFiles).not.toContain(TODAY_POINTERS_TEST_FILE)
+      expect(resolved.expectedFiles).not.toContain(POST_SEAL_TEST_FILE)
+      expect(resolved.expectedFiles).toContain('convex/brandNewFeature.test.ts')
+
+      // Fallback byte-size weighting gives larger synthetic files a higher positive weight.
+      expect(estimateUnitTestWeight('convex/brandNewFeature.test.ts', tempRoot, {}))
+        .toBeGreaterThan(estimateUnitTestWeight('convex/alpha.test.ts', tempRoot, {}))
+
+      const allAssigned = Object.values(resolved.shards).flatMap(shard => shard.files)
+      expect(allAssigned.sort()).toEqual(resolved.expectedFiles)
+      expect(allAssigned).toContain('convex/brandNewFeature.test.ts')
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('LPT bin packer balances skewed weights deterministically and validates shard indices', () => {
+    const packed = packUnitTestShards([
+      { file: 'a.test.ts', weight: 100 },
+      { file: 'b.test.ts', weight: 95 },
+      { file: 'c.test.ts', weight: 90 },
+      { file: 'd.test.ts', weight: 50 },
+      { file: 'e.test.ts', weight: 45 },
+      { file: 'f.test.ts', weight: 10 },
+      { file: 'g.test.ts', weight: 10 },
+      { file: 'h.test.ts', weight: 10 },
+    ], 4)
+
+    expect(packed[1]!.totalWeight).toBe(100)
+    expect(packed[2]!.totalWeight).toBe(105)
+    expect(packed[3]!.totalWeight).toBe(100)
+    expect(packed[4]!.totalWeight).toBe(105)
+
+    expect(parseUnitShardIndex(1)).toBe(1)
+    expect(parseUnitShardIndex('4')).toBe(4)
+    expect(() => parseUnitShardIndex(0)).toThrow(/Invalid unit shard/u)
+    expect(() => parseUnitShardIndex(5)).toThrow(/Invalid unit shard/u)
+    expect(() => parseUnitShardIndex('1abc')).toThrow(/Invalid unit shard/u)
+    expect(() => parseUnitShardIndex('1.5')).toThrow(/Invalid unit shard/u)
+    expect(() => parseUnitShardIndex('')).toThrow(/Invalid unit shard/u)
+  })
+})
 
 describe('Today Pointers 3-slice manifest completeness', () => {
   test('every discovered Today Pointers test case (>=813) matches exactly one slice under Vitest -t without splitting describe blocks', async () => {
@@ -232,7 +407,7 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
     }
   })
 
-  test('aggregate ordinary-parity inventory covers tests/support/ordinary-parity-setup.ts:24-33 across beta partitions and unit shards', () => {
+  test('aggregate ordinary-parity inventory covers tests/support/ordinary-parity-setup.ts:24-33 across beta partitions and weighted unit shards', () => {
     const setupSource = readFileSync(join(ROOT, 'tests/support/ordinary-parity-setup.ts'), 'utf8')
     expect(setupSource).toContain('if (project.config.testNamePattern) return')
     expect(setupSource).toContain('if (results.has(ordinaryRegistrationSuite) && !sharded)')
@@ -256,6 +431,13 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
       expect(ordinaryParitySuites.has(excluded), `excluded long-contract file is in ordinaryParitySuites: ${excluded}`).toBe(false)
     }
 
+    // Every ordinary-parity suite must belong to exactly one weighted unit shard.
+    const unitShards = resolveUnitTestShards(ROOT)
+    for (const suite of allParitySuites) {
+      const owners = Object.values(unitShards.shards).filter(shard => shard.files.includes(suite))
+      expect(owners, `ordinary-parity suite ${suite} must belong to exactly one weighted unit shard`).toHaveLength(1)
+    }
+
     // Every Learn V2 beta-scoped ordinary-parity suite must belong to exactly one beta unit partition.
     const betaScope = new Set(resolveLearnV2BetaUnitScope(ROOT))
     const { partitions } = resolveLearnV2BetaUnitPartitions(ROOT)
@@ -267,20 +449,18 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
       expect(owners, `ordinary-parity suite ${suite} must belong to exactly one beta unit partition`).toHaveLength(1)
     }
 
-    // Verify `.github/workflows/test.yml` never excludes any ordinary-parity suite from `test-unit`,
-    // runs all 4 unit shards, and never passes `-t` / `testNamePattern` to `test-unit` or `learn-v2-beta-unit`.
+    // Verify `.github/workflows/test.yml` runs all 4 weighted unit shards via `run-unit-shard`,
+    // keeps parity golden verification on shard 1, and never passes `-t` / `testNamePattern`.
     const workflowText = readFileSync(WORKFLOW_PATH, 'utf8')
     const jobs = parseWorkflowJobs(workflowText)
 
     const testUnit = jobs.get('test-unit')!
     expect(testUnit).toBeDefined()
     expect(testUnit.body).toMatch(/shard:\s*\[1,\s*2,\s*3,\s*4\]/u)
-    expect(testUnit.body).toContain('--shard=${{ matrix.shard }}/4')
+    expect(testUnit.body).toContain('node scripts/ci-test-partitions.mjs run-unit-shard "${{ matrix.shard }}"')
+    expect(testUnit.body).toContain('fetch-depth: ${{ matrix.shard == 1 && \'0\' || \'1\' }}')
+    expect(testUnit.body).toContain('node scripts/verify-learn-v2-parity-goldens.mjs')
     expect(testUnit.body).not.toMatch(/\s-t\s|--testNamePattern/u)
-    for (const suite of allParitySuites) {
-      const basename = suite.split('/').pop()!
-      expect(testUnit.body, `test-unit must not exclude ordinary-parity suite ${suite}`).not.toContain(basename)
-    }
 
     const betaUnit = jobs.get('learn-v2-beta-unit')!
     expect(betaUnit).toBeDefined()
@@ -288,62 +468,98 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
   })
 })
 
-describe('Balanced CI workflow topology and aggregate gates', () => {
-  test('independent test/build/beta/long-contract/browser jobs do not serialize on needs: quality', () => {
-    const jobs = parseWorkflowJobs(readFileSync(WORKFLOW_PATH, 'utf8'))
+describe('Balanced CI workflow topology, <= 18 leaf-job cap, and branch-protection-safe inert-doc fast path', () => {
+  test('never uses workflow-level paths-ignore and caps concurrent leaf jobs at <= 18', () => {
+    const workflowText = readFileSync(WORKFLOW_PATH, 'utf8')
+    // Live branch protection requires `CI gate` on every PR: workflow-level path filters must never exist.
+    expect(workflowText).not.toMatch(/^\s*paths-ignore:/mu)
+    expect(workflowText).not.toMatch(/^\s*paths:/mu)
 
-    const parallelRootJobs = [
-      'security',
+    const jobs = parseWorkflowJobs(workflowText)
+
+    const stage1LeafJobs = [
       'quality',
       'test-unit',
       'test',
       'build',
       'learn-v2-beta-unit',
-      'learn-v2-beta-component',
-      'learn-v2-beta-parity',
-      'learn-v2-post-seal',
+      'learn-v2-beta-component-parity',
+      'learn-v2-post-seal-calendar',
       'learn-v2-today-pointers-shards',
-      'learn-v2-calendar',
       'learn-v2-browser-matrix',
-      'learn-v2-browser',
     ]
 
-    for (const jobId of parallelRootJobs) {
+    let stage1RunnerCount = 0
+    for (const jobId of stage1LeafJobs) {
       const job = jobs.get(jobId)
       expect(job, `missing workflow job "${jobId}"`).toBeDefined()
       expect(job!.needs, `job "${jobId}" must not depend on quality`).not.toContain('quality')
+      expect(job!.needs, `job "${jobId}" must depend on classify`).toEqual(['classify'])
+      expect(job!.ifCondition).toBe('needs.classify.result == \'success\' && needs.classify.outputs.inert_docs_only != \'true\'')
+      stage1RunnerCount += countMatrixCombinations(job!.body)
     }
+
+    // Security runs unconditionally alongside classify (never gated on inert_docs_only).
+    const security = jobs.get('security')!
+    expect(security).toBeDefined()
+    expect(security.needs).toEqual([])
+    expect(security.ifCondition).toBeNull()
+
+    const classify = jobs.get('classify')!
+    expect(classify).toBeDefined()
+    expect(classify.needs).toEqual([])
+    expect(classify.body).toContain('timeout-minutes: 5')
+    expect(classify.body).toContain('node scripts/ci-change-scope.mjs')
+    expect(classify.body).toContain('inert_docs_only: ${{ steps.scope.outputs.inert_docs_only }}')
+
+    // Strictly <= 18 concurrent leaf jobs (both Stage-1 fan-out and total leaf jobs incl. security).
+    expect(stage1RunnerCount).toBeLessThanOrEqual(18)
+    expect(stage1RunnerCount + 1).toBeLessThanOrEqual(18)
   })
 
-  test('Today Pointers shards preserve --maxWorkers=1, manifest parity, and stable aggregate check name', () => {
+  test('consolidated test, beta component+parity, and post-seal+calendar jobs preserve every check intact', () => {
     const jobs = parseWorkflowJobs(readFileSync(WORKFLOW_PATH, 'utf8'))
 
-    const shards = jobs.get('learn-v2-today-pointers-shards')!
-    expect(shards).toBeDefined()
-    expect(shards.body).toContain('fail-fast: false')
-    expect(shards.body).toContain('node scripts/ci-test-partitions.mjs today-pointers-pattern')
-    expect(shards.body).toContain('--maxWorkers=1')
-    expect(shards.body).toContain(TODAY_POINTERS_TEST_FILE)
+    const combinedTest = jobs.get('test')!
+    expect(combinedTest).toBeDefined()
+    expect(combinedTest.body).toContain('pnpm test:component')
+    expect(combinedTest.body).toContain('pnpm test:component:audio')
+    expect(combinedTest.body).toContain('node scripts/validate-env.mjs audio-workflow --strict')
+    expect(combinedTest.body).toContain('pnpm audio:workflow:typecheck')
+    expect(combinedTest.body).toContain('pnpm audio:workflow:test')
+    expect(combinedTest.body).toContain('pnpm --dir workers/audio-overview audit')
+    expect(combinedTest.body).toContain('workers/audio-overview exec wrangler deploy --dry-run')
+    expect(combinedTest.body).toContain('--manifest workers/audio-overview/package.json')
+    expect(combinedTest.body).toContain('pnpm --dir workers/laya-evaluator typecheck')
+    expect(combinedTest.body).toContain('pnpm --dir workers/laya-evaluator test')
+    expect(combinedTest.body).toContain('python -m unittest discover -s workers/laya-evaluator/service/tests')
+    expect(combinedTest.body).toContain('pnpm --dir workers/laya-evaluator audit')
+    expect(combinedTest.body).toContain('workers/laya-evaluator exec wrangler deploy --dry-run')
+    expect(combinedTest.body).toContain('--manifest workers/laya-evaluator/package.json')
+    expect(combinedTest.body).toContain('actions/upload-artifact@v7')
 
-    const workflowSlices = [...shards.body.matchAll(/slice:\s*([a-z0-9-]+)/gu)].map(match => match[1]!)
-    expect(workflowSlices).toEqual(TODAY_POINTERS_SLICES.map(slice => slice.id))
+    const betaCompParity = jobs.get('learn-v2-beta-component-parity')!
+    expect(betaCompParity).toBeDefined()
+    expect(betaCompParity.name).toBe('Learn V2 beta (component, D1 & parity)')
+    expect(betaCompParity.body).toContain('fetch-depth: 0')
+    expect(betaCompParity.body).toContain('ref: ${{ github.event.pull_request.head.sha || github.sha }}')
+    expect(betaCompParity.body).toContain('pnpm test:learn-v2:component')
+    expect(betaCompParity.body).toContain('pnpm exec vitest run shared/ci-test-partitions.test.ts shared/ci-change-scope.test.ts')
+    expect(betaCompParity.body).toContain('tests/fixtures/c4-off-parity/d1.config.ts')
+    expect(betaCompParity.body).toContain('node tests/capability-off-parity/gate.mjs check')
+    expect(betaCompParity.body).toContain('node tests/capability-off-parity/gate.mjs sentinels')
 
-    const aggregate = jobs.get('learn-v2-today-pointers')!
-    expect(aggregate).toBeDefined()
-    expect(aggregate.name).toBe('Learn V2 long contracts (Today Pointers)')
-    expect(aggregate.ifCondition).toBe('always()')
-    expect(aggregate.needs).toEqual(['learn-v2-today-pointers-shards'])
-    expect(aggregate.body).toContain('test "$SHARDS_RESULT" = \'success\'')
-    expect(aggregate.body).not.toContain('skipped')
-
-    const postSeal = jobs.get('learn-v2-post-seal')!
-    expect(postSeal).toBeDefined()
-    expect(postSeal.name).toBe('Learn V2 long contracts (Post-Seal Transitions)')
-    expect(postSeal.body).toContain('--maxWorkers=1')
-    expect(postSeal.body).toContain(POST_SEAL_TEST_FILE)
+    const postSealCal = jobs.get('learn-v2-post-seal-calendar')!
+    expect(postSealCal).toBeDefined()
+    expect(postSealCal.body).toContain('--maxWorkers=1')
+    expect(postSealCal.body).toContain(POST_SEAL_TEST_FILE)
+    expect(postSealCal.body).toContain('pnpm verify:learn-v2-calendar')
+    // Calendar flags must remain step-scoped, not job-level, so Post-Seal runs with default env.
+    expect(postSealCal.body).not.toMatch(/^ {4}env:/mu)
+    expect(postSealCal.body).toContain('LEARN_V2_CALENDAR_ENABLED: \'true\'')
   })
 
-  test('Learn V2 beta gate preserves head checkout, D1/parity coverage, and stable aggregate check name', () => {
+  test('stable aggregate gates preserve exact required check names and fail-closed enforcement', () => {
     const jobs = parseWorkflowJobs(readFileSync(WORKFLOW_PATH, 'utf8'))
 
     const betaUnit = jobs.get('learn-v2-beta-unit')!
@@ -355,83 +571,141 @@ describe('Balanced CI workflow topology and aggregate gates', () => {
     expect(partitionMatch).not.toBeNull()
     expect(partitionMatch![1]!.split(',').map(s => s.trim())).toEqual([...LEARN_V2_BETA_UNIT_PARTITIONS])
 
-    const betaComponent = jobs.get('learn-v2-beta-component')!
-    expect(betaComponent).toBeDefined()
-    expect(betaComponent.body).toContain('ref: ${{ github.event.pull_request.head.sha || github.sha }}')
-    expect(betaComponent.body).toContain('pnpm test:learn-v2:component')
-
-    const betaParity = jobs.get('learn-v2-beta-parity')!
-    expect(betaParity).toBeDefined()
-    expect(betaParity.body).toContain('fetch-depth: 0')
-    expect(betaParity.body).toContain('ref: ${{ github.event.pull_request.head.sha || github.sha }}')
-    expect(betaParity.body).toContain('pnpm exec vitest run shared/ci-test-partitions.test.ts')
-    expect(betaParity.body).toContain('tests/fixtures/c4-off-parity/d1.config.ts')
-    expect(betaParity.body).toContain('node tests/capability-off-parity/gate.mjs check')
-    expect(betaParity.body).toContain('node tests/capability-off-parity/gate.mjs sentinels')
-
     const betaGate = jobs.get('learn-v2-beta')!
-    expect(betaGate).toBeDefined()
     expect(betaGate.name).toBe('Learn V2 beta gate')
     expect(betaGate.ifCondition).toBe('always()')
-    expect(betaGate.needs).toEqual(['learn-v2-beta-unit', 'learn-v2-beta-component', 'learn-v2-beta-parity'])
-    expect(betaGate.body).toContain('test "$UNIT_RESULT" = \'success\'')
-    expect(betaGate.body).toContain('test "$COMPONENT_RESULT" = \'success\'')
-    expect(betaGate.body).toContain('test "$PARITY_RESULT" = \'success\'')
-    expect(betaGate.body).not.toContain('skipped')
-  })
+    expect(betaGate.needs).toEqual(['classify', 'learn-v2-beta-unit', 'learn-v2-beta-component-parity'])
 
-  test('CI gate (report) requires quality and every child/aggregate job, allowing skipped ONLY for burn-in', () => {
-    const jobs = parseWorkflowJobs(readFileSync(WORKFLOW_PATH, 'utf8'))
+    const todayShards = jobs.get('learn-v2-today-pointers-shards')!
+    expect(todayShards.body).toContain('fail-fast: false')
+    expect(todayShards.body).toContain('node scripts/ci-test-partitions.mjs today-pointers-pattern')
+    expect(todayShards.body).toContain('--maxWorkers=1')
+    expect(todayShards.body).toContain(TODAY_POINTERS_TEST_FILE)
+    const workflowSlices = [...todayShards.body.matchAll(/slice:\s*([a-z0-9-]+)/gu)].map(match => match[1]!)
+    expect(workflowSlices).toEqual(TODAY_POINTERS_SLICES.map(slice => slice.id))
+
+    const todayGate = jobs.get('learn-v2-today-pointers')!
+    expect(todayGate.name).toBe('Learn V2 long contracts (Today Pointers)')
+    expect(todayGate.ifCondition).toBe('always()')
+    expect(todayGate.needs).toEqual(['classify', 'learn-v2-today-pointers-shards'])
+
+    const browserMatrix = jobs.get('learn-v2-browser-matrix')!
+    expect(browserMatrix.body).toContain('fail-fast: false')
+    expect(browserMatrix.body).toContain('suite: [projection, authority]')
+    expect(browserMatrix.body).not.toContain('ms-playwright')
+
+    const browserGate = jobs.get('learn-v2-browser')!
+    expect(browserGate.name).toBe('Learn browser journeys')
+    expect(browserGate.ifCondition).toBe('always()')
+    expect(browserGate.needs).toEqual(['classify', 'learn-v2-browser-matrix'])
 
     const report = jobs.get('report')!
-    expect(report).toBeDefined()
     expect(report.name).toBe('CI gate')
     expect(report.ifCondition).toBe('always()')
 
-    const requiredJobs = [
+    const expectedNeeds = [
+      'classify',
       'security',
       'quality',
       'test-unit',
       'test',
       'build',
       'learn-v2-beta-unit',
-      'learn-v2-beta-component',
-      'learn-v2-beta-parity',
+      'learn-v2-beta-component-parity',
       'learn-v2-beta',
-      'learn-v2-post-seal',
+      'learn-v2-post-seal-calendar',
       'learn-v2-today-pointers-shards',
       'learn-v2-today-pointers',
-      'learn-v2-calendar',
       'learn-v2-browser-matrix',
       'learn-v2-browser',
+      'burn-in',
     ]
-    for (const jobId of [...requiredJobs, 'burn-in']) {
+    for (const jobId of expectedNeeds) {
       expect(report.needs, `CI gate must depend on "${jobId}"`).toContain(jobId)
     }
+  })
 
-    // Only BURN_IN_RESULT may ever accept 'skipped'.
-    const skippedLines = report.body.split('\n').filter(line => line.includes('skipped'))
-    expect(skippedLines.length).toBe(1)
-    expect(skippedLines[0]).toContain('BURN_IN_RESULT')
+  test('CI gate (report) shell logic enforces full path, inert-doc fast path, and fail-closed failure cases', async () => {
+    const jobs = parseWorkflowJobs(readFileSync(WORKFLOW_PATH, 'utf8'))
+    const reportScript = extractReportRunScript(jobs.get('report')!.body)
 
-    // Every required job must have an explicit `= 'success'` check.
-    const successChecks = [...report.body.matchAll(/test "\$([A-Z0-9_]+_RESULT)" = 'success'/gu)].map(m => m[1]!)
-    expect(successChecks.length).toBe(requiredJobs.length)
+    const baseSuccessEnv: Record<string, string> = {
+      CLASSIFY_RESULT: 'success',
+      INERT_DOCS_ONLY: 'false',
+      CLASSIFY_REASON: 'non_inert_files:1',
+      SECURITY_RESULT: 'success',
+      QUALITY_RESULT: 'success',
+      TEST_UNIT_RESULT: 'success',
+      TEST_RESULT: 'success',
+      BUILD_RESULT: 'success',
+      LEARN_V2_BETA_UNIT_RESULT: 'success',
+      LEARN_V2_BETA_COMPONENT_PARITY_RESULT: 'success',
+      LEARN_V2_BETA_RESULT: 'success',
+      LEARN_V2_POST_SEAL_CALENDAR_RESULT: 'success',
+      LEARN_V2_TODAY_POINTERS_SHARDS_RESULT: 'success',
+      LEARN_V2_TODAY_POINTERS_RESULT: 'success',
+      LEARN_V2_BROWSER_MATRIX_RESULT: 'success',
+      LEARN_V2_BROWSER_RESULT: 'success',
+      BURN_IN_RESULT: 'skipped',
+    }
 
-    // Browser matrix must keep Chromium installation uncached (per CI design decision)
-    // and feed the stable `Learn browser journeys` aggregate gate fail-closed.
-    const browserMatrix = jobs.get('learn-v2-browser-matrix')!
-    expect(browserMatrix).toBeDefined()
-    expect(browserMatrix.body).toContain('fail-fast: false')
-    expect(browserMatrix.body).toContain('suite: [projection, authority]')
-    expect(browserMatrix.body).not.toContain('ms-playwright')
+    const runReport = async (overrides: Record<string, string>) => {
+      const dir = await mkdtemp(join(tmpdir(), 'budds-ci-gate-'))
+      const summaryFile = join(dir, 'summary.md')
+      try {
+        await execFileAsync('bash', ['-e', '-c', reportScript], {
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            GITHUB_STEP_SUMMARY: summaryFile,
+            ...baseSuccessEnv,
+            ...overrides,
+          },
+        })
+        return { ok: true, summary: await readFile(summaryFile, 'utf8') }
+      } catch {
+        return { ok: false, summary: existsSync(summaryFile) ? await readFile(summaryFile, 'utf8') : '' }
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
 
-    const browser = jobs.get('learn-v2-browser')!
-    expect(browser).toBeDefined()
-    expect(browser.name).toBe('Learn browser journeys')
-    expect(browser.ifCondition).toBe('always()')
-    expect(browser.needs).toEqual(['learn-v2-browser-matrix'])
-    expect(browser.body).toContain('test "$BROWSER_MATRIX_RESULT" = \'success\'')
-    expect(browser.body).not.toContain('skipped')
+    // 1. Full path green (burn-in skipped) -> PASS
+    expect((await runReport({})).ok).toBe(true)
+
+    // 2. Non-fast-path with any required job skipped -> FAIL
+    expect((await runReport({ QUALITY_RESULT: 'skipped' })).ok).toBe(false)
+    expect((await runReport({ TEST_UNIT_RESULT: 'skipped' })).ok).toBe(false)
+
+    // 3. Inert-doc fast path with classify=success, security=success, aggregate gates=success, leaf jobs=skipped -> PASS
+    const fastPathEnv: Record<string, string> = {
+      INERT_DOCS_ONLY: 'true',
+      CLASSIFY_REASON: 'inert_docs_only:1',
+      QUALITY_RESULT: 'skipped',
+      TEST_UNIT_RESULT: 'skipped',
+      TEST_RESULT: 'skipped',
+      BUILD_RESULT: 'skipped',
+      LEARN_V2_BETA_UNIT_RESULT: 'skipped',
+      LEARN_V2_BETA_COMPONENT_PARITY_RESULT: 'skipped',
+      LEARN_V2_POST_SEAL_CALENDAR_RESULT: 'skipped',
+      LEARN_V2_TODAY_POINTERS_SHARDS_RESULT: 'skipped',
+      LEARN_V2_BROWSER_MATRIX_RESULT: 'skipped',
+      BURN_IN_RESULT: 'skipped',
+    }
+    const fastPass = await runReport(fastPathEnv)
+    expect(fastPass.ok).toBe(true)
+    expect(fastPass.summary).toContain('Fast path: inert docs only (gitleaks passed)')
+
+    // 4. Inert-doc fast path MUST FAIL if security (gitleaks) fails or is skipped
+    expect((await runReport({ ...fastPathEnv, SECURITY_RESULT: 'failure' })).ok).toBe(false)
+    expect((await runReport({ ...fastPathEnv, SECURITY_RESULT: 'skipped' })).ok).toBe(false)
+
+    // 5. MUST FAIL if classify fails or is cancelled
+    expect((await runReport({ ...fastPathEnv, CLASSIFY_RESULT: 'failure' })).ok).toBe(false)
+    expect((await runReport({ CLASSIFY_RESULT: 'cancelled' })).ok).toBe(false)
+
+    // 6. Inert-doc fast path MUST FAIL if any downstream job failed or was cancelled
+    expect((await runReport({ ...fastPathEnv, QUALITY_RESULT: 'failure' })).ok).toBe(false)
+    expect((await runReport({ ...fastPathEnv, TEST_UNIT_RESULT: 'cancelled' })).ok).toBe(false)
+    expect((await runReport({ ...fastPathEnv, LEARN_V2_BETA_RESULT: 'failure' })).ok).toBe(false)
   })
 })

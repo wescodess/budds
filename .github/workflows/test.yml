@@ -34,6 +34,30 @@ env:
   PAGES_BASE_URL: 'http://127.0.0.1:9'
 
 jobs:
+  classify:
+    name: Classify change scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      inert_docs_only: ${{ steps.scope.outputs.inert_docs_only }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Classify PR change scope (fail-closed)
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-change-scope.mjs
+
   security:
     name: Secret history scan
     runs-on: ubuntu-latest
@@ -54,6 +78,8 @@ jobs:
     name: Lint, typecheck, and dependency audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -77,8 +103,8 @@ jobs:
         run: node scripts/check-ignored-audit-advisories.mjs --metadata-only
       - name: Test production smoke fixtures
         run: node --test scripts/smoke-production.test.mjs
-      - name: Verify CI test partition and parity manifests
-        run: pnpm exec vitest run shared/ci-test-partitions.test.ts
+      - name: Verify CI test partition, change-scope, and parity manifests
+        run: pnpm exec vitest run shared/ci-test-partitions.test.ts shared/ci-change-scope.test.ts
       - name: Enforce lint warning baseline
         run: pnpm lint:ci
       - name: Typecheck application
@@ -92,6 +118,8 @@ jobs:
     name: Test (unit ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -114,10 +142,10 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
       - name: Install application dependencies
         run: pnpm install --frozen-lockfile
-      - name: Run unit tests (shard ${{ matrix.shard }}/4)
+      - name: Run weighted unit tests (shard ${{ matrix.shard }}/4)
         run: |
           set -o pipefail
-          pnpm exec vitest run --shard=${{ matrix.shard }}/4 --exclude '**/learnV2TodayPointers.test.ts' --exclude '**/learnV2PostSealTransitions.test.ts' --testTimeout=30000 2>&1 | tee test-output.log
+          node scripts/ci-test-partitions.mjs run-unit-shard "${{ matrix.shard }}" 2>&1 | tee test-output.log
       - name: Verify pinned Learn parity goldens
         if: matrix.shard == 1
         run: node scripts/verify-learn-v2-parity-goldens.mjs
@@ -131,13 +159,11 @@ jobs:
           retention-days: 14
 
   test:
-    name: Test (${{ matrix.suite }})
+    name: Test (component, audio & workers)
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [component, audio-component, audio-worker, laya-worker]
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -155,55 +181,48 @@ jobs:
           cache-dependency-path: |
             pnpm-lock.yaml
             workers/audio-overview/pnpm-lock.yaml
-      - name: Install application dependencies
-        if: matrix.suite != 'audio-worker' && matrix.suite != 'laya-worker'
-        run: pnpm install --frozen-lockfile
-      - name: Install Audio Workflow dependencies
-        if: matrix.suite == 'audio-worker'
-        run: pnpm --dir workers/audio-overview install --frozen-lockfile
-      - name: Install Laya evaluator dependencies
-        if: matrix.suite == 'laya-worker'
-        run: pnpm --dir workers/laya-evaluator install --frozen-lockfile
+            workers/laya-evaluator/pnpm-lock.yaml
+      - name: Install application and worker dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir workers/audio-overview install --frozen-lockfile
+          pnpm --dir workers/laya-evaluator install --frozen-lockfile
       - name: Run component tests
-        if: matrix.suite == 'component'
         run: |
           set -o pipefail
-          pnpm test:component 2>&1 | tee test-output.log
+          pnpm test:component 2>&1 | tee test-output-component.log
       - name: Run Audio Overview component tests
-        if: matrix.suite == 'audio-component'
         run: |
           set -o pipefail
-          pnpm test:component:audio 2>&1 | tee test-output.log
+          pnpm test:component:audio 2>&1 | tee test-output-audio-component.log
       - name: Validate and test Audio Workflow
-        if: matrix.suite == 'audio-worker'
         run: |
           set -o pipefail
           node scripts/validate-env.mjs audio-workflow --strict
           pnpm audio:workflow:typecheck
-          pnpm audio:workflow:test 2>&1 | tee test-output.log
+          pnpm audio:workflow:test 2>&1 | tee test-output-audio-worker.log
           pnpm --dir workers/audio-overview audit
           bundle_dir=$(mktemp -d)
           trap 'rm -rf "$bundle_dir"' EXIT
           WRANGLER_SEND_METRICS=false pnpm --dir workers/audio-overview exec wrangler deploy --dry-run --env="" --outdir "$bundle_dir"
           node scripts/check-ignored-audit-advisories.mjs --check-bundle "$bundle_dir" --manifest workers/audio-overview/package.json
       - name: Validate and test Laya evaluator without model weights
-        if: matrix.suite == 'laya-worker'
         run: |
           set -o pipefail
           pnpm --dir workers/laya-evaluator typecheck
-          pnpm --dir workers/laya-evaluator test 2>&1 | tee test-output.log
+          pnpm --dir workers/laya-evaluator test 2>&1 | tee test-output-laya-worker.log
           python -m unittest discover -s workers/laya-evaluator/service/tests -p 'test_*.py'
           pnpm --dir workers/laya-evaluator audit
           bundle_dir=$(mktemp -d)
           trap 'rm -rf "$bundle_dir"' EXIT
           WRANGLER_SEND_METRICS=false pnpm --dir workers/laya-evaluator exec wrangler deploy --dry-run --containers-rollout=none --outdir "$bundle_dir"
           node scripts/check-ignored-audit-advisories.mjs --check-bundle "$bundle_dir" --manifest workers/laya-evaluator/package.json
-      - name: Upload test log
+      - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: test-log-${{ matrix.suite }}
-          path: test-output.log
+          name: test-log-component-audio-workers
+          path: test-output-*.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -211,6 +230,8 @@ jobs:
     name: Production build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -249,6 +270,8 @@ jobs:
     name: Learn V2 beta (unit ${{ matrix.partition }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -274,35 +297,12 @@ jobs:
       - name: Run Phase 0-4 beta unit contracts (${{ matrix.partition }})
         run: node scripts/ci-test-partitions.mjs run-beta-unit "${{ matrix.partition }}"
 
-  learn-v2-beta-component:
-    name: Learn V2 beta (component)
+  learn-v2-beta-component-parity:
+    name: Learn V2 beta (component, D1 & parity)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 9.12.3
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Run Phase 0-4 beta component contracts
-        run: pnpm test:learn-v2:component
-
-  learn-v2-beta-parity:
-    name: Learn V2 beta (D1 & capability-off parity)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -322,8 +322,10 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Verify beta partition and ordinary-parity inventory completeness
-        run: pnpm exec vitest run shared/ci-test-partitions.test.ts
+      - name: Run Phase 0-4 beta component contracts
+        run: pnpm test:learn-v2:component
+      - name: Verify beta partition, change-scope, and ordinary-parity inventory completeness
+        run: pnpm exec vitest run shared/ci-test-partitions.test.ts shared/ci-change-scope.test.ts
       - name: Replay D1 parent goldens
         run: pnpm exec vitest run --config tests/fixtures/c4-off-parity/d1.config.ts
       - name: Check capability-off parity
@@ -338,31 +340,40 @@ jobs:
     name: Learn V2 beta gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [learn-v2-beta-unit, learn-v2-beta-component, learn-v2-beta-parity]
+    needs: [classify, learn-v2-beta-unit, learn-v2-beta-component-parity]
     if: always()
     steps:
       - name: Enforce Learn V2 beta gate
         env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          INERT_DOCS_ONLY: ${{ needs.classify.outputs.inert_docs_only }}
           UNIT_RESULT: ${{ needs.learn-v2-beta-unit.result }}
-          COMPONENT_RESULT: ${{ needs.learn-v2-beta-component.result }}
-          PARITY_RESULT: ${{ needs.learn-v2-beta-parity.result }}
+          COMPONENT_PARITY_RESULT: ${{ needs.learn-v2-beta-component-parity.result }}
         run: |
           {
             echo '## Learn V2 beta gate'
             echo
+            echo "- Change scope classify: $CLASSIFY_RESULT (inert_docs_only=$INERT_DOCS_ONLY)"
             echo "- Unit partitions (separation, measurement, core): $UNIT_RESULT"
-            echo "- Component contracts: $COMPONENT_RESULT"
-            echo "- D1 replay, capability-off parity & inventory completeness: $PARITY_RESULT"
+            echo "- Component, D1 replay, capability-off parity & inventory completeness: $COMPONENT_PARITY_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          test "$UNIT_RESULT" = 'success'
-          test "$COMPONENT_RESULT" = 'success'
-          test "$PARITY_RESULT" = 'success'
+          test "$CLASSIFY_RESULT" = 'success'
+          if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
+            echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
+            [[ "$UNIT_RESULT" = 'skipped' || "$UNIT_RESULT" = 'success' ]]
+            [[ "$COMPONENT_PARITY_RESULT" = 'skipped' || "$COMPONENT_PARITY_RESULT" = 'success' ]]
+          else
+            test "$UNIT_RESULT" = 'success'
+            test "$COMPONENT_PARITY_RESULT" = 'success'
+          fi
 
-  learn-v2-post-seal:
-    name: Learn V2 long contracts (Post-Seal Transitions)
+  learn-v2-post-seal-calendar:
+    name: Learn V2 long contracts (Post-Seal & Calendar)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -384,11 +395,22 @@ jobs:
           SECONDS=0
           trap 'printf -- "- Post-Seal Transitions: %dm %02ds\n" "$((SECONDS / 60))" "$((SECONDS % 60))" | tee -a "$GITHUB_STEP_SUMMARY"' EXIT
           pnpm exec vitest run --maxWorkers=1 --testTimeout=30000 convex/learnV2PostSealTransitions.test.ts
+      - name: Run synthetic calendar admission contracts
+        env:
+          LEARN_V2_ENABLED: 'true'
+          LEARN_V2_CALENDAR_ENABLED: 'true'
+          LEARN_V2_CALENDAR_WEBHOOK_URL: 'https://calendar-webhook.invalid/learn-v2/calendar/webhook'
+        run: |
+          SECONDS=0
+          trap 'printf -- "- Calendar admission gate: %dm %02ds\n" "$((SECONDS / 60))" "$((SECONDS % 60))" | tee -a "$GITHUB_STEP_SUMMARY"' EXIT
+          pnpm verify:learn-v2-calendar
 
   learn-v2-today-pointers-shards:
     name: Learn V2 long contracts (Today Pointers ${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -429,53 +451,36 @@ jobs:
     name: Learn V2 long contracts (Today Pointers)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [learn-v2-today-pointers-shards]
+    needs: [classify, learn-v2-today-pointers-shards]
     if: always()
     steps:
       - name: Enforce Today Pointers aggregate gate
         env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          INERT_DOCS_ONLY: ${{ needs.classify.outputs.inert_docs_only }}
           SHARDS_RESULT: ${{ needs.learn-v2-today-pointers-shards.result }}
         run: |
           {
             echo '## Learn V2 long contracts (Today Pointers)'
             echo
+            echo "- Change scope classify: $CLASSIFY_RESULT (inert_docs_only=$INERT_DOCS_ONLY)"
             echo "- Today Pointers shards (3/3): $SHARDS_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          test "$SHARDS_RESULT" = 'success'
-
-  learn-v2-calendar:
-    name: Learn V2 calendar admission gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      LEARN_V2_ENABLED: 'true'
-      LEARN_V2_CALENDAR_ENABLED: 'true'
-      LEARN_V2_CALENDAR_WEBHOOK_URL: 'https://calendar-webhook.invalid/learn-v2/calendar/webhook'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 9.12.3
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Run synthetic calendar admission contracts
-        run: pnpm verify:learn-v2-calendar
+          test "$CLASSIFY_RESULT" = 'success'
+          if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
+            echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
+            [[ "$SHARDS_RESULT" = 'skipped' || "$SHARDS_RESULT" = 'success' ]]
+          else
+            test "$SHARDS_RESULT" = 'success'
+          fi
 
   learn-v2-browser-matrix:
     name: Learn browser journeys (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    needs: [classify]
+    if: needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -571,22 +576,36 @@ jobs:
     name: Learn browser journeys
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [learn-v2-browser-matrix]
+    needs: [classify, learn-v2-browser-matrix]
     if: always()
     steps:
       - name: Verify projection and authority browser journeys succeeded
         env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          INERT_DOCS_ONLY: ${{ needs.classify.outputs.inert_docs_only }}
           BROWSER_MATRIX_RESULT: ${{ needs.learn-v2-browser-matrix.result }}
         run: |
-          echo "- Learn browser journeys matrix: $BROWSER_MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
-          test "$BROWSER_MATRIX_RESULT" = 'success'
+          {
+            echo '## Learn browser journeys'
+            echo
+            echo "- Change scope classify: $CLASSIFY_RESULT (inert_docs_only=$INERT_DOCS_ONLY)"
+            echo "- Learn browser journeys matrix: $BROWSER_MATRIX_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          test "$CLASSIFY_RESULT" = 'success'
+          if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
+            echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
+            [[ "$BROWSER_MATRIX_RESULT" = 'skipped' || "$BROWSER_MATRIX_RESULT" = 'success' ]]
+          else
+            test "$BROWSER_MATRIX_RESULT" = 'success'
+          fi
 
   burn-in:
     name: Scheduled burn-in
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: [test-unit, test, build]
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [classify, test-unit, test, build]
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.classify.result == 'success' && needs.classify.outputs.inert_docs_only != 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -623,19 +642,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
+      - classify
       - security
       - quality
       - test-unit
       - test
       - build
       - learn-v2-beta-unit
-      - learn-v2-beta-component
-      - learn-v2-beta-parity
+      - learn-v2-beta-component-parity
       - learn-v2-beta
-      - learn-v2-post-seal
+      - learn-v2-post-seal-calendar
       - learn-v2-today-pointers-shards
       - learn-v2-today-pointers
-      - learn-v2-calendar
       - learn-v2-browser-matrix
       - learn-v2-browser
       - burn-in
@@ -643,19 +661,20 @@ jobs:
     steps:
       - name: Publish summary and enforce gate
         env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          INERT_DOCS_ONLY: ${{ needs.classify.outputs.inert_docs_only }}
+          CLASSIFY_REASON: ${{ needs.classify.outputs.reason }}
           SECURITY_RESULT: ${{ needs.security.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
           TEST_UNIT_RESULT: ${{ needs.test-unit.result }}
           TEST_RESULT: ${{ needs.test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           LEARN_V2_BETA_UNIT_RESULT: ${{ needs.learn-v2-beta-unit.result }}
-          LEARN_V2_BETA_COMPONENT_RESULT: ${{ needs.learn-v2-beta-component.result }}
-          LEARN_V2_BETA_PARITY_RESULT: ${{ needs.learn-v2-beta-parity.result }}
+          LEARN_V2_BETA_COMPONENT_PARITY_RESULT: ${{ needs.learn-v2-beta-component-parity.result }}
           LEARN_V2_BETA_RESULT: ${{ needs.learn-v2-beta.result }}
-          LEARN_V2_POST_SEAL_RESULT: ${{ needs.learn-v2-post-seal.result }}
+          LEARN_V2_POST_SEAL_CALENDAR_RESULT: ${{ needs.learn-v2-post-seal-calendar.result }}
           LEARN_V2_TODAY_POINTERS_SHARDS_RESULT: ${{ needs.learn-v2-today-pointers-shards.result }}
           LEARN_V2_TODAY_POINTERS_RESULT: ${{ needs.learn-v2-today-pointers.result }}
-          LEARN_V2_CALENDAR_RESULT: ${{ needs.learn-v2-calendar.result }}
           LEARN_V2_BROWSER_MATRIX_RESULT: ${{ needs.learn-v2-browser-matrix.result }}
           LEARN_V2_BROWSER_RESULT: ${{ needs.learn-v2-browser.result }}
           BURN_IN_RESULT: ${{ needs.burn-in.result }}
@@ -663,39 +682,58 @@ jobs:
           {
             echo '## Budds CI'
             echo
+            echo "- Change scope classify: $CLASSIFY_RESULT (inert_docs_only=$INERT_DOCS_ONLY, reason=$CLASSIFY_REASON)"
             echo "- Secret history scan: $SECURITY_RESULT"
             echo "- Quality: $QUALITY_RESULT"
-            echo "- Unit tests (4 shards): $TEST_UNIT_RESULT"
-            echo "- Tests: $TEST_RESULT"
+            echo "- Unit tests (4 weighted shards): $TEST_UNIT_RESULT"
+            echo "- Tests (component, audio & workers): $TEST_RESULT"
             echo "- Production build: $BUILD_RESULT"
             echo "- Learn V2 beta (unit partitions): $LEARN_V2_BETA_UNIT_RESULT"
-            echo "- Learn V2 beta (component): $LEARN_V2_BETA_COMPONENT_RESULT"
-            echo "- Learn V2 beta (D1 & capability-off parity): $LEARN_V2_BETA_PARITY_RESULT"
+            echo "- Learn V2 beta (component, D1 & parity): $LEARN_V2_BETA_COMPONENT_PARITY_RESULT"
             echo "- Learn V2 beta gate: $LEARN_V2_BETA_RESULT"
-            echo "- Learn V2 long contracts (Post-Seal Transitions): $LEARN_V2_POST_SEAL_RESULT"
+            echo "- Learn V2 long contracts (Post-Seal & Calendar): $LEARN_V2_POST_SEAL_CALENDAR_RESULT"
             echo "- Learn V2 long contracts (Today Pointers shards): $LEARN_V2_TODAY_POINTERS_SHARDS_RESULT"
             echo "- Learn V2 long contracts (Today Pointers): $LEARN_V2_TODAY_POINTERS_RESULT"
-            echo "- Learn V2 calendar admission gate: $LEARN_V2_CALENDAR_RESULT"
             echo "- Learn browser journeys (projection & authority): $LEARN_V2_BROWSER_MATRIX_RESULT"
             echo "- Learn browser journeys: $LEARN_V2_BROWSER_RESULT"
             echo "- Burn-in: $BURN_IN_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          test "$CLASSIFY_RESULT" = 'success'
           test "$SECURITY_RESULT" = 'success'
-          test "$QUALITY_RESULT" = 'success'
-          test "$TEST_UNIT_RESULT" = 'success'
-          test "$TEST_RESULT" = 'success'
-          test "$BUILD_RESULT" = 'success'
-          test "$LEARN_V2_BETA_UNIT_RESULT" = 'success'
-          test "$LEARN_V2_BETA_COMPONENT_RESULT" = 'success'
-          test "$LEARN_V2_BETA_PARITY_RESULT" = 'success'
           test "$LEARN_V2_BETA_RESULT" = 'success'
-          test "$LEARN_V2_POST_SEAL_RESULT" = 'success'
-          test "$LEARN_V2_TODAY_POINTERS_SHARDS_RESULT" = 'success'
           test "$LEARN_V2_TODAY_POINTERS_RESULT" = 'success'
-          test "$LEARN_V2_CALENDAR_RESULT" = 'success'
-          test "$LEARN_V2_BROWSER_MATRIX_RESULT" = 'success'
           test "$LEARN_V2_BROWSER_RESULT" = 'success'
-          if [[ "$BURN_IN_RESULT" != 'success' && "$BURN_IN_RESULT" != 'skipped' ]]; then
-            exit 1
+
+          if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
+            echo '' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Fast path: inert docs only (gitleaks passed)' >> "$GITHUB_STEP_SUMMARY"
+            for result in \
+              "$QUALITY_RESULT" \
+              "$TEST_UNIT_RESULT" \
+              "$TEST_RESULT" \
+              "$BUILD_RESULT" \
+              "$LEARN_V2_BETA_UNIT_RESULT" \
+              "$LEARN_V2_BETA_COMPONENT_PARITY_RESULT" \
+              "$LEARN_V2_POST_SEAL_CALENDAR_RESULT" \
+              "$LEARN_V2_TODAY_POINTERS_SHARDS_RESULT" \
+              "$LEARN_V2_BROWSER_MATRIX_RESULT" \
+              "$BURN_IN_RESULT"; do
+              if [[ "$result" != 'skipped' && "$result" != 'success' ]]; then
+                exit 1
+              fi
+            done
+          else
+            test "$QUALITY_RESULT" = 'success'
+            test "$TEST_UNIT_RESULT" = 'success'
+            test "$TEST_RESULT" = 'success'
+            test "$BUILD_RESULT" = 'success'
+            test "$LEARN_V2_BETA_UNIT_RESULT" = 'success'
+            test "$LEARN_V2_BETA_COMPONENT_PARITY_RESULT" = 'success'
+            test "$LEARN_V2_POST_SEAL_CALENDAR_RESULT" = 'success'
+            test "$LEARN_V2_TODAY_POINTERS_SHARDS_RESULT" = 'success'
+            test "$LEARN_V2_BROWSER_MATRIX_RESULT" = 'success'
+            if [[ "$BURN_IN_RESULT" != 'success' && "$BURN_IN_RESULT" != 'skipped' ]]; then
+              exit 1
+            fi
           fi
