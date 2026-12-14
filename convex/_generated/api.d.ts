@@ -55,6 +55,7 @@ import type * as learnAdaptiveRouting from "../learnAdaptiveRouting.js";
 import type * as learnConcepts from "../learnConcepts.js";
 import type * as learnM2DailyLoop from "../learnM2DailyLoop.js";
 import type * as learnM2Exports from "../learnM2Exports.js";
+import type * as learnM2Tutor from "../learnM2Tutor.js";
 import type * as learnPhaseGDiscoveryAction from "../learnPhaseGDiscoveryAction.js";
 import type * as learnPhaseGEmptyKb from "../learnPhaseGEmptyKb.js";
 import type * as learnPhaseGSearch from "../learnPhaseGSearch.js";
@@ -179,6 +180,7 @@ declare const fullApi: ApiFromModules<{
   learnConcepts: typeof learnConcepts;
   learnM2DailyLoop: typeof learnM2DailyLoop;
   learnM2Exports: typeof learnM2Exports;
+  learnM2Tutor: typeof learnM2Tutor;
   learnPhaseGDiscoveryAction: typeof learnPhaseGDiscoveryAction;
   learnPhaseGEmptyKb: typeof learnPhaseGEmptyKb;
   learnPhaseGSearch: typeof learnPhaseGSearch;

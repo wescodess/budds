@@ -7,9 +7,13 @@
 
 export const LEARN_M2_DAILY_LOOP_CAPABILITIES = Object.freeze({
   dailyLoop: false,
+  inSessionTutor: false,
 } as const)
 
+export const LEARN_M2_CAPABILITIES = LEARN_M2_DAILY_LOOP_CAPABILITIES
+
 export type LearnM2DailyLoopCapabilityKey = keyof typeof LEARN_M2_DAILY_LOOP_CAPABILITIES
+export type LearnM2CapabilityKey = keyof typeof LEARN_M2_CAPABILITIES
 
 /**
  * Module-load-pure companion to `Object.values(LEARN_M2_DAILY_LOOP_CAPABILITIES).some(Boolean)`.
@@ -19,6 +23,7 @@ export const HAS_M2_DAILY_LOOP_CAPABILITIES = false
 
 export const LEARN_M2_DAILY_LOOP_STORAGE_VERSION = 'learn-v2.m2-daily-loop-storage.v1' as const
 export const LEARN_M2_DAILY_LOOP_POLICY_VERSION = 'learn-v2.m2-daily-loop.v1' as const
+export const LEARN_M2_TUTOR_POLICY_VERSION = 'learn-v2.m2-tutor.v1' as const
 export const LEARN_M2_DAILY_LOOP_CLEANUP_BATCH_SIZE = 8 as const
 
 /**
@@ -26,6 +31,7 @@ export const LEARN_M2_DAILY_LOOP_CLEANUP_BATCH_SIZE = 8 as const
  * account deletion, owner personal export, and pilot retirement isolation.
  */
 export const LEARN_M2_DAILY_LOOP_COLLECTIONS = Object.freeze([
+  'learnSessionTutorTurns',
   'learnSessionWorkingState',
   'learnMisconceptionResolutions',
   'learnSubjectPortfolioProfiles',

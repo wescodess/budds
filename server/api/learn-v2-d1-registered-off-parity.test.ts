@@ -154,6 +154,7 @@ const D1_NITRO_ROUTE_CLASSIFICATION: Readonly<Record<string, 'teaching_surface' 
   'api/learn-v2/calendar/connect.get.ts': 'non_teaching',
   'api/learn-v2/calendar/disconnect.post.ts': 'non_teaching',
   'api/learn/section-cache-payload.get.ts': 'teaching_surface',
+  'api/learn/tutor.post.ts': 'teaching_surface',
   'api/quiz/assess-attempt.post.ts': 'teaching_surface',
   'api/quiz/generate.post.ts': 'teaching_surface',
   'api/quiz/topics.post.ts': 'teaching_surface',
