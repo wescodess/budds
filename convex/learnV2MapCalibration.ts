@@ -661,11 +661,43 @@ function isConvexMutationErrorMessage(error: unknown, expectedMessage: string): 
   return after === undefined || after === '\n' || after === '\r'
 }
 
-async function requireLegacyCalibrationScope(ctx: MutationCtx | QueryCtx, userId: string, objectiveId: Id<'learnObjectives'>) {
+function isV2AssessmentContract(contract: unknown): boolean {
+  return typeof contract === 'object' && contract !== null && 'version' in contract
+    && (contract as { version?: unknown }).version === LEARN_V2_ASSESSMENT_V2_VERSION
+}
+
+function rubricSnapshotPinsV2(snapshot: string | undefined): boolean {
+  if (!snapshot) return false
+  try {
+    return isV2AssessmentContract(JSON.parse(snapshot))
+  }
+  catch (error) {
+    if (error instanceof SyntaxError) return false
+    throw error
+  }
+}
+
+async function requireLegacyCalibrationScope(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  objectiveId: Id<'learnObjectives'>,
+  objective?: Pick<Doc<'learnObjectives'>, 'userId' | 'assessmentContract'> | null,
+  rubricVersion?: string,
+  rubricSnapshot?: string,
+) {
+  const targetObjective = objective === undefined ? await ctx.db.get(objectiveId) : objective
+  if (
+    (targetObjective?.userId === userId && isV2AssessmentContract(targetObjective.assessmentContract))
+    || rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    || rubricSnapshotPinsV2(rubricSnapshot)
+  ) {
+    throw new Error('Saved submission and verified execution receipt required')
+  }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !LEARN_MEASUREMENT_CAPABILITIES.scoring) return
-  const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
-    q.eq('userId', userId).eq('objectiveId', objectiveId)).take(3)
-  if (rows.length > 2 || rows.some(row => row.purpose.kind === 'calibration')) throw new Error('Saved submission and verified execution receipt required')
+  if (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
+    q.eq('userId', userId).eq('objectiveId', objectiveId)).first()) {
+    throw new Error('Saved submission and verified execution receipt required')
+  }
 }
 
 export const reserveCalibrationScoring = internalMutation({
@@ -674,11 +706,11 @@ export const reserveCalibrationScoring = internalMutation({
   },
   handler: async (ctx, args) => {
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
-    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, args.objectiveId)
     const authority = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     if (!isLegacyTeachingAllowed([authority.teachingExecutionRef])) throw new Error('Blueprint revision not found')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== authority._id) throw new Error('Calibration objective not found')
+    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, objective._id, objective)
     await calibrationEvidence(ctx, args.tokenIdentifier, args.objectiveId)
     const fingerprints = await calibrationRequestFingerprint(args)
     const requestFingerprint = fingerprints.digest
@@ -745,6 +777,7 @@ export const markCalibrationScoringDispatched = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
+    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, objective._id, objective)
     await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
     await ctx.db.patch(job._id, { status: 'running', checkpoint: JSON.stringify({ objectiveId: objective._id, phase: 'provider_dispatched' }), attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: Date.now() })
     return { revision: job.revision + 1 }
@@ -889,7 +922,7 @@ export const recordCalibrationAttempt = internalMutation({
   args: legacyCalibrationAttemptValidator.fields,
   handler: async (ctx, args) => {
     if (!args.scoringJobId || !args.scoringLeaseToken) throw new Error('Saved submission and verified execution receipt required')
-    if ((LEARN_MEASUREMENT_CAPABILITIES.responses || LEARN_MEASUREMENT_CAPABILITIES.scoring) && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q => q.eq('userId', args.tokenIdentifier).eq('objectiveId', args.objectiveId)).first()) throw new Error('Saved submission and verified execution receipt required')
+    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, args.objectiveId, undefined, args.rubricVersion, args.rubricSnapshot)
     return await recordLegacyCalibrationAttemptForOwner(ctx, args)
   },
 })
@@ -905,7 +938,6 @@ export const getCalibrationScoringInput = internalQuery({
   },
   handler: async (ctx, args) => {
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
-    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, args.objectiveId)
     if (!args.response.trim() || args.response.length > MAX_RESPONSE_LENGTH) throw new Error('Calibration response is invalid')
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Calibration scoring lease unavailable')
@@ -915,6 +947,7 @@ export const getCalibrationScoringInput = internalQuery({
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     const objective = await ctx.db.get(args.objectiveId)
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
+    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, objective._id, objective)
     const pins = await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
     const model = process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim()
     if (!model) throw new Error('Calibration scorer is unavailable')
@@ -1268,6 +1301,7 @@ export async function markTreatmentCalibrationScoringDispatchedInTx(
     if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
+    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, objective._id, objective)
     await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
     await ctx.db.patch(job._id, { status: 'running', checkpoint: JSON.stringify({ objectiveId: objective._id, phase: 'provider_dispatched' }), attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: Date.now() })
     return { kind: 'ok' as const, revision: job.revision + 1 }

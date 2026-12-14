@@ -30,6 +30,7 @@ import {
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
+import { parseLearnV2PlanResult } from '../app/utils/learn-v2-plan-result'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_TEACHING_EXECUTION_REF_VERSION } from './lib/learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
@@ -925,6 +926,49 @@ describe('M1 Closed-Beta Cutover Regressions (shipped enabled flags, unmocked)',
     })
     expect(completed).toMatchObject({ status: 'plan_review' })
     expect(await t.run(ctx => ctx.db.query('masteryAttempts').collect())).toHaveLength(3)
+
+    // Calibrated v2 plan preview survives Journey summary projection so the learner UI renders feasible status cleanly
+    // while stripping internal proof digests and workload pins.
+    const planVoid = (await t.run(ctx => ctx.db.get(learningVoid!._id)))!
+    const previewCreated = await owner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: learningVoid!._id,
+      blueprintRevisionId: blueprint!._id,
+      expectedVoidRevision: planVoid.revision,
+      expectedBlueprintRecordRevision: accepted.recordRevision,
+      idempotencyKey: 'm1-ord-plan-preview',
+      schedulingInput: {
+        version: 'learn-v2.schedule-input.v1',
+        timezone: 'America/Toronto',
+        startLocalDate: '2026-12-15',
+        targetLocalDate: null,
+        sessionMinutes: 45,
+        minRestMinutes: 15,
+        availability: [
+          { weekday: 1, start: '09:00', end: '17:00' },
+          { weekday: 2, start: '09:00', end: '17:00' },
+          { weekday: 3, start: '09:00', end: '17:00' },
+          { weekday: 4, start: '09:00', end: '17:00' },
+          { weekday: 5, start: '09:00', end: '17:00' },
+        ],
+        blackoutDates: [],
+        reviewIntervalsDays: [1, 7],
+      },
+    })
+    expect(previewCreated).toMatchObject({
+      status: 'draft',
+      feasibility: 'feasible',
+      schedulerVersion: 'learn-v2.scheduler.v2',
+    })
+    const mission = await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid!._id })
+    expect(mission?.plan.preview?.schedulerVersion).toBe('learn-v2.scheduler.v2')
+    expect(mission?.plan.preview?.feasibility).toBe('feasible')
+    expect(mission?.plan.preview?.inputSnapshot).toBeDefined()
+    expect(mission?.plan.preview?.resultSnapshot).toBeDefined()
+    expect(parseLearnV2PlanResult(mission?.plan.preview?.resultSnapshot)).toMatchObject({ status: 'feasible' })
+    const serializedPreview = JSON.stringify(mission?.plan.preview)
+    expect(serializedPreview).not.toContain('proofDigest')
+    expect(serializedPreview).not.toContain('supportingAttemptId')
+    expect(serializedPreview).not.toContain('workloadPins')
   }, 30_000)
 
   test('P1 #1 paired control: ordinary Today mastery succeeds while measurement-backed calibration & session opportunities stay sealed fail-closed', async () => {
@@ -1297,5 +1341,250 @@ describe('M1 Closed-Beta Cutover Regressions (shipped enabled flags, unmocked)',
       },
     })
     expect(await mismatch.t.run(ctx => ctx.db.query('masteryAttempts').collect())).toHaveLength(0)
+  }, 30_000)
+
+  test('Stage B P2: ordinary calibration rejects persisted learn-v2.assessment.v2 objectives and any same-objective learnAssessmentOpportunities row across reserve, dispatch, input, and commit', async () => {
+    expect(LEARN_MEASUREMENT_CAPABILITIES.scoring).toBe(true)
+    stubGatewayEnv()
+    const fetchSpy = vi.fn(() => { throw new Error('Unexpected provider dispatch on sealed calibration boundary') })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(ORDINARY_LEARNER)
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      enabled: true,
+    })
+
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'V2 Calibration Boundary' })
+    const learningVoid = await owner.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'V2 Calibration Boundary',
+      idempotencyKey: 'v2-cal-boundary-void',
+    })
+    const blueprint = await owner.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+      learningVoidId: learningVoid!._id,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'v2-cal-boundary-bp',
+    })
+    const seeded = await t.run(async (ctx) => {
+      const voidId = learningVoid!._id
+      const blueprintRevisionId = blueprint!._id
+      await ctx.db.patch(voidId, { status: 'calibration', revision: 2, activeBlueprintRevisionId: blueprintRevisionId })
+      await ctx.db.patch(blueprintRevisionId, { status: 'accepted', recordRevision: 2, desiredOutcome: 'Prove sealed calibration boundary', desiredDepth: 'working', sourcePolicy: 'web_only', acceptedAt: BASE_NOW })
+      const milestoneId = await ctx.db.insert('learnMilestones', { userId: ORDINARY_LEARNER.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Boundary Milestone' })
+      const v2ObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: ORDINARY_LEARNER.tokenIdentifier,
+        blueprintRevisionId,
+        milestoneId,
+        order: 0,
+        title: 'Persisted V2 Objective',
+        capability: 'Apply momentum conservation',
+        depth: 'working',
+        coverage: 'strong',
+        assessmentContract: V2_CONTRACT,
+      })
+      const v1ObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: ORDINARY_LEARNER.tokenIdentifier,
+        blueprintRevisionId,
+        milestoneId,
+        order: 1,
+        title: 'V1 Objective With Session Opportunity',
+        capability: 'Apply transfer orbit reasoning',
+        depth: 'working',
+        coverage: 'strong',
+        assessmentContract: V1_CONTRACT,
+      })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ORDINARY_LEARNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'https://boundary.example.org/src', canonicalUrl: 'https://boundary.example.org/src' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ORDINARY_LEARNER.tokenIdentifier, sourceIdentityId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://boundary.example.org/src', contentHash: 'e'.repeat(64), createdAt: BASE_NOW })
+      await ctx.db.insert('learnSourceExcerpts', { userId: ORDINARY_LEARNER.tokenIdentifier, sourceSnapshotId, locator: 'p:1', excerpt: 'Verified source excerpt for boundary test.', rightsStatus: 'permitted' })
+      await ctx.db.insert('learnObjectiveSources', { userId: ORDINARY_LEARNER.tokenIdentifier, objectiveId: v2ObjectiveId, sourceSnapshotId, coverage: 'strong' })
+      await ctx.db.insert('learnObjectiveSources', { userId: ORDINARY_LEARNER.tokenIdentifier, objectiveId: v1ObjectiveId, sourceSnapshotId, coverage: 'strong' })
+      return { voidId, blueprintRevisionId, v2ObjectiveId, v1ObjectiveId, sourceSnapshotId }
+    })
+
+    // Case 1: Persisted learn-v2.assessment.v2 objective without any learnAssessmentOpportunities row
+    // is refused fail-closed at reservation, public submitCalibrationAttempt, and commit.
+    await expect(t.mutation(internal.learnV2MapCalibration.reserveCalibrationScoring, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v2ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      response: 'V2 objective must never score on legacy calibration path.',
+      confidence: 4,
+      usedHint: false,
+      usedReveal: false,
+      idempotencyKey: 'v2-obj-cal-reserve',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    await expect(owner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v2ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      response: 'V2 objective must never score on legacy calibration path.',
+      confidence: 4,
+      idempotencyKey: 'v2-obj-cal-submit',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    // Case 2: Mid-dispatch mutation to learn-v2.assessment.v2 fails closed before provider dispatch
+    // (at markCalibrationScoringDispatched, getCalibrationScoringInput, and recordCalibrationAttempt).
+    const reserved = await t.mutation(internal.learnV2MapCalibration.reserveCalibrationScoring, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      response: 'Valid before mid-dispatch mutation.',
+      confidence: 4,
+      usedHint: false,
+      usedReveal: false,
+      idempotencyKey: 'mid-dispatch-v2-check',
+    })
+    if (reserved.kind !== 'acquired') throw new Error(`Expected acquired reservation: ${JSON.stringify(reserved)}`)
+    await t.run(ctx => ctx.db.patch(seeded.v1ObjectiveId, { assessmentContract: V2_CONTRACT }))
+
+    await expect(t.mutation(internal.learnV2MapCalibration.markCalibrationScoringDispatched, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      jobId: reserved.jobId,
+      leaseToken: reserved.leaseToken,
+      expectedRevision: reserved.revision,
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    // Force job to running to verify getCalibrationScoringInput & recordCalibrationAttempt also reject V2 independently.
+    await t.run(ctx => ctx.db.patch(reserved.jobId, { status: 'running' }))
+    await expect(t.query(internal.learnV2MapCalibration.getCalibrationScoringInput, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      jobId: reserved.jobId,
+      leaseToken: reserved.leaseToken,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      response: 'Valid before mid-dispatch mutation.',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    await expect(t.mutation(internal.learnV2MapCalibration.recordCalibrationAttempt, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      idempotencyKey: 'mid-dispatch-v2-commit',
+      serverScorePercent: 100,
+      usedHint: false,
+      usedReveal: false,
+      confidence: 4,
+      rubricVersion: V1_CONTRACT.version,
+      scoringJobId: reserved.jobId,
+      scoringLeaseToken: reserved.leaseToken,
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    // Restore V1 contract on objective and attach a NON-calibration learnAssessmentOpportunities row
+    // (independent_application) for the same objective — must refuse BEFORE provider dispatch.
+    const { saved } = await getLearnMeasurementScorer()
+    if (!saved) throw new Error('Expected closed M1 baseline scorer')
+    const contractDigest = await privacyDigest(V1_CONTRACT)
+    const promptDigest = await privacyDigest('Non-calibration session prompt')
+    const supportDigest = await privacyDigest([seeded.sourceSnapshotId])
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.v1ObjectiveId, { assessmentContract: V1_CONTRACT })
+      const planId = await ctx.db.insert('studyPlans', { userId: ORDINARY_LEARNER.tokenIdentifier, learningVoidId: seeded.voidId, revision: 1, createdAt: BASE_NOW })
+      const planRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: ORDINARY_LEARNER.tokenIdentifier, studyPlanId: planId, learningVoidId: seeded.voidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId: seeded.blueprintRevisionId, blueprintRecordRevision: 2, timezone: 'UTC', feasibility: 'feasible', createdAt: BASE_NOW })
+      const sessionId = await ctx.db.insert('studySessions', { userId: ORDINARY_LEARNER.tokenIdentifier, studyPlanRevisionId: planRevisionId, primaryObjectiveId: seeded.v1ObjectiveId, status: 'ready', revision: 1, scheduledStartAt: BASE_NOW, scheduledEndAt: BASE_NOW + 1_800_000 })
+      const contentId = await ctx.db.insert('sessionContent', { userId: ORDINARY_LEARNER.tokenIdentifier, studySessionId: sessionId, studyPlanRevisionId: planRevisionId, blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.v1ObjectiveId, revision: 1, status: 'published', assessmentRubricSnapshot: JSON.stringify(V1_CONTRACT), createdAt: BASE_NOW, publishedAt: BASE_NOW })
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: ORDINARY_LEARNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        caseKey: 'non-cal-opp-case-1',
+        scenarioFingerprint: promptDigest,
+        solutionFingerprint: promptDigest,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: ORDINARY_LEARNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        scopeKind: 'v2',
+        learningVoidId: seeded.voidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.v1ObjectiveId,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: V1_CONTRACT.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: planId,
+          studyPlanRevisionId: planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: sessionId,
+          sessionRevision: 1,
+          sessionContentId: contentId,
+          contentRevision: 1,
+          contentInputDigest: `sha256:${'d'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+        },
+        evidenceStatus: 'available',
+        delayedCheckId: 'non-cal-opp-check-1',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: V1_CONTRACT.version,
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: saved.binding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.application.v1',
+        operationalEligibility: 'eligible',
+        openAt: BASE_NOW - 1_000,
+        closeAt: BASE_NOW + 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+        deliveryPins: { version: 'learn-v2.response-delivery-pins.v1', confidenceRequested: true },
+      })
+    })
+
+    await expect(t.mutation(internal.learnV2MapCalibration.reserveCalibrationScoring, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      response: 'Must refuse before provider dispatch when same objective has any opportunity.',
+      confidence: 4,
+      usedHint: false,
+      usedReveal: false,
+      idempotencyKey: 'non-cal-opp-reserve',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    await expect(t.query(internal.learnV2MapCalibration.getCalibrationScoringInput, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      jobId: reserved.jobId,
+      leaseToken: reserved.leaseToken,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      response: 'Must refuse before provider dispatch when same objective has any opportunity.',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    await expect(owner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.v1ObjectiveId,
+      expectedBlueprintRecordRevision: 2,
+      expectedVoidRevision: 2,
+      response: 'Must refuse before provider dispatch when same objective has any opportunity.',
+      confidence: 4,
+      idempotencyKey: 'non-cal-opp-submit',
+    })).rejects.toThrow('Saved submission and verified execution receipt required')
+
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(await t.run(ctx => ctx.db.query('masteryAttempts').collect())).toHaveLength(0)
   }, 30_000)
 })

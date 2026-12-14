@@ -89,11 +89,28 @@ function storedOrder(raw: unknown, safe: unknown): unknown {
   return safe
 }
 
+const schedulingPreferencesV2Summary = schedulingPreferences.extend({
+  version: z.literal('learn-v2.schedule-input.v2'),
+})
+const schedulingResultV2Summary = schedulingResultSummary.extend({
+  version: z.literal('learn-v2.scheduler.v2'),
+})
+const reflowResultV2Summary = z.object({
+  version: z.literal('learn-v2.session-reflow.v2'),
+  status: z.enum(['feasible', 'infeasible']),
+  retiredSessionIds: z.array(z.string()),
+  preservedCompletedSessionIds: z.array(z.string()),
+  retainedUnaffectedSessionIds: z.array(z.string()),
+})
+
 export function projectSchedulingSnapshot(value: string | undefined, kind: 'input' | 'result', summary = false) {
   if (!value) return undefined
   try {
     const raw: unknown = JSON.parse(value)
-    const schema = summary ? kind === 'input' ? schedulingPreferences : z.union([schedulingResultSummary, reflowResult])
+    const schema = summary
+      ? kind === 'input'
+        ? z.union([schedulingPreferences, schedulingPreferencesV2Summary])
+        : z.union([schedulingResultSummary, schedulingResultV2Summary, reflowResult, reflowResultV2Summary])
       : kind === 'input' ? schedulingInput : z.union([schedulingResult, reflowResult])
     const parsed = schema.safeParse(raw)
     return parsed.success ? JSON.stringify(summary ? parsed.data : storedOrder(raw, parsed.data)) : undefined
