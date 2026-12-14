@@ -14,7 +14,6 @@ import {
 import { LEARN_PHASE_E_POLICY_VERSIONS, LEARN_V2_ASSESSMENT_V2_VERSION } from '../shared/learn-phase-e-capabilities'
 import { LEARN_RICH_CONTENT_VERSION, type LearnRichContentBody } from '../shared/learn-rich-content'
 import {
-  LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
   LEARN_V2_OPEN_APPLICATION_VERSION,
 } from '../shared/learn-v2-assistance'
 import type { LearnV2AssessmentContract, LearnV2AssessmentContractV2 } from '../shared/learn-v2-blueprint'
@@ -29,6 +28,7 @@ import {
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
 import {
+  LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
   LEARN_V2_FORMATIVE_PRACTICE_VERSION,
   type LearnTeachingSurfaceRole,
 } from '../shared/learn-v2-formative'
@@ -44,13 +44,9 @@ import {
 } from './lib/learnV2TeachingEpochContract'
 import { LEARN_TEACHING_CONVEX_ADAPTER_VERSION, type StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 import { readBriefPrerequisiteSummaryForOwner } from './lib/learnV2LearnerBrief'
-import { openIndependentApplicationForOwner } from './lib/learnV2ApplicationAuthority'
 import { readSessionPrerequisiteReadiness } from './lib/learnV2PrerequisiteReadiness'
-import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
-import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
-import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -693,197 +689,90 @@ async function attachAcceptedSource(
   })
 }
 
-async function completeFormativeAndValidateCaseForOpen(
-  t: TestConvex,
+async function completeRegisteredFormativeStagesForTreatment(
+  owner: ReturnType<TestConvex['withIdentity']>,
   args: {
-    learningVoidId: Id<'learningVoids'>
-    blueprintRevisionId: Id<'learnBlueprintRevisions'>
-    objectiveId: Id<'learnObjectives'>
     studySessionId: Id<'studySessions'>
     sessionContentId: Id<'sessionContent'>
+    sessionRevision: number
+    contentRevision: number
+    tag: string
   },
 ) {
-  return await t.run(async (ctx) => {
-    const now = Date.now()
-    const session = (await ctx.db.get(args.studySessionId))!
-    const content = (await ctx.db.get(args.sessionContentId))!
-    const objective = (await ctx.db.get(args.objectiveId))!
-    const blueprint = (await ctx.db.get(args.blueprintRevisionId))!
-    const plan = (await ctx.db.get(session.studyPlanRevisionId))!
-    const blocks = await ctx.db.query('sessionContentBlocks')
-      .withIndex('by_userId_and_sessionContentId_and_order', q =>
-        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', args.sessionContentId))
-      .take(16)
-    const appBlock = blocks.find(b => b.kind === 'independent_application')!
-    const epoch = session.teachingExecutionRef ? { teachingExecutionRef: session.teachingExecutionRef } : {}
-    const hasRetrieval = blocks.some(b => b.surfaceRole === 'retrieval_prompt')
-    await ctx.db.insert('learnAssessmentExposures', {
-      ...epoch,
-      userId: OWNER.tokenIdentifier,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      createdAt: now - 1_000,
-      serverTime: now - 1_000,
-      learningVoidId: args.learningVoidId,
-      blueprintRevisionId: args.blueprintRevisionId,
-      objectiveId: args.objectiveId,
-      studySessionId: args.studySessionId,
-      purpose: 'teaching',
-      status: 'granted',
-      projectionDigest: sha256LearnDigest({ sessionContentId: args.sessionContentId }),
-      deliveryReceiptHash: await privacyDigest(['teaching-complete', args.studySessionId, now]),
-      policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-      provenanceVersion: 'learn-v2.teaching-delivery.today.v1',
-    })
+  const initialWrapped = await owner.query(api.learnV2Teaching.getFormativeStageState, {
+    contract: TEACHING_CONTRACT,
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: args.studySessionId,
+    flow: 'today',
+  })
+  expect(initialWrapped.status, JSON.stringify(initialWrapped)).toBe('ok')
+  if (initialWrapped.status !== 'ok') throw new Error(JSON.stringify(initialWrapped))
+  const initial = initialWrapped.result
+  expect(initial.status, JSON.stringify(initial)).toBe('available')
+  if (initial.status !== 'available') throw new Error(JSON.stringify(initial))
 
-    const contractDigest = await privacyDigest(objective.assessmentContract)
-    const contractVersion = typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null
-      ? objective.assessmentContract.version
-      : LEARN_V2_ASSESSMENT_V2_VERSION
-    const fp = await normalizedInstructionalCaseFingerprints(appBlock.content!, appBlock.content!)
-    const publishedCase = await ctx.db.query('learnAssessmentCases')
-      .withIndex('by_userId_and_scenarioFingerprint', q =>
-        q.eq('userId', OWNER.tokenIdentifier).eq('scenarioFingerprint', fp.scenarioFingerprint))
-      .first()
-    expect(publishedCase).toMatchObject({
-      usageClass: 'instructional',
-    })
-    expect(publishedCase?.identityValidationId).toBeDefined()
+  const preApplicationStages: ReadonlyArray<'retrieval' | 'prediction' | 'practice'> =
+    initial.retrievalApplicability === 'selected'
+      ? ['retrieval', 'prediction', 'practice']
+      : ['prediction', 'practice']
 
-    const nextRevision = session.revision + 1
-    await ctx.db.patch(args.studySessionId, {
-      revision: nextRevision,
-      formativeStageState: {
-        stage: 'practice',
-        retrieval: hasRetrieval ? 'released' : 'na',
-        prediction: 'released',
-        practice: 'released',
-        teachBack: 'seal_wait',
-        sealed: false,
+  for (const stage of preApplicationStages) {
+    const slotId = initial.formativeSlots.find(s => s.stage === stage)?.responseSlotId
+    expect(slotId, `missing server-provisioned ${stage} slot`).toBeDefined()
+    if (!slotId) throw new Error(`Missing provisioned ${stage} slot`)
+
+    const accepted = await owner.mutation(api.learnV2Teaching.acceptResponse, {
+      contract: TEACHING_CONTRACT,
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `reg-formative-accept-${args.tag}-${stage}`.slice(0, 128),
+        response: {
+          target: { responseSlotId: slotId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: `Registered learner formative work for ${stage} (${args.tag}).` },
+        },
       },
     })
-    const contextPins = {
-      kind: 'session' as const,
-      studyPlanId: plan.studyPlanId,
-      studyPlanRevisionId: plan._id,
-      planRevision: plan.revision,
-      planRecordRevision: plan.recordRevision ?? 1,
-      studySessionId: args.studySessionId,
-      sessionRevision: nextRevision,
-      sessionContentId: args.sessionContentId,
-      contentRevision: content.revision,
-      contentInputDigest: content.inputDigest!,
-      generatorVersion: content.generatorVersion!,
-    }
-    for (const stage of (hasRetrieval ? ['retrieval', 'prediction', 'practice'] : ['prediction', 'practice']) as ReadonlyArray<'retrieval' | 'prediction' | 'practice'>) {
-      const promptBlock = blocks.find(b => b.surfaceRole === `${stage}_prompt`)
-      if (!promptBlock) continue
-      const promptDigest = await privacyDigest(promptBlock.content ?? '')
-      const exposureId = await ctx.db.insert('learnAssessmentExposures', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        serverTime: now - 5_000,
-        learningVoidId: args.learningVoidId,
-        blueprintRevisionId: args.blueprintRevisionId,
-        objectiveId: args.objectiveId,
-        studySessionId: args.studySessionId,
-        purpose: 'practice',
-        status: 'granted',
-        projectionDigest: promptDigest,
-        deliveryReceiptHash: await privacyDigest([stage, args.studySessionId, now]),
-        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-        provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-      })
-      const slotId = await ctx.db.insert('learnResponseSlots', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 5_000,
-        evidenceStatus: 'available',
-        scopeKind: 'v2',
-        learningVoidId: args.learningVoidId,
-        blueprintRevisionId: args.blueprintRevisionId,
-        objectiveId: args.objectiveId,
-        blueprintRecordRevision: blueprint.recordRevision,
-        assessmentContractVersion: contractVersion,
-        assessmentContractDigest: contractDigest,
-        depth: objective.depth ?? 'working',
-        contextPins,
-        stage,
-        slotKey: `${stage}:${args.studySessionId}:1`,
-        blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
-        promptDigest,
-        promptRevision: 1,
-        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        deliveryExposureId: exposureId,
-        revision: 2,
-        status: 'accepted',
-      })
-      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 4_000,
-        learningVoidId: args.learningVoidId,
-        idempotencyKeyHash: await privacyDigest([stage, 'receipt', args.studySessionId]),
-        requestDigest: await privacyDigest([stage, 'submission', args.studySessionId]),
-        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        target: { responseSlotId: slotId },
-        result: { kind: 'rejected', reasonCode: 'unavailable' },
-        expiresAt: now + 86_400_000,
-      })
-      const submissionId = await ctx.db.insert('learnResponses', {
-        ...epoch,
-        userId: OWNER.tokenIdentifier,
-        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-        createdAt: now - 4_000,
-        evidenceStatus: 'available',
-        acceptedAt: now - 4_000,
-        payloadDigest: await privacyDigest(`Learner formative work for ${stage}`),
-        assistanceSnapshot: {
-          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
-          state: 'unassisted',
-          assistanceRevision: 0,
-          substantiveHintUsedAt: null,
-          answerRevealedAt: null,
-          priorExposure: 'prospectively_unexposed',
-          outsideHelp: 'not_reported',
-          pasteObserved: false,
-          focusLossObserved: false,
-          instrumentationVersion: 'learn-v2.instrumentation.v1',
-          instrumentationProvenance: 'client_observation.v1',
-        },
-        validitySnapshot: {
-          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
-          status: 'excluded',
-          measurementEligible: false,
-          masteryEligible: false,
-          exclusionReasons: ['formative'],
-        },
-        bodyAvailability: 'available',
-        currentEligibility: 'excluded',
-        responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
-        receiptId,
-        scopeKind: 'v2',
-        learningVoidId: args.learningVoidId,
-        blueprintRevisionId: args.blueprintRevisionId,
-        objectiveId: args.objectiveId,
-        blueprintRecordRevision: blueprint.recordRevision,
-        assessmentContractVersion: contractVersion,
-        assessmentContractDigest: contractDigest,
-        depth: objective.depth ?? 'working',
-        contextPins,
-        responseSlotId: slotId,
-      })
-      await ctx.db.patch(slotId, { submissionId })
-    }
-    return {
-      sessionRevision: nextRevision,
-      candidateCaseRef: appBlock.caseAlias ?? `case:${content._id}:${content.revision}`,
-    }
+    expect(accepted, JSON.stringify(accepted)).toMatchObject({ status: 'ok', receipt: { kind: 'accepted', revision: 2 } })
+
+    const delivered = await owner.mutation(api.learnV2Teaching.deliverFormativeFeedback, {
+      contract: TEACHING_CONTRACT,
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: `reg-formative-grant-${args.tag}-${stage}`.slice(0, 128),
+      responseSlotId: slotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(delivered, JSON.stringify(delivered)).toMatchObject({
+      status: 'ok',
+      result: { status: 'granted', receipt: { stage, responseSlotId: slotId } },
+    })
+
+    const readBack = await owner.query(api.learnV2Teaching.getFormativeFeedback, {
+      contract: TEACHING_CONTRACT,
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: slotId,
+      flow: 'today',
+    })
+    expect(readBack, JSON.stringify(readBack)).toMatchObject({ status: 'ok', result: { status: 'available' } })
+  }
+
+  const closedWrapped = await owner.query(api.learnV2Teaching.getFormativeStageState, {
+    contract: TEACHING_CONTRACT,
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    studySessionId: args.studySessionId,
+    flow: 'today',
   })
+  expect(closedWrapped, JSON.stringify(closedWrapped)).toMatchObject({
+    status: 'ok',
+    result: { status: 'available', applicationReady: true },
+  })
+
+  vi.setSystemTime(Date.now() + 1_000)
+  return {
+    sessionRevision: args.sessionRevision,
+    candidateCaseRef: `case:${args.sessionContentId}:${args.contentRevision}`,
+  }
 }
 
 function assertNoV2RubricDisclosure(value: unknown) {
@@ -1305,14 +1194,16 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
       })
       expect(started).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
 
-      const prep = await completeFormativeAndValidateCaseForOpen(t, {
-        learningVoidId,
-        blueprintRevisionId,
-        objectiveId: obj1._id,
+      const startedSession = (await t.run(ctx => ctx.db.get(session._id)))!
+      const prep = await completeRegisteredFormativeStagesForTreatment(owner, {
         studySessionId: session._id,
         sessionContentId: content._id,
+        sessionRevision: startedSession.revision,
+        contentRevision: content.revision,
+        tag: `pass-${passIndex}`,
       })
-      const opened = await t.run(ctx => openIndependentApplicationForOwner(ctx, OWNER.tokenIdentifier, {
+      const openedWrapped = await owner.mutation(api.learnV2Teaching.openIndependentApplication, {
+        contract: TEACHING_CONTRACT,
         version: LEARN_V2_OPEN_APPLICATION_VERSION,
         studySessionId: session._id,
         expectedSessionRevision: prep.sessionRevision,
@@ -1321,8 +1212,11 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
         teachingEpisodeId: `ep-pass-${passIndex}`,
         flow: 'today',
         idempotencyKey: `open-independent-application-pass-${passIndex}`,
-      }, createVersionedTeachingTxGuard(TEACHING_CONTRACT)))
-      if (opened.status !== 'opened') throw new Error(`Expected opened application: ${JSON.stringify(opened)}`)
+      })
+      if (openedWrapped.status !== 'ok' || openedWrapped.result.status !== 'opened') {
+        throw new Error(`Expected opened application: ${JSON.stringify(openedWrapped)}`)
+      }
+      const opened = openedWrapped.result
 
       const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
         contract: TEACHING_CONTRACT,
@@ -2696,7 +2590,7 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
         kind: 'deterministic' as const,
         engineVersion: 'keyed-scorer.v1',
         thresholdVersion: 'threshold.v1',
-        thresholdPercent: 80,
+        thresholdPercent: 80 as const,
         transitionVersion: 'learn-v2.mastery-transition.v1' as const,
       }
       const opp2Id = await ctx.db.insert('learnAssessmentOpportunities', {

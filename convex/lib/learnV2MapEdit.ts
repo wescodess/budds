@@ -114,7 +114,7 @@ export async function resolveMapEditCandidate(
       const original = existing.get(objective.key)
       const parentKey = parents.get(objective.key)
       let contract = original?.assessmentContract
-      let depth = objective.depth
+      let depth: typeof objective.depth
       if (original) {
         if (parentKey !== undefined) rejectMapEdit('invalid_split_parent')
         if (resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
