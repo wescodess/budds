@@ -6,6 +6,7 @@ import { getFunctionName, type FunctionReference } from 'convex/server'
 import { nextTick, reactive, ref } from 'vue'
 import EmptyKbProvenanceWorkspace from '~/components/learn/empty-kb-provenance/EmptyKbProvenanceWorkspace.vue'
 import EmptyKbCreateEntry from '~/components/learn/empty-kb-provenance/EmptyKbCreateEntry.vue'
+import { EMPTY_KB_ACCESS_WITHDRAWN_NOTICE } from '~/composables/useEmptyKbLiveWorkspace'
 import {
   canAwardMasteryForWorkspace,
   canPromoteSourceToT0,
@@ -20,6 +21,7 @@ import {
   validateEmptyKbUploadFile,
 } from '~/utils/learn-empty-kb-live-adapter'
 import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
+import { buildT2OrientationBlock } from '~~/shared/learn-phase-g-discovery'
 import {
   EmptyKbCreateEntry as GatedEmptyKbCreateEntry,
   PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED,
@@ -1388,6 +1390,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/details/books/biology-2e',
           snippet: 'SpCas9 scans DNA for a 5\'-NGG-3\' PAM before unwinding the protospacer.',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           license: 'CC BY 4.0',
           attribution: 'OpenStax Biology 2e (CC BY 4.0)',
@@ -1501,6 +1504,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/details/books/biology-2e',
           snippet: 'SpCas9 scans DNA for a 5\'-NGG-3\' PAM before unwinding the protospacer.',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           license: 'CC BY 4.0',
           attribution: 'OpenStax Biology 2e (CC BY 4.0)',
@@ -1892,8 +1896,8 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
       verifiedCoverageCount: 0,
       candidates: [],
       allowLabelledT2Teaching: true,
-      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'discovery_exhausted' },
-      reason: 'discovery_exhausted',
+      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'budget_exhausted' },
+      reason: 'budget_exhausted',
     })
 
     const wrapper = await mountSuspended(EmptyKbCreateEntry)
@@ -1957,6 +1961,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/stale',
           snippet: 'Stale excerpt',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           attribution: 'OpenStax',
         },
@@ -2066,6 +2071,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/wkb',
           snippet: 'WKB estimates transmission probability through smooth barriers.',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           attribution: 'OpenStax',
         },
@@ -2866,6 +2872,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/signals',
           snippet: 'The Fourier transform decomposes a signal into constituent frequencies.',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           attribution: 'OpenStax',
         },
@@ -3312,6 +3319,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
           url: 'https://openstax.org/fresh-rev3',
           snippet: 'Displacement current completes Ampere-Maxwell law.',
           provenanceTier: 'T1',
+          sourceRevision: 1,
           rightsStatus: 'permitted',
           attribution: 'OpenStax',
         },
@@ -3499,6 +3507,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
             url: 'https://openstax.org/enzyme-kinetics',
             snippet: 'Competitive inhibitors bind the active site and increase apparent Km.',
             provenanceTier: 'T1',
+            sourceRevision: 1,
             rightsStatus: 'permitted',
             attribution: 'OpenStax',
           },
@@ -3837,5 +3846,428 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
       vi.doUnmock('~~/shared/learn-phase-g-capabilities')
       vi.resetModules()
     }
+  })
+})
+
+describe('#846 Empty-KB live workspace wiring against #845 contracts', () => {
+  const VOID_ID = 'void_846'
+  const COMMITTED_ID = 'cand:8460000000000001'
+  const intent = { title: 'Osmosis across membranes', familiarity: 'Heard the terms', focus: 'Why water moves toward higher solute' }
+  const serverOrientation = buildT2OrientationBlock({ topicTitle: intent.title, focus: intent.focus, familiarity: intent.familiarity })
+
+  const makeSource = (overrides: Record<string, unknown> = {}) => ({
+    id: 'fsrc_846_1',
+    publicSourceId: COMMITTED_ID,
+    tier: 'T1',
+    originalTier: 'T1',
+    canUndo: false,
+    title: 'Osmosis Primer (stale run)',
+    displayHost: 'openstax.org',
+    publicLocator: 'https://openstax.org/osmosis',
+    attribution: 'OpenStax',
+    rightsStatus: 'permitted',
+    verifiedContentType: 'text/html',
+    verifiedExcerpt: 'Water crosses semipermeable membranes toward higher solute concentration.',
+    hasEntailmentVerifiedT0Block: false,
+    promotedAt: null,
+    intentRevision: 1,
+    revision: 2,
+    ...overrides,
+  })
+
+  const makeWorkspace = (overrides: Record<string, unknown> = {}) => ({
+    voidId: VOID_ID,
+    revision: 3,
+    intentRevision: 1,
+    lastDiscoveryIntentRevision: 1,
+    stage: 'not-measurable',
+    status: 'active',
+    intent,
+    exploratoryReflection: '',
+    reflectionUpdatedAt: null,
+    sources: [],
+    allowLabelledT2Teaching: true,
+    t2OrientationBlock: serverOrientation,
+    provenance: {
+      policyVersion: 'learn-v2.phase-g-provenance.v1',
+      acceptedT0Count: 0,
+      candidateT1Count: 0,
+      authoritativeT0SourceIds: [],
+      authoritativeT0PublicSourceIds: [],
+      hasEntailmentVerifiedT0Block: false,
+      masteryMeasurementAllowed: false,
+      canAwardMastery: false,
+      t2Label: 'not source-checked',
+    },
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  })
+
+  const makeDiscovery = (overrides: Record<string, unknown> = {}) => ({
+    ok: true,
+    enabled: true,
+    policyVersion: 'learn-v2.phase-g-waterfall.v1',
+    coverageMet: false,
+    coverageThreshold: 3,
+    verifiedCoverageCount: 0,
+    candidates: [],
+    executedLanes: [],
+    allowLabelledT2Teaching: true,
+    t2FallbackNotice: null,
+    t2OrientationBlock: serverOrientation,
+    ...overrides,
+  })
+
+  async function mountEntry() {
+    const wrapper = await mountSuspended(EmptyKbCreateEntry)
+    vi.spyOn(wrapper.vm.$router, 'replace').mockImplementation(async (target) => {
+      if (target && typeof target === 'object' && 'query' in target && target.query) {
+        createRoute.query = { ...(target.query as Record<string, string | undefined>) }
+      }
+    })
+    return wrapper
+  }
+
+  async function settle() {
+    await flushPromises()
+    await nextTick()
+    await flushPromises()
+  }
+
+  async function mountHydratedWithReflection() {
+    createRoute.query = { folderlessVoidId: VOID_ID }
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: makeWorkspace({
+        exploratoryReflection: 'My saved osmosis reflection',
+        reflectionUpdatedAt: 1_700_000_000_500,
+        sources: [makeSource()],
+        provenance: { ...makeWorkspace().provenance, candidateT1Count: 1 },
+      }),
+    }
+    const wrapper = await mountEntry()
+    await settle()
+    expect(wrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    const reflectionInput = wrapper.get('[data-testid="not-measurable-reflection-input"]').element as HTMLTextAreaElement
+    expect(reflectionInput.value).toBe('My saved osmosis reflection')
+    expect(wrapper.find('[data-testid="not-measurable-accept-btn"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="not-measurable-inspect-sources-btn"]').trigger('click')
+    expect(wrapper.text()).toContain('Osmosis Primer (stale run)')
+    return wrapper
+  }
+
+  function expectWithdrawnState(wrapper: Awaited<ReturnType<typeof mountEntry>>) {
+    expect(wrapper.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="empty-kb-live-notice"]').text()).toBe(EMPTY_KB_ACCESS_WITHDRAWN_NOTICE)
+    expect(wrapper.text()).not.toContain('My saved osmosis reflection')
+    expect(wrapper.text()).not.toContain('Osmosis Primer (stale run)')
+    expect(wrapper.find('[data-testid="not-measurable-accept-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="not-measurable-reflection-input"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(serverOrientation.explanation)
+    expect(wrapper.text()).not.toMatch(/phase_g_disabled|pilot_space_generation_off|ConvexError/u)
+    expect(wrapper.find('[data-testid="empty-kb-read-error"]').exists()).toBe(false)
+    expect(createRoute.query.folderlessVoidId).toBeUndefined()
+  }
+
+  it('Finding 1: wipes a hydrated workspace, invalidates in-flight work, and shows a neutral notice on { enabled: false }', async () => {
+    const wrapper = await mountHydratedWithReflection()
+
+    // Hold an in-flight promotion open across the withdrawal.
+    let resolvePromote!: (value: unknown) => void
+    convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']!.mockImplementationOnce(() => new Promise((resolve) => {
+      resolvePromote = resolve
+    }))
+    await wrapper.get('[data-testid="not-measurable-accept-btn"]').trigger('click')
+    await flushPromises()
+    expect(convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']).toHaveBeenCalledWith(expect.objectContaining({
+      publicSourceId: COMMITTED_ID,
+      expectedSourceRevision: 2,
+    }))
+
+    workspaceQueryData.value = { enabled: false, reason: 'phase_g_disabled', workspace: null }
+    await settle()
+    expectWithdrawnState(wrapper)
+
+    // The stale promotion settles after withdrawal and must not re-expose saved content.
+    resolvePromote({
+      enabled: true,
+      promoted: true,
+      workspace: makeWorkspace({
+        revision: 4,
+        exploratoryReflection: 'My saved osmosis reflection',
+        reflectionUpdatedAt: 1_700_000_000_500,
+        sources: [makeSource({ tier: 'T0', revision: 3 })],
+      }),
+    })
+    await settle()
+    expectWithdrawnState(wrapper)
+    expect(wrapper.find('[data-testid="empty-kb-action-error"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('Finding 1: wipes a hydrated workspace on a pilot-scope / Learn V2 access refusal from the workspace query and from mutations', async () => {
+    const wrapper = await mountHydratedWithReflection()
+
+    workspaceQueryError.value = Object.assign(new Error('[CONVEX Q(learnPhaseGEmptyKb:getFolderlessVoidWorkspace)] Server Error'), {
+      data: { code: 'pilot_space_generation_off' },
+    })
+    await settle()
+    expectWithdrawnState(wrapper)
+    wrapper.unmount()
+
+    // Mutation path: saving a reflection that the server refuses with enabled:false also wipes state.
+    workspaceQueryError.value = null
+    const second = await mountHydratedWithReflection()
+    convexHandlers['learnPhaseGEmptyKb:saveFolderlessReflection']!.mockResolvedValueOnce({ enabled: false, reason: 'phase_g_disabled', saved: false })
+    await second.get('[data-testid="not-measurable-reflection-input"]').setValue('Edited reflection')
+    await second.get('[data-testid="not-measurable-save-reflection-btn"]').trigger('click')
+    await settle()
+    expectWithdrawnState(second)
+    expect(second.find('[data-testid="empty-kb-action-error"]').exists()).toBe(false)
+    second.unmount()
+
+    // Thrown Learn V2 refusal from discovery wipes state too.
+    workspaceQueryData.value = null
+    createRoute.query = {}
+    const third = await mountEntry()
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: VOID_ID,
+      created: true,
+      revision: 1,
+      workspace: makeWorkspace({ revision: 1, stage: 'empty' }),
+    })
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockRejectedValueOnce(new Error('Learn V2 access denied'))
+    await third.get('[data-testid="empty-kb-topic-input"]').setValue(intent.title)
+    await third.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await settle()
+    expect(third.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect(third.get('[data-testid="empty-kb-live-notice"]').text()).toBe(EMPTY_KB_ACCESS_WITHDRAWN_NOTICE)
+    expect(third.find('[data-testid="recovery-panel-timeout"]').exists()).toBe(false)
+    expect(third.find('[data-testid="recovery-panel-budget"]').exists()).toBe(false)
+    third.unmount()
+  })
+
+  async function startFreshDiscovery(discovery: unknown | (() => Promise<unknown>)) {
+    createRoute.query = {}
+    workspaceQueryData.value = null
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: VOID_ID,
+      created: true,
+      revision: 1,
+      workspace: makeWorkspace({ revision: 1, stage: 'empty', lastDiscoveryIntentRevision: null }),
+    })
+    if (typeof discovery === 'function') {
+      convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockImplementationOnce(discovery as () => Promise<unknown>)
+    }
+    else {
+      convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockResolvedValueOnce(discovery)
+    }
+    const wrapper = await mountEntry()
+    await wrapper.get('[data-testid="empty-kb-topic-input"]').setValue(intent.title)
+    await wrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await settle()
+    return wrapper
+  }
+
+  it('Finding 2: offers only committed handles with the server sourceRevision and drops stale non-T0 candidates on an empty run', async () => {
+    const wrapper = await startFreshDiscovery(makeDiscovery({
+      coverageMet: false,
+      verifiedCoverageCount: 1,
+      candidates: [
+        { id: COMMITTED_ID, title: 'Committed Osmosis Notes', url: 'https://openstax.org/osmosis', snippet: 'Committed excerpt.', provenanceTier: 'T1', rightsStatus: 'permitted', attribution: 'OpenStax', sourceRevision: 4 },
+        { id: 'cand:8460000000000002', title: 'Unpersisted Capped Candidate', url: 'https://example.org/capped', snippet: 'Dropped.', provenanceTier: 'T1', rightsStatus: 'permitted', attribution: 'Example' },
+        { id: 'exa:req_secret', title: 'Raw Provider Handle', url: 'https://example.org/raw', snippet: 'Dropped.', provenanceTier: 'T1', rightsStatus: 'permitted', attribution: 'Example', sourceRevision: 1 },
+      ],
+      executedLanes: [{ lane: 'shared_packs', status: 'empty', matchedCount: 0 }, { lane: 'open_oer', status: 'matched', matchedCount: 1 }],
+      reason: 'waterfall_exhausted',
+    }))
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Committed Osmosis Notes')
+    expect(wrapper.text()).not.toContain('Unpersisted Capped Candidate')
+    expect(wrapper.text()).not.toContain('Raw Provider Handle')
+
+    convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']!.mockResolvedValueOnce({ enabled: true, promoted: true })
+    await wrapper.get(`[data-testid="inline-accept-source-${COMMITTED_ID}"]`).trigger('click')
+    await settle()
+    expect(convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']).toHaveBeenCalledWith(expect.objectContaining({
+      publicSourceId: COMMITTED_ID,
+      expectedSourceRevision: 4,
+    }))
+    wrapper.unmount()
+
+    // Hydrated recovery with a stale prior-run T1; retry returns 0 committed candidates (all suppressed).
+    createRoute.query = { folderlessVoidId: VOID_ID }
+    const staleWorkspace = makeWorkspace({
+      stage: 'recovery',
+      sources: [makeSource()],
+      provenance: { ...makeWorkspace().provenance, candidateT1Count: 1 },
+    })
+    workspaceQueryData.value = { enabled: true, workspace: staleWorkspace }
+    const recoveryWrapper = await mountEntry()
+    await settle()
+    expect(recoveryWrapper.find('[data-testid="recovery-panel-budget"]').exists()).toBe(true)
+
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: VOID_ID,
+      created: false,
+      revision: 3,
+      workspace: staleWorkspace,
+    })
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockResolvedValueOnce(makeDiscovery({
+      candidates: [],
+      executedLanes: [{ lane: 'shared_packs', status: 'empty', matchedCount: 0 }],
+      reason: 'waterfall_exhausted',
+    }))
+    await recoveryWrapper.get('[data-testid="recovery-budget-retry-btn"]').trigger('click')
+    await settle()
+    expect(recoveryWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    expect(recoveryWrapper.text()).not.toContain('Osmosis Primer (stale run)')
+    expect(recoveryWrapper.find('[data-testid="not-measurable-accept-btn"]').exists()).toBe(false)
+    recoveryWrapper.unmount()
+  })
+
+  it('Finding 3: renders the server topic-specific T2 orientation in discovery and lesson, and suppresses it when null or assessment-open', async () => {
+    let resolveDiscovery!: (value: unknown) => void
+    const wrapper = await startFreshDiscovery(() => new Promise((resolve) => {
+      resolveDiscovery = resolve
+    }))
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="discovery-open-overview-now-btn"]').trigger('click')
+    await nextTick()
+    const overview = wrapper.get('[data-testid="discovery-t2-overview"]')
+    expect(overview.text()).toContain('Not source-checked · model bridge')
+    expect(overview.text()).toContain(`Exploratory overview: ${serverOrientation.topicLabel}`)
+    expect(overview.text()).toContain(serverOrientation.explanation)
+    expect(overview.text()).toContain(serverOrientation.exampleOrAnalogy)
+    expect(overview.text()).toContain('never awards mastery')
+    expect(overview.text()).not.toContain('While Budds checks open libraries')
+
+    const discoveryOrientation = buildT2OrientationBlock({ topicTitle: intent.title, focus: 'Tonicity in red blood cells', familiarity: 'Applying in class' })
+    resolveDiscovery(makeDiscovery({
+      verifiedCoverageCount: 1,
+      candidates: [{ id: COMMITTED_ID, title: 'Committed Osmosis Notes', url: 'https://openstax.org/osmosis', snippet: 'Committed excerpt.', provenanceTier: 'T1', rightsStatus: 'permitted', attribution: 'OpenStax', sourceRevision: 2 }],
+      executedLanes: [{ lane: 'open_oer', status: 'matched', matchedCount: 1 }],
+      t2OrientationBlock: discoveryOrientation,
+      reason: 'waterfall_exhausted',
+    }))
+    await settle()
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    const lessonT2 = wrapper.get('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]')
+    expect(lessonT2.text()).toContain(discoveryOrientation.explanation)
+    expect(lessonT2.text()).toContain(discoveryOrientation.exampleOrAnalogy)
+    expect(lessonT2.text()).toContain('Not source-checked · model bridge')
+    expect(lessonT2.text()).toContain('never awards mastery')
+
+    // Open assessment: server projects allowLabelledT2Teaching=false + t2OrientationBlock=null.
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: makeWorkspace({
+        revision: 5,
+        stage: 'lesson',
+        allowLabelledT2Teaching: false,
+        t2OrientationBlock: null,
+        sources: [makeSource({ title: 'Committed Osmosis Notes', revision: 2, verifiedExcerpt: '', excerptRedactedForAssessment: true })],
+        provenance: { ...makeWorkspace().provenance, candidateT1Count: 1 },
+      }),
+    }
+    await settle()
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(discoveryOrientation.explanation)
+    wrapper.unmount()
+
+    // Server returns no orientation block: nothing generic is fabricated.
+    let resolveNull!: (value: unknown) => void
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockReset()
+    const nullWrapper = await (async () => {
+      createRoute.query = {}
+      workspaceQueryData.value = null
+      convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+        enabled: true,
+        voidId: VOID_ID,
+        created: true,
+        revision: 1,
+        workspace: makeWorkspace({ revision: 1, stage: 'empty', t2OrientationBlock: null, allowLabelledT2Teaching: true }),
+      })
+      convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveNull = resolve
+      }))
+      const w = await mountEntry()
+      await w.get('[data-testid="empty-kb-topic-input"]').setValue(intent.title)
+      await w.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+      await settle()
+      return w
+    })()
+    await nullWrapper.get('[data-testid="discovery-open-overview-now-btn"]').trigger('click')
+    await nextTick()
+    expect(nullWrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(false)
+    expect(nullWrapper.get('[data-testid="discovery-headline"]').text()).toBe('Still finding sources')
+    expect(nullWrapper.text()).not.toContain('While Budds checks open libraries')
+    resolveNull(makeDiscovery({ ok: false, reason: 'assessment_help_denied', allowLabelledT2Teaching: false, t2OrientationBlock: null }))
+    await settle()
+    expect(nullWrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(false)
+    expect(nullWrapper.text()).not.toContain(serverOrientation.explanation)
+    nullWrapper.unmount()
+  })
+
+  it('Finding 4: never advances lanes into web search before server confirmation and maps budget / deadline / provider / exhausted outcomes truthfully', async () => {
+    let resolveDiscovery!: (value: unknown) => void
+    const wrapper = await startFreshDiscovery(() => new Promise((resolve) => {
+      resolveDiscovery = resolve
+    }))
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    const webLane = () => wrapper.get('[data-testid="discovery-lane-web_search"]')
+    expect(webLane().text()).toContain('Held back')
+    // Wait past the retired client timer schedule (450ms / 1.2s / 2.1s).
+    await new Promise(resolve => setTimeout(resolve, 2_300))
+    await nextTick()
+    expect(webLane().text()).toContain('Held back')
+    expect(webLane().find('[data-testid="discovery-lane-icon-exhausted"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="discovery-lane-open_oer"]').text()).toContain('Next if needed')
+    expect(wrapper.get('[data-testid="discovery-lane-citations"]').text()).toContain('Next if needed')
+
+    resolveDiscovery(makeDiscovery({
+      executedLanes: [
+        { lane: 'shared_packs', status: 'empty', matchedCount: 0 },
+        { lane: 'open_oer', status: 'empty', matchedCount: 0 },
+        { lane: 'citations', status: 'empty', matchedCount: 0 },
+        { lane: 'web_search', status: 'budget_exhausted', matchedCount: 0 },
+      ],
+      reason: 'budget_exhausted',
+      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'budget_exhausted' },
+    }))
+    await settle()
+    expect(wrapper.find('[data-testid="recovery-panel-budget"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    for (const reason of ['deadline_exceeded', 'provider_unavailable'] as const) {
+      const timeoutWrapper = await startFreshDiscovery(makeDiscovery({
+        executedLanes: [{ lane: 'shared_packs', status: 'empty', matchedCount: 0 }, { lane: 'open_oer', status: reason === 'deadline_exceeded' ? 'deadline_exceeded' : 'unavailable', matchedCount: 0 }],
+        reason,
+        t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason },
+      }))
+      expect(timeoutWrapper.find('[data-testid="recovery-panel-timeout"]').exists()).toBe(true)
+      expect(timeoutWrapper.find('[data-testid="recovery-panel-budget"]').exists()).toBe(false)
+      expect(timeoutWrapper.text()).not.toContain('web search budget reached')
+      timeoutWrapper.unmount()
+    }
+
+    const exhaustedWrapper = await startFreshDiscovery(makeDiscovery({
+      executedLanes: [
+        { lane: 'shared_packs', status: 'empty', matchedCount: 0 },
+        { lane: 'open_oer', status: 'empty', matchedCount: 0 },
+        { lane: 'citations', status: 'empty', matchedCount: 0 },
+        { lane: 'web_search', status: 'empty', matchedCount: 0 },
+      ],
+      reason: 'waterfall_exhausted',
+      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'waterfall_exhausted' },
+    }))
+    expect(exhaustedWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    expect(exhaustedWrapper.find('[data-testid="recovery-panel-budget"]').exists()).toBe(false)
+    expect(exhaustedWrapper.text()).not.toContain('web search budget reached')
+    exhaustedWrapper.unmount()
   })
 })

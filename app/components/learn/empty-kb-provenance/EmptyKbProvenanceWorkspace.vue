@@ -28,7 +28,7 @@ const props = withDefaults(defineProps<{
   initialDiscoveryPhase?: DiscoveryPhase
   initialAutoOpenPaused?: boolean
   discoveryLanes: readonly DiscoveryLaneState[]
-  exploratoryBridge: T2TeachingBlock
+  exploratoryBridge: T2TeachingBlock | null
   sources: readonly LessonSourceItem[]
   blocks: readonly LessonTeachingBlock[]
   initialPromotedSourceIds?: readonly string[]

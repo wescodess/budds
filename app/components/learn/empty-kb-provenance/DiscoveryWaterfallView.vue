@@ -26,7 +26,7 @@ const props = withDefaults(defineProps<{
   autoOpenPaused?: boolean
   reducedMotion?: boolean
   lanes: readonly DiscoveryLaneState[]
-  exploratoryBridge: T2TeachingBlock
+  exploratoryBridge: T2TeachingBlock | null
   showPhaseToggle?: boolean
   busy?: boolean
 }>(), {
@@ -51,6 +51,7 @@ const emit = defineEmits<{
 const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 const isAutoOpened = computed(() => props.discoveryPhase === 'auto-opened')
 const bridgeValidation = computed(() => validateRenderableT2Block(props.exploratoryBridge))
+const showBridge = computed(() => isAutoOpened.value && props.exploratoryBridge !== null && bridgeValidation.value.ok)
 const rootSectionRef = ref<HTMLElement | null>(null)
 const footerRef = ref<HTMLElement | null>(null)
 
@@ -83,7 +84,9 @@ watch(
 
 const discoveryHeadline = computed(() => {
   if (isAutoOpened.value) {
-    return 'Still finding sources · exploratory overview open below'
+    return showBridge.value
+      ? 'Still finding sources · exploratory overview open below'
+      : 'Still finding sources'
   }
   if (props.autoOpenPaused) {
     return 'Running budgeted source discovery · waiting for sources'
@@ -359,7 +362,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
     </div>
 
     <aside
-      v-if="isAutoOpened && bridgeValidation.ok"
+      v-if="showBridge && exploratoryBridge"
       aria-label="Auto-opened exploratory model bridge"
       class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input [border-left-style:dashed] bg-secondary p-4"
       data-testid="discovery-t2-overview"

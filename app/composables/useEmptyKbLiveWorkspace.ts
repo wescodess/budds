@@ -9,14 +9,19 @@ import {
   createInitialEmptyKbIntent,
 } from '~/utils/learn-empty-kb-defaults'
 import {
-  buildLiveDiscoveryLanes,
+  buildExecutedDiscoveryLanes,
+  buildInFlightDiscoveryLanes,
   classifyDiscoveryOutcome,
   ensureOpaqueCandidateId,
+  isCommittedWorkspaceSource,
+  isEmptyKbAccessWithdrawnError,
   normalizeFamiliarity,
-  projectDiscoveryCandidatesToLiveSources,
+  normalizeT2OrientationBlock,
   projectLiveWorkspaceToUi,
+  reconcileCommittedDiscoverySources,
   validateEmptyKbUploadFile,
   type LiveClientDiscoveryResult,
+  type LiveClientT2OrientationBlock,
   type LiveFolderlessSourceProjection,
   type LiveFolderlessWorkspaceProjection,
 } from '~/utils/learn-empty-kb-live-adapter'
@@ -86,6 +91,23 @@ function isTerminalWorkspaceStage(stage: EmptyKbWorkspaceStage): boolean {
   return stage === 'lesson' || stage === 'not-measurable' || stage === 'recovery'
 }
 
+export const EMPTY_KB_ACCESS_WITHDRAWN_NOTICE = 'This study workspace is not available right now. Saved notes and sources are hidden until access is restored.'
+
+const ASSESSMENT_PAUSED_NOTICE = 'Source discovery is paused while an assessment is open. Finish your check and try again.'
+
+function isAccessRefusalPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false
+  const record = payload as { enabled?: unknown, reason?: unknown }
+  return record.enabled === false || record.reason === 'phase_g_disabled'
+}
+
+class EmptyKbAccessWithdrawnError extends Error {
+  constructor() {
+    super('Study workspace access withdrawn')
+    this.name = 'EmptyKbAccessWithdrawnError'
+  }
+}
+
 async function invokeConvexCall<TArgs, TResult>(
   callable: {
     mutate: (args: TArgs) => Promise<TResult | undefined>
@@ -120,6 +142,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   const liveSources = ref<LiveFolderlessSourceProjection[]>([])
   const discoveryLanes = ref<DiscoveryLaneState[]>(DEFAULT_EMPTY_KB_DISCOVERY_LANES.map(lane => ({ ...lane })))
   const allowLabelledT2Teaching = ref(true)
+  const t2OrientationBlock = ref<LiveClientT2OrientationBlock | null>(null)
   const assessmentPaused = ref(false)
   const reflectionRedacted = ref(false)
   const serverHasEntailmentVerifiedT0Block = ref(false)
@@ -141,14 +164,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   let intentSaveInFlight = false
   let uploadEpoch = 0
   let disposed = false
-  const laneTimers = new Set<ReturnType<typeof setTimeout>>()
-
-  function clearLaneTimers() {
-    for (const timer of laneTimers) {
-      clearTimeout(timer)
-    }
-    laneTimers.clear()
-  }
 
   onScopeDispose(() => {
     disposed = true
@@ -159,7 +174,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     intentSaveEpoch += 1
     intentSaveInFlight = false
     uploadEpoch += 1
-    clearLaneTimers()
   })
 
   const createOrResumeMutation = import.meta.client
@@ -212,7 +226,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   const workspaceReadError = computed<string | null>(() => {
     if (!folderlessVoidId.value || hasHydratedWorkspace.value) return null
     const err = workspaceQuery.error.value
-    if (!err || isDeadOrInvalidVoidIdError(err)) return null
+    if (!err || isDeadOrInvalidVoidIdError(err) || isEmptyKbAccessWithdrawnError(err)) return null
     return 'Could not load your saved study workspace. Try again or start a new topic.'
   })
 
@@ -222,7 +236,8 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     {
       allowLabelledT2Teaching: allowLabelledT2Teaching.value,
       allowVerifiedT0Blocks: serverHasEntailmentVerifiedT0Block.value,
-      assessmentPaused: assessmentPaused.value,
+      assessmentPaused: assessmentPaused.value || reflectionRedacted.value,
+      t2OrientationBlock: t2OrientationBlock.value,
     },
   ))
 
@@ -241,8 +256,10 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const rawSources = Array.isArray(record.sources) ? record.sources : []
     const rawProvenance = (record.provenance ?? {}) as Record<string, unknown>
 
-    const sources: LiveFolderlessSourceProjection[] = rawSources.map((item) => {
-      const s = item as Record<string, unknown>
+    const sources: LiveFolderlessSourceProjection[] = rawSources
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+      .filter(isCommittedWorkspaceSource)
+      .map((s) => {
       const publicLocator = typeof s.publicLocator === 'string' ? s.publicLocator : ''
       const title = typeof s.title === 'string' ? s.title : ''
       const publicSourceId = ensureOpaqueCandidateId(
@@ -276,7 +293,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         hasEntailmentVerifiedT0Block: s.hasEntailmentVerifiedT0Block === true,
         promotedAt: typeof s.promotedAt === 'number' ? s.promotedAt : null,
         intentRevision: typeof s.intentRevision === 'number' ? s.intentRevision : 1,
-        revision: typeof s.revision === 'number' ? s.revision : 1,
+        revision: s.revision as number,
       }
     })
 
@@ -305,6 +322,12 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       ...(record.reflectionRedactedForAssessment === true ? { reflectionRedactedForAssessment: true as const } : {}),
       reflectionUpdatedAt: typeof record.reflectionUpdatedAt === 'number' ? record.reflectionUpdatedAt : null,
       sources,
+      ...(typeof record.allowLabelledT2Teaching === 'boolean'
+        ? { allowLabelledT2Teaching: record.allowLabelledT2Teaching }
+        : {}),
+      ...('t2OrientationBlock' in record
+        ? { t2OrientationBlock: normalizeT2OrientationBlock(record.t2OrientationBlock) }
+        : {}),
       provenance: {
         policyVersion: typeof rawProvenance.policyVersion === 'string' ? rawProvenance.policyVersion : '',
         acceptedT0Count: typeof rawProvenance.acceptedT0Count === 'number' ? rawProvenance.acceptedT0Count : 0,
@@ -352,6 +375,21 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
 
     const isReflectionRedacted = workspace.reflectionRedactedForAssessment === true
     reflectionRedacted.value = isReflectionRedacted
+    const assessmentOpen = isReflectionRedacted
+      || workspace.sources.some(source => source.excerptRedactedForAssessment === true)
+    if (workspace.allowLabelledT2Teaching !== undefined) {
+      allowLabelledT2Teaching.value = workspace.allowLabelledT2Teaching
+    }
+    if (
+      assessmentOpen
+      || workspace.allowLabelledT2Teaching === false
+      || workspace.t2OrientationBlock === null
+    ) {
+      t2OrientationBlock.value = null
+    }
+    else if (workspace.t2OrientationBlock) {
+      t2OrientationBlock.value = workspace.t2OrientationBlock
+    }
     serverHasEntailmentVerifiedT0Block.value = workspace.provenance.hasEntailmentVerifiedT0Block === true
     serverMasteryMeasurementAllowed.value = workspace.provenance.masteryMeasurementAllowed === true
       && workspace.provenance.hasEntailmentVerifiedT0Block === true
@@ -413,6 +451,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     reflectionRedacted.value = false
     assessmentPaused.value = false
     allowLabelledT2Teaching.value = true
+    t2OrientationBlock.value = null
     uploadEpoch += 1
     uploadBusy.value = false
     uploadNotice.value = null
@@ -445,14 +484,62 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     await workspaceQuery.refresh()
   }
 
-  async function resetToFreshWorkspace(): Promise<void> {
+  function invalidateAllEpochs() {
     workspaceSyncEpoch += 1
     discoveryEpoch += 1
     discoveryInFlight = false
     mutationEpoch += 1
     intentSaveEpoch += 1
     intentSaveInFlight = false
-    clearLaneTimers()
+  }
+
+  /**
+   * Server withdrew access (`enabled: false`, Phase G rollback, pilot-scope or
+   * Learn V2 refusal, sign-out, account deletion). Wipes every hydrated value
+   * (intent, reflection, sources, T2 orientation, lanes), invalidates all
+   * in-flight work, drops the Void id from the route so reload cannot
+   * re-expose it, and shows a neutral learner-safe notice.
+   */
+  function withdrawWorkspaceAccess() {
+    if (disposed) return
+    invalidateAllEpochs()
+    resetEmptyWorkspaceState({ emitHydration: true })
+    liveNotice.value = EMPTY_KB_ACCESS_WITHDRAWN_NOTICE
+    void clearVoidIdFromRoute().catch(() => {})
+  }
+
+  /**
+   * Runs a Phase G call and converts authoritative access refusals into a
+   * workspace wipe. Callers see `EmptyKbAccessWithdrawnError` and, because all
+   * epochs were bumped, drop it as stale.
+   */
+  async function callPhaseG<TArgs, TResult>(
+    callable: {
+      mutate: (args: TArgs) => Promise<TResult | undefined>
+      error: { value: Error | null | undefined }
+    },
+    args: TArgs,
+  ): Promise<TResult> {
+    let result: TResult
+    try {
+      result = await invokeConvexCall(callable, args)
+    }
+    catch (error) {
+      if (isEmptyKbAccessWithdrawnError(error)) {
+        withdrawWorkspaceAccess()
+        throw new EmptyKbAccessWithdrawnError()
+      }
+      throw error
+    }
+    if (isAccessRefusalPayload(result)) {
+      withdrawWorkspaceAccess()
+      throw new EmptyKbAccessWithdrawnError()
+    }
+    return result
+  }
+
+  async function resetToFreshWorkspace(): Promise<void> {
+    invalidateAllEpochs()
     resetEmptyWorkspaceState({ emitHydration: true })
     await clearVoidIdFromRoute()
   }
@@ -461,13 +548,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     () => readQueryVoidId(route.query.folderlessVoidId),
     (nextId) => {
       if (nextId === folderlessVoidId.value) return
-      workspaceSyncEpoch += 1
-      discoveryEpoch += 1
-      discoveryInFlight = false
-      mutationEpoch += 1
-      intentSaveEpoch += 1
-      intentSaveInFlight = false
-      clearLaneTimers()
+      invalidateAllEpochs()
       resetEmptyWorkspaceState({
         emitHydration: true,
         nextVoidId: nextId,
@@ -479,6 +560,10 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     () => workspaceQuery.error.value,
     async (err) => {
       if (!err || !folderlessVoidId.value) return
+      if (isEmptyKbAccessWithdrawnError(err)) {
+        withdrawWorkspaceAccess()
+        return
+      }
       if (!isDeadOrInvalidVoidIdError(err)) return
       const token = ++workspaceSyncEpoch
       await nextTick()
@@ -486,12 +571,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       if (!folderlessVoidId.value) return
       const activeStage = options.getCurrentStage?.() ?? 'empty'
       const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
-      discoveryEpoch += 1
-      discoveryInFlight = false
-      mutationEpoch += 1
-      intentSaveEpoch += 1
-      intentSaveInFlight = false
-      clearLaneTimers()
+      invalidateAllEpochs()
       resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
       if (!shouldEmitHydration) {
         options.onWorkspaceHydrated?.({ resetActionEpoch: true })
@@ -506,9 +586,13 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     async (payload) => {
       if (!folderlessVoidId.value) return
       if (!payload || typeof payload !== 'object') return
+      if (isAccessRefusalPayload(payload)) {
+        withdrawWorkspaceAccess()
+        return
+      }
       const token = ++workspaceSyncEpoch
       const record = payload as { enabled?: boolean, workspace?: unknown }
-      if (!record.enabled) return
+      if (record.enabled !== true) return
       const workspace = normalizeProjectedWorkspace(record.workspace)
       await nextTick()
       if (disposed || token !== workspaceSyncEpoch) return
@@ -516,12 +600,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       if (!workspace) {
         const activeStage = options.getCurrentStage?.() ?? 'empty'
         const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
-        discoveryEpoch += 1
-        discoveryInFlight = false
-        mutationEpoch += 1
-        intentSaveEpoch += 1
-        intentSaveInFlight = false
-        clearLaneTimers()
+        invalidateAllEpochs()
         resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
         if (!shouldEmitHydration) {
           options.onWorkspaceHydrated?.({ resetActionEpoch: true })
@@ -555,24 +634,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     })
   }
 
-  function scheduleLaneProgression(runToken: number) {
-    clearLaneTimers()
-    discoveryLanes.value = buildLiveDiscoveryLanes('shared_packs')
-    const steps: Array<{ delayMs: number, step: 'open_oer' | 'citations' | 'web_search' }> = [
-      { delayMs: 450, step: 'open_oer' },
-      { delayMs: 1_200, step: 'citations' },
-      { delayMs: 2_100, step: 'web_search' },
-    ]
-    for (const { delayMs, step } of steps) {
-      const timer = setTimeout(() => {
-        laneTimers.delete(timer)
-        if (disposed || runToken !== discoveryEpoch) return
-        discoveryLanes.value = buildLiveDiscoveryLanes(step)
-      }, delayMs)
-      laneTimers.add(timer)
-    }
-  }
-
   function tryHydrateExternalSupersedingTerminal(
     targetVoidId: string,
     expectedRevision: number,
@@ -588,11 +649,37 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       && latestWorkspace.revision > expectedRevision
       && isTerminalWorkspaceStage(latestWorkspace.stage)
     ) {
-      clearLaneTimers()
       applyAuthoritativeWorkspace(latestWorkspace, { hydrateStage: true })
       return true
     }
     return false
+  }
+
+  function applyDiscoveryOutcome(
+    result: LiveClientDiscoveryResult | null,
+    outcome: ReturnType<typeof classifyDiscoveryOutcome>,
+  ) {
+    // Lane UI comes strictly from server-confirmed `executedLanes`.
+    discoveryLanes.value = buildExecutedDiscoveryLanes(result?.executedLanes)
+    allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
+    assessmentPaused.value = outcome.assessmentPaused
+    t2OrientationBlock.value = outcome.allowLabelledT2Teaching && !outcome.assessmentPaused
+      ? normalizeT2OrientationBlock(result?.t2OrientationBlock)
+      : null
+    if (outcome.assessmentPaused) {
+      liveNotice.value = ASSESSMENT_PAUSED_NOTICE
+    }
+  }
+
+  function transitionAfterDiscovery(outcome: ReturnType<typeof classifyDiscoveryOutcome>) {
+    if (outcome.nextStage === 'empty') return
+    const activeStage = options.getCurrentStage?.() ?? 'discovery'
+    if (activeStage === 'discovery') {
+      options.onStageTransition?.(outcome.nextStage, outcome.recoveryScenario ?? undefined)
+    }
+    else if (outcome.nextStage === 'recovery' && outcome.recoveryScenario === 'rights') {
+      options.onStageTransition?.('recovery', 'rights')
+    }
   }
 
   async function runLiveDiscoveryAction(
@@ -601,7 +688,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     runToken: number,
   ): Promise<void> {
     discoveryInFlight = true
-    scheduleLaneProgression(runToken)
+    // Truthful in-flight state: no client timer ever advances lanes (and never
+    // into paid web search) before the server confirms what ran.
+    discoveryLanes.value = buildInFlightDiscoveryLanes()
     liveNotice.value = null
     assessmentPaused.value = false
 
@@ -611,7 +700,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       await nextTick()
       if (disposed || runToken !== discoveryEpoch) return
 
-      const rawResult = await invokeConvexCall(discoverSourcesAction, {
+      const rawResult = await callPhaseG(discoverSourcesAction, {
         teachingScope: {
           kind: 'folderless_first_lesson',
           folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
@@ -623,85 +712,50 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       await nextTick()
       if (disposed || runToken !== discoveryEpoch) return
 
-      const result = rawResult as LiveClientDiscoveryResult | null
+      const result = (rawResult ?? null) as LiveClientDiscoveryResult | null
       const isDenialOrUnavailableFailure = !result || (
         result.ok === false
-        && result.enabled !== false
         && result.reason !== 'assessment_help_denied'
-        && result.reason !== 'phase_g_disabled'
       )
       if (isDenialOrUnavailableFailure && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
         return
       }
 
       const outcome = classifyDiscoveryOutcome(result)
-      clearLaneTimers()
-      discoveryLanes.value = buildLiveDiscoveryLanes(
-        outcome.laneStep,
-        result?.verifiedCoverageCount ?? result?.candidates?.length ?? 0,
-      )
-      allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
-      assessmentPaused.value = outcome.assessmentPaused
-      if (outcome.assessmentPaused) {
-        liveNotice.value = 'Source discovery is paused while an assessment is open. Finish your check and try again.'
+      if (outcome.accessWithdrawn) {
+        withdrawWorkspaceAccess()
+        return
       }
+      applyDiscoveryOutcome(result, outcome)
 
-      if (result && Array.isArray(result.candidates) && result.candidates.length > 0) {
-        const projectedCandidates = projectDiscoveryCandidatesToLiveSources(
-          result.candidates,
+      if (result && !outcome.assessmentPaused) {
+        // Only committed handles from this run (plus accepted T0) stay selectable.
+        liveSources.value = reconcileCommittedDiscoverySources(
+          liveSources.value,
+          Array.isArray(result.candidates) ? result.candidates : [],
           intentRevision.value,
         )
-        const existingByPublicId = new Map(
-          liveSources.value.map(source => [source.publicSourceId, source]),
-        )
-        const merged: LiveFolderlessSourceProjection[] = []
-        const seen = new Set<string>()
-        for (const candidate of projectedCandidates) {
-          const existing = existingByPublicId.get(candidate.publicSourceId)
-          merged.push(existing ?? candidate)
-          seen.add(candidate.publicSourceId)
-        }
-        for (const existing of liveSources.value) {
-          if (!seen.has(existing.publicSourceId) && existing.tier === 'T0') {
-            merged.push(existing)
-          }
-        }
-        liveSources.value = merged
       }
 
-      const activeStage = options.getCurrentStage?.() ?? 'discovery'
-      if (activeStage === 'discovery') {
-        options.onStageTransition?.(outcome.nextStage, outcome.recoveryScenario ?? undefined)
-      }
-      else if (outcome.nextStage === 'recovery' && outcome.recoveryScenario === 'rights') {
-        options.onStageTransition?.('recovery', 'rights')
-      }
+      transitionAfterDiscovery(outcome)
     }
     catch (error) {
       await nextTick()
       if (disposed || runToken !== discoveryEpoch) return
-      const rawMessage = error instanceof Error ? error.message.toLowerCase() : ''
-      const isAssessmentError = rawMessage.includes('assessment') || rawMessage.includes('test_open')
-      if (!isAssessmentError && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
+      const outcome = classifyDiscoveryOutcome(null, error)
+      if (outcome.accessWithdrawn) {
+        withdrawWorkspaceAccess()
         return
       }
-      clearLaneTimers()
-      const outcome = classifyDiscoveryOutcome(null, error)
-      discoveryLanes.value = buildLiveDiscoveryLanes(outcome.laneStep)
-      allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
-      assessmentPaused.value = outcome.assessmentPaused
-      if (outcome.assessmentPaused) {
-        liveNotice.value = 'Source discovery is paused while an assessment is open. Finish your check and try again.'
+      if (!outcome.assessmentPaused && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
+        return
       }
-      const activeStage = options.getCurrentStage?.() ?? 'discovery'
-      if (activeStage === 'discovery') {
-        options.onStageTransition?.(outcome.nextStage, outcome.recoveryScenario ?? undefined)
-      }
+      applyDiscoveryOutcome(null, outcome)
+      transitionAfterDiscovery(outcome)
     }
     finally {
       if (runToken === discoveryEpoch) {
         discoveryInFlight = false
-        clearLaneTimers()
       }
     }
   }
@@ -724,7 +778,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
           || familiarity !== currentIntent.value.familiarity
 
         if (intentChanged) {
-          const updated = await invokeConvexCall(updateIntentMutation, {
+          const updated = await callPhaseG(updateIntentMutation, {
             folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
             expectedRevision: voidRevision.value,
             title,
@@ -750,7 +804,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
           return { voidId: updated.voidId, revision: updated.revision }
         }
 
-        const resumed = await invokeConvexCall(createOrResumeMutation, {
+        const resumed = await callPhaseG(createOrResumeMutation, {
           folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
           clientDraftKey: clientDraftKey.value,
           title,
@@ -786,7 +840,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       }
     }
 
-    const created = await invokeConvexCall(createOrResumeMutation, {
+    const created = await callPhaseG(createOrResumeMutation, {
       clientDraftKey: clientDraftKey.value,
       title,
       familiarity,
@@ -838,7 +892,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
-    clearLaneTimers()
 
     try {
       const { voidId, revision } = await ensureVoidForIntent(intent, token)
@@ -856,7 +909,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
-    clearLaneTimers()
 
     try {
       const { voidId, revision } = await ensureVoidForIntent(currentIntent.value, token)
@@ -887,7 +939,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         // run cannot hijack stage or wipe out the open intent editor / "Saved" notice.
         discoveryEpoch += 1
         discoveryInFlight = false
-        clearLaneTimers()
       }
 
       if (!folderlessVoidId.value) {
@@ -908,7 +959,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
 
       let updated: { enabled?: boolean, voidId?: string | null, revision?: number | null, intentRevision?: number | null, workspace?: unknown } | undefined
       try {
-        updated = await invokeConvexCall(updateIntentMutation, {
+        updated = await callPhaseG(updateIntentMutation, {
           folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
           expectedRevision: voidRevision.value,
           title,
@@ -961,7 +1012,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         // Cancel any in-flight prior-topic discovery run (backend A13 alignment).
         discoveryEpoch += 1
         discoveryInFlight = false
-        clearLaneTimers()
       }
 
       const workspace = normalizeProjectedWorkspace(updated.workspace)
@@ -1010,16 +1060,20 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     if (!folderlessVoidId.value) {
       throw new Error('Folderless Void is not ready')
     }
-    const token = ++mutationEpoch
+    // Only committed handles are selectable; never guess a source revision.
     const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
-    const expectedSourceRevision = source?.revision ?? 1
+    if (!source) {
+      throw new Error('Study source is no longer available')
+    }
+    const token = ++mutationEpoch
+    const expectedSourceRevision = source.revision
 
     let promoted: { enabled?: boolean, promoted?: boolean, workspace?: unknown } | undefined
     try {
-      promoted = await invokeConvexCall(promoteSourceMutation, {
+      promoted = await callPhaseG(promoteSourceMutation, {
         folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
         publicSourceId,
-        ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+        ...(source.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
         expectedSourceRevision,
         declaredTier: 'T1',
       }) as typeof promoted
@@ -1046,16 +1100,20 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     if (!folderlessVoidId.value) {
       throw new Error('Folderless Void is not ready')
     }
-    const token = ++mutationEpoch
+    // Only committed handles are selectable; never guess a source revision.
     const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
-    const expectedSourceRevision = source?.revision ?? 1
+    if (!source) {
+      throw new Error('Study source is no longer available')
+    }
+    const token = ++mutationEpoch
+    const expectedSourceRevision = source.revision
 
     let undone: { enabled?: boolean, undone?: boolean, workspace?: unknown } | undefined
     try {
-      undone = await invokeConvexCall(undoPromoteMutation, {
+      undone = await callPhaseG(undoPromoteMutation, {
         folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
         publicSourceId,
-        ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+        ...(source.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
         expectedSourceRevision,
       }) as typeof undone
     }
@@ -1088,7 +1146,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         ?? (await ensureVoidForIntent(currentIntent.value, token)).voidId
       if (disposed || token !== mutationEpoch) return
 
-      saved = await invokeConvexCall(saveReflectionMutation, {
+      saved = await callPhaseG(saveReflectionMutation, {
         folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
         expectedRevision: voidRevision.value,
         reflection,
