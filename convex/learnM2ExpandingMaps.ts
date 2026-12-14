@@ -258,7 +258,7 @@ async function isSourceSnapshotCleanLiveInTx(
   const identity = snapshot?.sourceIdentityId ? await ctx.db.get(snapshot.sourceIdentityId) : null
   const canonicallyWithdrawn = snapshot !== null
     && snapshot.rightsStatus === 'permitted'
-    && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid })
+    && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid, forceCanonicalCheck: true })
   if (canonicallyWithdrawn || isSnapshotWithdrawnOrProhibited(snapshot, identity, userId)) {
     return { live: false, withdrawn: true }
   }
@@ -1211,6 +1211,14 @@ async function buildReplayAdvanceResponseInTx(
   }> = []
   const replayCarriedPrereqs: M2CarriedPrerequisiteSummary[] = []
 
+  const liveCarriedByPair = new Map<string, M2CarriedPrerequisiteSummary>()
+  for (const prereq of snapshot.readinessResult.carriedPrerequisites) {
+    liveCarriedByPair.set(
+      `${prereq.sourceMappingId}|${prereq.sourceObjectiveId}|${prereq.conceptId}|${prereq.capabilityId}`,
+      prereq,
+    )
+  }
+
   for (const mapping of childMappingsRaw.slice(0, LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint)) {
     if (
       mapping.userId !== userId
@@ -1223,6 +1231,10 @@ async function buildReplayAdvanceResponseInTx(
     ) {
       continue
     }
+    const livePrereq = liveCarriedByPair.get(
+      `${String(mapping.cloneSourceMappingId)}|${String(mapping.cloneSourceObjectiveId)}|${String(mapping.conceptId)}|${String(mapping.capabilityId)}`,
+    )
+    if (!livePrereq) continue
     const [concept, capability] = await Promise.all([
       ctx.db.get(mapping.conceptId),
       ctx.db.get(mapping.capabilityId),
@@ -1242,10 +1254,6 @@ async function buildReplayAdvanceResponseInTx(
       capabilityKey: capability.capabilityKey,
       capabilityOperation,
     })
-    const evaluatedSource = snapshot.evaluatedByObjectiveId.get(String(mapping.cloneSourceObjectiveId))
-    const replayProofTier = evaluatedSource?.readinessInput.proofTier === 'retained'
-      ? 'retained' as const
-      : 'independent' as const
     replayCarriedPrereqs.push({
       conceptId: String(concept._id),
       conceptKey: concept.conceptKey,
@@ -1253,7 +1261,7 @@ async function buildReplayAdvanceResponseInTx(
       capabilityId: String(capability._id),
       capabilityKey: capability.capabilityKey,
       capabilityOperation,
-      proofTier: replayProofTier,
+      proofTier: livePrereq.proofTier,
       sourceObjectiveId: String(mapping.cloneSourceObjectiveId),
       sourceMappingId: String(mapping.cloneSourceMappingId),
     })

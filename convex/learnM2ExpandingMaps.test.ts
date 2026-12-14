@@ -1560,4 +1560,223 @@ describe('5. Pre-bootstrap fail-closed users check, rollback owner export & acco
     expect(remaining.bProfiles).toHaveLength(1)
     expect(remaining.bVoids).toHaveLength(1)
   })
+
+  test('Stage A F1: unmarked legacy public web snapshot (lacking publicAccess & publicRightsKey, Phase G off) fails closed after canonical withdrawal', async () => {
+    const t = convexTest(schema, modules)
+    await seedEntitledOwner(t, OWNER_A)
+    const legacyUrl = 'https://legacy-oer.example.org/unmarked-mechanics'
+
+    const seeded = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(m.learningVoidId, {
+        status: 'completed',
+        activeBlueprintRevisionId: m.scope.blueprintRevisionId,
+      })
+      const webIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        origin: 'user_url',
+        externalKey: legacyUrl,
+        canonicalUrl: legacyUrl,
+        publicLocator: new URL(legacyUrl).origin,
+        privateLocator: legacyUrl,
+        title: 'Unmarked Legacy Web Source',
+      })
+      // Deliberately omit `publicAccess`, `publicRightsKey`, and `publicRightsRevision`
+      const legacySnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        sourceIdentityId: webIdentityId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        contentHash: DIGEST_A,
+        publicLocator: new URL(legacyUrl).origin,
+        privateLocator: legacyUrl,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER_A.tokenIdentifier,
+        objectiveId: m.scope.objectiveId,
+        sourceSnapshotId: legacySnapId,
+        coverage: 'strong',
+      })
+      const indepAt = BASE_TIME - 2 * DAY_MS
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A.tokenIdentifier,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        objectiveId: m.scope.objectiveId,
+        state: 'independent',
+        firstIndependentPassAt: indepAt,
+        lastAttemptAt: indepAt,
+        updatedAt: indepAt,
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A.tokenIdentifier,
+        blueprintRevisionId: m.scope.blueprintRevisionId,
+        objectiveId: m.scope.objectiveId,
+        kind: 'independent_application',
+        attemptedAt: indepAt,
+        idempotencyKey: 'legacy-unmarked-pass',
+        serverScorePercent: 92,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        sourceSnapshotIdsJson: JSON.stringify([legacySnapId]),
+        masteryStateBefore: 'learning',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+      })
+      return { learningVoidId: m.learningVoidId }
+    })
+
+    const asA = t.withIdentity(OWNER_A)
+    const before = await asA.query(api.learnM2ExpandingMaps.getMissionProgressionProposal, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(before.enabled).toBe(true)
+    if (!before.enabled) throw new Error('expected enabled')
+    expect(before.readiness.eligibleForProgression).toBe(true)
+    expect(before.readiness.verifiedCapabilityCount).toBe(1)
+
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [legacyUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 1_000,
+      })
+    })
+
+    const after = await asA.query(api.learnM2ExpandingMaps.getMissionProgressionProposal, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(after.enabled).toBe(true)
+    if (!after.enabled) throw new Error('expected enabled')
+    expect(after.readiness.eligibleForProgression).toBe(false)
+    expect(after.readiness.verifiedCapabilityCount).toBe(0)
+    expect(after.readiness.excludedWithdrawnCount).toBe(1)
+
+    await expect(asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'adv-legacy-unmarked-after-withdraw',
+      parentLifecycleAfterAdvance: 'maintenance',
+    })).rejects.toThrow(/not eligible to advance/u)
+  })
+
+  test('Stage A F2: replay preserves child identity while filtering stale carried prerequisites after withdrawal, mapping revocation, or scoped-proof revocation (never inventing independent tier)', async () => {
+    const t = convexTest(schema, modules)
+    const seeded = await seedCompletedMissionFixture(t, OWNER_A, {
+      title: 'Replay Authority Subject',
+      depth: 'working',
+      proofTier: 'retained',
+      mappingRelation: 'exact',
+      mappingState: 'approved',
+    })
+    const asA = t.withIdentity(OWNER_A)
+
+    const initial = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'replay-f2-key',
+      parentLifecycleAfterAdvance: 'maintenance',
+      nowUtcMs: BASE_TIME,
+    })
+    expect(initial.enabled).toBe(true)
+    if (!initial.enabled) throw new Error('expected enabled')
+    expect(initial.replayed).toBe(false)
+    expect(initial.inheritedConceptMappings).toHaveLength(1)
+    expect(initial.nextLevelSpec.carriedPrerequisites).toHaveLength(1)
+    expect(initial.nextLevelSpec.carriedPrerequisites[0]?.proofTier).toBe('retained')
+
+    // Case A: revoke authoritative scoped ladder proof -> replay keeps childLearningVoidId
+    // but drops carried prerequisite and NEVER invents proofTier:'independent'.
+    await t.run(async (ctx) => {
+      const ladders = await ctx.db
+        .query('learnMasteryLadderRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objectiveId),
+        )
+        .collect()
+      for (const row of ladders) {
+        await ctx.db.patch(row._id, {
+          rung: 'practising',
+          liveReadiness: false,
+          updatedAt: BASE_TIME + 500,
+        })
+      }
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objectiveId),
+        )
+        .collect()
+      for (const rec of records) {
+        await ctx.db.patch(rec._id, { state: 'learning', updatedAt: BASE_TIME + 500 })
+      }
+    })
+
+    const replayAfterProofRevoke = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'replay-f2-key',
+      parentLifecycleAfterAdvance: 'maintenance',
+      nowUtcMs: BASE_TIME + 1_000,
+    })
+    expect(replayAfterProofRevoke.enabled).toBe(true)
+    if (!replayAfterProofRevoke.enabled) throw new Error('expected enabled')
+    expect(replayAfterProofRevoke.replayed).toBe(true)
+    expect(replayAfterProofRevoke.childLearningVoidId).toBe(initial.childLearningVoidId)
+    expect(replayAfterProofRevoke.inheritedConceptMappings).toEqual([])
+    expect(replayAfterProofRevoke.nextLevelSpec.carriedPrerequisites).toEqual([])
+
+    // Case B: restore proof, then dispute/revoke source concept mapping -> replay also filters it out.
+    await t.run(async (ctx) => {
+      const ladders = await ctx.db
+        .query('learnMasteryLadderRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objectiveId),
+        )
+        .collect()
+      for (const row of ladders) {
+        await ctx.db.patch(row._id, {
+          rung: 'retained',
+          liveReadiness: true,
+          updatedAt: BASE_TIME + 1_500,
+        })
+      }
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+          q.eq('userId', OWNER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objectiveId),
+        )
+        .collect()
+      for (const rec of records) {
+        await ctx.db.patch(rec._id, { state: 'retained', updatedAt: BASE_TIME + 1_500 })
+      }
+      await ctx.db.patch(seeded.mappingId!, { state: 'disputed', updatedAt: BASE_TIME + 1_500 })
+    })
+
+    const replayAfterMappingDispute = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'replay-f2-key',
+      parentLifecycleAfterAdvance: 'maintenance',
+      nowUtcMs: BASE_TIME + 2_000,
+    })
+    expect(replayAfterMappingDispute.enabled).toBe(true)
+    if (!replayAfterMappingDispute.enabled) throw new Error('expected enabled')
+    expect(replayAfterMappingDispute.replayed).toBe(true)
+    expect(replayAfterMappingDispute.childLearningVoidId).toBe(initial.childLearningVoidId)
+    expect(replayAfterMappingDispute.inheritedConceptMappings).toEqual([])
+    expect(replayAfterMappingDispute.nextLevelSpec.carriedPrerequisites).toEqual([])
+  })
 })
