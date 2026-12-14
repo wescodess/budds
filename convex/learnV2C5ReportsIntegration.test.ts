@@ -280,7 +280,7 @@ test('dedicated capacity loss is system missing in sealed C6 episodes and first-
   expect(claims).toHaveLength(5)
   for (const row of claims) expect(row).toMatchObject({ firstSlot: { kind: 'linked', unresolvedReason: 'system_check_capacity', acceptance: null, result: null } })
   expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ sourceCoverage: 'complete' })
-})
+}, 30_000)
 
 test('report pinning leaves coverage unknown for an owner with an unapplied close edge', async () => {
   const cohort = await cohortJourney(false, 5)

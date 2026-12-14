@@ -988,4 +988,61 @@ describe('ready V2 adaptive Canvas', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  test('ordinary Canvas attaches, stages, and scores when measurement responses capability is enabled without a measurement family', async () => {
+    measurementPolicy.responses = true
+    await approveSyntheticPilot()
+    process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST = 'adaptive-v2-pilot.v1'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    process.env.CF_ACCOUNT_ID = 'test-account'
+    process.env.CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+    const provider = vi.fn(async () => new Response(JSON.stringify({ id: 'canvas-score-responses-on', model: 'test/mastery-model', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'accuracy', awarded: true }], misconceptionTags: [] }) } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', provider)
+    try {
+      const { t, owner, ids } = await fixture()
+      const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-responses-on-attach-0001' })
+      expect(attached).toMatchObject({ kind: 'attached', replayed: false })
+      if (attached.kind !== 'attached') throw new Error('Expected ordinary Canvas attachment under responses=true')
+      expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'ready' })
+      await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'canvas-responses-on-start-0001' })
+      const staged = await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: attached.threadId, activityId: attached.activityId, studySessionId: ids.studySessionId, expectedSessionRevision: 3, expectedRevision: 2, response: 'Earth attracts the apple.', confidence: 4, idempotencyKey: 'canvas-responses-on-stage-0001' })
+      expect(staged).toMatchObject({ kind: 'ok' })
+      const scored = await owner.action(api.learnAdaptive.submitResponse, { threadId: attached.threadId, activityId: attached.activityId, studySessionId: ids.studySessionId, expectedSessionRevision: 3, expectedContentRevision: 1, expectedPlanRecordRevision: 5, expectedBlueprintRecordRevision: 3, response: 'Earth attracts the apple.', confidence: 4, idempotencyKey: 'canvas-responses-on-score-0001' })
+      expect(scored).toMatchObject({ kind: 'accepted', status: 'completed' })
+      expect(provider).toHaveBeenCalledTimes(1)
+      expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'feedback' })
+      const attempts = await t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect())
+      expect(attempts).toHaveLength(1)
+    }
+    finally {
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest)
+      delete process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
+      delete process.env.OPENROUTER_API_KEY
+      delete process.env.CF_ACCOUNT_ID
+      delete process.env.CLOUDFLARE_AI_GATEWAY_ID
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test('measurement-scoped V2 rubric objective stays fail-closed on attachReadySession when responses capability is enabled', async () => {
+    measurementPolicy.responses = true
+    const { t, owner, ids } = await fixture()
+    await t.run(async ctx => {
+      const session = (await ctx.db.get(ids.studySessionId))!
+      const objective = (await ctx.db.get(session.primaryObjectiveId))!
+      await ctx.db.patch(objective._id, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v2',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Explain from the evidence.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'accuracy', description: 'Accurate explanation.', weightPercent: 100 }],
+          essentialCriterionKeys: ['accuracy'],
+        },
+      })
+    })
+    const result = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId, expectedSessionRevision: 2, idempotencyKey: 'canvas-v2-rubric-closed-0001' })
+    expect(result).toMatchObject({ kind: 'not_admitted', observations: 'no_observations' })
+  })
 })

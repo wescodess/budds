@@ -1996,15 +1996,30 @@ export const submitResponse = pilotAction({
       if (status.kind === 'denied') {
         return { kind: 'denied' as const, code: 'adaptive_gate_unavailable', message: 'Adaptive Learn is unavailable.', retryable: false, fallbackRoute: status.fallbackRoute }
       }
-      return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+      if (args.assessmentOpportunityId !== undefined
+        || args.studySessionId === undefined || args.expectedSessionRevision === undefined || args.expectedContentRevision === undefined
+        || args.expectedPlanRecordRevision === undefined || args.expectedBlueprintRecordRevision === undefined
+        || args.response === undefined || args.confidence === undefined) {
+        return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+      }
     }
     const { threadId, activityId, studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey } = args
     if (studySessionId === undefined || expectedSessionRevision === undefined || expectedContentRevision === undefined
       || expectedPlanRecordRevision === undefined || expectedBlueprintRecordRevision === undefined || response === undefined || confidence === undefined) throw new Error('Canvas scoring request is incomplete')
-    const result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
-      studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
-    }, { assessmentOpportunityId: args.assessmentOpportunityId,
-      adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
+    let result: Awaited<ReturnType<typeof submitMasteryAttemptForOwner>>
+    try {
+      result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
+        studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
+      }, { assessmentOpportunityId: args.assessmentOpportunityId,
+        adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
+    }
+    catch (error) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && error instanceof Error
+        && error.message.includes('Saved submission and verified execution receipt required')) {
+        return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+      }
+      throw error
+    }
     const admission = toAdaptiveSubmissionAdmission(result)
     if (admission.kind === 'denied' && admission.code === 'adaptive_gate_unavailable') {
       const status: AdaptiveLearnPublicStatus = await ctx.runQuery(api.learnAdaptiveAccess.adaptiveStatus, {})

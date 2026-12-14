@@ -2148,18 +2148,63 @@ export async function attachReadySessionLegacyInTx(
 // thread from an owned ready session; need-first draft promotion is a separate
 // continuation and must not be inferred from the matching title or folder.
 // The client chooses a session, never a plan, evidence reference, provider, or score.
+async function hasCanvasMeasurementScope(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+): Promise<boolean> {
+  if (session.assessmentOpportunityId !== undefined || session.assessmentPurpose !== undefined || hasStoredPilotScope(session)) {
+    return true
+  }
+  const boundOpportunity = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
+    .first()
+  if (boundOpportunity) return true
+  const revision = await ctx.db.get(session.studyPlanRevisionId)
+  if (!revision || revision.userId !== userId || !revision.blueprintRevisionId) return true
+  const [learningVoid, blueprint, objective] = await Promise.all([
+    ctx.db.get(revision.learningVoidId),
+    ctx.db.get(revision.blueprintRevisionId),
+    ctx.db.get(session.primaryObjectiveId),
+  ])
+  if (!learningVoid || learningVoid.userId !== userId
+    || !blueprint || blueprint.userId !== userId
+    || !objective || objective.userId !== userId) {
+    return true
+  }
+  if (hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)
+    || (typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null && objective.assessmentContract.version === 'learn-v2.assessment.v2')) {
+    return true
+  }
+  const [family, assignment] = await Promise.all([
+    ctx.db.query('learnMeasurementFamilies')
+      .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id))
+      .first(),
+    ctx.db.query('learnMeasurementAssignments')
+      .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id))
+      .first(),
+  ])
+  return Boolean(family || assignment)
+}
+
 const attachCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnAdaptiveCanvas:attachWithinBudget'), args), {
   args: canvasAttachmentArgs,
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const access = await requireAdaptiveRootAccess(ctx)
       const userId = access.userId
+      const rawCtx = ctx
       ctx = measurementReadContext(ctx, userId)
       const session = await getLearnSession(ctx, args.studySessionId)
       if (session?.userId === userId && !isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' })) {
         return canvasUnavailable('unavailable')
       }
       if (session?.userId === userId && !session.assessmentOpportunityId) {
+        if (!await hasCanvasMeasurementScope(ctx, userId, session)) {
+          return (await attachReadySessionLegacyCore(rawCtx, args, access, LEGACY_TEACHING_REGISTRATION))!
+        }
         const prepared = await prepareCanvasSessionForOwner(ctx, { ...args, idempotencyKey: `canvas_prepare_${(await privacyDigest(args.idempotencyKey)).slice(7)}` })
         if (prepared.kind !== 'prepared') return prepared
         const opportunity = await ctx.db.get(prepared.assessmentOpportunityId)
@@ -3371,7 +3416,29 @@ class StoredCanvasSubmission extends Error {
 export const submitCanvasResponse = pilotMutation({
   args: canvasSubmission.public.args,
   handler: async (ctx, args) => {
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await canvasSubmission.public.handler(ctx, args)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      if (args.assessmentOpportunityId !== undefined) return await canvasSubmission.public.handler(ctx, args)
+      let userId: string
+      try { userId = await requireAdaptiveMutationAccess(ctx) }
+      catch { return await canvasSubmission.public.handler(ctx, args) }
+      const session = await getLearnSession(ctx, args.studySessionId)
+      const thread = await ctx.db.get(args.threadId)
+      const activity = thread?.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
+      const plan = session ? await ctx.db.get(session.studyPlanRevisionId) : null
+      const stablePlan = plan ? await ctx.db.get(plan.studyPlanId) : null
+      const planAuthorityValid = Boolean(
+        session && plan && stablePlan && plan.userId === userId && stablePlan.userId === userId
+        && (stablePlan.activeRevisionId === plan._id && plan.status === 'accepted'
+          || await hasLearnSessionReflowAuthority(ctx, userId, session, plan)),
+      )
+      if (!session || session.userId !== userId || !thread || thread.userId !== userId
+        || !activity || activity.userId !== userId || activity.reasonCode === 'assessment_check'
+        || !planAuthorityValid
+        || await hasCanvasAssessment(ctx, userId, args.threadId)
+        || await hasCanvasMeasurementScope(ctx, userId, session)) {
+        return await canvasSubmission.public.handler(ctx, args)
+      }
+    }
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
     const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`

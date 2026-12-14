@@ -1219,6 +1219,35 @@ export const beginMasteryScoring = internalMutation({
         if (refused) return refused
         throw new Error('Saved submission and verified execution receipt required')
       }
+      if (args.adaptiveAdmission && LEARN_MEASUREMENT_CAPABILITIES.responses) {
+        const session = await getLearnSession(ctx, args.studySessionId)
+        if (session?.userId === args.tokenIdentifier) {
+          if (session.assessmentOpportunityId !== undefined || session.assessmentPurpose !== undefined || hasStoredPilotScope(session)) {
+            throw new Error('Saved submission and verified execution receipt required')
+          }
+          const revision = await ctx.db.get(session.studyPlanRevisionId)
+          if (revision?.userId === args.tokenIdentifier && revision.blueprintRevisionId) {
+            const [learningVoid, blueprint, objective, family, assignment] = await Promise.all([
+              ctx.db.get(revision.learningVoidId),
+              ctx.db.get(revision.blueprintRevisionId),
+              ctx.db.get(session.primaryObjectiveId),
+              ctx.db.query('learnMeasurementFamilies')
+                .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+                  q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', revision.blueprintRevisionId!).eq('objectiveId', session.primaryObjectiveId))
+                .first(),
+              ctx.db.query('learnMeasurementAssignments')
+                .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+                  q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', revision.blueprintRevisionId!).eq('objectiveId', session.primaryObjectiveId))
+                .first(),
+            ])
+            if (hasStoredPilotScope(learningVoid) || hasStoredPilotScope(blueprint)
+              || (typeof objective?.assessmentContract === 'object' && objective.assessmentContract !== null && objective.assessmentContract.version === 'learn-v2.assessment.v2')
+              || family || assignment) {
+              throw new Error('Saved submission and verified execution receipt required')
+            }
+          }
+        }
+      }
     }
     const fingerprints = await requestFingerprints(args)
     const readReservationScope = async () => {
@@ -1905,17 +1934,19 @@ export async function submitMasteryAttemptForOwner(
     const reservation = assessmentOpportunityId
       ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptStoredTodayMasterySubmission,
         { ...submission, assessmentOpportunityId }) }
-      : LEARN_MEASUREMENT_CAPABILITIES.scoring
-        ? await (async () => {
-            try {
-              return { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
-            }
-            catch (error) {
-              if (!isConvexMutationErrorMessage(error, 'Learn assessment opportunity unavailable')) throw error
-              return await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
-            }
-          })()
-        : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+      : adaptiveAdmission && LEARN_MEASUREMENT_CAPABILITIES.responses
+        ? await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+        : LEARN_MEASUREMENT_CAPABILITIES.scoring
+          ? await (async () => {
+              try {
+                return { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
+              }
+              catch (error) {
+                if (!isConvexMutationErrorMessage(error, 'Learn assessment opportunity unavailable')) throw error
+                return await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+              }
+            })()
+          : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
     if (reservation.kind === 'sealed' || reservation.kind === 'stored_today') {
       const accepted = reservation.receipt
       if (accepted?.kind === 'retryable') return { status: 'blocked', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: true }
