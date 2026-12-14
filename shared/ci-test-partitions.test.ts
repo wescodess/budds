@@ -458,7 +458,7 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
     expect(testUnit).toBeDefined()
     expect(testUnit.body).toMatch(/shard:\s*\[1,\s*2,\s*3,\s*4\]/u)
     expect(testUnit.body).toContain('node scripts/ci-test-partitions.mjs run-unit-shard "${{ matrix.shard }}"')
-    expect(testUnit.body).toContain('fetch-depth: ${{ matrix.shard == 1 && \'0\' || \'1\' }}')
+    expect(testUnit.body).toContain('fetch-depth: 0')
     expect(testUnit.body).toContain('node scripts/verify-learn-v2-parity-goldens.mjs')
     expect(testUnit.body).not.toMatch(/\s-t\s|--testNamePattern/u)
 

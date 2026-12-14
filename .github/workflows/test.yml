@@ -129,7 +129,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: ${{ matrix.shard == 1 && '0' || '1' }}
+          fetch-depth: 0
       - name: Install pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -361,8 +361,8 @@ jobs:
           test "$CLASSIFY_RESULT" = 'success'
           if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
             echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
-            [[ "$UNIT_RESULT" = 'skipped' || "$UNIT_RESULT" = 'success' ]]
-            [[ "$COMPONENT_PARITY_RESULT" = 'skipped' || "$COMPONENT_PARITY_RESULT" = 'success' ]]
+            if [[ "$UNIT_RESULT" != 'skipped' && "$UNIT_RESULT" != 'success' ]]; then exit 1; fi
+            if [[ "$COMPONENT_PARITY_RESULT" != 'skipped' && "$COMPONENT_PARITY_RESULT" != 'success' ]]; then exit 1; fi
           else
             test "$UNIT_RESULT" = 'success'
             test "$COMPONENT_PARITY_RESULT" = 'success'
@@ -470,7 +470,7 @@ jobs:
           test "$CLASSIFY_RESULT" = 'success'
           if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
             echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
-            [[ "$SHARDS_RESULT" = 'skipped' || "$SHARDS_RESULT" = 'success' ]]
+            if [[ "$SHARDS_RESULT" != 'skipped' && "$SHARDS_RESULT" != 'success' ]]; then exit 1; fi
           else
             test "$SHARDS_RESULT" = 'success'
           fi
@@ -595,7 +595,7 @@ jobs:
           test "$CLASSIFY_RESULT" = 'success'
           if [[ "$INERT_DOCS_ONLY" = 'true' ]]; then
             echo '- Mode: Fast path (inert docs only)' >> "$GITHUB_STEP_SUMMARY"
-            [[ "$BROWSER_MATRIX_RESULT" = 'skipped' || "$BROWSER_MATRIX_RESULT" = 'success' ]]
+            if [[ "$BROWSER_MATRIX_RESULT" != 'skipped' && "$BROWSER_MATRIX_RESULT" != 'success' ]]; then exit 1; fi
           else
             test "$BROWSER_MATRIX_RESULT" = 'success'
           fi
