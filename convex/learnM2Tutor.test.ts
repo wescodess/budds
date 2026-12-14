@@ -1452,4 +1452,84 @@ describe('convex/learnM2Tutor — pre-bootstrap owner stamp, rollback ZIP export
     expect(JSON.stringify(exportedPage.page)).not.toContain('TURN1_DERIVED_SECRET')
     expect(JSON.stringify(exportedPage.page)).not.toContain('TURN2_FOLLOWUP_DERIVED_SECRET')
   }, 45_000)
+
+  test('Stage B P1: blocks non-space-delimited CJK (independent_application) and symbol-only (assessment_prompt) held-out prompts across all output surfaces, live history, and rollback export', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    await t.run(async (ctx) => {
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_A.tokenIdentifier,
+        sessionContentId: fixture.sessionContentId,
+        order: 9,
+        kind: 'independent_application',
+        content: '计算37×19',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_A.tokenIdentifier,
+        sessionContentId: fixture.sessionContentId,
+        order: 10,
+        kind: 'assessment_prompt',
+        content: '▲ ● ▲ ● ?',
+      })
+    })
+
+    const leakAttempts = [
+      { action: 'explain_simpler' as const, tutorResponse: '我们来计算37×19。' },
+      { action: 'show_diagram' as const, tutorResponse: 'Clean reply.', mermaidSource: 'flowchart TD\n  A[我们来计算37×19] --> B[步骤]', mermaidDescription: 'Clean diagram.' },
+      { action: 'show_diagram' as const, tutorResponse: 'Clean reply.', mermaidSource: 'flowchart TD\n  A[步骤一] --> B[步骤二]', mermaidDescription: '我们来计算37×19。' },
+      { action: 'revise_before_answer' as const, tutorResponse: 'Clean reply.', learnerPrompt: 'My draft step 1.', revisionCheckpoints: ['我们来计算37×19。'] },
+      { action: 'explain_simpler' as const, tutorResponse: 'Next shape: ▲ ● ▲ ● ?' },
+      { action: 'show_diagram' as const, tutorResponse: 'Clean reply.', mermaidSource: 'flowchart TD\n  A["Next shape: ▲ ● ▲ ● ?"] --> B[Done]', mermaidDescription: 'Clean diagram.' },
+      { action: 'show_diagram' as const, tutorResponse: 'Clean reply.', mermaidSource: 'flowchart TD\n  A[Start] --> B[End]', mermaidDescription: 'Next shape: ▲ ● ▲ ● ?' },
+      { action: 'revise_before_answer' as const, tutorResponse: 'Clean reply.', learnerPrompt: 'My draft step 1.', revisionCheckpoints: ['Next shape: ▲ ● ▲ ● ?'] },
+    ]
+
+    for (const attempt of leakAttempts) {
+      await expect(asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+        studySessionId: fixture.studySessionId,
+        action: attempt.action,
+        provenanceTier: 'T0',
+        tutorResponse: attempt.tutorResponse,
+        pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+        citedSourceSnapshotIds: [fixture.folderSnapshotId],
+        ...(attempt.learnerPrompt ? { learnerPrompt: attempt.learnerPrompt } : {}),
+        ...(attempt.mermaidSource ? { mermaidSource: attempt.mermaidSource, mermaidDescription: attempt.mermaidDescription } : {}),
+        ...(attempt.revisionCheckpoints ? { revisionCheckpoints: attempt.revisionCheckpoints } : {}),
+      })).rejects.toThrow(/Learn Standard #20/i)
+    }
+
+    // Benign control still persists cleanly.
+    await asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'Review how outer and inner derivatives combine step by step.',
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+      citedSourceSnapshotIds: [fixture.folderSnapshotId],
+    })
+
+    const ctxAfter = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(ctxAfter.enabled).toBe(true)
+    if (!ctxAfter.enabled) return
+    expect(ctxAfter.recentTurns).toHaveLength(1)
+    expect(JSON.stringify(ctxAfter.recentTurns)).not.toContain('计算37×19')
+    expect(JSON.stringify(ctxAfter.recentTurns)).not.toContain('▲ ● ▲ ● ?')
+
+    // Rollback export (M2 + Learn V2 OFF) contains zero leaked prompts.
+    m2Flags.enabled = false
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const authId = await authorizeExport(asA)
+    const exportedPage = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnSessionTutorTurns',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedPage.page).toHaveLength(1)
+    expect(JSON.stringify(exportedPage.page)).not.toContain('计算37×19')
+    expect(JSON.stringify(exportedPage.page)).not.toContain('▲ ● ▲ ● ?')
+  }, 45_000)
 })

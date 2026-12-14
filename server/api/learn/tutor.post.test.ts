@@ -687,4 +687,44 @@ describe('POST /api/learn/tutor', () => {
     expect(afterUserPayload.verifiedSources.map(s => s.sourceSnapshotId)).not.toContain(String(ids.webSnapshotId))
     expect(JSON.stringify(afterCall.messages)).not.toContain(ids.lessonHighlightText)
   })
+
+  test('Stage B P1: POST /api/learn/tutor rejects CJK and symbol-only held-out prompts across response, diagram, and checkpoints with 403 and zero persistence', async () => {
+    const { t, ids } = await seedApiFixture()
+    await t.run(async (ctx) => {
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: ids.sessionContentId,
+        order: 9,
+        kind: 'independent_application',
+        content: '计算37×19',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: ids.sessionContentId,
+        order: 10,
+        kind: 'assessment_prompt',
+        content: '▲ ● ▲ ● ?',
+      })
+    })
+
+    const payloads = [
+      { body: { studySessionId: String(ids.studySessionId), action: 'explain_simpler' }, completion: { reply: '我们来计算37×19。' } },
+      { body: { studySessionId: String(ids.studySessionId), action: 'revise_before_answer', learnerDraft: 'Step 1' }, completion: { reply: 'Check your steps.', revisionCheckpoints: ['我们来计算37×19。'] } },
+      { body: { studySessionId: String(ids.studySessionId), action: 'explain_simpler' }, completion: { reply: 'Next shape: ▲ ● ▲ ● ?' } },
+      { body: { studySessionId: String(ids.studySessionId), action: 'show_diagram' }, completion: { reply: 'Clean.', mermaidSource: 'flowchart TD\n  A[Start] --> B[End]', mermaidDescription: 'Next shape: ▲ ● ▲ ● ?' } },
+    ]
+
+    for (const item of payloads) {
+      mocks.readBody.mockResolvedValueOnce(item.body)
+      mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+        ...item.completion,
+        provenanceTier: 'T0',
+        citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+      }))
+      await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 403 })
+    }
+
+    const turns = await t.run(ctx => ctx.db.query('learnSessionTutorTurns').collect())
+    expect(turns).toHaveLength(0)
+  })
 })

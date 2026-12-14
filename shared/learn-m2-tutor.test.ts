@@ -263,6 +263,28 @@ describe('Learn Standard #20 isolation, revise_before_answer, and fresh_independ
       texts: [{ label: 'reply', text: 'Think about how each extra slice of pizza adds less satisfaction than the first slice.' }],
     })
     expect(safeProse).toEqual({ leaked: false })
+
+    // Stage B P1: non-space-delimited CJK and meaningful symbol-only held-out prompts are blocked while benign controls pass.
+    expect(detectLearnStandard20Leak({
+      heldOutPrompts: ['计算37×19'],
+      texts: [{ label: 'reply', text: '我们来计算37×19。' }],
+    })).toEqual({ leaked: true, label: 'reply', reason: 'held_out_prompt_overlap' })
+    expect(detectLearnStandard20Leak({
+      heldOutPrompts: ['计算37×19'],
+      texts: [{ label: 'reply', text: '我们来复习乘法分配律。' }],
+    })).toEqual({ leaked: false })
+    expect(detectLearnStandard20Leak({
+      heldOutPrompts: ['▲ ● ▲ ● ?'],
+      texts: [{ label: 'reply', text: 'Next shape: ▲ ● ▲ ● ?' }],
+    })).toEqual({ leaked: true, label: 'reply', reason: 'held_out_prompt_overlap' })
+    expect(detectLearnStandard20Leak({
+      heldOutPrompts: ['▲ ● ▲ ● ?'],
+      texts: [{ label: 'reply', text: 'Next shape: ▲●▲●?' }],
+    })).toEqual({ leaked: true, label: 'reply', reason: 'held_out_prompt_overlap' })
+    expect(detectLearnStandard20Leak({
+      heldOutPrompts: ['▲ ● ▲ ● ?', '?', 'cat'],
+      texts: [{ label: 'reply', text: 'Can you spot the repeating category pattern?' }],
+    })).toEqual({ leaked: false })
   })
 
   test('validates revise_before_answer drafts and fresh_independent_problem eligibility', () => {

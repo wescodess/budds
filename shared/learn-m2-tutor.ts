@@ -396,6 +396,13 @@ export function stripLearnStandard20ForbiddenFields<T>(value: T): T {
   return out as T
 }
 
+const NON_SPACE_DELIMITED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
+const NON_ASCII_SYMBOL_RE = /[^\x20-\x7E]/
+
+function normalizeHeldOutLiteral(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
 export type LearnStandard20LeakResult =
   | { leaked: false }
   | {
@@ -434,9 +441,23 @@ export function detectLearnStandard20Leak(input: {
     }
   }
 
-  const normalizedHeldOut = (input.heldOutPrompts ?? [])
-    .map(prompt => tokenizeNormalized(prompt).join(' '))
-    .filter(phrase => phrase.length > 0)
+  const normalizedHeldOut: string[] = []
+  const literalHeldOut: Array<{ spaced: string, compact: string | null }> = []
+  for (const prompt of input.heldOutPrompts ?? []) {
+    const tokens = tokenizeNormalized(prompt)
+    const tokenPhrase = tokens.join(' ')
+    if (tokenPhrase.length > 0) {
+      normalizedHeldOut.push(tokenPhrase)
+    }
+    const literal = normalizeHeldOutLiteral(prompt)
+    if (!literal) continue
+    const compact = literal.replace(/\s+/g, '')
+    const isSymbolOnly = tokens.length === 0 && (compact.length >= 2 || NON_ASCII_SYMBOL_RE.test(compact))
+    const hasNonSpaceScript = NON_SPACE_DELIMITED_SCRIPT_RE.test(literal)
+    if (isSymbolOnly || hasNonSpaceScript) {
+      literalHeldOut.push({ spaced: literal, compact: compact.length >= 2 ? compact : null })
+    }
+  }
   const normalizedCanaries = (input.answerKeyCanaries ?? [])
     .map(canary => tokenizeNormalized(canary).join(' '))
     .filter(phrase => phrase.length >= 10)
@@ -458,6 +479,22 @@ export function detectLearnStandard20Leak(input: {
           leaked: true,
           label: entry.label,
           reason: 'held_out_prompt_overlap',
+        }
+      }
+    }
+    if (literalHeldOut.length > 0) {
+      const normalizedLiteralText = normalizeHeldOutLiteral(entry.text)
+      const compactLiteralText = normalizedLiteralText.replace(/\s+/g, '')
+      for (const heldOut of literalHeldOut) {
+        if (
+          normalizedLiteralText.includes(heldOut.spaced)
+          || (heldOut.compact !== null && compactLiteralText.includes(heldOut.compact))
+        ) {
+          return {
+            leaked: true,
+            label: entry.label,
+            reason: 'held_out_prompt_overlap',
+          }
         }
       }
     }
