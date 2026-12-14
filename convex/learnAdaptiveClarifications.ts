@@ -1,12 +1,17 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
-import { mutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { getLiveFolder } from './lib/folderAncestry'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
-import { adaptiveIntent, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
+import {
+  clarificationResolutionValidator,
+  initialDecisionSummaryValidator,
+} from './lib/learnV2TeachingSlice4Validators'
 import {
   CLARIFICATION_TEMPLATE_VERSION,
   INITIAL_DECISION_VERSION,
@@ -46,16 +51,16 @@ function decisionInput(thread: Doc<'learningThreads'>): InitialDecisionInput {
   }
 }
 
-async function requireLiveSourceAnchor(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string) {
+async function requireLiveSourceAnchor(ctx: MutationCtx, thread: Doc<'learningThreads'>, userId: string, teachingGuard?: VersionedTeachingTxGuard) {
   if (thread.sourceScope.kind === 'folder') {
     const folder = await getLiveFolder(ctx, userId, thread.sourceScope.sourceId as Id<'folders'>)
-    if (!folder) throw new Error('Selected source is unavailable')
+    if (!folder || (teachingGuard && hasStoredPilotScope(folder))) throw new Error('Selected source is unavailable')
   }
   if (thread.sourceScope.kind === 'document') {
     const document = await ctx.db.get(thread.sourceScope.sourceId as Id<'documents'>)
     if (!document || document.userId !== userId) throw new Error('Selected source is unavailable')
     const folder = await getLiveFolder(ctx, userId, document.folderId)
-    if (!folder) throw new Error('Selected source is unavailable')
+    if (!folder || (teachingGuard && hasStoredPilotScope(folder))) throw new Error('Selected source is unavailable')
   }
 }
 
@@ -73,17 +78,21 @@ async function assertBeforeFirstMove(ctx: MutationCtx, thread: Doc<'learningThre
   if (activity) throw new Error('Initial clarification is unavailable after the first activity')
 }
 
-export const prepareInitialDecision = mutation({
-  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
+export async function prepareInitialDecisionInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, expectedRevision: number, idempotencyKey: string },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  return await executeAdaptiveThreadCommand(ctx, {
     ...args,
+    ...(teachingGuard ? { teachingGuard } : {}),
     commandName: 'prepareInitialDecision',
     payload: {},
     apply: async (commandCtx, thread, userId) => {
       assertPreparatoryLifecycle(thread)
       await assertBeforeFirstMove(commandCtx, thread)
       if (thread.initialDecision) throw new Error('Initial decision is already prepared')
-      await requireLiveSourceAnchor(commandCtx, thread, userId)
+      await requireLiveSourceAnchor(commandCtx, thread, userId, teachingGuard)
       const inputSnapshot = decisionInput(thread)
       const selected = selectInitialDecision(inputSnapshot)
       const now = Date.now()
@@ -102,20 +111,29 @@ export const prepareInitialDecision = mutation({
       await commandCtx.db.patch(thread._id, { initialDecision, revision, updatedAt: now })
       return { value: projectDecision(initialDecision), revision }
     },
-  }),
+  })
+}
+
+export const prepareInitialDecision = mutation({
+  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string() },
+  handler: async (ctx, args) => await prepareInitialDecisionInTx(ctx, args),
 })
 
-const clarificationResolutionValidator = v.union(
-  v.object({ kind: v.literal('answer'), answer: v.string() }),
-  v.object({ kind: v.literal('skip') }),
-)
-
-export const resolveClarification = mutation({
-  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string(), resolution: clarificationResolutionValidator },
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
+export async function resolveClarificationInTx(
+  ctx: MutationCtx,
+  args: {
+    threadId: Id<'learningThreads'>
+    expectedRevision: number
+    idempotencyKey: string
+    resolution: { kind: 'answer', answer: string } | { kind: 'skip' }
+  },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  return await executeAdaptiveThreadCommand(ctx, {
     threadId: args.threadId,
     expectedRevision: args.expectedRevision,
     idempotencyKey: args.idempotencyKey,
+    ...(teachingGuard ? { teachingGuard } : {}),
     commandName: 'resolveClarification',
     payload: { resolution: args.resolution },
     apply: async (commandCtx, thread) => {
@@ -140,27 +158,47 @@ export const resolveClarification = mutation({
       })
       return { value: projectDecision(initialDecision), revision }
     },
-  }),
+  })
+}
+
+export const resolveClarification = mutation({
+  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string(), resolution: clarificationResolutionValidator },
+  handler: async (ctx, args) => await resolveClarificationInTx(ctx, args),
 })
+
+export async function getInitialDecisionInTx(
+  ctx: QueryCtx,
+  threadId: Id<'learningThreads'>,
+  userId: string,
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  const thread = await ctx.db.get(threadId)
+  if (!thread || thread.userId !== userId || !thread.initialDecision) return null
+  if (teachingGuard) {
+    const decision = teachingGuard.resolveContinue({
+      rawRefs: [thread.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(thread),
+      surface: 'canvas',
+    })
+    if (!decision.allowed || thread.deletionStartedAt !== undefined) return null
+  }
+  else if (!isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' }) || (LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined)) {
+    return null
+  }
+  return {
+    ...projectDecision(thread.initialDecision),
+    originalNeed: thread.originalNeed,
+    outcome: thread.outcome ?? thread.originalNeed,
+    intent: thread.intent,
+    revision: thread.revision,
+  }
+}
 
 export const getInitialDecision = query({
   args: { threadId: v.id('learningThreads') },
-  returns: v.union(v.object({ decisionVersion: v.literal('learn-adaptive.initial-decision.v1'),
-    status: disclosureLiterals(['not_required', 'pending', 'answered', 'skipped']),
-    reasonCode: disclosureLiterals(['outcome_needed_for_first_move', 'declared_inputs_sufficient', 'evidence_requires_recovery']),
-    continuationKind: disclosureLiterals(['ready_v2', 'standalone_non_factual', 'preparing_non_factual', 'evidence_recovery']),
-    question: v.optional(v.object({ key: v.literal('useful_outcome'), templateVersion: v.literal('learn-adaptive.clarification-templates.v1'), prompt: v.string(), help: v.string() })),
-    originalNeed: v.string(), outcome: v.string(), intent: adaptiveIntent, revision: v.number() }), v.null()),
+  returns: v.union(initialDecisionSummaryValidator, v.null()),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' }) || LEARN_MEASUREMENT_CAPABILITIES.responses && thread.deletionStartedAt !== undefined || !thread.initialDecision) return null
-    return {
-      ...projectDecision(thread.initialDecision),
-      originalNeed: thread.originalNeed,
-      outcome: thread.outcome ?? thread.originalNeed,
-      intent: thread.intent,
-      revision: thread.revision,
-    }
+    return await getInitialDecisionInTx(ctx, args.threadId, userId)
   },
 })

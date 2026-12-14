@@ -1,6 +1,10 @@
 import { api } from '#convex/api'
+import type { LearnTeachingContract } from '~/utils/learn-v2-teaching-router'
 
-type LearnV2AccessStatus = { kind: 'allowed' | 'denied' }
+type LearnV2AccessStatus = {
+  kind: 'allowed' | 'denied'
+  teachingExecution?: { arm: 'treatment', contract: LearnTeachingContract }
+}
 
 export function useLearnV2Access() {
   const nuxtApp = import.meta.client ? useNuxtApp() : null
@@ -26,6 +30,14 @@ export function useLearnV2Access() {
     () => !convexAuthReady.value
       || (convexAuthenticated.value && access.pending.value),
   )
+  // Server-authorized routing hint: present only for enrolled approved treatment
+  // accounts while admission is open. Ordinary and off-mode accounts get `null`.
+  const treatmentContract = computed<LearnTeachingContract | null>(() => {
+    const status = access.data.value as LearnV2AccessStatus | undefined
+    return allowed.value && status?.kind === 'allowed' && status.teachingExecution?.arm === 'treatment'
+      ? status.teachingExecution.contract
+      : null
+  })
 
-  return { allowed, checkingAccess }
+  return { allowed, checkingAccess, treatmentContract }
 }

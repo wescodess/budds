@@ -10,13 +10,17 @@ import {
 } from './lib/learnV2TeachingRootAccess'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
-import { adaptiveDraftSummary, blueprintSummary, mapSummary, planSummary, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
+import { adaptiveDraftSummary, adaptiveIntent, adaptiveThreadSummary, blueprintSummary, mapSummary, planSummary, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
+import { adaptiveOverrideOptionValidator } from '../shared/learn-adaptive-controls'
 import { needFirstDraftArgsValidator, type NeedFirstDraftInput } from '../shared/learn-adaptive-draft'
-import { createBlueprintDraftInTx, createLearningVoidInTx, forkBlueprintDraftInTx } from './learnV2Lifecycle'
+import { createBlueprintDraftInTx, createLearningVoidInTx, forkBlueprintDraftInTx, transitionBlueprintRevisionInTx, transitionLearningVoidInTx, updateLearningVoidDraftInTx } from './learnV2Lifecycle'
+import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator } from './lib/learnV2JourneyValidators'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { upgradeLegacyCourseInTx } from './learnV2Upgrade'
 import { createThreadDraftInTx, projectAdaptiveThreadDraft } from './learnAdaptiveDrafts'
 import { attachReadySessionLegacyInTx } from './learnAdaptiveCanvas'
 import {
+  applyOverrideCommandResultValidator,
   blueprintCandidateV2Validator,
   blueprintDepthValidator,
   blueprintIntentOutcomeValidator,
@@ -26,9 +30,16 @@ import {
   blueprintSourcePolicyValidator,
   calendarProjectionSummaryValidator,
   calendarProposalSummaryValidator,
+  clarificationResolutionValidator,
   commitTreatmentBlueprintCandidateResultValidator,
+  diagnosticCanvasSummaryValidator,
+  diagnosticContinueCommandResultValidator,
+  diagnosticRenderAckResultValidator,
+  diagnosticSubmitCommandResultValidator,
   GOOGLE_CALENDAR_EVENTS_URL,
   GOOGLE_CALENDAR_FREE_BUSY_URL,
+  initialDecisionCommandResultValidator,
+  initialDecisionSummaryValidator,
   learnDispatchSlotRouteSnapshotValidator,
   mapEditCandidateValidator,
   markTreatmentBlueprintDispatchResultValidator,
@@ -39,11 +50,13 @@ import {
   schedulingInputValidator,
   schedulingReceiptValidator,
   sessionContentSummaryValidator,
+  setIntentCommandResultValidator,
   startStudySessionResultValidator,
   treatmentProjectionInputValidator,
   treatmentProjectionReservationValidator,
   treatmentSessionContentInputValidator,
   treatmentSessionContentTransitionResultValidator,
+  treatmentCanvasSummaryValidator,
   treatmentTodayResultValidator,
 } from './lib/learnV2TeachingSlice4Validators'
 import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'
@@ -2612,6 +2625,579 @@ export const getFormativeStageState = query({
       rest,
       createVersionedTeachingTxGuard(contract),
     )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+// ---------------------------------------------------------------------------
+// App routing registrations (#817). These close the gap between the shipped
+// Learn V2 frontend and the treatment arm: every ordinary `learnV2*` endpoint
+// still refuses or excludes stamped treatment rows, and each wrapper below
+// re-authorizes the caller and the stored treatment stamps on every call.
+// ---------------------------------------------------------------------------
+
+export const updateLearningVoidDraft = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.id('learningVoids'),
+    title: v.string(),
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, learningVoid: learningVoidOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const learningVoid = await updateLearningVoidDraftInTx(ctx, rest, access.userId, { kind: 'versioned', contract })
+    return learningVoid ? { status: 'ok' as const, contract, learningVoid } : unavailableResult
+  },
+})
+
+export const transitionLearningVoid = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.id('learningVoids'),
+    status: voidSummary.fields.status,
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, learningVoid: learningVoidOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const learningVoid = await transitionLearningVoidInTx(ctx, rest, access.userId, { kind: 'versioned', contract })
+    return learningVoid ? { status: 'ok' as const, contract, learningVoid } : unavailableResult
+  },
+})
+
+export const transitionBlueprintRevision = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    status: blueprintSummary.fields.status,
+    expectedRecordRevision: v.number(),
+    expectedVoidRevision: v.optional(v.number()),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('ok'), contract: learnTeachingContractValidator, blueprintRevision: blueprintRevisionOutcomeValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const blueprintRevision = await transitionBlueprintRevisionInTx(ctx, rest, access.userId, { kind: 'versioned', contract })
+    return blueprintRevision ? { status: 'ok' as const, contract, blueprintRevision } : unavailableResult
+  },
+})
+
+export const listHub = query({
+  args: {
+    contract: learnTeachingContractValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, hub: journeyHubValidator }),
+  ),
+  handler: async (ctx, { contract }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ readJourneyHub, treatmentJourneyCohort }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Journey'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const hub = await readJourneyHub(ctx, treatmentJourneyCohort(createVersionedTeachingTxGuard(contract)))
+    return { status: 'available' as const, contract, hub }
+  },
+})
+
+export const getMission = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.union(v.id('learningVoids'), v.string(), v.null()),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, mission: journeyValidator }),
+  ),
+  handler: async (ctx, { contract, learningVoidId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const [
+      { readJourneyMission, treatmentJourneyCohort },
+      { createVersionedTeachingTxGuard },
+      { withLearnReadBudget },
+      { createResponsePrivacyReadContext },
+      { hasOpenLearnHelp, inspectLearnHelpForOwner },
+      { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION },
+      { isCurrentTeachingReadScope, teachingReadScope },
+      { unavailableScope },
+      { privacyDigest },
+      { LearnTeachingScopeError },
+    ] = await Promise.all([
+      import('./learnV2Journey'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/learnV2AuthorityReads'),
+      import('./lib/learnV2PrivacyReadContext'),
+      import('./lib/learnV2HelpAdmission'),
+      import('./lib/learnV2HelpContract'),
+      import('./lib/learnV2TeachingReadScope'),
+      import('./lib/learnV2TeachingReads'),
+      import('./lib/learnV2ResponsePrivacy'),
+      import('../shared/learn-v2-errors'),
+    ])
+    const guard = createVersionedTeachingTxGuard(contract)
+    const cohort = treatmentJourneyCohort(guard)
+    const hasMissionContent = (value: Infer<typeof journeyValidator> | null) => Boolean(value?.sources.items.some(row => row.excerpt))
+    const mission = await withLearnReadBudget(ctx, async (scoped) => {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+        return await readJourneyMission(scoped, learningVoidId, cohort)
+      }
+      const privacyCtx = createResponsePrivacyReadContext(scoped, access.userId).ctx
+      const readMetadataFallback = async () => {
+        const fallback = await readJourneyMission(privacyCtx, learningVoidId, cohort, { requireBrokenCarry: true })
+        return fallback && !hasMissionContent(fallback) ? fallback : null
+      }
+      const verifiedMetadata = await readMetadataFallback()
+      if (verifiedMetadata) return verifiedMetadata
+
+      const normalizedId = typeof learningVoidId === 'string' ? privacyCtx.db.normalizeId('learningVoids', learningVoidId) : null
+      if (!normalizedId) return null
+
+      const resolveScope = () => teachingReadScope(privacyCtx, access.userId, [{ kind: 'learning_void', id: normalizedId }]).catch(unavailableScope)
+      const contextual = await hasOpenLearnHelp(privacyCtx, access.userId)
+      let scope = contextual ? await resolveScope() : null
+      const admission = contextual
+        ? await inspectLearnHelpForOwner(
+            privacyCtx,
+            access.userId,
+            {
+              version: LEARN_HELP_ADMISSION_VERSION,
+              kind: 'replay',
+              scope: scope?.references.length ? scope : null,
+              idempotencyKey: await helpAdmissionKey(`learnV2Teaching.getMission:${await privacyDigest({ learningVoidId: normalizedId })}`, 'query_read_admission'),
+            },
+            null,
+            guard,
+          )
+        : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
+
+      if (admission.status === 'denied') {
+        return await readMetadataFallback()
+      }
+
+      const redactTeachingContent = admission.status !== 'ordinary'
+      let value: Infer<typeof journeyValidator> | null
+      try {
+        value = await readJourneyMission(privacyCtx, normalizedId, cohort, { redactTeachingContent })
+      }
+      catch (error) {
+        if (error instanceof LearnTeachingScopeError) {
+          return await readMetadataFallback()
+        }
+        throw error
+      }
+      if (!value) return null
+      if (redactTeachingContent && hasMissionContent(value)) {
+        return await readMetadataFallback()
+      }
+      if (hasMissionContent(value)) {
+        if (!contextual) scope = await resolveScope()
+        if (!isCurrentTeachingReadScope(scope)) {
+          return await readMetadataFallback()
+        }
+      }
+      return value
+    }, null)
+    return mission ? { status: 'available' as const, contract, mission } : unavailableResult
+  },
+})
+
+export const getSessionCandidate = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.union(v.id('learningVoids'), v.string()),
+    studySessionId: v.union(v.id('studySessions'), v.string()),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, candidate: journeySessionCandidateValidator }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const [{ readJourneySessionCandidate, treatmentJourneyCohort }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Journey'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const candidate = await readJourneySessionCandidate(ctx, rest, treatmentJourneyCohort(createVersionedTeachingTxGuard(contract)))
+    return candidate ? { status: 'available' as const, contract, candidate } : unavailableResult
+  },
+})
+
+export const recordMeaningfulActivityStarted = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    studySessionId: v.id('studySessions'),
+    expectedContentRevision: v.number(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: v.object({ status: v.literal('recorded'), replayed: v.boolean() }),
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const [{ recordMeaningfulActivityStartedInTx }, { createVersionedTeachingTxGuard }, { hasAdaptiveExperienceAccess }] = await Promise.all([
+      import('./learnV2SessionContent'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/adaptiveLearnAccess'),
+    ])
+    if (!(await hasAdaptiveExperienceAccess(ctx, access.userId))) return unavailableResult
+    const result = await recordMeaningfulActivityStartedInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const prepareInitialDecision = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      decision: initialDecisionCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ prepareInitialDecisionInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveClarifications'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const decision = await prepareInitialDecisionInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (decision.kind === 'blocked' && decision.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, decision }
+  },
+})
+
+export const resolveClarification = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+    resolution: clarificationResolutionValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      decision: initialDecisionCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ resolveClarificationInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveClarifications'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const decision = await resolveClarificationInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (decision.kind === 'blocked' && decision.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, decision }
+  },
+})
+
+export const getInitialDecision = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      decision: initialDecisionSummaryValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, threadId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ getInitialDecisionInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveClarifications'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const decision = await getInitialDecisionInTx(ctx, threadId, access.userId, createVersionedTeachingTxGuard(contract))
+    return decision ? { status: 'available' as const, contract, decision } : unavailableResult
+  },
+})
+
+export const setIntent = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    intent: adaptiveIntent,
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: setIntentCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ setIntentInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptive'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await setIntentInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const getThread = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.union(v.id('learningThreads'), v.string()),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      thread: adaptiveThreadSummary,
+    }),
+  ),
+  handler: async (ctx, { contract, threadId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ getTreatmentThreadInTx }, { createVersionedTeachingTxGuard }, { withLearnReadBudget }] = await Promise.all([
+      import('./learnAdaptive'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/learnV2AuthorityReads'),
+    ])
+    const thread = await withLearnReadBudget(
+      ctx,
+      scoped => getTreatmentThreadInTx(scoped, threadId, access.userId, createVersionedTeachingTxGuard(contract)),
+      null,
+    )
+    return thread ? { status: 'available' as const, contract, thread } : unavailableResult
+  },
+})
+
+export const getCanvas = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      canvas: treatmentCanvasSummaryValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, threadId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ getTreatmentCanvasInTx }, { createVersionedTeachingTxGuard }, { withLearnReadBudget }] = await Promise.all([
+      import('./learnAdaptiveCanvas'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/learnV2AuthorityReads'),
+    ])
+    const canvas = await withLearnReadBudget(
+      ctx,
+      scoped => getTreatmentCanvasInTx(scoped, access.userId, threadId, createVersionedTeachingTxGuard(contract)),
+      null,
+    )
+    return canvas ? { status: 'available' as const, contract, canvas } : unavailableResult
+  },
+})
+
+export const getDiagnosticCanvas = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      diagnostic: diagnosticCanvasSummaryValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, threadId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ getDiagnosticCanvasInTx }, { createVersionedTeachingTxGuard }, { withLearnReadBudget }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/learnV2AuthorityReads'),
+    ])
+    const diagnostic = await withLearnReadBudget(
+      ctx,
+      scoped => getDiagnosticCanvasInTx(scoped, threadId, access.userId, createVersionedTeachingTxGuard(contract)),
+      null,
+    )
+    return diagnostic ? { status: 'available' as const, contract, diagnostic } : unavailableResult
+  },
+})
+
+export const continueDraft = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticContinueCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ continueDraftInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await continueDraftInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const recordDiagnosticRendered = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticRenderAckResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ recordDiagnosticRenderedInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await recordDiagnosticRenderedInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return result ? { status: 'ok' as const, contract, result } : unavailableResult
+  },
+})
+
+export const submitDiagnosticResponse = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+    expectedRevision: v.number(),
+    response: v.string(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticSubmitCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ submitDiagnosticResponseInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await submitDiagnosticResponseInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const applyOverride = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+    option: adaptiveOverrideOptionValidator,
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: applyOverrideCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ applyOverrideInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptive'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await applyOverrideInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
     return { status: 'ok' as const, contract, result }
   },
 })

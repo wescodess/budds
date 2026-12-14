@@ -883,6 +883,7 @@ learnV2Teaching
   acceptPlanPreview [shared guard]: idempotencyKey -> identifier or key, studyPlanRevisionId -> studyPlanRevisions
   acceptResponse [shared guard]: submission.idempotencyKey -> identifier or key, submission.response.target.responseSlotId -> learnResponseSlots
   admitHelp [shared guard]: idempotencyKey -> identifier or key, scope.references.id -> audioOverviewJobs, scope.references.id -> audioOverviews, scope.references.id -> conversations, scope.references.id -> courses, scope.references.id -> documents, scope.references.id -> folders, scope.references.id -> learnSourceSnapshots, scope.references.id -> learningThreads, scope.references.id -> learningVoids
+  applyOverride [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
   attachReadySession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   authorizeAssistance [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   authorizePostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, target.responseSlotId -> learnResponseSlots
@@ -890,6 +891,7 @@ learnV2Teaching
   commitTreatmentBlueprintCandidate [specific authority]: candidate.objectives.assessmentContract.essentialCriterionKeys -> identifier or key, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   completeCalibration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  continueDraft [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
   createPlanPreview [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
@@ -907,15 +909,21 @@ learnV2Teaching
   getBlueprintGenerationJob [shared guard]: jobId -> learnJobs
   getBlueprintMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
   getBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  getCanvas [shared guard]: threadId -> learningThreads
+  getDiagnosticCanvas [shared guard]: threadId -> learningThreads
   getFormativeFeedback [shared guard]: responseSlotId -> learnResponseSlots
   getFormativeStageState [shared guard]: studySessionId -> studySessions
   getIndependentApplicationPrompt [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
+  getInitialDecision [shared guard]: threadId -> learningThreads
   getLearningVoid [shared guard]: learningVoidId -> learningVoids
+  getMission [shared guard]: learningVoidId -> learningVoids
   getPlanPreview [shared guard]: studyPlanRevisionId -> studyPlanRevisions
   getPostSealCitationSource [shared guard]: postSealReference.assessmentOpportunityId -> learnAssessmentOpportunities
   getPostSealTeaching [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
   getResponseState [shared guard]: submissionId -> learnResponses, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+  getSessionCandidate [shared guard]: learningVoidId -> learningVoids, studySessionId -> studySessions
   getSessionContent [shared guard]: studySessionId -> studySessions
+  getThread [shared guard]: threadId -> learningThreads
   getThreadDraft [shared guard]: threadId -> learningThreads
   getToday [shared guard]
   getTreatmentCalibrationScoringInput [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, jobId -> learnJobs, leaseToken -> identifier or key, objectiveId -> learnObjectives
@@ -927,16 +935,20 @@ learnV2Teaching
   grantAssessmentDelivery [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   listCalendarProjections [shared guard]
   listCalendarProposals [shared guard]
+  listHub [shared guard]
   markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   markTreatmentBlueprintProviderDispatchStarted [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key, supportingSourceSnapshotIds -> learnSourceSnapshots
   openIndependentApplication [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions, teachingEpisodeId -> identifier or key
   openPostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
+  prepareInitialDecision [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   projectSession [specific authority]: studySessionId -> studySessions
   publishPostSealFeedback [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
   publishTreatmentPostSealTeaching [specific authority]: submissionId -> learnResponses
   recordAssistanceUse [shared guard]: studySessionId -> studySessions
   recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
+  recordDiagnosticRendered [shared guard]: activityId -> learningThreadActivities, threadId -> learningThreads
+  recordMeaningfulActivityStarted [shared guard]: studySessionId -> studySessions
   recordTreatmentExternalChange [shared guard]: externalEventId -> identifier or key
   recordTreatmentMasteryAttempt [specific authority]: guardResponseId -> identifier or key, idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions, tieBreakerResponseId -> identifier or key
   recoverTreatmentDueWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
@@ -946,19 +958,25 @@ learnV2Teaching
   rejectCalendarProposal [shared guard]: proposalId -> calendarReconciliationProposals
   replaceDraftMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.splitFromObjectiveKey -> identifier or key, idempotencyKey -> identifier or key
   reserveTreatmentProjection [shared guard]: externalEventId -> identifier or key, studySessionId -> studySessions, userId -> identifier or key
+  resolveClarification [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   retrySessionContentGeneration [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   scoreMasterySubmission [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
+  setIntent [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads
   startBlueprintGeneration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   startStudySession [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   submitCalibrationAttempt [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, objectiveId -> learnObjectives
+  submitDiagnosticResponse [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
   submitMasteryAttempt [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   terminalizeOpportunityAuthority [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   terminalizeResponse [shared guard]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
+  transitionBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
+  transitionLearningVoid [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   transitionTreatmentCalibrationScoring [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, objectiveId -> learnObjectives, providerResponseId -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key
   transitionTreatmentMasteryScoringJob [specific authority]: guardResponseId -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key, tieBreakerResponseId -> identifier or key
   transitionTreatmentProjection [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
   transitionTreatmentSealedMasteryScoring [specific authority]: executionId -> learnScoringExecutions, leaseToken -> identifier or key, submissionId -> learnResponses
   transitionTreatmentSessionContentJob [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
+  updateLearningVoidDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   upgradeLegacyCourse [shared guard]: idempotencyKey -> identifier or key, legacyCourseId -> courses
 
 learnV2TeachingMembership

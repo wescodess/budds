@@ -23,6 +23,7 @@ import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/compo
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import { canvasCheckBinding, type CanvasCheckProjection } from '~/utils/learn-canvas-check'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
+import { readTeachingContract, routeTeachingCommand, type LearnTeachingContract } from '~/utils/learn-v2-teaching-router'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
 import { adaptiveActivityFallbackForReason, type AdaptiveActivityValidationReason, type ValidatedAdaptiveActivityPrimitive } from '~~/shared/learn-adaptive-activity-registry'
 import { resolveAdaptiveActivityRenderer } from '~~/shared/learn-adaptive-renderer-contract'
@@ -85,6 +86,7 @@ const props = withDefaults(defineProps<{
   plainTextFallbackOnly?: boolean
   prerequisiteRecovery?: LearnSessionPrerequisiteRecoverySeam | null
   replacementRecovery?: LearnSessionReplacementRecoverySeam | null
+  accessOverride?: { checkingAccess: boolean, treatmentContract: LearnTeachingContract | null } | null
 }>(), {
   showHeader: true,
   active: true,
@@ -97,6 +99,7 @@ const props = withDefaults(defineProps<{
   plainTextFallbackOnly: false,
   prerequisiteRecovery: null,
   replacementRecovery: null,
+  accessOverride: null,
 })
 const emit = defineEmits<{
   leave: []
@@ -130,10 +133,43 @@ function isReplacementRecoveryActive() {
 const checkIdentity = useStableCheckIdentity(() => checkBinding.value)
 const checkReplaced = ref(false)
 watch(checkIdentity, (next, previous) => { if (next && previous && next !== previous) checkReplaced.value = true })
-const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
-const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
+// Treatment accounts send session commands to the versioned registrations; the
+// contract is read at call time so a late access resolution never misroutes.
+// When hosted inside void/[threadId].vue, reuse its already-resolved access
+// state instead of opening a duplicate learnV2Access.status subscription.
+const fallbackAccess = props.accessOverride === null && typeof useLearnV2Access === 'function'
+  ? useLearnV2Access()
+  : null
+const checkingAccess = computed(() =>
+  props.accessOverride !== null
+    ? props.accessOverride.checkingAccess
+    : (fallbackAccess?.checkingAccess.value ?? false),
+)
+const treatmentContract = computed(() =>
+  props.accessOverride !== null
+    ? props.accessOverride.treatmentContract
+    : (fallbackAccess?.treatmentContract.value ?? null),
+)
+const treatment = computed(() => readTeachingContract(treatmentContract))
+const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
+const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
+const treatmentStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.startStudySession) : { mutate: async () => ({}) }
+const treatmentAssistance = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordAssistanceUse) : { mutate: async () => ({}) }
+const treatmentMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const startMutation = { mutate: routeTeachingCommand(treatment,
+  (args: { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, idempotencyKey: string }) => ordinaryStart.mutate(args as never) as Promise<unknown>,
+  args => treatmentStart.mutate(args as never),
+  'result') }
+const assistanceMutation = { mutate: routeTeachingCommand(treatment,
+  (args: ReturnType<typeof studySessionAssistanceArgs>) => ordinaryAssistance.mutate(args),
+  ({ contract, studySessionId, expectedSessionRevision, kind }) => treatmentAssistance.mutate({ contract, studySessionId, expectedSessionRevision, kind } as never),
+  'result') }
 const stageMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.submitCanvasResponse) : { mutate: async () => ({}) }
-const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const ordinaryMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const meaningfulStartMutation = { mutate: routeTeachingCommand(treatment,
+  (args: { studySessionId: never, expectedContentRevision: number }) => ordinaryMeaningfulStart.mutate(args as never) as Promise<unknown>,
+  args => treatmentMeaningfulStart.mutate(args as never),
+  'result') }
 const reportRenderFailureMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.reportRenderFailure) : { mutate: async () => ({}) }
 const submitAction = import.meta.client ? useConvexAction(api.learnAdaptive.submitResponse) : { mutate: async () => ({}) }
 
@@ -492,6 +528,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
       contentRevision: props.canvas.session.contentRevision,
     }
   }
+  if (checkingAccess.value) {
+    return { started: false, reason: 'checking_access' }
+  }
   if (!isOnline.value) {
     return { started: false, reason: 'offline' }
   }
@@ -558,16 +597,18 @@ watch(
     () => props.canvas.session.studySessionId,
     () => props.canvas.status,
     started,
+    checkingAccess,
     isOnline,
     () => props.active,
     () => props.initialApplicationGrant,
     () => props.prerequisiteRecovery?.active,
   ],
-  ([proj, , status, hasStarted, online, isActive, initialGrant]) => {
+  ([proj, , status, hasStarted, isCheckingAccess, online, isActive, initialGrant]) => {
     if (
       proj?.status === 'available'
       && status === 'ready'
       && !hasStarted
+      && !isCheckingAccess
       && online
       && isActive
       && !initialGrant
@@ -587,7 +628,7 @@ const phaseDFlowCommands = computed<LearnSessionFlowCommands>(() => ({
 }))
 
 async function start() {
-  if (!isOnline.value || busy.value || started.value || props.canvas.status !== 'ready') return
+  if (!isOnline.value || checkingAccess.value || busy.value || started.value || props.canvas.status !== 'ready') return
   busy.value = true; error.value = null
   startKey.value ??= key('adaptive-canvas-start')
   try {
@@ -790,6 +831,7 @@ async function submitWithValidation() {
       :initial-application-grant="initialApplicationGrant"
       :initial-assistance-state="initialAssistanceState"
       :commands="phaseDFlowCommands"
+      :treatment-contract="treatment"
       :teaching-epoch-id="teachingEpochId"
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"
@@ -804,7 +846,7 @@ async function submitWithValidation() {
     <p v-if="showHeader" class="text-xs font-medium uppercase tracking-wide text-primary">Void · {{ canvas.thread.intent }}</p>
     <h1 v-if="showHeader" id="learn-canvas-title" class="mt-2 font-dm-sans text-3xl font-bold">{{ canvas.thread.outcome }}</h1>
     <p class="mt-2 text-sm text-muted-foreground">{{ canvas.activity.purpose }}</p>
-    <LearnAdaptiveWhyControls v-if="canvas.activity.controls" :controls="canvas.activity.controls" :thread-id="canvas.thread.id" :activity-id="canvas.activity.id" :revision="threadRevision" @revision="threadRevision = $event" />
+    <LearnAdaptiveWhyControls v-if="canvas.activity.controls" :controls="canvas.activity.controls" :thread-id="canvas.thread.id" :activity-id="canvas.activity.id" :revision="threadRevision" :treatment-contract="treatment" @revision="threadRevision = $event" />
     <p class="sr-only" aria-live="polite">{{ notice }}</p>
     <p v-if="!isOnline" role="status" class="mt-4 rounded-lg border border-amber-500/40 p-3 text-sm">A connection is required to start, get support, or submit a response.</p>
     <p v-if="error" role="alert" data-testid="learn-canvas-error" class="mt-4 rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{{ error }}</p>
@@ -830,7 +872,7 @@ async function submitWithValidation() {
           <p data-testid="learn-canvas-ready-guided-consequence" class="mt-3 rounded-lg border border-border bg-muted p-3 text-sm">Guided support: {{ renderedPrimitive.props.guidedConsequence }} The steps remain hidden until the session starts; viewing them is recorded as guided support.</p>
         </template>
       </article>
-      <button type="button" data-testid="learn-canvas-start" :disabled="busy || !isOnline" class="mt-4 min-h-11 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50" @click="start">{{ busy ? 'Starting…' : 'Start' }}</button>
+      <button type="button" data-testid="learn-canvas-start" :disabled="busy || checkingAccess || !isOnline" class="mt-4 min-h-11 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50" @click="start">{{ busy ? 'Starting…' : 'Start' }}</button>
     </div>
     <div v-else class="mt-6 space-y-5">
       <article v-if="citedExplanation" :data-testid="citedExplanation.testId" class="min-w-0 rounded-xl border border-border bg-card p-4 sm:p-5">

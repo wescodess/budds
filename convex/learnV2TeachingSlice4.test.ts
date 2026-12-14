@@ -753,6 +753,41 @@ describe('D1 Slice 4: end-to-end treatment propagation, rollback continuation, a
     })
     expect(readContent).toMatchObject({ status: 'available', content: { _id: commitContent.sessionContentId, status: 'published' } })
 
+    // #817 app routing: the versioned Today, session-candidate, hub and mission
+    // projections expose every pin the shipped frontend needs to start and submit
+    // work, while the ordinary projections keep excluding the stamped rows.
+    const session1Pins = await t.run(async (ctx) => {
+      const session = (await ctx.db.get(session1Id))!
+      const plan = (await ctx.db.get(session.studyPlanRevisionId))!
+      const blueprint = (await ctx.db.get(plan.blueprintRevisionId!))!
+      return { planRecordRevision: plan.recordRevision ?? 1, blueprintRecordRevision: blueprint.recordRevision }
+    })
+    const treatmentToday = await owner.query(api.learnV2Teaching.getToday, { contract: CONTRACT })
+    expect(treatmentToday).toMatchObject({
+      status: 'available',
+      today: {
+        kind: 'ready',
+        sessionId: session1Id,
+        sessionRevision: 2,
+        contentRevision: 1,
+        planRecordRevision: session1Pins.planRecordRevision,
+        blueprintRecordRevision: session1Pins.blueprintRecordRevision,
+      },
+    })
+    const treatmentCandidate = await owner.query(api.learnV2Teaching.getSessionCandidate, { contract: CONTRACT, learningVoidId, studySessionId: session1Id })
+    expect(treatmentCandidate).toMatchObject({
+      status: 'available',
+      candidate: { studySessionId: session1Id, sessionRevision: 2, content: { revision: 1 }, plan: { recordRevision: session1Pins.planRecordRevision }, blueprint: { recordRevision: session1Pins.blueprintRecordRevision } },
+    })
+    expect(await owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId, studySessionId: session1Id })).toBeNull()
+    expect(await owner.query(api.learnV2Teaching.listHub, { contract: CONTRACT })).toMatchObject({ status: 'available', hub: { items: [{ _id: learningVoidId }] } })
+    expect(await owner.query(api.learnV2Journey.listHub, {})).toEqual({ items: [] })
+    const treatmentMission = await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId })
+    expect(treatmentMission).toMatchObject({ status: 'available', mission: { learningVoid: { _id: learningVoidId }, currentBlueprint: { _id: blueprintRevisionId } } })
+    if (treatmentMission.status !== 'available') throw new Error('Expected treatment mission')
+    expect(treatmentMission.mission.plan.sessions.map(session => session._id)).toContain(session1Id)
+    expect(await owner.query(api.learnV2Journey.getMission, { learningVoidId })).toBeNull()
+
     const startedSession = await owner.mutation(api.learnV2Teaching.startStudySession, {
       contract: CONTRACT,
       studySessionId: session1Id,

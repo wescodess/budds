@@ -1,4 +1,5 @@
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { isConvexIdValidationError, isInvalidLearnDeepLinkParam } from '~/utils/learn-deep-link-recovery'
 /* eslint-disable @typescript-eslint/no-explicit-any -- Convex generated journey projection is intentionally adapted at this single boundary. */
 import { computed, ref, toValue, watch, type MaybeRef } from 'vue'
@@ -6,6 +7,7 @@ import { api } from '#convex/api'
 import type { LearnHubSnapshot, LearnMissionSnapshot, LearnOutcomeDraft, LearnPlanSnapshot, LearnReadinessItem, LearnSourceSnapshot, LearnObjectiveSnapshot, LearnMapEdit, LearnMapSaveResult, LearnScheduleInput } from '~/types/learn-v2-journey'
 import { parseLearnV2PlanResult } from '~/utils/learn-v2-plan-result'
 import { applyLearnMapEdit, isLearnMapChangedError, LearnMapChangedError, type LearnMapCandidate } from '~/utils/learn-v2-map-editor'
+import { readTeachingContract, routeTeachingCommand, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
 type Mission = any
 const key = (name: string) => `${name}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`
@@ -46,29 +48,65 @@ function missionSnapshot(row: any): LearnMissionSnapshot {
 }
 
 export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | undefined>) {
-  const { allowed, checkingAccess } = useLearnV2Access()
+  const { allowed, checkingAccess, treatmentContract } = useLearnV2Access()
+  // Treatment accounts route to versioned `learnV2Teaching.*` registrations; ordinary
+  // accounts (no contract) keep the exact ordinary queries and commands below.
+  const treatment = computed(() => readTeachingContract(treatmentContract))
+  const ordinaryAllowed = computed(() => allowed.value && !treatment.value)
+  const treatmentAllowed = computed(() => allowed.value && !!treatment.value)
   const id = computed(() => toValue(learningVoidId) ?? null)
   // The Convex Vue query adapter owns the args ref while subscribing. Passing
   // a computed here causes it to attempt a write to readonly state on route
   // hydration, which surfaces as NUXT_E1001 in the browser.
   const missionArgs = ref<{ learningVoidId: string | null }>({ learningVoidId: id.value })
   watch(id, learningVoidId => { missionArgs.value = { learningVoidId } }, { flush: 'sync' })
-  const hubQuery = import.meta.client ? useConvexQuery(api.learnV2Journey.listHub, {}, { enabled: allowed }) : { data: ref<any>(null), pending: ref(false) }
-  const missionEnabled = computed(() => allowed.value && !isInvalidLearnDeepLinkParam(id.value))
-  const missionQuery = import.meta.client
+  const ordinaryHubQuery = import.meta.client ? useConvexQuery(api.learnV2Journey.listHub, {}, { enabled: ordinaryAllowed }) : { data: ref<any>(null), pending: ref(false) }
+  const treatmentHubArgs = computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const }))
+  const treatmentHubQuery = import.meta.client ? useTreatmentTeachingQuery(api.learnV2Teaching.listHub, treatmentHubArgs, { enabled: treatmentAllowed }) : { data: ref<any>(null) }
+  const hubQuery = { data: computed(() => treatment.value ? teachingQueryPayload<any>(treatmentHubQuery.data.value, 'hub') : ordinaryHubQuery.data.value) }
+  const missionEnabled = computed(() => ordinaryAllowed.value && !isInvalidLearnDeepLinkParam(id.value))
+  const ordinaryMissionQuery = import.meta.client
     ? useTeachingQuery(api.learnV2Journey.getMission, missionArgs as never, { enabled: missionEnabled, deepLinkRecovery: true })
     : { data: ref<Mission | null>(null), pending: ref(false), error: ref<Error | null>(null), failure: computed(() => null), refresh: async () => {} }
+  const treatmentMissionArgs = ref<{ contract: 'learn-v2.teaching.v1', learningVoidId: string | null }>({ contract: treatment.value ?? 'learn-v2.teaching.v1', learningVoidId: id.value })
+  watch([id, treatment], ([learningVoidId, contract]) => { treatmentMissionArgs.value = { contract: contract ?? 'learn-v2.teaching.v1', learningVoidId } }, { flush: 'sync' })
+  const treatmentMissionEnabled = computed(() => treatmentAllowed.value && !isInvalidLearnDeepLinkParam(id.value))
+  const treatmentMissionQuery = import.meta.client
+    ? useTeachingQuery(api.learnV2Teaching.getMission, treatmentMissionArgs as never, { enabled: treatmentMissionEnabled, deepLinkRecovery: true })
+    : { data: ref<any>(null), pending: ref(false), error: ref<Error | null>(null), failure: computed(() => null), refresh: async () => {} }
+  const missionQuery = {
+    data: computed(() => treatment.value ? teachingQueryPayload<Mission>(treatmentMissionQuery.data.value, 'mission') : ordinaryMissionQuery.data.value),
+    pending: computed(() => Boolean((treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).pending.value)),
+    error: computed<Error | null>(() => {
+      const source = treatment.value ? treatmentMissionQuery : ordinaryMissionQuery
+      return ('error' in source ? source.error.value : null) ?? null
+    }),
+    failure: computed(() => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).failure.value),
+    refresh: () => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).refresh(),
+  }
   const sourceReviewArgs = ref<{ blueprintRevisionId: string | null; paginationOpts: { cursor: null; numItems: number } }>({ blueprintRevisionId: null, paginationOpts: { cursor: null, numItems: 64 } })
-  const createVoid = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.createLearningVoid) : { mutate: async () => null }
-  const updateVoidDraft = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.updateLearningVoidDraft) : { mutate: async () => null }
-  const createBlueprint = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.createBlueprintDraft) : { mutate: async () => null }
-  const transitionVoid = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.transitionLearningVoid) : { mutate: async () => null }
-  const transitionBlueprint = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.transitionBlueprintRevision) : { mutate: async () => null }
+  function teachingCommand(ordinary: { mutate: (args: any) => Promise<any> }, versioned: { mutate: (args: any) => Promise<any> }, payloadKey: string) {
+    return { mutate: routeTeachingCommand<any, any>(treatment, args => ordinary.mutate(args), args => versioned.mutate(args), payloadKey) }
+  }
+  const createVoid = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.createLearningVoid) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.createLearningVoid) : { mutate: async () => null }, 'learningVoid')
+  const updateVoidDraft = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.updateLearningVoidDraft) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.updateLearningVoidDraft) : { mutate: async () => null }, 'learningVoid')
+  const createBlueprint = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.createBlueprintDraft) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.createBlueprintDraft) : { mutate: async () => null }, 'blueprintRevision')
+  const transitionVoid = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.transitionLearningVoid) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.transitionLearningVoid) : { mutate: async () => null }, 'learningVoid')
+  const transitionBlueprint = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.transitionBlueprintRevision) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.transitionBlueprintRevision) : { mutate: async () => null }, 'blueprintRevision')
   const freezeManifest = import.meta.client ? useConvexMutation(api.learnV2FolderManifests.freezeManifest) : { mutate: async () => null }
-  const configureIntent = import.meta.client ? useConvexMutation(api.learnV2Blueprints.configureBlueprintIntent) : { mutate: async () => null }
-  const startGeneration = import.meta.client ? useConvexMutation(api.learnV2Blueprints.startBlueprintGeneration) : { mutate: async () => null }
-  const forkBlueprint = import.meta.client ? useConvexMutation(api.learnV2Lifecycle.forkBlueprintDraft) : { mutate: async () => null }
-  const replaceMap = import.meta.client ? useConvexMutation(api.learnV2MapCalibration.replaceDraftMap) : { mutate: async () => null }
+  const configureIntent = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Blueprints.configureBlueprintIntent) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.configureBlueprintIntent) : { mutate: async () => null }, 'outcome')
+  const startGeneration = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Blueprints.startBlueprintGeneration) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.startBlueprintGeneration) : { mutate: async () => null }, 'job')
+  const forkBlueprint = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Lifecycle.forkBlueprintDraft) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.forkBlueprintDraft) : { mutate: async () => null }, 'blueprintRevision')
+  const replaceMap = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2MapCalibration.replaceDraftMap) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.replaceDraftMap) : { mutate: async () => null }, 'blueprintRevision')
   const acceptSourceMutation = import.meta.client ? useConvexMutation(api.learnV2Sources.acceptSource) : { mutate: async () => null }
   const rejectSourceMutation = import.meta.client ? useConvexMutation(api.learnV2Sources.rejectSource) : { mutate: async () => null }
   const prepareFolderSource = import.meta.client ? useConvexMutation(api.learnV2Sources.prepareFolderSourceForReview) : { mutate: async () => null }
@@ -76,12 +114,18 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
   const registerCandidate = import.meta.client ? useConvexMutation(api.learnV2Sources.registerCandidate) : { mutate: async () => null }
   const fetchAndPrepare = import.meta.client ? useConvexAction(api.learnV2SourceActions.fetchAndPrepareSourceForReview) : { mutate: async () => null }
   const searchPublicWeb = import.meta.client ? useConvexAction(api.learnV2SearchActions.searchPublicWeb) : { mutate: async () => null }
-  const acceptMap = import.meta.client ? useConvexMutation(api.learnV2MapCalibration.acceptBlueprintMap) : { mutate: async () => null }
-  const submitCalibration = import.meta.client ? useConvexAction(api.learnV2MapCalibration.submitCalibrationAttempt) : { mutate: async () => null }
-  const completeCalibrationMutation = import.meta.client ? useConvexMutation(api.learnV2MapCalibration.completeCalibration) : { mutate: async () => null }
-  const createPreviewMutation = import.meta.client ? useConvexMutation(api.learnV2Plans.createPlanPreview) : { mutate: async () => null }
-  const editPreviewMutation = import.meta.client ? useConvexMutation(api.learnV2Plans.editPlanPreview) : { mutate: async () => null }
-  const acceptPreviewMutation = import.meta.client ? useConvexMutation(api.learnV2Plans.acceptPlanPreview) : { mutate: async () => null }
+  const acceptMap = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2MapCalibration.acceptBlueprintMap) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.acceptBlueprintMap) : { mutate: async () => null }, 'blueprintRevision')
+  const submitCalibration = teachingCommand(import.meta.client ? useConvexAction(api.learnV2MapCalibration.submitCalibrationAttempt) : { mutate: async () => null },
+    import.meta.client ? useConvexAction(api.learnV2Teaching.submitCalibrationAttempt) : { mutate: async () => null }, 'attempt')
+  const completeCalibrationMutation = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2MapCalibration.completeCalibration) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.completeCalibration) : { mutate: async () => null }, 'learningVoid')
+  const createPreviewMutation = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Plans.createPlanPreview) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.createPlanPreview) : { mutate: async () => null }, 'receipt')
+  const editPreviewMutation = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Plans.editPlanPreview) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.editPlanPreview) : { mutate: async () => null }, 'receipt')
+  const acceptPreviewMutation = teachingCommand(import.meta.client ? useConvexMutation(api.learnV2Plans.acceptPlanPreview) : { mutate: async () => null },
+    import.meta.client ? useConvexMutation(api.learnV2Teaching.acceptPlanPreview) : { mutate: async () => null }, 'receipt')
   const error = ref<string | null>(null)
   const busy = ref(false)
   const savedDraft = ref<{ id: string, folderId: string, voidRevision: number, blueprintId: any, blueprintRecordRevision: number } | null>(null)
@@ -240,5 +284,5 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
     return { ok: true }
   } catch (cause) { return { ok: false, reason: isLearnMapChangedError(cause) ? 'changed' : 'failed' } } finally { busy.value = false } }
   async function acceptPlan() { const row = mission.value; const preview = row?.plan?.preview; if (!row || !preview) return; return await run(() => acceptPreviewMutation.mutate({ studyPlanRevisionId: preview._id, expectedVoidRevision: row.learningVoid.revision, expectedPlanRecordRevision: preview.recordRevision, idempotencyKey: key('accept-plan') })) }
-  return { allowed, checkingAccess, hub, mission, missionPending, missionError, readFailure, retryRead, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults, defaultSchedule, planInput, saveOutcomeDraft, createMission, startMapGeneration, editLearningMap, acceptSource, prepareSource, rejectSource, addUrlSource, researchPublicSources, acceptLearningMap, submitCalibrationAttempt, completeCalibration, createPlanPreview, editPlanPreview, acceptPlan }
+  return { allowed, checkingAccess, treatmentContract, hub, mission, missionPending, missionError, readFailure, retryRead, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults, defaultSchedule, planInput, saveOutcomeDraft, createMission, startMapGeneration, editLearningMap, acceptSource, prepareSource, rejectSource, addUrlSource, researchPublicSources, acceptLearningMap, submitCalibrationAttempt, completeCalibration, createPlanPreview, editPlanPreview, acceptPlan }
 }

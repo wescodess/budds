@@ -798,3 +798,12 @@ export function projectLegacyBaselineForPlayer(
     rendererVersion: 'learn-adaptive.renderer.v1',
   })
 }
+
+export function createLearnCommandIdempotencyKey(prefix: string): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9._~-]/g, '_').slice(0, 64) || 'learn'
+  const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+  const sanitized = `${safePrefix}_${raw}`.replace(/[^A-Za-z0-9._~-]/g, '_')
+  return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
+}

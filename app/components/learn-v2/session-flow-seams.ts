@@ -26,6 +26,7 @@ import {
 } from '#shared/learn-v2-responses'
 import { LEARN_V2_CALIBRATION_COMPACT_MINUTES } from '#shared/learn-v2-scheduling'
 import {
+  createLearnCommandIdempotencyKey,
   learnCanvasTeachingProjectionSchema,
   learnTodayTeachingProjectionSchema,
   type LearnCanvasTeachingProjection,
@@ -35,6 +36,7 @@ import {
 } from '#shared/learn-v2-teaching-api'
 import { isTeachingMutationDenied } from '#shared/learn-v2-teaching-mutation'
 import type { LearnRichCitationClaim } from '~/utils/render-learn-mermaid'
+import { LearnTeachingRouteUnavailableError, readTeachingContract, unwrapTeachingResult, type LearnTeachingContractSource } from '~/utils/learn-v2-teaching-router'
 
 export const LEARN_SESSION_PUBLIC_API_VERSION: typeof LEARN_V2_PUBLIC_API_VERSION = 'learn-v2.public-api.v1'
 
@@ -545,11 +547,7 @@ export function buildStudySummaryItems(
 }
 
 export function createSessionCommandKey(prefix: string): string {
-  const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
-  const sanitized = `${prefix}_${raw}`.replace(/[^A-Za-z0-9._~-]/g, '_')
-  return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
+  return createLearnCommandIdempotencyKey(prefix)
 }
 
 export function deriveFeedbackIdempotencyKey(baseKey: string): string {
@@ -557,8 +555,19 @@ export function deriveFeedbackIdempotencyKey(baseKey: string): string {
   return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
 }
 
-export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'today'): LearnSessionFlowCommands {
+/**
+ * Default Convex-backed session commands. `treatmentContract` is read at call
+ * time (never frozen at setup): when the server-authorized treatment contract
+ * is present, commands address the versioned `learnV2Teaching.*` registrations;
+ * otherwise they keep the exact ordinary `learnV2Responses.*` / `learnV2Mastery.*`
+ * call path.
+ */
+export function createDefaultConvexFlowCommands(
+  flow: LearnSessionHostKind = 'today',
+  treatmentContract: LearnTeachingContractSource = null,
+): LearnSessionFlowCommands {
   if (import.meta.server) return {}
+  type Callable = { mutate: (args: never) => Promise<unknown> }
   let acceptResponseMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Responses.acceptResponse>> | null = null
   let deliverFormativeFeedbackMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Responses.deliverFormativeFeedback>> | null = null
   let acceptMasteryMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.acceptMasterySubmission>> | null = null
@@ -566,6 +575,12 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
   let deliverAssistanceMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.deliverOpportunityAssistance>> | null = null
   let openApplicationMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.openIndependentApplication>> | null = null
   let convex: ReturnType<typeof useConvex> | null = null
+  let treatmentAcceptResponse: Callable | null = null
+  let treatmentDeliverFeedback: Callable | null = null
+  let treatmentAcceptMastery: Callable | null = null
+  let treatmentScoreMastery: Callable | null = null
+  let treatmentDeliverAssistance: Callable | null = null
+  let treatmentOpenApplication: Callable | null = null
 
   try { acceptResponseMutation = useConvexMutation(api.learnV2Responses.acceptResponse) } catch { /* unavailable in isolated harness */ }
   try { deliverFormativeFeedbackMutation = useConvexMutation(api.learnV2Responses.deliverFormativeFeedback) } catch { /* unavailable in isolated harness */ }
@@ -574,12 +589,38 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
   try { deliverAssistanceMutation = useConvexMutation(api.learnV2Mastery.deliverOpportunityAssistance) } catch { /* unavailable in isolated harness */ }
   try { openApplicationMutation = useConvexMutation(api.learnV2Mastery.openIndependentApplication) } catch { /* unavailable in isolated harness */ }
   try { convex = useConvex() } catch { /* unavailable in isolated harness */ }
+  try { treatmentAcceptResponse = useConvexMutation(api.learnV2Teaching.acceptResponse) as Callable } catch { /* unavailable in isolated harness */ }
+  try { treatmentDeliverFeedback = useConvexMutation(api.learnV2Teaching.deliverFormativeFeedback) as Callable } catch { /* unavailable in isolated harness */ }
+  try { treatmentAcceptMastery = useConvexMutation(api.learnV2Teaching.acceptMasterySubmission) as Callable } catch { /* unavailable in isolated harness */ }
+  try { treatmentScoreMastery = useConvexAction(api.learnV2Teaching.scoreMasterySubmission) as Callable } catch { /* unavailable in isolated harness */ }
+  try { treatmentDeliverAssistance = useConvexMutation(api.learnV2Teaching.deliverOpportunityAssistance) as Callable } catch { /* unavailable in isolated harness */ }
+  try { treatmentOpenApplication = useConvexMutation(api.learnV2Teaching.openIndependentApplication) as Callable } catch { /* unavailable in isolated harness */ }
+
+  const activeContract = () => readTeachingContract(treatmentContract)
+  const requireTreatment = (callable: Callable | null) => {
+    if (!callable) throw new LearnTeachingRouteUnavailableError()
+    return callable
+  }
+  const acceptResponse = async (request: LearnAcceptResponseRequest) => {
+    const contract = activeContract()
+    if (!contract) return await acceptResponseMutation!.mutate(request as never) as LearnResponseReceipt
+    return unwrapTeachingResult<LearnResponseReceipt>(await requireTreatment(treatmentAcceptResponse).mutate({ contract, submission: request } as never), 'receipt')
+  }
+  const deliverFeedback = async (request: Record<string, unknown>) => {
+    const contract = activeContract()
+    if (!contract) return await deliverFormativeFeedbackMutation!.mutate(request as never) as { status?: string, reasonCode?: string, receipt?: unknown, replayed?: boolean } | null
+    const envelope = await requireTreatment(treatmentDeliverFeedback).mutate({ contract, ...request } as never) as { status?: string, result?: unknown }
+    // Treatment unavailability maps to the ordinary non-granted feedback outcome.
+    return envelope?.status === 'ok'
+      ? envelope.result as { status?: string, reasonCode?: string, receipt?: unknown, replayed?: boolean } | null
+      : { status: 'unavailable', reasonCode: 'unavailable' }
+  }
 
   return {
     ...(acceptResponseMutation
       ? {
           commitFormativeResponse: async (request) => {
-            const receipt = await acceptResponseMutation!.mutate(request as never) as LearnResponseReceipt
+            const receipt = await acceptResponse(request)
             if (
               receipt.kind === 'accepted'
               && 'responseSlotId' in receipt.target
@@ -592,13 +633,13 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
               const feedbackIdempotencyKey = deriveFeedbackIdempotencyKey(request.idempotencyKey)
               let feedbackResult: { status?: string, reasonCode?: string } | null
               try {
-                feedbackResult = await deliverFormativeFeedbackMutation.mutate({
+                feedbackResult = await deliverFeedback({
                   version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
                   idempotencyKey: feedbackIdempotencyKey,
                   responseSlotId: responseSlotId as never,
                   expectedSlotRevision,
                   flow,
-                } as never) as { status?: string, reasonCode?: string } | null
+                })
               }
               catch {
                 throw new LearnFormativeFeedbackDeliveryError(
@@ -624,12 +665,7 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
     ...(deliverFormativeFeedbackMutation
       ? {
           deliverFormativeFeedback: async (request) => {
-            const result = await deliverFormativeFeedbackMutation!.mutate(request as never) as {
-              status?: string
-              reasonCode?: string
-              receipt?: unknown
-              replayed?: boolean
-            } | null
+            const result = await deliverFeedback(request as never)
             if (result?.status === 'granted') {
               return {
                 status: 'granted',
@@ -647,14 +683,19 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
     ...(openApplicationMutation
       ? {
           openIndependentApplication: async (request) => {
-            return await openApplicationMutation!.mutate(request as never) as LearnOpenIndependentApplicationResult
+            const contract = activeContract()
+            if (!contract) return await openApplicationMutation!.mutate(request as never) as LearnOpenIndependentApplicationResult
+            return unwrapTeachingResult<LearnOpenIndependentApplicationResult>(
+              await requireTreatment(treatmentOpenApplication).mutate({ contract, ...request } as never),
+              'result',
+            )
           },
         }
       : {}),
     ...(deliverAssistanceMutation
       ? {
           requestApplicationHelp: async ({ assessmentOpportunityId, studySessionId, expectedSessionRevision, supportKind, idempotencyKey }) => {
-            const raw: unknown = await deliverAssistanceMutation!.mutate({
+            const request = {
               version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
               studySessionId: studySessionId as never,
               expectedSessionRevision,
@@ -662,7 +703,15 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
               supportKind,
               idempotencyKey,
               flow,
-            } as never)
+            }
+            const contract = activeContract()
+            let raw: unknown
+            if (!contract) raw = await deliverAssistanceMutation!.mutate(request as never)
+            else {
+              const envelope = await requireTreatment(treatmentDeliverAssistance).mutate({ contract, ...request } as never) as { status?: string, result?: unknown }
+              // Treatment unavailability takes the ordinary denied path below.
+              raw = envelope?.status === 'ok' ? envelope.result : null
+            }
             if (isTeachingMutationDenied(raw) || !raw || typeof raw !== 'object' || !('status' in raw)) {
               const reasonCode = isTeachingMutationDenied(raw) && raw.admission.reasonCode === 'unavailable'
                 ? 'evidence_unavailable'
@@ -691,7 +740,10 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
     ...(acceptMasteryMutation
       ? {
           submitFinalBundle: async (submission) => {
-            const receipt = await acceptMasteryMutation!.mutate({ submission } as never) as LearnResponseReceipt
+            const contract = activeContract()
+            const receipt = contract
+              ? unwrapTeachingResult<LearnResponseReceipt>(await requireTreatment(treatmentAcceptMastery).mutate({ contract, submission } as never), 'receipt')
+              : await acceptMasteryMutation!.mutate({ submission } as never) as LearnResponseReceipt
             if (
               receipt.kind === 'accepted'
               && 'teachBack' in submission
@@ -699,13 +751,13 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
               && deliverFormativeFeedbackMutation
             ) {
               try {
-                await deliverFormativeFeedbackMutation.mutate({
+                await deliverFeedback({
                   version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
                   idempotencyKey: deriveFeedbackIdempotencyKey(submission.idempotencyKey),
                   responseSlotId: submission.teachBack.target.responseSlotId as never,
                   expectedSlotRevision: submission.teachBack.expectedRevision + 1,
                   flow,
-                } as never)
+                })
               }
               catch {
                 // Application seal is already committed; teach-back guide release is non-blocking.
@@ -718,17 +770,27 @@ export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'to
     ...(scoreMasteryAction
       ? {
           scoreSubmission: async (input) => {
-            return await scoreMasteryAction!.mutate(input as never) as LearnSessionScoreOutcome
+            const contract = activeContract()
+            if (!contract) return await scoreMasteryAction!.mutate(input as never) as LearnSessionScoreOutcome
+            return unwrapTeachingResult<LearnSessionScoreOutcome>(await requireTreatment(treatmentScoreMastery).mutate({ contract, ...input } as never), 'scoring')
           },
         }
       : {}),
     ...(convex
       ? {
           readResponseState: async (input) => {
-            return await convex!.query(api.learnV2Responses.getResponseState, input as never) as LearnV2ResponseState
+            const contract = activeContract()
+            if (!contract) return await convex!.query(api.learnV2Responses.getResponseState, input as never) as LearnV2ResponseState
+            const { target } = input as { target: unknown }
+            return unwrapTeachingResult<LearnV2ResponseState>(await convex!.query(api.learnV2Teaching.getResponseState, { contract, target } as never), 'state')
           },
           readIndependentApplicationPrompt: async (input) => {
-            return await convex!.query(api.learnV2Mastery.getIndependentApplicationPrompt, input as never) as LearnIndependentApplicationPromptResult
+            const contract = activeContract()
+            if (!contract) return await convex!.query(api.learnV2Mastery.getIndependentApplicationPrompt, input as never) as LearnIndependentApplicationPromptResult
+            return unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
+              await convex!.query(api.learnV2Teaching.getIndependentApplicationPrompt, { contract, ...input } as never),
+              'result',
+            )
           },
         }
       : {}),

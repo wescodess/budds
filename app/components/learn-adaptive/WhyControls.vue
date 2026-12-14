@@ -2,6 +2,7 @@
 import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
+import { readTeachingContract, routeTeachingCommand, type LearnTeachingContract } from '~/utils/learn-v2-teaching-router'
 
 type Controls = {
   reasonText: { version: string, purpose: string, text: string }
@@ -10,9 +11,12 @@ type Controls = {
   options: Array<{ key: AdaptiveOverrideOption, label: string, available: boolean, unavailableReason: 'evidence' | 'mastery' | 'state' | 'policy' | null }>
 }
 
-const props = defineProps<{ controls: Controls, threadId: string, activityId: string, revision: number }>()
+const props = withDefaults(defineProps<{ controls: Controls, threadId: string, activityId: string, revision: number, treatmentContract?: LearnTeachingContract | null }>(), { treatmentContract: null })
 const emit = defineEmits<{ revision: [value: number], selected: [value: AdaptiveOverrideOption] }>()
-const mutation = import.meta.client ? useConvexMutation(api.learnAdaptive.applyOverride) : { mutate: async () => ({}) }
+const treatment = computed(() => readTeachingContract(() => props.treatmentContract))
+const ordinaryOverride = import.meta.client ? useConvexMutation(api.learnAdaptive.applyOverride) : { mutate: async () => ({}) }
+const treatmentOverride = import.meta.client ? useConvexMutation(api.learnV2Teaching.applyOverride) : { mutate: async () => ({}) }
+const mutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryOverride.mutate(args as never), args => treatmentOverride.mutate(args as never), 'result') }
 const { isOnline } = useOnlineStatus()
 const expanded = ref(false)
 const busy = ref(false)

@@ -4,6 +4,7 @@ import { getErrorMessage } from '~~/shared/errors'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
 import { resolveAdaptiveActivityRenderer } from '~~/shared/learn-adaptive-renderer-contract'
+import { isLearnTeachingRouteUnavailableError, readTeachingContract, routeTeachingCommand, type LearnTeachingContract } from '~/utils/learn-v2-teaching-router'
 
 type Canvas = {
   ownerId: string
@@ -24,12 +25,19 @@ type Canvas = {
   }
 }
 
-const props = withDefaults(defineProps<{ canvas: Canvas, authoritativeRevision?: number, showHeader?: boolean, active?: boolean }>(), { showHeader: true, active: true })
+const props = withDefaults(defineProps<{ canvas: Canvas, authoritativeRevision?: number, showHeader?: boolean, active?: boolean, treatmentContract?: LearnTeachingContract | null }>(), { showHeader: true, active: true, treatmentContract: null })
 const emit = defineEmits<{ leave: [] }>()
 const { isOnline } = useOnlineStatus()
-const continueMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.continueDraft) : { mutate: async () => ({}) }
-const submitMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.submitDiagnosticResponse) : { mutate: async () => ({}) }
-const renderAckMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.recordDiagnosticRendered) : { mutate: async () => ({}) }
+const treatment = computed(() => readTeachingContract(() => props.treatmentContract))
+const ordinaryContinue = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.continueDraft) : { mutate: async () => ({}) }
+const treatmentContinue = import.meta.client ? useConvexMutation(api.learnV2Teaching.continueDraft) : { mutate: async () => ({}) }
+const continueMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryContinue.mutate(args as never), args => treatmentContinue.mutate(args as never), 'result') }
+const ordinarySubmit = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.submitDiagnosticResponse) : { mutate: async () => ({}) }
+const treatmentSubmit = import.meta.client ? useConvexMutation(api.learnV2Teaching.submitDiagnosticResponse) : { mutate: async () => ({}) }
+const submitMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinarySubmit.mutate(args as never), args => treatmentSubmit.mutate(args as never), 'result') }
+const ordinaryRenderAck = import.meta.client ? useConvexMutation(api.learnAdaptiveRecovery.recordDiagnosticRendered) : { mutate: async () => ({}) }
+const treatmentRenderAck = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordDiagnosticRendered) : { mutate: async () => ({}) }
+const renderAckMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryRenderAck.mutate(args as never), args => treatmentRenderAck.mutate(args as never), 'result') }
 const reportRenderFailureMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.reportRenderFailure) : { mutate: async () => ({}) }
 const busy = ref(false)
 const threadRevision = ref(Math.max(props.canvas.thread.revision, props.authoritativeRevision ?? 0))
@@ -66,7 +74,7 @@ const diagnosticValidation = computed(() => {
 const diagnostic = computed(() => diagnosticValidation.value.primitive)
 const reportedRenderFailures = new Set<string>()
 watch([diagnosticValidation, isOnline, () => props.canvas.activity?.id, () => props.canvas.activity?.planRevision], async ([result, online, activityId, planRevision]) => {
-  if (!online || !result.reason || !activityId || !Number.isSafeInteger(planRevision) || !planRevision || planRevision < 1) return
+  if (!online || treatment.value || !result.reason || !activityId || !Number.isSafeInteger(planRevision) || !planRevision || planRevision < 1) return
   const reportKey = `${activityId}:${planRevision}:${result.reason}`
   if (reportedRenderFailures.has(reportKey)) return
   reportedRenderFailures.add(reportKey)
@@ -106,7 +114,7 @@ watch([diagnostic, saved, isOnline, busy, renderAckTick, blocked, () => props.ac
     await renderAckMutation.mutate({ threadId: props.canvas.thread.id as never, activityId: props.canvas.activity.id })
     renderAckRecorded.value = true
   }
-  catch { retryRenderAck() }
+  catch (cause) { if (!isLearnTeachingRouteUnavailableError(cause)) retryRenderAck() }
   finally { renderAckPending.value = false }
 }, { flush: 'post', immediate: true })
 
@@ -115,8 +123,9 @@ async function continueDraft() {
   busy.value = true; error.value = null
   continueKey.value ??= commandKey('adaptive-diagnostic-continue')
   try {
-    const result = await continueMutation.mutate({ threadId: props.canvas.thread.id as never, expectedRevision: threadRevision.value, idempotencyKey: continueKey.value }) as { kind: string }
+    const result = await continueMutation.mutate({ threadId: props.canvas.thread.id as never, expectedRevision: threadRevision.value, idempotencyKey: continueKey.value }) as { kind: string, revision?: number }
     if (result.kind !== 'ok') { continueKey.value = null; throw new Error('This Void changed. Reload it to continue.') }
+    if (typeof result.revision === 'number') threadRevision.value = Math.max(threadRevision.value, result.revision)
   }
   catch (cause) { error.value = getErrorMessage(cause, 'Could not start the diagnostic. Try again.') }
   finally { busy.value = false }
@@ -131,8 +140,9 @@ async function submit() {
   try {
     const result = await submitMutation.mutate({ threadId: props.canvas.thread.id as never,
       activityId: props.canvas.activity.id, expectedRevision: threadRevision.value,
-      response: submission, idempotencyKey: submitKey.value }) as { kind: string }
+      response: submission, idempotencyKey: submitKey.value }) as { kind: string, revision?: number }
     if (result.kind !== 'ok') { submitKey.value = null; throw new Error('This response boundary changed. Reload it to continue.') }
+    if (typeof result.revision === 'number') threadRevision.value = Math.max(threadRevision.value, result.revision)
     localSaved.value = submission
   }
   catch (cause) { error.value = getErrorMessage(cause, 'Could not save your response. Try again.') }
@@ -144,7 +154,7 @@ async function submit() {
   <section class="w-full" data-testid="learn-diagnostic-canvas" :aria-labelledby="showHeader ? 'learn-diagnostic-title' : undefined" :aria-label="showHeader ? undefined : 'Current activity'">
     <p v-if="showHeader" class="text-xs font-medium uppercase tracking-wide text-primary">Void · {{ canvas.thread.intent }}</p>
     <h1 v-if="showHeader" id="learn-diagnostic-title" class="mt-2 font-dm-sans text-3xl font-bold">{{ canvas.thread.outcome }}</h1>
-    <LearnAdaptiveWhyControls v-if="!blocked && canvas.activity?.controls" :controls="canvas.activity.controls" :thread-id="canvas.thread.id" :activity-id="canvas.activity.id" :revision="threadRevision" @revision="threadRevision = $event" />
+    <LearnAdaptiveWhyControls v-if="!blocked && canvas.activity?.controls" :controls="canvas.activity.controls" :thread-id="canvas.thread.id" :activity-id="canvas.activity.id" :revision="threadRevision" :treatment-contract="treatment" @revision="threadRevision = $event" />
     <div class="mt-6 rounded-xl border border-border bg-card p-5" data-testid="learn-diagnostic-recovery" :role="blocked ? 'alert' : undefined">
       <h2 class="font-dm-sans text-xl font-semibold">{{ canvas.recovery.title }}</h2>
       <p class="mt-2 text-sm text-muted-foreground" :role="blocked ? undefined : 'status'">{{ canvas.recovery.body }}</p>

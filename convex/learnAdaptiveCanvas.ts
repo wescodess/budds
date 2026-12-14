@@ -16,7 +16,10 @@ import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, hasObservedPilotCanvasChecks, hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { hasUnresolvedPilotDeliveryLoss } from './lib/learnV2CheckActionability'
-import { relevantOpenLearnCheck } from './lib/learnV2HelpAdmission'
+import { hasOpenLearnHelp, inspectLearnHelpForOwner, relevantOpenLearnCheck } from './lib/learnV2HelpAdmission'
+import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { canReadAssessmentTeaching } from './lib/learnV2AssessmentDisclosure'
+import { createVersionedTeachingTxGuard, type VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { resolveLearnBaselineMasteryScorerModel } from '../server/utils/learn-model-router'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -1515,7 +1518,35 @@ async function attachReadySessionLegacyCore(
     return registration.kind === 'versioned' ? null : canvasUnavailable('unavailable')
   }
   const phaseDCanvasEnabled = resolveCallerPhaseDEligibility(access.owner, 'canvas').phaseDEnabled
-  if (registration.kind === 'versioned' && LEARN_MEASUREMENT_CAPABILITIES.responses) return null
+  const teachingGuard = registration.kind === 'versioned' ? createVersionedTeachingTxGuard(registration.contract) : undefined
+  if (registration.kind === 'versioned' && LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    ctx = createResponsePrivacyReadContext(ctx, userId).ctx
+  }
+  const checkVersionedCanvasDisclosure = async (
+    learningVoid: Doc<'learningVoids'>,
+    sessionId: Id<'studySessions'>,
+    contentId: Id<'sessionContent'>,
+    key: string,
+  ): Promise<boolean> => {
+    if (!teachingGuard || !LEARN_MEASUREMENT_CAPABILITIES.responses) return true
+    if (!await canReadAssessmentTeaching(ctx, learningVoid._id, teachingGuard)) return false
+    if (await hasOpenLearnHelp(ctx, userId)) {
+      const admission = await inspectLearnHelpForOwner(
+        ctx,
+        userId,
+        {
+          version: LEARN_HELP_ADMISSION_VERSION,
+          kind: 'replay',
+          scope: { references: [{ kind: 'learning_void', id: learningVoid._id }, { kind: 'folder', id: learningVoid.folderId }] },
+          idempotencyKey: await helpAdmissionKey(`learnV2Teaching.attachReadySession:${sessionId}`, key),
+        },
+        contentId,
+        teachingGuard,
+      )
+      if (admission.status === 'denied') return false
+    }
+    return true
+  }
   if (registration.kind === 'legacy') {
     await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }], userId)
   }
@@ -1571,7 +1602,10 @@ async function attachReadySessionLegacyCore(
       return null
     }
     if (await storedCanvasDuringRollback(ctx, session)) return canvasUnavailable('disabled')
-    if (shouldFailClosedOnPhaseDRecord(access.owner, 'canvas', session, content)) {
+    if (registration.kind === 'versioned' && !await checkVersionedCanvasDisclosure(learningVoid, session._id, content._id, args.idempotencyKey)) {
+    return null
+  }
+  if (shouldFailClosedOnPhaseDRecord(access.owner, 'canvas', session, content)) {
       return registration.kind === 'versioned' ? null : canvasUnavailable('unavailable')
     }
     if (phaseDCanvasEnabled) {
@@ -1614,6 +1648,9 @@ async function attachReadySessionLegacyCore(
       else {
         return registration.kind === 'versioned' ? null : canvasUnavailable('session_unavailable')
       }
+    }
+    if (registration.kind === 'versioned' && !await checkVersionedCanvasDisclosure(learningVoid, session._id, content._id, args.idempotencyKey)) {
+      return null
     }
     if (!(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, false, undefined, false, undefined, learningVoid))) throw new Error('Attached Canvas evidence is unavailable')
     return { kind: 'attached' as const, ...saved, replayed: true as const }
@@ -1682,7 +1719,10 @@ async function attachReadySessionLegacyCore(
     }
     preLoaded = { plan: prePlan, stablePlan: preStablePlan, learningVoid: preLearningVoid, blueprint: preBlueprint, folder: preFolder }
   }
-  if (!['ready', 'in_progress'].includes(session.status) || session.revision !== args.expectedSessionRevision) throw new Error('Ready study session is unavailable')
+  if (!['ready', 'in_progress'].includes(session.status) || session.revision !== args.expectedSessionRevision) {
+    if (registration.kind === 'versioned') return null
+    throw new Error('Ready study session is unavailable')
+  }
   if (await storedCanvasDuringRollback(ctx, session)) return canvasUnavailable('disabled')
   const plan = preLoaded ? preLoaded.plan : await ctx.db.get(session.studyPlanRevisionId)
   const stablePlan = preLoaded ? preLoaded.stablePlan : (plan ? await ctx.db.get(plan.studyPlanId) : null)
@@ -1741,6 +1781,9 @@ async function attachReadySessionLegacyCore(
     if (contentRef.kind !== 'present' || !sameTeachingExecutionRef(contentRef.ref, rootDecision.ref) || hasStoredPilotScope(content)) {
       return null
     }
+  }
+  if (registration.kind === 'versioned' && !await checkVersionedCanvasDisclosure(learningVoid, session._id, content._id, args.idempotencyKey)) {
+    return null
   }
   if (shouldFailClosedOnPhaseDRecord(access.owner, 'canvas', session, content)) {
     return registration.kind === 'versioned' ? null : canvasUnavailable('unavailable')
@@ -1808,6 +1851,7 @@ async function attachReadySessionLegacyCore(
         objective,
         content,
         includeSavedResponse: false,
+        ...(teachingGuard ? { guard: teachingGuard } : {}),
       })
       if (
         !preflight
@@ -1868,7 +1912,10 @@ async function attachReadySessionLegacyCore(
     }
     return { kind: 'attached' as const, threadId: linked.thread._id, activityId: linked.activity.activityId, replayed: true as const }
   }
-  if (session.status !== 'ready') throw new Error('This started session has no adaptive thread')
+  if (session.status !== 'ready') {
+    if (registration.kind === 'versioned') return null
+    throw new Error('This started session has no adaptive thread')
+  }
   const attachedRows = await ctx.db.query('learningThreadActivities')
     .withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', userId).eq('sessionContentId', content._id))
     .take(9)
@@ -2124,24 +2171,37 @@ const attachCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunc
 export const attachWithinBudget = pilotInternalMutation(attachCanvas.internal)
 export const attachReadySession = pilotMutation(attachCanvas.public)
 
-async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, onPhaseDFailClosed?: () => void } = {}) {
+async function loadLegacyReadyCanvas(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  threadId: Id<'learningThreads'>,
+  options: { includeSavedResponse?: boolean, onPhaseDFailClosed?: () => void, teachingGuard?: VersionedTeachingTxGuard } = {},
+) {
     ctx = responsePrivacyReadContext(ctx, userId)
+    const guard = options.teachingGuard
+    const allowsCanvas = (rawRefs: readonly unknown[], pilotAllows: boolean) => guard
+      ? guard.resolveContinue({ rawRefs, pilotAllows, surface: 'canvas' }).allowed
+      : isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     const thread = await ctx.db.get(threadId)
-    if (!owner || observeRootTeachingAccount(owner) === 'invalid' || !thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined || !thread.currentActivityId || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid' || !thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined || !thread.currentActivityId || !allowsCanvas([thread.teachingExecutionRef], !hasStoredPilotScope(thread))) return null
     const activity = await ctx.db.get(thread.currentActivityId)
     if (!activity || activity.userId !== userId || activity.threadId !== thread._id || !activity.sessionContentId || !activity.learningVoidId
-      || thread.learningVoidId !== activity.learningVoidId || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) return null
+      || thread.learningVoidId !== activity.learningVoidId || !allowsCanvas([thread.teachingExecutionRef, activity.teachingExecutionRef], !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity))) return null
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content && await getLearnSession(ctx, content.studySessionId)
     const learningVoid = await ctx.db.get(activity.learningVoidId)
     if (!content || !session || !learningVoid || content.userId !== userId || session.userId !== userId || learningVoid.userId !== userId) return null
+    if (guard && (isTestOnlyMeasurementSession(session) || isTestOnlyMeasurementSession(content))) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = plan && await ctx.db.get(plan.studyPlanId)
     const blueprint = activity.blueprintRevisionId && await ctx.db.get(activity.blueprintRevisionId)
     const objective = activity.objectiveId && await ctx.db.get(activity.objectiveId)
-    if (!plan || !stablePlan || !blueprint || !objective || plan.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
-      || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef], { surface: 'canvas' })) return null
+    if (!plan || !stablePlan || !blueprint || !objective || plan.userId !== userId || stablePlan.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+      || !allowsCanvas(
+        [thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef],
+        !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(stablePlan) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(session) && !hasStoredPilotScope(content),
+      )) return null
     const isPhaseDV2 = isProspectivePhaseDSession(session, content)
     if (isPhaseDV2 && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
       options.onPhaseDFailClosed?.()
@@ -2168,8 +2228,28 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
       replacesActivityId: activity.replacesActivityId, canonicalInputSnapshot: activity.canonicalInputSnapshot, inputDigest: activity.inputDigest,
     })
     const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+    if (guard && (!folder || hasStoredPilotScope(folder))) return null
+    if (guard && LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      if (!await canReadAssessmentTeaching(ctx, learningVoid._id, guard)) return null
+      if (await hasOpenLearnHelp(ctx, userId)) {
+        const admission = await inspectLearnHelpForOwner(
+          ctx,
+          userId,
+          {
+            version: LEARN_HELP_ADMISSION_VERSION,
+            kind: 'replay',
+            scope: { references: [{ kind: 'thread', id: thread._id }, { kind: 'learning_void', id: learningVoid._id }, { kind: 'folder', id: learningVoid.folderId }] },
+            idempotencyKey: await helpAdmissionKey(`learnV2Teaching.getCanvas:${thread._id}`, 'query_read_admission'),
+          },
+          content._id,
+          guard,
+        )
+        if (admission.status === 'denied') return null
+      }
+    }
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
     const scoredAttempt = activity.masteryAttemptId && await ctx.db.get(activity.masteryAttemptId)
+    if (guard && scoredAttempt && !allowsCanvas([thread.teachingExecutionRef, scoredAttempt.teachingExecutionRef], !hasStoredPilotScope(scoredAttempt))) return null
     const selectedOverride = await ctx.db.query('learnActivityOverrides')
       .withIndex('by_userId_and_activityId_and_createdAt', q => q.eq('userId', userId).eq('activityId', activity._id))
       .order('desc').first()
@@ -2281,6 +2361,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         objective,
         content,
         includeSavedResponse: options.includeSavedResponse,
+        ...(guard ? { guard } : {}),
       })
       const apiProjection = projected
         ? buildCanvasTeachingProjection(projected, {
@@ -2323,7 +2404,9 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         ? 'blocked' as const
         : activity.status === 'eligible' && session.status === 'ready' ? 'ready' as const
           : activity.status === 'started' && session.status === 'in_progress' ? 'started' as const
-            : ['submitted', 'scoring', 'feedback', 'reconciling'].includes(activity.status) ? activity.status : 'blocked' as const
+            : activity.status === 'submitted' || activity.status === 'scoring' || activity.status === 'feedback' || activity.status === 'reconciling'
+              ? activity.status
+              : 'blocked' as const
     const recoveryState: AdaptiveEvidenceState = readinessBlock !== undefined ? 'blocked'
       : thread.evidenceState === 'invalidated' || evidence?.integrityState === 'deleted' || !replay.ok ? 'invalidated'
         : evidence?.integrityState === 'unavailable' || thread.evidenceState === 'unavailable' || continuationBlocked || phaseDProjectionFailed ? 'unavailable'
@@ -2404,6 +2487,54 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         ? { response: activity.submittedResponse, confidence: activity.submittedConfidence }
         : null,
     }
+}
+
+export async function loadTreatmentReadyCanvasInTx(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  threadId: Id<'learningThreads'>,
+  teachingGuard: VersionedTeachingTxGuard,
+  options: { includeSavedResponse?: boolean, onPhaseDFailClosed?: () => void } = {},
+) {
+  const scoped = createResponsePrivacyReadContext(ctx, userId).ctx
+  return await privacyRead(
+    scoped,
+    userId,
+    ['treatment-canvas-projection', threadId],
+    null,
+    readCtx => loadLegacyReadyCanvas(readCtx, userId, threadId, { ...options, teachingGuard }),
+  )
+}
+
+export async function getTreatmentCanvasInTx(
+  ctx: QueryCtx,
+  userId: string,
+  threadId: Id<'learningThreads'>,
+  teachingGuard: VersionedTeachingTxGuard,
+) {
+  const projected = await loadTreatmentReadyCanvasInTx(ctx, userId, threadId, teachingGuard)
+  if (!projected) return null
+  const { phaseDTeaching: _internalPhaseDTeaching, activity, session, ...rest } = projected
+  const rawPrimitive = activity.primitive
+  const factualPrimitive = rawPrimitive && (
+    rawPrimitive.type === 'cited_explanation'
+    || rawPrimitive.type === 'worked_example'
+    || rawPrimitive.type === 'independent_application'
+    || rawPrimitive.type === 'source_comparison'
+  )
+    ? rawPrimitive
+    : null
+  return {
+    ...rest,
+    activity: {
+      ...activity,
+      primitive: factualPrimitive,
+    },
+    session: {
+      ...session,
+      planRecordRevision: session.planRecordRevision ?? 1,
+    },
+  }
 }
 
 const resolvedTodayCanvas = new WeakMap<QueryCtx['meta'], { threadId: Id<'learningThreads'>, opportunityId: Id<'learnAssessmentOpportunities'>, reference: string }>()

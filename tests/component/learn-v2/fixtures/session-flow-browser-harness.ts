@@ -15,6 +15,9 @@ import {
 } from '../../../../app/utils/render-learn-mermaid'
 
 const onlineRef = Vue.ref(true)
+const accessAllowedRef = Vue.ref(true)
+const accessCheckingRef = Vue.ref(false)
+const accessTreatmentContractRef = Vue.ref<'learn-v2.teaching.v1' | null>(null)
 const queryDataRef = Vue.ref<unknown>(null)
 const queryErrorRef = Vue.ref<Error | null>(null)
 
@@ -65,6 +68,11 @@ Object.assign(globalThis, {
   isRef: Vue.isRef,
   markRaw: Vue.markRaw,
   useOnlineStatus: () => ({ isOnline: onlineRef }),
+  useLearnV2Access: () => ({
+    allowed: accessAllowedRef,
+    checkingAccess: accessCheckingRef,
+    treatmentContract: accessTreatmentContractRef,
+  }),
   useRequestURL: () => new URL('https://budds-ci.invalid'),
   useRuntimeConfig: () => ({ public: { siteUrl: 'https://budds-ci.invalid' } }),
   useConvex: () => ({

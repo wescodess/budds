@@ -18,6 +18,7 @@ const content = teachingRead('learnV2SessionContent:getSessionContent')
 
 mockNuxtImport('useConvex', () => () => teachingClient)
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
+mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: ref(null) }))
 mockNuxtImport('useConvexMutation', () => (reference: any) => {
   const name = getFunctionName(reference) ?? ''
   if (name.includes('startStudySession')) return { mutate: start }
