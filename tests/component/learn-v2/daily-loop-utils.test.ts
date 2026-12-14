@@ -7,6 +7,8 @@ import {
 } from '~~/shared/learn-m2-capabilities'
 import {
   M2_DEFAULT_MIN_REST_MINUTES,
+  M2_MAX_WEEKLY_MINUTES_CAP,
+  evaluateSubjectFeasibility,
   validateWeeklyAvailabilityBudget,
 } from '~~/shared/learn-m2-timetable'
 import {
@@ -474,9 +476,136 @@ describe('M2-B daily loop compile-time off-mode gate & contracts', () => {
     })
     const options = buildFeasibilityTradeoffOptions(feasibility)
     expect(options.map(o => o.kind)).toEqual(['rebalance', 'lifecycle', 'raise_cap'])
+    const lifecycleOpt = options.find(o => o.kind === 'lifecycle')
+    expect(lifecycleOpt && lifecycleOpt.kind === 'lifecycle' ? lifecycleOpt.changes : []).toHaveLength(1)
 
     expect(isDisabledEnvelope({ enabled: false, reason: 'm2_daily_loop_disabled' })).toBe(true)
     expect(isAccessRefusalError(new Error('403 Forbidden: LearnAccessError'))).toBe(true)
     expect(isWithdrawnSourceError(new Error('source_lineage_withdrawn'))).toBe(true)
+  })
+
+  it('Blocker 1: rejects partial single-subject reductions, builds grouped cumulative lifecycle options only when full deficit is covered, and bounds raise_cap to M2_MAX_WEEKLY_MINUTES_CAP', () => {
+    const budget = {
+      timezone: 'UTC',
+      weeklyMinutesCap: 300,
+      minRestMinutes: M2_DEFAULT_MIN_REST_MINUTES,
+      dailyWindows: [
+        { weekday: 1, start: '18:00', end: '19:00' },
+        { weekday: 2, start: '18:00', end: '19:00' },
+        { weekday: 3, start: '18:00', end: '19:00' },
+        { weekday: 4, start: '18:00', end: '19:00' },
+        { weekday: 5, start: '18:00', end: '19:00' },
+      ],
+    }
+    const existingSubjects = [
+      { learningVoidId: 'void_prob', title: 'Applied Probability & Bayes', lifecycle: 'active' as const, priority: 'high' as const, targetWeeklyMinutes: 120 },
+      { learningVoidId: 'void_ds', title: 'Distributed Systems', lifecycle: 'active' as const, priority: 'medium' as const, targetWeeklyMinutes: 105 },
+      { learningVoidId: 'void_es', title: 'Spanish Reading', lifecycle: 'maintenance' as const, priority: 'low' as const, targetWeeklyMinutes: 45 },
+    ]
+
+    // Exact Sol 6.1 @ high over-capacity scenario: 300m budget, 270m committed, 400m paused candidate -> 370m deficit.
+    const severeFeasibility = evaluateSubjectFeasibility({
+      budget,
+      existingSubjects,
+      candidate: {
+        learningVoidId: 'void_macro',
+        title: 'Macroeconomics',
+        lifecycle: 'active',
+        priority: 'medium',
+        requestedWeeklyMinutes: 400,
+      },
+    })
+    expect(severeFeasibility.status).toBe('over_capacity')
+    expect(severeFeasibility.deficitMinutes).toBe(370)
+    expect(severeFeasibility.proposedRebalances).toHaveLength(1)
+    expect(severeFeasibility.proposedRebalances[0]!.deltaMinutes).toBe(-90)
+
+    const severeOptions = buildFeasibilityTradeoffOptions(severeFeasibility)
+    // Partial single-subject reduction (105m -> 15m, only 90m freed < 370m deficit) MUST NOT be offered.
+    expect(severeOptions.some(o => o.kind === 'rebalance')).toBe(false)
+    // Cumulative lifecycle changes only free 270m < 370m deficit -> MUST NOT be offered.
+    expect(severeOptions.some(o => o.kind === 'lifecycle')).toBe(false)
+    // Raising weekly budget to 670m <= M2_MAX_WEEKLY_MINUTES_CAP covers the full 670m request.
+    expect(severeOptions).toHaveLength(1)
+    expect(severeOptions[0]).toMatchObject({
+      kind: 'raise_cap',
+      nextWeeklyMinutesCap: 670,
+    })
+
+    // Cumulative lifecycle coverage scenario: 300m budget, 270m committed, 180m candidate -> 150m deficit.
+    // Rebalance frees only 90m (< 150m), no single lifecycle change covers 150m (45m, 105m),
+    // but grouped cumulative [Spanish Reading (45m) + Distributed Systems (105m)] frees 150m >= 150m.
+    const cumulativeFeasibility = evaluateSubjectFeasibility({
+      budget,
+      existingSubjects,
+      candidate: {
+        learningVoidId: 'void_macro',
+        title: 'Macroeconomics',
+        lifecycle: 'active',
+        priority: 'medium',
+        requestedWeeklyMinutes: 180,
+      },
+    })
+    expect(cumulativeFeasibility.status).toBe('over_capacity')
+    expect(cumulativeFeasibility.deficitMinutes).toBe(150)
+
+    const cumulativeOptions = buildFeasibilityTradeoffOptions(cumulativeFeasibility)
+    expect(cumulativeOptions.some(o => o.kind === 'rebalance')).toBe(false)
+    const groupedLifecycle = cumulativeOptions.find(o => o.kind === 'lifecycle')
+    expect(groupedLifecycle).toBeDefined()
+    expect(groupedLifecycle?.kind).toBe('lifecycle')
+    if (groupedLifecycle?.kind === 'lifecycle') {
+      expect(groupedLifecycle.changes.map(c => c.learningVoidId)).toEqual(['void_es', 'void_ds'])
+      expect(groupedLifecycle.label).toContain('Spanish Reading')
+      expect(groupedLifecycle.label).toContain('Distributed Systems')
+      expect(groupedLifecycle.impactLabel).toContain('5h 00m / 5h 00m · 0 overlaps')
+    }
+    expect(cumulativeOptions.find(o => o.kind === 'raise_cap')).toMatchObject({
+      kind: 'raise_cap',
+      nextWeeklyMinutesCap: 450,
+    })
+
+    // Unresolvable overrun above M2_MAX_WEEKLY_MINUTES_CAP: no option covers deficit -> returns [].
+    const impossibleFeasibility = sanitizeFeasibilityResponse({
+      enabled: true,
+      feasibility: {
+        version: 'learn-v2.m2-timetable.v1',
+        status: 'over_capacity',
+        effectiveWeeklyBudgetMinutes: 300,
+        existingCommittedMinutes: 2100,
+        candidateRequestedMinutes: 400,
+        totalRequestedMinutes: M2_MAX_WEEKLY_MINUTES_CAP + 100,
+        remainingMinutesAfterCandidate: 0,
+        deficitMinutes: 2200,
+        additionalWeeklyMinutesNeeded: 2110,
+        proposedRebalances: [
+          {
+            learningVoidId: 'void_ds',
+            title: 'Distributed Systems',
+            priority: 'medium',
+            currentWeeklyMinutes: 105,
+            proposedWeeklyMinutes: 15,
+            deltaMinutes: -90,
+          },
+        ],
+        suggestedLifecycleChanges: [
+          {
+            learningVoidId: 'void_es',
+            title: 'Spanish Reading',
+            currentLifecycle: 'maintenance',
+            suggestedLifecycle: 'paused',
+            minutesFreed: 45,
+          },
+          {
+            learningVoidId: 'void_ds',
+            title: 'Distributed Systems',
+            currentLifecycle: 'active',
+            suggestedLifecycle: 'paused',
+            minutesFreed: 105,
+          },
+        ],
+      },
+    })
+    expect(buildFeasibilityTradeoffOptions(impossibleFeasibility)).toEqual([])
   })
 })

@@ -258,7 +258,7 @@ export type DailyLoopFeasibilityTradeoffOption =
     readonly kind: 'lifecycle'
     readonly label: string
     readonly impactLabel: string
-    readonly change: M2SuggestedLifecycleChange
+    readonly changes: readonly M2SuggestedLifecycleChange[]
   }
   | {
     readonly id: string
@@ -1547,44 +1547,130 @@ export function buildFeasibilityTradeoffOptions(
   feasibility: SubjectFeasibilityResult | null,
 ): DailyLoopFeasibilityTradeoffOption[] {
   if (!feasibility || feasibility.status === 'fits_within_budget') return []
+
+  const requiredToFree = Math.max(
+    feasibility.deficitMinutes,
+    feasibility.totalRequestedMinutes - feasibility.effectiveWeeklyBudgetMinutes,
+  )
+  if (requiredToFree <= 0) return []
+
   const options: DailyLoopFeasibilityTradeoffOption[] = []
 
+  // Only offer rebalance when totalFreed covers the full deficit
+  // (totalRequestedMinutes - totalFreed <= effectiveWeeklyBudgetMinutes).
   if (feasibility.proposedRebalances.length > 0) {
-    const totalFreed = feasibility.proposedRebalances.reduce((sum, r) => sum + Math.abs(r.deltaMinutes), 0)
-    const first = feasibility.proposedRebalances[0]!
-    const label = feasibility.proposedRebalances.length === 1
-      ? `Trim ${first.title} from ${formatMinutesCompact(first.currentWeeklyMinutes)} to ${formatMinutesCompact(first.proposedWeeklyMinutes)}/wk`
-      : `Rebalance ${feasibility.proposedRebalances.length} lower-priority tracks (−${formatMinutesCompact(totalFreed)}/wk)`
-    const balancedTotal = Math.max(0, feasibility.totalRequestedMinutes - totalFreed)
-    options.push({
-      id: `rebalance:${feasibility.proposedRebalances.map(r => r.learningVoidId).join(',')}`,
-      kind: 'rebalance',
-      label,
-      impactLabel: `−${formatMinutesCompact(totalFreed)} → ${formatBudgetMinutes(balancedTotal)} / ${formatBudgetMinutes(feasibility.effectiveWeeklyBudgetMinutes)} · 0 overlaps`,
-      rebalances: feasibility.proposedRebalances,
-    })
+    const seenRebalanceIds = new Set<string>()
+    const validRebalances: M2ProposedRebalance[] = []
+    let totalFreed = 0
+    for (const r of feasibility.proposedRebalances) {
+      if (seenRebalanceIds.has(r.learningVoidId)) continue
+      const fromRange = Math.max(0, r.currentWeeklyMinutes - r.proposedWeeklyMinutes)
+      const fromDelta = r.deltaMinutes < 0 ? -r.deltaMinutes : 0
+      const freed = Math.min(fromRange, fromDelta)
+      if (freed <= 0) continue
+      seenRebalanceIds.add(r.learningVoidId)
+      validRebalances.push(r)
+      totalFreed += freed
+    }
+
+    if (
+      validRebalances.length > 0
+      && totalFreed >= requiredToFree
+      && feasibility.totalRequestedMinutes - totalFreed <= feasibility.effectiveWeeklyBudgetMinutes
+    ) {
+      const first = validRebalances[0]!
+      const label = validRebalances.length === 1
+        ? `Trim ${first.title} from ${formatMinutesCompact(first.currentWeeklyMinutes)} to ${formatMinutesCompact(first.proposedWeeklyMinutes)}/wk`
+        : `Rebalance ${validRebalances.length} lower-priority tracks (−${formatMinutesCompact(totalFreed)}/wk)`
+      const balancedTotal = Math.max(0, feasibility.totalRequestedMinutes - totalFreed)
+      options.push({
+        id: `rebalance:${validRebalances.map(r => r.learningVoidId).join(',')}`,
+        kind: 'rebalance',
+        label,
+        impactLabel: `−${formatMinutesCompact(totalFreed)} → ${formatBudgetMinutes(balancedTotal)} / ${formatBudgetMinutes(feasibility.effectiveWeeklyBudgetMinutes)} · 0 overlaps`,
+        rebalances: validRebalances,
+      })
+    }
   }
 
+  // Offer an individual lifecycle change ONLY when it covers the full deficit.
+  // When no single lifecycle change covers the full deficit, accumulate changes
+  // deterministically in order until sum(minutesFreed) >= requiredToFree and offer
+  // that grouped cumulative plan ONLY if it covers the full deficit.
+  const seenLifecycleIds = new Set<string>()
+  const uniqueLifecycleChanges: M2SuggestedLifecycleChange[] = []
   for (const change of feasibility.suggestedLifecycleChanges) {
-    const actionVerb = change.suggestedLifecycle === 'paused' ? 'Paused' : 'Maintenance'
-    const balancedTotal = Math.max(0, feasibility.totalRequestedMinutes - change.minutesFreed)
-    options.push({
-      id: `lifecycle:${change.learningVoidId}:${change.suggestedLifecycle}`,
-      kind: 'lifecycle',
-      label: `Move ${change.title} from ${formatLifecycleLabel(change.currentLifecycle)} to ${actionVerb}`,
-      impactLabel: `−${formatMinutesCompact(change.minutesFreed)} → ${formatBudgetMinutes(balancedTotal)} / ${formatBudgetMinutes(feasibility.effectiveWeeklyBudgetMinutes)} · 0 overlaps`,
-      change,
-    })
+    if (seenLifecycleIds.has(change.learningVoidId) || change.minutesFreed <= 0) continue
+    seenLifecycleIds.add(change.learningVoidId)
+    uniqueLifecycleChanges.push(change)
   }
 
-  const nextCap = Math.min(M2_MAX_WEEKLY_MINUTES_CAP, Math.max(feasibility.totalRequestedMinutes, feasibility.effectiveWeeklyBudgetMinutes + feasibility.deficitMinutes))
-  options.push({
-    id: `raise-cap:${nextCap}`,
-    kind: 'raise_cap',
-    label: `Raise weekly budget to ${formatBudgetMinutes(nextCap)}`,
-    impactLabel: 'Keeps all active & maintenance tracks · 0 overlaps',
-    nextWeeklyMinutesCap: nextCap,
-  })
+  let hasSingleSufficientLifecycle = false
+  for (const change of uniqueLifecycleChanges) {
+    if (
+      change.minutesFreed >= requiredToFree
+      && feasibility.totalRequestedMinutes - change.minutesFreed <= feasibility.effectiveWeeklyBudgetMinutes
+    ) {
+      hasSingleSufficientLifecycle = true
+      const actionVerb = change.suggestedLifecycle === 'paused' ? 'Paused' : 'Maintenance'
+      const balancedTotal = Math.max(0, feasibility.totalRequestedMinutes - change.minutesFreed)
+      options.push({
+        id: `lifecycle:${change.learningVoidId}:${change.suggestedLifecycle}`,
+        kind: 'lifecycle',
+        label: `Move ${change.title} from ${formatLifecycleLabel(change.currentLifecycle)} to ${actionVerb}`,
+        impactLabel: `−${formatMinutesCompact(change.minutesFreed)} → ${formatBudgetMinutes(balancedTotal)} / ${formatBudgetMinutes(feasibility.effectiveWeeklyBudgetMinutes)} · 0 overlaps`,
+        changes: [change],
+      })
+    }
+  }
+
+  if (!hasSingleSufficientLifecycle && uniqueLifecycleChanges.length > 1) {
+    const grouped: M2SuggestedLifecycleChange[] = []
+    let cumulativeFreed = 0
+    for (const change of uniqueLifecycleChanges) {
+      grouped.push(change)
+      cumulativeFreed += change.minutesFreed
+      if (cumulativeFreed >= requiredToFree) break
+    }
+    if (
+      grouped.length > 1
+      && cumulativeFreed >= requiredToFree
+      && feasibility.totalRequestedMinutes - cumulativeFreed <= feasibility.effectiveWeeklyBudgetMinutes
+    ) {
+      const allPaused = grouped.every(c => c.suggestedLifecycle === 'paused')
+      const summaryNames = grouped
+        .map(c => allPaused
+          ? c.title
+          : `${c.title} → ${c.suggestedLifecycle === 'paused' ? 'Paused' : 'Maintenance'}`)
+        .join(', ')
+      const label = allPaused
+        ? `Pause ${grouped.length} subjects (${summaryNames})`
+        : `Adjust ${grouped.length} subjects (${summaryNames})`
+      const balancedTotal = Math.max(0, feasibility.totalRequestedMinutes - cumulativeFreed)
+      options.push({
+        id: `lifecycle:${grouped.map(c => `${c.learningVoidId}:${c.suggestedLifecycle}`).join(',')}`,
+        kind: 'lifecycle',
+        label,
+        impactLabel: `−${formatMinutesCompact(cumulativeFreed)} → ${formatBudgetMinutes(balancedTotal)} / ${formatBudgetMinutes(feasibility.effectiveWeeklyBudgetMinutes)} · 0 overlaps`,
+        changes: grouped,
+      })
+    }
+  }
+
+  // Only offer raise_cap when raising within M2_MAX_WEEKLY_MINUTES_CAP actually covers totalRequestedMinutes.
+  const nextCap = Math.max(
+    feasibility.totalRequestedMinutes,
+    feasibility.effectiveWeeklyBudgetMinutes + requiredToFree,
+  )
+  if (nextCap >= feasibility.totalRequestedMinutes && nextCap <= M2_MAX_WEEKLY_MINUTES_CAP) {
+    options.push({
+      id: `raise-cap:${nextCap}`,
+      kind: 'raise_cap',
+      label: `Raise weekly budget to ${formatBudgetMinutes(nextCap)}`,
+      impactLabel: 'Keeps all active & maintenance tracks · 0 overlaps',
+      nextWeeklyMinutesCap: nextCap,
+    })
+  }
 
   return options
 }

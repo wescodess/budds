@@ -72,7 +72,7 @@ const props = defineProps<{
   selectedTradeoffId: string | null
   easingDecision: 'accepted' | 'kept' | null
   acceptedEasingTargetMinutes: number | null
-  queuedPracticeKeys: Readonly<Record<string, boolean>>
+  confirmedPracticeKeys: Readonly<Record<string, boolean>>
   expandingMapsDisabledByServer: boolean
   progressionProposals: Readonly<Record<string, DailyLoopProgressionProposalDto>>
   progressionLoadingIds: Readonly<Record<string, boolean>>
@@ -117,12 +117,14 @@ const emit = defineEmits<{
   'accept-lighter-week': []
   'keep-pace': []
   'update-misconception-status': [payload: {
+    resolutionKey?: string
     tag: string
     objectiveId?: string | null
     conceptKey?: string | null
     status: M2MisconceptionStatus
   }]
-  'queue-practice': [item: DailyLoopMisconceptionItemDto]
+  'confirm-practice': [item: DailyLoopMisconceptionItemDto]
+  'open-subject-practice': [learningVoidId: string]
   'export-transcript': [format: 'markdown' | 'json']
 }>()
 
@@ -454,14 +456,15 @@ function feedbackBorderClass(tone: DailyLoopActionFeedback['tone']): string {
         :misconception-filter="misconceptionFilter"
         :easing-decision="easingDecision"
         :accepted-easing-target-minutes="acceptedEasingTargetMinutes"
-        :queued-practice-keys="queuedPracticeKeys"
+        :confirmed-practice-keys="confirmedPracticeKeys"
         :busy-action="busyAction"
         :cta-disabled="ctaDisabled"
         @update:misconception-filter="emit('update:misconceptionFilter', $event)"
         @accept-lighter-week="emit('accept-lighter-week')"
         @keep-pace="emit('keep-pace')"
         @update-misconception-status="emit('update-misconception-status', $event)"
-        @queue-practice="emit('queue-practice', $event)"
+        @confirm-practice="emit('confirm-practice', $event)"
+        @open-subject-practice="emit('open-subject-practice', $event)"
         @export-transcript="emit('export-transcript', $event)"
       />
     </section>

@@ -113,6 +113,12 @@ function handleDailyLoopStartSession(payload: { learningVoidId?: string, studySe
     void navigateTo(`/app/learn/${encodeURIComponent(payload.learningVoidId)}`)
   }
 }
+function handleDailyLoopOpenSubjectPractice(learningVoidId: string) {
+  if (!LEARN_M2_DAILY_LOOP_ENTRY_ENABLED) return
+  const trimmed = learningVoidId.trim()
+  if (!trimmed) return
+  void navigateTo(`/app/learn/${encodeURIComponent(trimmed)}`)
+}
 function beginSession() {
   retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
   sessionActive.value = true
@@ -141,6 +147,7 @@ function leaveSession() {
       :today-session-learning-void-id="candidate?.learningVoidId ?? null"
       :today-session-id="candidate?.studySessionId ?? null"
       @start-session="handleDailyLoopStartSession"
+      @open-subject-practice="handleDailyLoopOpenSubjectPractice"
     />
     <template v-else-if="!result || result.status === 'pending'">
       <section data-testid="learn-v2-today-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">{{ result?.reason ?? 'Preparing your study session…' }}</p><LearnV2MeasurementTodayChecks v-for="(envelope, index) in listedPointers" :key="index" class="mt-5" :envelope /></section>

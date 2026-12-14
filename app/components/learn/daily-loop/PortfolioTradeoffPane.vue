@@ -258,13 +258,16 @@ function handleSaveBudget() {
               Activating {{ feasibilityPreview.candidateTitle }} (+{{ formatMinutesCompact(feasibilityPreview.requestedWeeklyMinutes) }}/wk) exceeds your {{ formatBudgetMinutes(feasibilityPreview.feasibility.effectiveWeeklyBudgetMinutes) }} budget by {{ formatMinutesCompact(feasibilityPreview.feasibility.deficitMinutes) }}
             </p>
             <p class="text-sm leading-[1.6] text-muted-foreground">
-              Choose one conflict-free adjustment below before confirming. Completed history and mastery ladders stay untouched.
+              {{ tradeoffOptions.length > 0
+                ? 'Choose one conflict-free adjustment below before confirming. Completed history and mastery ladders stay untouched.'
+                : 'Completed history and mastery ladders stay untouched while this subject remains paused.' }}
             </p>
           </div>
         </div>
       </div>
 
       <div
+        v-if="tradeoffOptions.length > 0"
         role="group"
         aria-label="Feasibility tradeoff options"
         data-testid="daily-loop-tradeoff-options"
@@ -275,6 +278,7 @@ function handleSaveBudget() {
           :key="option.id"
           type="button"
           :data-testid="`daily-loop-tradeoff-option-${option.kind}`"
+          :data-option-id="option.id"
           :aria-pressed="selectedTradeoffId === option.id ? 'true' : 'false'"
           :disabled="ctaDisabled"
           :class="[
@@ -295,8 +299,22 @@ function handleSaveBudget() {
         </button>
       </div>
 
+      <div
+        v-else
+        data-testid="daily-loop-tradeoff-no-options"
+        class="rounded-xl border border-border bg-card px-4 py-3.5"
+      >
+        <p class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+          No automatic adjustment covers this weekly overrun
+        </p>
+        <p class="mt-1 text-sm leading-[1.6] text-muted-foreground [overflow-wrap:anywhere]">
+          Lower {{ feasibilityPreview.candidateTitle }}’s weekly target or free additional weekly availability before activating.
+        </p>
+      </div>
+
       <div class="flex flex-wrap items-center gap-2.5">
         <button
+          v-if="tradeoffOptions.length > 0"
           type="button"
           data-testid="daily-loop-confirm-tradeoff"
           :disabled="ctaDisabled || !selectedTradeoffId"
@@ -309,10 +327,10 @@ function handleSaveBudget() {
           type="button"
           data-testid="daily-loop-cancel-tradeoff"
           :disabled="ctaDisabled"
-          :class="DAILY_LOOP_BTN_OUTLINE"
+          :class="[DAILY_LOOP_BTN_OUTLINE, 'min-w-0 break-words [overflow-wrap:anywhere]']"
           @click="emit('cancel-tradeoff')"
         >
-          Keep {{ feasibilityPreview.candidateTitle }} paused
+          <span class="min-w-0 [overflow-wrap:anywhere]">Keep {{ feasibilityPreview.candidateTitle }} paused</span>
         </button>
       </div>
     </template>
@@ -339,10 +357,10 @@ function handleSaveBudget() {
           type="button"
           data-testid="daily-loop-confirm-fits"
           :disabled="ctaDisabled"
-          :class="DAILY_LOOP_BTN_PRIMARY"
+          :class="[DAILY_LOOP_BTN_PRIMARY, 'min-w-0 break-words [overflow-wrap:anywhere]']"
           @click="emit('confirm-tradeoff')"
         >
-          Activate {{ feasibilityPreview.candidateTitle }}
+          <span class="min-w-0 [overflow-wrap:anywhere]">Activate {{ feasibilityPreview.candidateTitle }}</span>
         </button>
         <button
           type="button"
