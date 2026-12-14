@@ -6,11 +6,23 @@ import schema from './schema'
 import { seedMeasurementStorage, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 
 const modules = import.meta.glob('./**/*.ts')
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+const measurementPolicy = vi.hoisted(() => ({ enabled: true }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...value,
+    LEARN_MEASUREMENT_CAPABILITIES: new Proxy(value.LEARN_MEASUREMENT_CAPABILITIES, {
+      get: (_target, prop) => (typeof prop === 'string' && prop in value.LEARN_MEASUREMENT_CAPABILITIES ? measurementPolicy.enabled : undefined),
+    }),
+  }
+})
 const owner = { tokenIdentifier: 'https://auth.example.com|journey-owner', name: 'Journey Owner' }
 const other = { tokenIdentifier: 'https://auth.example.com|journey-other', name: 'Journey Other' }
 
 const previousGate = process.env.LEARN_V2_ENABLED
 afterEach(() => {
+  measurementPolicy.enabled = true
   vi.useRealTimers()
   if (previousGate === undefined) delete process.env.LEARN_V2_ENABLED
   else process.env.LEARN_V2_ENABLED = previousGate
@@ -29,6 +41,7 @@ async function setup() {
 
 describe('Learn V2 public journey read model', () => {
   test.each([32, 33])('capability-off Hub and Mission retain the %s ordinary-session boundary', async count => {
+    measurementPolicy.enabled = false
     const { t, asOwner, learningVoid } = await setup()
     await t.run(async ctx => {
       const userId = owner.tokenIdentifier
@@ -167,7 +180,7 @@ describe('Learn V2 public journey read model', () => {
       await ctx.db.patch(planId, { activeRevisionId: planRevisionId })
       const objectiveId = await ctx.db.insert('learnObjectives', { userId: owner.tokenIdentifier, blueprintRevisionId: blueprint._id, order: 0, title: 'Pinned objective', capability: 'Explain the evidence.', estimatedMinutes: 25 })
       const sessionId = await ctx.db.insert('studySessions', { userId: owner.tokenIdentifier, studyPlanRevisionId: planRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 7, scheduledStartAt: 1, scheduledEndAt: Date.now() + 60_000, timezone: 'America/Toronto' })
-      await ctx.db.insert('sessionContent', { userId: owner.tokenIdentifier, studySessionId: sessionId, studyPlanRevisionId: planRevisionId, blueprintRevisionId: blueprint._id, objectiveId, status: 'published', revision: 11, createdAt: 1 })
+      await ctx.db.insert('sessionContent', { userId: owner.tokenIdentifier, studySessionId: sessionId, studyPlanRevisionId: planRevisionId, blueprintRevisionId: blueprint._id, objectiveId, status: 'published', revision: 11, publicSourceAuditStatus: 'folder_only', createdAt: 1 })
       return { sessionId }
     })
     await expect(setupResult.asOwner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: setupResult.learningVoid._id, studySessionId: ids.sessionId })).resolves.toMatchObject({ status: 'ready', sessionRevision: 7, plan: { recordRevision: 5 }, blueprint: { recordRevision: 3 }, content: { revision: 11 } })

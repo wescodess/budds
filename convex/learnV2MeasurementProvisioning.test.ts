@@ -244,8 +244,8 @@ afterEach(() => {
 })
 
 describe('Measurement history attestation visibility & capability defaults (#604)', () => {
-  test('all measurement capabilities remain default-off and all provisioning endpoints are internal-only', () => {
-    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(flag => flag === false)).toBe(true)
+  test('all measurement capabilities are enabled for M1 Closed-Beta and all provisioning endpoints are internal-only', () => {
+    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(Boolean)).toBe(true)
     const exportedEntries = Object.entries(provisioningModule)
     expect(exportedEntries.map(([name]) => name).sort()).toEqual([
       'attestCatalogHistoryCompleteness',

@@ -216,9 +216,26 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
         if (prop === 'scoring') return flags.scoring
         if (prop === 'delivery') return flags.delivery
         if (prop === 'enrollment') return flags.enrollment
+        if (prop === 'reports' || prop === 'todayCanvasChecks') return false
         return Reflect.get(target, prop)
       },
     }),
+  }
+})
+vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_E_CAPABILITIES: false,
+    LEARN_PHASE_E_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_E_CAPABILITIES).map(k => [k, false])),
+  }
+})
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_G_CAPABILITIES: false,
+    LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(k => [k, false])),
   }
 })
 
@@ -2071,11 +2088,11 @@ afterEach(() => {
 
 describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
   test('AC #3 & #6: real source defaults stay off, master phaseDAdmission gates phaseDCanvasAdmission, and baseline/corrupt accounts fail closed', async () => {
-    // 1. Real unmocked defaults in code remain default-off.
-    expect(flags.actualHasEpochs).toBe(false)
-    expect(flags.actualEpochCount).toBe(0)
-    expect(flags.actualPhaseDAdmission).toBe(false)
-    expect(flags.actualPhaseDCanvasAdmission).toBe(false)
+    // 1. Real unmocked M1 Closed-Beta defaults in code are enabled with the frozen initial epoch.
+    expect(flags.actualHasEpochs).toBe(true)
+    expect(flags.actualEpochCount).toBe(1)
+    expect(flags.actualPhaseDAdmission).toBe(true)
+    expect(flags.actualPhaseDCanvasAdmission).toBe(true)
 
     // 2. Master phaseDAdmission=false MUST keep Canvas disabled even if phaseDCanvasAdmission=true!
     const { t, owner, ids } = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })

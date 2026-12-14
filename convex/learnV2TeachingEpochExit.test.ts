@@ -57,6 +57,7 @@ const measurementCapControl = vi.hoisted(() => ({
   scoring: false,
   dueWork: false,
   todayAdmission: false,
+  todayCanvasChecks: false,
   reports: false,
 }))
 
@@ -750,12 +751,12 @@ describe('#450 Exit Evidence — AC3: Off controls, mixed versions, forged liter
 })
 
 describe('#450 Exit Evidence — AC4: Immutable versioned reference, empty production defaults, and Owner Decision #30', () => {
-  test('enforces empty defaults, canonical digest immutability, and refusal of treatment enrollment while keeping unstamped Phase C behavior intact', async () => {
+  test('enforces M1 closed-beta admission controls, canonical digest immutability, and refusal of treatment enrollment while keeping unstamped Phase C behavior intact', async () => {
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
     expect(LEARN_TEACHING_OWNER_DEFAULTS).toEqual({
       treatmentMeasurementEnrollment: 'refuse',

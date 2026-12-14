@@ -269,8 +269,8 @@ afterEach(() => {
 })
 
 describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0014)', () => {
-  test('ships default-off and incurs ZERO reads/writes when HAS_PHASE_G_CAPABILITIES === false (#642 parity)', async () => {
-    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+  test('ships enabled for M1 closed beta and incurs ZERO reads/writes when HAS_PHASE_G_CAPABILITIES === false (#642 parity)', async () => {
+    expect(phaseGFlags.actualHasPhaseG).toBe(true)
     phaseGFlags.enabled = false
 
     const t = convexTest(schema, modules)

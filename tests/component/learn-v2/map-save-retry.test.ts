@@ -69,7 +69,7 @@ async function serverMap() {
     await ctx.db.patch(learningVoid._id, { status: 'map_review' })
     await ctx.db.patch(blueprint._id, { status: 'map_review' })
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: identity.tokenIdentifier, learningVoidId: learningVoid._id, origin: 'user_url', externalKey: 'https://example.com/source', canonicalUrl: 'https://example.com/source' })
-    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: identity.tokenIdentifier, sourceIdentityId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: identity.tokenIdentifier, sourceIdentityId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/source', contentHash: 'sha256:map-save-retry-source', createdAt: Date.now() })
     await ctx.db.insert('learnSourceExcerpts', { userId: identity.tokenIdentifier, sourceSnapshotId, locator: 'paragraph:1', excerpt: 'Supported evidence.', rightsStatus: 'permitted' })
     const milestones = []
     for (let index = 0; index < 3; index++) milestones.push(await ctx.db.insert('learnMilestones', { userId: identity.tokenIdentifier, blueprintRevisionId: blueprint._id, stableKey: `milestone-${index + 1}`, order: index, title: `Milestone ${index + 1}` }))

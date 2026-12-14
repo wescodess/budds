@@ -5,6 +5,14 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '~~/shared/learn-v2-measurement-s
 import { SidebarProvider } from '~/components/ui/sidebar'
 import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
 
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, reports: false },
+  }
+})
+
 const query = vi.fn(() => ({ query: vi.fn(), mutation: vi.fn() }))
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))

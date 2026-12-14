@@ -2,6 +2,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 
+const capabilities = vi.hoisted(() => ({ responses: true }) as Record<string, boolean>)
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  Object.assign(capabilities, actual.LEARN_MEASUREMENT_CAPABILITIES)
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: capabilities }
+})
+
 const mockCourses = ref<any[]>([])
 const mockBacklog = ref<any>(null)
 const mockCoursesError = ref<Error | null>(null)
@@ -82,22 +89,34 @@ describe('FolderLearnPage', () => {
   })
 
   it('matches dev while responses are off: a stale SSR error never hides courses that later arrive', async () => {
-    mockCoursesError.value = new Error('SSR query failed')
-    const Comp = await import(pagePath)
-    const wrapper = await mountSuspended(Comp.default)
-    expect(wrapper.find('[data-testid="folder-learn-read-error"]').exists()).toBe(false)
-    mockCourses.value = [{ _id: 'course_1', folderId: 'folder_test', title: 'Organic Chemistry', completedSectionCount: 3, totalSectionCount: 10, pace: 'steady', status: 'ready' }]
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="folder-learn-grid"]').exists()).toBe(true))
-    expect(mockCoursesError.value).not.toBeNull()
-    expect(wrapper.find('[data-testid="folder-learn-read-error"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="folder-learn-read-paused"]').exists()).toBe(false)
+    capabilities.responses = false
+    try {
+      mockCoursesError.value = new Error('SSR query failed')
+      const Comp = await import(pagePath)
+      const wrapper = await mountSuspended(Comp.default)
+      expect(wrapper.find('[data-testid="folder-learn-read-error"]').exists()).toBe(false)
+      mockCourses.value = [{ _id: 'course_1', folderId: 'folder_test', title: 'Organic Chemistry', completedSectionCount: 3, totalSectionCount: 10, pace: 'steady', status: 'ready' }]
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="folder-learn-grid"]').exists()).toBe(true))
+      expect(mockCoursesError.value).not.toBeNull()
+      expect(wrapper.find('[data-testid="folder-learn-read-error"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="folder-learn-read-paused"]').exists()).toBe(false)
+    }
+    finally {
+      capabilities.responses = true
+    }
   })
 
   it('ignores denial-shaped errors while responses are off', async () => {
-    mockCoursesError.value = denied('test_open')
-    const Comp = await import(pagePath)
-    const wrapper = await mountSuspended(Comp.default)
-    expect(wrapper.find('[data-testid="folder-learn-empty"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="folder-learn-read-paused"]').exists()).toBe(false)
+    capabilities.responses = false
+    try {
+      mockCoursesError.value = denied('test_open')
+      const Comp = await import(pagePath)
+      const wrapper = await mountSuspended(Comp.default)
+      expect(wrapper.find('[data-testid="folder-learn-empty"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="folder-learn-read-paused"]').exists()).toBe(false)
+    }
+    finally {
+      capabilities.responses = true
+    }
   })
 })

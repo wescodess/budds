@@ -37,6 +37,18 @@ import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-s
 
 const capabilityFlags = vi.hoisted(() => ({ conceptIdentity: false }))
 
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...original,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      ...original.LEARN_MEASUREMENT_CAPABILITIES,
+      responses: false,
+      scoring: false,
+    }),
+  }
+})
+
 vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
   const original = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
   return {
@@ -145,6 +157,8 @@ async function setupBlueprintFixture(options: {
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
       publicLocator: 'https://example.com/physics-notes',
+      privateLocator: 'https://example.com/physics-notes',
+      contentHash: 'a'.repeat(64),
       createdAt: NOW,
       updatedAt: NOW,
     })
@@ -869,6 +883,8 @@ describe('Phase E4 Concept Lineage — Blueprint Clone, Commit, Draft Replacemen
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
         publicLocator: 'https://example.com/commit-source',
+        privateLocator: 'https://example.com/commit-source',
+        contentHash: 'b'.repeat(64),
         createdAt: NOW,
         updatedAt: NOW,
       })

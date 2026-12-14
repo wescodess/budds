@@ -300,6 +300,7 @@ async function seedLearnerScope(
     learningVoidId,
     origin: 'user_url',
     externalKey: `doc:physics:${userId}`,
+    canonicalUrl: 'https://physics.example.invalid/mechanics',
     title: 'Classical Mechanics',
   })
 
@@ -315,6 +316,7 @@ async function seedLearnerScope(
       recordRevision: 1,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      privateLocator: 'https://physics.example.invalid/mechanics',
       contentHash: DIGEST_64,
       sourceRevision: `rev-${i + 1}`,
       rightsStatus: 'permitted',
@@ -1533,12 +1535,12 @@ describe('Phase E8 Convex audit slot pinning, lifecycle, and reattainment isolat
 })
 
 describe('Phase E8 owner-only report query, #564 hold, #642 parity, and Phase C freeze (#476, #784)', () => {
-  test('verifies dark-merge flags remain off and capability-off returns disabled with 0 DB reads', async () => {
-    // Verify real module exports are all false (dark merge invariant).
-    expect(flags.actualHasPhaseE).toBe(false)
-    expect(Object.values(flags.actualPhaseECapabilities).every(value => value === false)).toBe(true)
-    expect(flags.actualPhaseEAdmission).toBe(false)
-    expect(Object.values(flags.actualMeasurementCapabilities).every(value => value === false)).toBe(true)
+  test('verifies M1 Closed-Beta flags are enabled and capability-off rollback returns disabled with 0 DB reads', async () => {
+    // Verify real module exports reflect M1 Closed-Beta cutover (#817).
+    expect(flags.actualHasPhaseE).toBe(true)
+    expect(Object.values(flags.actualPhaseECapabilities).every(value => value === true)).toBe(true)
+    expect(flags.actualPhaseEAdmission).toBe(true)
+    expect(Object.values(flags.actualMeasurementCapabilities).every(value => value === true)).toBe(true)
 
     const t = convexTest(schema, modules)
     const grantId = await t.run(ctx =>

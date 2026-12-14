@@ -215,13 +215,13 @@ function makePublishedFalseMasteryCell(flow: PhaseDComparisonFlow) {
 }
 
 describe('Phase D12 live-data comparison handoff governance (unmocked production defaults)', () => {
-  test('verifies real production defaults stay off and OWNER_APPROVED_TODAY_BASELINE_PROTOCOL is deeply frozen', () => {
+  test('verifies M1 Closed-Beta production defaults and OWNER_APPROVED_TODAY_BASELINE_PROTOCOL is deeply frozen', () => {
     expect(getFrozenLearnMeasurementProtocol()).toBeNull()
-    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(enabled => enabled === false)).toBe(true)
-    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(0)
-    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(false)
-    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission).toBe(false)
+    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(Boolean)).toBe(true)
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(true)
+    expect(LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission).toBe(true)
     expect(LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment).toBe('refuse')
 
     expect(OWNER_APPROVED_TODAY_BASELINE_PROTOCOL).toEqual({
@@ -302,8 +302,8 @@ describe('Phase D12 live-data comparison handoff governance (unmocked production
       productionActivation: {
         activationGateReference: '#642',
         activationGateMet: false,
-        measurementCapabilitiesAllOffInCode: true,
-        phaseDDefaultOffInCode: true,
+        measurementCapabilitiesAllOffInCode: false,
+        phaseDDefaultOffInCode: false,
         liveEnrollmentAuthorized: false,
         paidProvidersInvoked: false,
       },
@@ -397,8 +397,8 @@ describe('Phase D12 live-data comparison handoff governance (unmocked production
     expect(handoff.protocolGovernance.productionActivation).toEqual({
       activationGateReference: '#642',
       activationGateMet: false,
-      measurementCapabilitiesAllOffInCode: true,
-      phaseDDefaultOffInCode: true,
+      measurementCapabilitiesAllOffInCode: false,
+      phaseDDefaultOffInCode: false,
       liveEnrollmentAuthorized: false,
       paidProvidersInvoked: false,
     })
@@ -715,7 +715,7 @@ async function loadHandoffWithDynamicOverrides(overrides: {
       const actual = await importOriginal<typeof import('./lib/learnV2TeachingEpochRegistry')>()
       return {
         ...actual,
-        APPROVED_LEARN_TEACHING_EPOCHS: overrides.approvedEpochsCount
+        APPROVED_LEARN_TEACHING_EPOCHS: overrides.approvedEpochsCount !== undefined
           ? Array.from({ length: overrides.approvedEpochsCount }, () => ({}) as never)
           : actual.APPROVED_LEARN_TEACHING_EPOCHS,
         LEARN_TEACHING_ADMISSION_CONTROLS: {
@@ -778,8 +778,8 @@ describe('Phase D12 live-data comparison handoff dynamic governance branches', (
     expect(handoff.protocolGovernance.productionActivation).toEqual({
       activationGateReference: '#642',
       activationGateMet: false,
-      measurementCapabilitiesAllOffInCode: true,
-      phaseDDefaultOffInCode: true,
+      measurementCapabilitiesAllOffInCode: false,
+      phaseDDefaultOffInCode: false,
       liveEnrollmentAuthorized: false,
       paidProvidersInvoked: false,
     })
@@ -889,7 +889,18 @@ describe('Phase D12 live-data comparison handoff dynamic governance branches', (
     const todayCell = makePublishedGainCell('v2_today')
 
     const capOnMod = await loadHandoffWithDynamicOverrides({
-      capabilities: { enrollment: true },
+      capabilities: {
+        enrollment: true,
+        delivery: false,
+        responses: false,
+        scoring: false,
+        reports: false,
+        todayCanvasChecks: false,
+      },
+      hasApprovedEpochs: false,
+      approvedEpochsCount: 0,
+      phaseDAdmission: false,
+      phaseDCanvasAdmission: false,
     })
     const capOnHandoff = capOnMod.buildPhaseDLiveComparisonHandoff({
       flow: 'v2_today',
@@ -916,6 +927,14 @@ describe('Phase D12 live-data comparison handoff dynamic governance branches', (
     expect(capOnHandoff.readyToRunComparison).toBe(false)
 
     const phaseDOnMod = await loadHandoffWithDynamicOverrides({
+      capabilities: {
+        enrollment: false,
+        delivery: false,
+        responses: false,
+        scoring: false,
+        reports: false,
+        todayCanvasChecks: false,
+      },
       hasApprovedEpochs: true,
       approvedEpochsCount: 1,
       phaseDAdmission: true,

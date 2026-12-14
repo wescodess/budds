@@ -35,9 +35,28 @@ vi.mock('../utils/learning-decisions', async original => ({
 }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return disclosure.responses }, get enrollment() { return disclosure.enrollment } } }
 })
+vi.mock('../../shared/learn-phase-e-capabilities', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../shared/learn-phase-e-capabilities')>()
+    return { ...original, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: { conceptIdentity: false, fsrsReviewClock: false, masteryLadder: false, learnerModel: false, learnerBriefModelContext: false, proofOfLearningUi: false } }
+  } catch { return {} }
+})
+vi.mock('../../shared/learn-phase-g-capabilities', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../shared/learn-phase-g-capabilities')>()
+    return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false])) }
+  } catch { return {} }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochRegistry', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../convex/lib/learnV2TeachingEpochRegistry')>()
+    return { ...original, APPROVED_LEARN_TEACHING_EPOCHS: [], LEARN_TEACHING_ADMISSION_CONTROLS: { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }, getFrozenLearnTeachingEpoch: () => null }
+  } catch { return {} }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
 vi.stubGlobal('createError', (options: { message: string }) => Object.assign(new Error(options.message), options))
 vi.stubGlobal('getRequestHeader', vi.fn((_event: unknown, name: string) => name === 'idempotency-key' ? 'legacy'.repeat(100) : undefined))

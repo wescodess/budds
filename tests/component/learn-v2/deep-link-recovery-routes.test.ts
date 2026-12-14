@@ -164,6 +164,11 @@ async function seedFixture(): Promise<SeededFixture> {
   })
 
   const ownerFolderId = await owner.mutation(api.folders.createFolder, { name: 'Physics 101' })
+  const sourceDocId = await owner.mutation(api.documents.createDocumentFromText, {
+    folderId: ownerFolderId,
+    filename: 'thermodynamics.md',
+    text: 'In closed systems, entropy increases for spontaneous irreversible processes.',
+  })
   const foreignFolderId = await foreign.mutation(api.folders.createFolder, { name: 'Private Foreign Folder' })
 
   const ownedVoid = (await owner.mutation(api.learnV2Lifecycle.createLearningVoid, {
@@ -227,6 +232,41 @@ async function seedFixture(): Promise<SeededFixture> {
       order: 0,
       title: 'Energy laws',
     })
+    await ctx.db.patch(sourceDocId, {
+      status: 'success',
+      contentHash: 'sha256:deep-link-recovery-thermo',
+      sourceRevision: 'source.r1',
+    })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      learningVoidId: ownedVoid._id,
+      origin: 'folder_document',
+      externalKey: String(sourceDocId),
+      folderDocumentId: sourceDocId,
+      title: 'Thermodynamics notes',
+    })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      sourceIdentityId,
+      learningVoidId: ownedVoid._id,
+      blueprintRevisionId: ownedBlueprint._id,
+      revision: 1,
+      recordRevision: 1,
+      status: 'user_accepted',
+      effectiveStatus: 'user_accepted',
+      rightsStatus: 'permitted',
+      conflictStatus: 'clear',
+      contentHash: 'sha256:deep-link-recovery-thermo',
+      sourceRevision: 'source.r1',
+      createdAt: now,
+    })
+    const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      sourceSnapshotId,
+      locator: 'page:1',
+      excerpt: 'In closed systems, entropy increases for spontaneous irreversible processes.',
+      rightsStatus: 'permitted',
+    })
     const objectiveId = await ctx.db.insert('learnObjectives', {
       userId: OWNER_IDENTITY.tokenIdentifier,
       blueprintRevisionId: ownedBlueprint._id,
@@ -238,6 +278,12 @@ async function seedFixture(): Promise<SeededFixture> {
       estimatedMinutes: 20,
       coverage: 'strong',
       assessmentContract: assessment,
+    })
+    await ctx.db.insert('learnObjectiveSources', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      objectiveId,
+      sourceSnapshotId,
+      coverage: 'strong',
     })
     const planId = await ctx.db.insert('studyPlans', {
       userId: OWNER_IDENTITY.tokenIdentifier,
@@ -273,7 +319,7 @@ async function seedFixture(): Promise<SeededFixture> {
       scheduledEndAt: now + 1_200_000,
       timezone: 'UTC',
     })
-    await ctx.db.insert('sessionContent', {
+    const ownedContentId = await ctx.db.insert('sessionContent', {
       userId: OWNER_IDENTITY.tokenIdentifier,
       studySessionId: ownedSessionId,
       studyPlanRevisionId: planRevisionId,
@@ -281,8 +327,33 @@ async function seedFixture(): Promise<SeededFixture> {
       objectiveId,
       revision: 1,
       status: 'published',
+      publicSourceAuditStatus: 'folder_only',
       createdAt: now,
       publishedAt: now,
+    })
+    await ctx.db.insert('sessionContentBlocks', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      sessionContentId: ownedContentId,
+      kind: 'retrieval',
+      order: 0,
+      content: 'Recall why entropy increases in closed systems.',
+    })
+    const claimId = await ctx.db.insert('sessionContentClaims', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      sessionContentId: ownedContentId,
+      order: 0,
+      claim: 'Entropy increases for spontaneous irreversible processes in closed systems.',
+    })
+    await ctx.db.insert('learnClaimSupports', {
+      userId: OWNER_IDENTITY.tokenIdentifier,
+      sessionContentClaimId: claimId,
+      sourceExcerptId,
+      sourceSnapshotId,
+      entailment: 'entailed',
+      verifierVersion: 'fixture-verifier.v1',
+      confidence: 0.95,
+      conflictStatus: 'clear',
+      evidenceStatus: 'evidence_available',
     })
 
     const deletedSessionId = await ctx.db.insert('studySessions', {

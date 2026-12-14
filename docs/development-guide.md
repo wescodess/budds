@@ -140,6 +140,9 @@ The checked-in Worker config binds `AUDIO_ARTIFACTS` to the local/development bu
 | `AUDIO_OVERVIEW_JOB_SECRET` | Must exactly match the Pages/Nuxt Audio Overview job secret so Convex can verify server-derived capabilities |
 | `AUDIO_OVERVIEW_WORKER_TOKEN` | Must exactly match the 32+ character Pages/Nuxt and Worker token; seals Interjection scripting, rendering, failure, and publication mutations from browser callers |
 | `LEARN_V2_ENABLED` | Convex-only internal-beta gate; enabled only by the exact string `true` and otherwise defaults off |
+| `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` | Routes Learn R1–R4 and R6 slots to M0.2 open-weight defaults (`shared/learn-model-routing.json`) when set to exact `true`; baseline proprietary scorer fallback stays active for R5 unless separately certified |
+| `LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED` | Fail-closed gate for R5 open-weight dual-family mastery scoring (`qwen/qwen3-32b` + `deepseek/deepseek-v3.2`); keep unset/`false` until sealed dual-family certification completes |
+| `EXA_API_KEY` | Convex-only Exa Starter API key for Phase G paid overflow web discovery (`$25/mo` shared ceiling, `$0.004` worst-case cap per call, fail-closed when unset or unapproved) |
 | `LEARN_ADAPTIVE_V2_PILOT_MANIFEST` | Exact source-controlled Slice-1 pilot manifest version; the committed manifest is pending approval, so this remains fail-closed and never grants GA activation |
 
 `LEARN_V2_ENABLED` belongs only to the Convex environment. Do not duplicate it

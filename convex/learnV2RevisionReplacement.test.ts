@@ -128,6 +128,9 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+      enrollment: false,
+      reports: false,
+      todayCanvasChecks: false,
       get responses() {
         return flags.responses
       },
@@ -138,6 +141,22 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
         return flags.delivery
       },
     },
+  }
+})
+vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_E_CAPABILITIES: false,
+    LEARN_PHASE_E_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_E_CAPABILITIES).map(k => [k, false])),
+  }
+})
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_G_CAPABILITIES: false,
+    LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(k => [k, false])),
   }
 })
 
@@ -790,6 +809,8 @@ async function setupGuardedVoid(opts: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: 'https://example.com/d6-source',
+      contentHash: 'a'.repeat(64),
       createdAt: BASE_NOW,
     })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -2379,15 +2400,15 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
   })
 
   test('7. Default-off master kill-switch, rollback sticky guard preservation, and bounded batch folder deletion preserving foreign owners', async () => {
-    // Verify unmocked production defaults remain strictly default-off.
+    // Verify unmocked M1 Closed-Beta production defaults are enabled with the frozen initial epoch.
     const actualFlag = await vi.importActual<typeof import('./lib/learnV2TeachingEpochFlag')>('./lib/learnV2TeachingEpochFlag')
     const actualRegistry = await vi.importActual<typeof import('./lib/learnV2TeachingEpochRegistry')>('./lib/learnV2TeachingEpochRegistry')
-    expect(actualFlag.HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
-    expect(actualRegistry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+    expect(actualFlag.HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
+    expect(actualRegistry.APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
     expect(actualRegistry.LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
 
     // Master phaseDAdmission gates both Today and Canvas even when phaseDCanvasAdmission is true.

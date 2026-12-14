@@ -4,6 +4,13 @@ import { nextTick, ref } from 'vue'
 import { getFunctionName } from 'convex/server'
 import { mockMatchMedia } from '../../support/match-media'
 
+const capabilities = vi.hoisted(() => ({ responses: true }) as Record<string, boolean>)
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  Object.assign(capabilities, actual.LEARN_MEASUREMENT_CAPABILITIES)
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: capabilities }
+})
+
 const mockCourses = ref<any[]>([])
 const mockCoursesError = ref<Error | null>(null)
 
@@ -121,28 +128,34 @@ describe('FolderShellRail', () => {
   })
 
   it('[P2] matches dev while responses are off: course errors never replace the course list', async () => {
-    mockMatchMedia({ mobile: false, touch: false })
-    const Rail = (await import('~/components/folder-shell/FolderShellRail.vue')).default
-    mockCoursesError.value = Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
-    const wrapper = await mountSuspended(Rail, {
-      props: {
-        folderId: 'folder-1' as any,
-        folder: { _id: 'folder-1', name: 'Biology 101', color: null } as any,
-        activeTab: 'learn',
-        activeConversationId: null,
-        activeVoidId: null,
-        compact: false,
-        hidden: false,
-        mobileExpanded: false,
-        drawerSection: null,
-      },
-    })
-    expect(wrapper.find('[data-testid="rail-courses-read-paused"]').exists()).toBe(false)
-    mockCourses.value = [{ _id: 'course-2', title: 'Cells', createdAt: 1 }]
-    await nextTick()
-    expect(wrapper.get('[data-testid="rail-void-course-course-2"]').text()).toBe('Cells')
-    expect(wrapper.find('[data-testid="rail-courses-read-error"]').exists()).toBe(false)
-    mockCourses.value = []
-    mockCoursesError.value = null
+    capabilities.responses = false
+    try {
+      mockMatchMedia({ mobile: false, touch: false })
+      const Rail = (await import('~/components/folder-shell/FolderShellRail.vue')).default
+      mockCoursesError.value = Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
+      const wrapper = await mountSuspended(Rail, {
+        props: {
+          folderId: 'folder-1' as any,
+          folder: { _id: 'folder-1', name: 'Biology 101', color: null } as any,
+          activeTab: 'learn',
+          activeConversationId: null,
+          activeVoidId: null,
+          compact: false,
+          hidden: false,
+          mobileExpanded: false,
+          drawerSection: null,
+        },
+      })
+      expect(wrapper.find('[data-testid="rail-courses-read-paused"]').exists()).toBe(false)
+      mockCourses.value = [{ _id: 'course-2', title: 'Cells', createdAt: 1 }]
+      await nextTick()
+      expect(wrapper.get('[data-testid="rail-void-course-course-2"]').text()).toBe('Cells')
+      expect(wrapper.find('[data-testid="rail-courses-read-error"]').exists()).toBe(false)
+      mockCourses.value = []
+      mockCoursesError.value = null
+    }
+    finally {
+      capabilities.responses = true
+    }
   })
 })

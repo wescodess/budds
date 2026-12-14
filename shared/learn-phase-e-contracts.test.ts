@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
   HAS_PHASE_E_CAPABILITIES,
   isLearnPhaseECollection,
@@ -57,13 +57,7 @@ import {
   roundLearnerModelDecimal,
 } from './learn-v2-learner-model'
 import { LEARN_V2_CONTRACT, validateLearnV2Contract } from './learn-v2-contract'
-import {
-  dispatchPhaseEAssessmentAcceptancePostCommit,
-  dispatchPhaseEMasteryAttemptPostCommit,
-  dispatchPhaseEPostCommit,
-  dispatchPhaseEPracticeActivityPostCommit,
-  dispatchPhaseEReviewItemPostCommit,
-} from '../convex/lib/learnPhaseEPostCommit'
+import type { dispatchPhaseEPostCommit } from '../convex/lib/learnPhaseEPostCommit'
 import {
   computeLearnTeachingEpochDigest,
   learnTeachingEpochSchema,
@@ -107,24 +101,25 @@ const PHASE_D_EPOCH_SNAPSHOT: LearnTeachingEpochSnapshotInput = {
 }
 
 describe('Phase E capability flags, frozen policy versions, and epoch pins', () => {
-  test('ships every Phase E capability flag off and locks HAS_PHASE_E_CAPABILITIES', () => {
+  test('ships every Phase E capability flag and M1 Closed-Beta epoch admission on', () => {
     expect(Object.isFrozen(LEARN_PHASE_E_CAPABILITIES)).toBe(true)
     expect(LEARN_PHASE_E_CAPABILITIES).toEqual({
-      conceptIdentity: false,
-      fsrsReviewClock: false,
-      masteryLadder: false,
-      learnerModel: false,
-      learnerBriefModelContext: false,
-      proofOfLearningUi: false,
+      conceptIdentity: true,
+      fsrsReviewClock: true,
+      masteryLadder: true,
+      learnerModel: true,
+      learnerBriefModelContext: true,
+      proofOfLearningUi: true,
     })
-    expect(HAS_PHASE_E_CAPABILITIES).toBe(false)
+    expect(HAS_PHASE_E_CAPABILITIES).toBe(true)
     expect(HAS_PHASE_E_CAPABILITIES).toBe(Object.values(LEARN_PHASE_E_CAPABILITIES).some(Boolean))
-    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(APPROVED_LEARN_TEACHING_EPOCHS[0]?.epochId).toBe('learn-v2.m1-closed-beta.epoch.1')
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
   })
 
@@ -798,63 +793,86 @@ describe('Phase E storage manifests, LEARN_V2_CONTRACT, and inert post-commit se
     }
   })
 
-  test('post-commit dispatcher performs zero db or scheduler calls while Phase E capabilities are off', async () => {
-    const throwingCtx = {
-      db: new Proxy({}, {
-        get() {
-          throw new Error('Unexpected ctx.db access while Phase E capabilities are off')
-        },
-      }),
-      scheduler: new Proxy({}, {
-        get() {
-          throw new Error('Unexpected ctx.scheduler access while Phase E capabilities are off')
-        },
-      }),
-    } as unknown as Parameters<typeof dispatchPhaseEPostCommit>[0]
+  test('post-commit dispatcher performs zero db or scheduler calls when Phase E capabilities are rolled back off', async () => {
+    vi.resetModules()
+    vi.doMock('./learn-phase-e-capabilities', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('./learn-phase-e-capabilities')>()
+      return {
+        ...actual,
+        HAS_PHASE_E_CAPABILITIES: false,
+        LEARN_PHASE_E_CAPABILITIES: Object.freeze({
+          conceptIdentity: false,
+          fsrsReviewClock: false,
+          masteryLadder: false,
+          learnerModel: false,
+          learnerBriefModelContext: false,
+          proofOfLearningUi: false,
+        }),
+      }
+    })
+    try {
+      const postCommit = await import('../convex/lib/learnPhaseEPostCommit')
+      const throwingCtx = {
+        db: new Proxy({}, {
+          get() {
+            throw new Error('Unexpected ctx.db access while Phase E capabilities are off')
+          },
+        }),
+        scheduler: new Proxy({}, {
+          get() {
+            throw new Error('Unexpected ctx.scheduler access while Phase E capabilities are off')
+          },
+        }),
+      } as unknown as Parameters<typeof dispatchPhaseEPostCommit>[0]
 
-    expect(await dispatchPhaseEPostCommit(throwingCtx, {
-      kind: 'mastery_attempt_committed',
-      userId: 'user_1',
-      learningVoidId: 'void_1' as Id<'learningVoids'>,
-      blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
-      objectiveId: 'obj_1' as Id<'learnObjectives'>,
-      attemptId: 'att_1' as Id<'masteryAttempts'>,
-      acceptedAtUtcMs: 1_800_000_000_000,
-      scoreCommittedAtUtcMs: 1_800_000_001_000,
-      passed: true,
-    })).toEqual({ status: 'disabled', dispatched: false })
+      expect(await postCommit.dispatchPhaseEPostCommit(throwingCtx, {
+        kind: 'mastery_attempt_committed',
+        userId: 'user_1',
+        learningVoidId: 'void_1' as Id<'learningVoids'>,
+        blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
+        objectiveId: 'obj_1' as Id<'learnObjectives'>,
+        attemptId: 'att_1' as Id<'masteryAttempts'>,
+        acceptedAtUtcMs: 1_800_000_000_000,
+        scoreCommittedAtUtcMs: 1_800_000_001_000,
+        passed: true,
+      })).toEqual({ status: 'disabled', dispatched: false })
 
-    expect(await dispatchPhaseEMasteryAttemptPostCommit(throwingCtx, {
-      userId: 'user_1',
-      learningVoidId: 'void_1' as Id<'learningVoids'>,
-      blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
-      objectiveId: 'obj_1' as Id<'learnObjectives'>,
-      attemptId: 'att_1' as Id<'masteryAttempts'>,
-      acceptedAtUtcMs: 1_800_000_000_000,
-      scoreCommittedAtUtcMs: 1_800_000_001_000,
-      passed: true,
-    })).toEqual({ status: 'disabled', dispatched: false })
+      expect(await postCommit.dispatchPhaseEMasteryAttemptPostCommit(throwingCtx, {
+        userId: 'user_1',
+        learningVoidId: 'void_1' as Id<'learningVoids'>,
+        blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
+        objectiveId: 'obj_1' as Id<'learnObjectives'>,
+        attemptId: 'att_1' as Id<'masteryAttempts'>,
+        acceptedAtUtcMs: 1_800_000_000_000,
+        scoreCommittedAtUtcMs: 1_800_000_001_000,
+        passed: true,
+      })).toEqual({ status: 'disabled', dispatched: false })
 
-    expect(await dispatchPhaseEAssessmentAcceptancePostCommit(throwingCtx, {
-      userId: 'user_1',
-      learningVoidId: 'void_1' as Id<'learningVoids'>,
-      blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
-      objectiveId: 'obj_1' as Id<'learnObjectives'>,
-      submissionId: 'sub_1' as Id<'learnResponses'>,
-      acceptedAtUtcMs: 1_800_000_000_000,
-    })).toEqual({ status: 'disabled', dispatched: false })
+      expect(await postCommit.dispatchPhaseEAssessmentAcceptancePostCommit(throwingCtx, {
+        userId: 'user_1',
+        learningVoidId: 'void_1' as Id<'learningVoids'>,
+        blueprintRevisionId: 'rev_1' as Id<'learnBlueprintRevisions'>,
+        objectiveId: 'obj_1' as Id<'learnObjectives'>,
+        submissionId: 'sub_1' as Id<'learnResponses'>,
+        acceptedAtUtcMs: 1_800_000_000_000,
+      })).toEqual({ status: 'disabled', dispatched: false })
 
-    expect(await dispatchPhaseEPracticeActivityPostCommit(throwingCtx, {
-      userId: 'user_1',
-      submissionId: 'sub_1' as Id<'learnResponses'>,
-      acceptedAtUtcMs: 1_800_000_000_000,
-    })).toEqual({ status: 'disabled', dispatched: false })
+      expect(await postCommit.dispatchPhaseEPracticeActivityPostCommit(throwingCtx, {
+        userId: 'user_1',
+        submissionId: 'sub_1' as Id<'learnResponses'>,
+        acceptedAtUtcMs: 1_800_000_000_000,
+      })).toEqual({ status: 'disabled', dispatched: false })
 
-    expect(await dispatchPhaseEReviewItemPostCommit(throwingCtx, {
-      userId: 'user_1',
-      reviewItemId: 'rev_item_1' as Id<'reviewItems'>,
-      quality: 4,
-      reviewedAtUtcMs: 1_800_000_000_000,
-    })).toEqual({ status: 'disabled', dispatched: false })
+      expect(await postCommit.dispatchPhaseEReviewItemPostCommit(throwingCtx, {
+        userId: 'user_1',
+        reviewItemId: 'rev_item_1' as Id<'reviewItems'>,
+        quality: 4,
+        reviewedAtUtcMs: 1_800_000_000_000,
+      })).toEqual({ status: 'disabled', dispatched: false })
+    }
+    finally {
+      vi.doUnmock('./learn-phase-e-capabilities')
+      vi.resetModules()
+    }
   })
 })

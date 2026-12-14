@@ -15,6 +15,24 @@ import ordinaryRegistrations from '../../tests/fixtures/learn-v2-pilot-cost/ordi
 import internalGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-internal.json'
 import { workerParityRegistrations } from '../../tests/support/ordinary-parity-inventory'
 
+vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { enrollment: false, delivery: false, responses: false, scoring: false, reports: false, todayCanvasChecks: false } }
+})
+vi.mock('../../shared/learn-phase-e-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-phase-e-capabilities')>()
+  return { ...original, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: { conceptIdentity: false, fsrsReviewClock: false, masteryLadder: false, learnerModel: false, learnerBriefModelContext: false, proofOfLearningUi: false } }
+})
+vi.mock('../../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-phase-g-capabilities')>()
+  return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false])) }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochRegistry', async importOriginal => {
+  const original = await importOriginal<typeof import('../../convex/lib/learnV2TeachingEpochRegistry')>()
+  return { ...original, APPROVED_LEARN_TEACHING_EPOCHS: [], PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS: [], FROZEN_LEARN_TEACHING_EPOCH_REGISTRY: original.buildLearnTeachingEpochRegistry([]), LEARN_TEACHING_ADMISSION_CONTROLS: { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }, getFrozenLearnTeachingEpoch: () => null }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const convexModules = import.meta.glob('../../convex/**/*.ts')
 const productionModules = import.meta.glob([
@@ -217,6 +235,12 @@ vi.mock('../utils/rate-limit', () => ({
 async function discoverLiveConvexRegistrations(): Promise<string[]> {
   vi.stubEnv('SITE_URL', 'https://d1-parity.example')
   vi.stubEnv('BETTER_AUTH_SECRET', 'd1-registered-parity-fixture-only-0000')
+  for (const key of [
+    '../../convex/lib/learnV2TeachingEpochFlag.ts',
+    '../../convex/lib/learnV2TeachingEpochRegistry.ts',
+  ]) {
+    if (key in productionModules) await productionModules[key]!()
+  }
   const discovered = await Promise.all(
     Object.entries(productionModules).map(async ([path, load]) => {
       const module = path.replace(/^\.\.\/\.\.\/convex\//u, '').replace(/\.[^.]+$/u, '')

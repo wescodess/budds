@@ -164,6 +164,7 @@ async function seedVoidGraph(
       learningVoidId,
       origin: 'user_url',
       externalKey: `https://example.com/${name}`,
+      canonicalUrl: `https://example.com/${name}`,
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId,
@@ -174,6 +175,8 @@ async function seedVoidGraph(
       recordRevision: 1,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      privateLocator: `https://example.com/${name}`,
+      contentHash: 'a'.repeat(64),
       createdAt: NOW,
     })
     return {
@@ -211,49 +214,30 @@ function containsAnyValidator(validator: GenericValidator): boolean {
 }
 
 describe('D2 Convex mastery scope, revision replacement guards, retention, deletion, and export', () => {
-  test('schema forbids v.any() across all 6 new D2 progression tables and preserves default-off controls', async () => {
+  test('schema forbids v.any() across all 6 new D2 progression tables and exposes M1 closed-beta controls', async () => {
     for (const table of LEARN_PROGRESSION_COLLECTIONS) {
       const def = schema.tables[table]
       expect(def, table).toBeDefined()
       expect(containsAnyValidator(def.validator), `${table} must not use v.any()`).toBe(false)
     }
 
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
-    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
-    expect(isPhaseDProgressionEnabled('today')).toBe(false)
-    expect(isPhaseDProgressionEnabled('canvas')).toBe(false)
-    expect(isAnyPhaseDProgressionEnabled()).toBe(false)
+    expect(isPhaseDProgressionEnabled('today')).toBe(true)
+    expect(isPhaseDProgressionEnabled('canvas')).toBe(true)
+    expect(isAnyPhaseDProgressionEnabled()).toBe(true)
 
     const t = convexTest(schema, modules)
     const graph = await seedVoidGraph(t, OWNER.tokenIdentifier, 'gate')
-    expect(resolvePhaseDAdmissionGate('today')).toEqual({
-      status: 'unavailable',
-      predicateVersion: LEARN_V2_PREREQUISITE_READINESS_VERSION,
-      reasonCode: 'phase_d_progression_disabled',
-      canRetryGeneration: false,
-    })
-    expect(resolvePhaseDHandoffGate('today')).toEqual({
-      status: 'unavailable',
-      policyVersion: LEARN_V2_REVISION_REPLACEMENT_VERSION,
-      reasonCode: 'phase_d_progression_disabled',
-    })
-    expect(resolvePhaseDWorkloadGate('today')).toEqual({
-      status: 'unavailable',
-      policyVersion: 'learn-v2.calibration-workload.v1',
-      reasonCode: 'phase_d_progression_disabled',
-    })
-    expect(resolvePhaseDCleanApplicationGate(graph.studySessionId, 'canvas')).toEqual({
-      status: 'unavailable',
-      version: 'learn-v2.open-independent-application.v1',
-      studySessionId: graph.studySessionId,
-      code: 'phase_d_progression_disabled',
-      reasonCodes: ['phase_d_progression_disabled'],
-    })
+    expect(resolvePhaseDAdmissionGate('today')).toEqual({ status: 'enabled' })
+    expect(resolvePhaseDHandoffGate('today')).toEqual({ status: 'enabled' })
+    expect(resolvePhaseDWorkloadGate('today')).toEqual({ status: 'enabled' })
+    expect(resolvePhaseDCleanApplicationGate(graph.studySessionId, 'canvas')).toEqual({ status: 'enabled' })
   })
 
   test('master phaseDAdmission kill-switch closes all D2 Canvas gates and isAnyPhaseDProgressionEnabled even when phaseDCanvasAdmission is true', async () => {

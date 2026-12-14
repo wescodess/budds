@@ -5,6 +5,14 @@ import { learnTodayCheckRoute } from '#shared/learn-v2-today-check'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import devMarkup from './fixtures/today-off-dev-markup.json'
 
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, responses: false, todayCanvasChecks: false },
+  }
+})
+
 const today = ref<any>(null)
 const todayArgs: unknown[] = []
 const onUpdate = vi.fn(() => () => {})

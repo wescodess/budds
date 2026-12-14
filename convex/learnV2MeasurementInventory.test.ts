@@ -331,23 +331,23 @@ describe('inventoryDeploymentConfiguration', () => {
     expect(result.deployment.settingsRevision).toBe('unknown')
 
     expect(result.capabilities.measurement).toEqual({
-      enrollment: false,
-      delivery: false,
-      responses: false,
-      scoring: false,
-      reports: false,
-      todayCanvasChecks: false,
+      enrollment: true,
+      delivery: true,
+      responses: true,
+      scoring: true,
+      reports: true,
+      todayCanvasChecks: true,
     })
-    expect(result.capabilities.teachingEpochs).toEqual({
-      hasApprovedTeachingEpochs: false,
-      approvedTeachingEpochCount: 0,
-      priorApprovedTeachingEpochRefCount: 0,
-      approvedEpochs: [],
+    expect(result.capabilities.teachingEpochs).toMatchObject({
+      hasApprovedTeachingEpochs: true,
+      approvedTeachingEpochCount: 1,
+      priorApprovedTeachingEpochRefCount: 1,
       admissionControls: {
-        phaseDAdmission: false,
-        phaseDCanvasAdmission: false,
+        phaseDAdmission: true,
+        phaseDCanvasAdmission: true,
       },
     })
+    expect(result.capabilities.teachingEpochs.approvedEpochs).toHaveLength(1)
     expect(result.protocol.status).toBe('unconfigured')
     expect(result.protocol.version).toBeNull()
     expect(result.scorerRegistry.status).toBe('unconfigured')

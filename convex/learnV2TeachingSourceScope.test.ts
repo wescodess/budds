@@ -36,7 +36,7 @@ async function source(s: Fixture, status: Doc<'learnSourceSnapshots'>['status'] 
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: HELP_OWNER.tokenIdentifier, learningVoidId: s.f.learningVoidId,
       origin: 'user_url', externalKey: `https://example.com/${status}/${blueprintRevisionId}`, canonicalUrl: 'https://example.com/', title: 'Safe source title' })
     const id = await ctx.db.insert('learnSourceSnapshots', { userId: HELP_OWNER.tokenIdentifier, learningVoidId: s.f.learningVoidId, sourceIdentityId,
-      blueprintRevisionId, revision: 1, recordRevision: 1, status, effectiveStatus: status, rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+      blueprintRevisionId, revision: 1, recordRevision: 1, status, effectiveStatus: status, rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/', contentHash: hash, createdAt: Date.now() })
     await ctx.db.insert('learnSourceExcerpts', { userId: HELP_OWNER.tokenIdentifier, sourceSnapshotId: id, locator: 'https://example.com/', excerpt: unusedBody, rightsStatus: 'permitted' })
     return id
   })

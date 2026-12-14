@@ -20,7 +20,15 @@ mockNuxtImport('useLearnAdaptiveAccess', () => () => ({ allowed, checkingAccess:
 mockNuxtImport('useUserSession', () => () => ({ loggedIn: ref(true), ready: ref(true) }))
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline: ref(true) }))
 mockNuxtImport('useConvexMutation', () => (reference: never) => ({ mutate: (args: unknown) => commands(getFunctionName(reference), args) }))
-mockNuxtImport('useConvex', () => () => ({ query: vi.fn() }))
+mockNuxtImport('useConvex', () => () => ({
+  query: vi.fn(),
+  mutation: vi.fn(),
+  onUpdate: (reference: never, _args: unknown, callback: (value: unknown) => void) => {
+    const name = getFunctionName(reference)
+    const source = name === 'users:getUser' ? user : name === 'learnAdaptive:getThread' ? projection : name === 'learnAdaptiveRecovery:getDiagnosticCanvas' ? diagnostic : ref(null)
+    return watch(source, value => callback(value), { immediate: true, flush: 'sync' })
+  },
+}))
 mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
 mockNuxtImport('useConvexQuery', () => (reference: never) => {
   const name = getFunctionName(reference)

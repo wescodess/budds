@@ -727,6 +727,7 @@ async function seedPhaseDGraph(options: {
         learningVoidId: voidId,
         origin: 'user_url',
         externalKey: 'https://physics.example.org/inertia-and-momentum',
+        canonicalUrl: 'https://physics.example.org/inertia-and-momentum',
       })
       src1SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
         userId: OWNER.tokenIdentifier,
@@ -739,6 +740,8 @@ async function seedPhaseDGraph(options: {
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://physics.example.org/inertia-and-momentum',
+        contentHash: 'a'.repeat(64),
         createdAt: now,
       })
       src1ExcerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -766,6 +769,7 @@ async function seedPhaseDGraph(options: {
         learningVoidId: voidId,
         origin: 'user_url',
         externalKey: 'https://physics.example.org/momentum-collisions',
+        canonicalUrl: 'https://physics.example.org/momentum-collisions',
       })
       src2SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
         userId: OWNER.tokenIdentifier,
@@ -778,6 +782,8 @@ async function seedPhaseDGraph(options: {
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://physics.example.org/momentum-collisions',
+        contentHash: 'b'.repeat(64),
         createdAt: now,
       })
       src2ExcerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -5949,7 +5955,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
 
     expect(begin2.status).toBe('running')
     expect(retryCost).toEqual({
-      ranges: 70,
+      ranges: 88,
       rows: 52,
       writes: 1,
     })
@@ -6418,9 +6424,10 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
             : await seeded.markVerifier()
 
         if (trigger === 'source_withdrawal') {
-          expect(replayResult).toEqual(treatment
-            ? { kind: 'stale', reason: 'stale_brief_input' }
-            : { status: 'stale', reason: 'stale_brief_input' })
+          const expectedWithdrawal = checkpoint === 'provider_dispatch_started'
+            ? (treatment ? { kind: 'blocked', reason: 'evidence_unavailable' } : { status: 'blocked', reason: 'evidence_unavailable' })
+            : (treatment ? { kind: 'stale', reason: 'stale_brief_input' } : { status: 'stale', reason: 'stale_brief_input' })
+          expect(replayResult).toEqual(expectedWithdrawal)
         }
         else {
           expect(replayResult).toEqual(treatment

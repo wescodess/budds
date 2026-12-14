@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
-import { defineComponent, h, ref } from 'vue'
+import { defineComponent, h, ref, watch } from 'vue'
 import { getFunctionName } from 'convex/server'
 import {
   FIXTURE_IDS,
@@ -37,7 +37,32 @@ const isOnline = ref(true)
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
 mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: ref(null) }))
-mockNuxtImport('useConvex', () => () => ({ query: convexQueryMock }))
+const justStoppedSessionContent = new Set<string>()
+mockNuxtImport('useConvex', () => () => ({
+  query: convexQueryMock,
+  mutation: vi.fn(),
+  onUpdate: (reference: unknown, _args: unknown, onValue: (value: unknown) => void, onError?: (cause: Error) => void) => {
+    const name = getFunctionName(reference as never) ?? ''
+    if (!name.includes('getSessionContent')) {
+      onValue(null)
+      return () => {}
+    }
+    if (justStoppedSessionContent.delete(name)) {
+      void refreshQueryMock()
+    }
+    const emit = () => {
+      if (queryError.value) onError?.(queryError.value)
+      else if (!queryPending.value && (queryContent.value !== null || queryStatus.value === 'success')) onValue(queryContent.value)
+    }
+    emit()
+    const stopWatch = watch([queryContent, queryError, queryPending, queryStatus], emit)
+    return () => {
+      justStoppedSessionContent.add(name)
+      queueMicrotask(() => justStoppedSessionContent.delete(name))
+      stopWatch()
+    }
+  },
+}))
 mockNuxtImport('useConvexMutation', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''
   if (name.includes('startStudySession')) return { mutate: startMutation }

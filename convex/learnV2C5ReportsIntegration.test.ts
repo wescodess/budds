@@ -19,7 +19,7 @@ const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as un
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return policy.responses }, enrollment: true, delivery: true, scoring: true, reports: true } }
+    get responses() { return policy.responses }, enrollment: true, delivery: true, scoring: true, reports: true, todayCanvasChecks: false } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -373,6 +373,7 @@ test.each([{ reserve: false, score: 100 }, { reserve: false, score: 0 }, { reser
     const studySessionId = target.contextPins.studySessionId
     expect(await f.t.run(ctx => getLearnSession(ctx, studySessionId))).toMatchObject({ status: 'completed' })
     await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: played.accepted.submissionId })
+    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
     expect(await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
       q.eq('userId', userId).eq('fact.kind', 'integrity')).take(2))).toHaveLength(1)
     expect(await viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, reportRunId }))

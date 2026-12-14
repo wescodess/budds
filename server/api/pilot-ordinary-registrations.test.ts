@@ -88,10 +88,29 @@ const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...c
 const capabilities = vi.hoisted(() => ({ responses: false, delivery: false, enrollment: false }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return capabilities.responses }, get delivery() { return capabilities.delivery },
     get enrollment() { return capabilities.enrollment } } }
 })
+vi.mock('../../shared/learn-phase-e-capabilities', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../shared/learn-phase-e-capabilities')>()
+    return { ...original, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: { conceptIdentity: false, fsrsReviewClock: false, masteryLadder: false, learnerModel: false, learnerBriefModelContext: false, proofOfLearningUi: false } }
+  } catch { return {} }
+})
+vi.mock('../../shared/learn-phase-g-capabilities', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../shared/learn-phase-g-capabilities')>()
+    return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false])) }
+  } catch { return {} }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochRegistry', async importOriginal => {
+  try {
+    const original = await importOriginal<typeof import('../../convex/lib/learnV2TeachingEpochRegistry')>()
+    return { ...original, APPROVED_LEARN_TEACHING_EPOCHS: [], PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS: [], FROZEN_LEARN_TEACHING_EPOCH_REGISTRY: original.buildLearnTeachingEpochRegistry([]), LEARN_TEACHING_ADMISSION_CONTROLS: { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }, getFrozenLearnTeachingEpoch: () => null }
+  } catch { return {} }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 
 async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
   const f = await seedMeasurementStorage(ctx, userId)
@@ -369,6 +388,14 @@ function assertRegistrationCoverage(actual: string[], cases: string[], decisions
 async function registeredConvexFunctions(registry: typeof productionModules) {
   vi.stubEnv('SITE_URL', 'https://parity.example')
   vi.stubEnv('BETTER_AUTH_SECRET', 'registration-parity-fixture-only')
+  // Pre-load mocked capability/epoch modules serially so Promise.all does not race
+  // async importOriginal factories against concurrent importers in Vitest.
+  for (const key of [
+    '../../convex/lib/learnV2TeachingEpochFlag.ts',
+    '../../convex/lib/learnV2TeachingEpochRegistry.ts',
+  ]) {
+    if (key in registry) await registry[key]!()
+  }
   return (await Promise.all(Object.entries(registry).map(async ([path, load]) => {
     const module = path.replace(/^\.\.\/\.\.\/convex\//u, '').replace(/\.[^.]+$/u, '')
     return Object.entries(await load() as Record<string, unknown>).flatMap(([name, value]) =>

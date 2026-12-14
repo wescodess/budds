@@ -1,12 +1,33 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { afterAll, beforeEach, describe, expect, test } from 'vitest'
+import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import {
   requireLearnV2MutationAccess,
   requireLearnV2QueryAccess,
 } from './lib/learnV2Access'
 import schema from './schema'
+
+const measurementToggle = vi.hoisted(() => ({ off: false }))
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    get LEARN_MEASUREMENT_CAPABILITIES() {
+      return measurementToggle.off
+        ? Object.freeze({
+            enrollment: false,
+            delivery: false,
+            responses: false,
+            scoring: false,
+            reports: false,
+            todayCanvasChecks: false,
+          })
+        : actual.LEARN_MEASUREMENT_CAPABILITIES
+    },
+  }
+})
 
 const modules = import.meta.glob('./**/*.ts')
 const originalFlag = process.env.LEARN_V2_ENABLED
@@ -254,21 +275,27 @@ describe('Learn Anything V2 access and rollback gate', () => {
   test.each([false, true])(
     'setTodayDeliveryAvailability(%s) is inert with zero reads or writes while measurement capabilities are off',
     async (enabled) => {
-      process.env.LEARN_V2_ENABLED = 'true'
-      const t = convexTest(schema, modules)
+      measurementToggle.off = true
+      try {
+        process.env.LEARN_V2_ENABLED = 'true'
+        const t = convexTest(schema, modules)
 
-      const { value, metrics } = await t.mutation(async ctx => ({
-        value: await ctx.runMutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled }),
-        metrics: await ctx.meta.getTransactionMetrics(),
-      }))
+        const { value, metrics } = await t.mutation(async ctx => ({
+          value: await ctx.runMutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        }))
 
-      expect(value).toEqual({ enabled: false })
-      expect(metrics.databaseQueries.used).toBe(0)
-      expect(metrics.documentsRead.used).toBe(0)
-      expect(metrics.documentsWritten.used).toBe(0)
-      expect(metrics.functionsScheduled.used).toBe(0)
-      expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailability').take(2))).toEqual([])
-      expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailabilityEnds').take(2))).toEqual([])
+        expect(value).toEqual({ enabled: false })
+        expect(metrics.databaseQueries.used).toBe(0)
+        expect(metrics.documentsRead.used).toBe(0)
+        expect(metrics.documentsWritten.used).toBe(0)
+        expect(metrics.functionsScheduled.used).toBe(0)
+        expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailability').take(2))).toEqual([])
+        expect(await t.run(ctx => ctx.db.query('learnMeasurementTodayAvailabilityEnds').take(2))).toEqual([])
+      }
+      finally {
+        measurementToggle.off = false
+      }
     },
   )
 })

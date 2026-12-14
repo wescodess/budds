@@ -1,9 +1,28 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { MutationCtx } from './_generated/server'
 import schema from './schema'
 import { getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      enrollment: false,
+      delivery: false,
+      responses: false,
+      scoring: false,
+      reports: false,
+      todayCanvasChecks: false,
+    }),
+  }
+})
+
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
+  HAS_APPROVED_LEARN_TEACHING_EPOCHS: false,
+}))
 
 const userId = 'https://auth.example.com|session-states-owner'
 

@@ -46,14 +46,31 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
       return phaseGFlags.enabled
     },
     get LEARN_PHASE_G_CAPABILITIES() {
-      return {
-        ...actual.LEARN_PHASE_G_CAPABILITIES,
-        sharedReservationLedger: phaseGFlags.enabled,
-        discoveryWaterfall: phaseGFlags.enabled,
-        sharedPublicSourceCache: phaseGFlags.enabled,
-      }
+      return Object.fromEntries(
+        Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(key => [key, phaseGFlags.enabled]),
+      )
     },
   }
+})
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+vi.mock('./lib/learnV2TeachingEpochRegistry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/learnV2TeachingEpochRegistry')>()
+  return {
+    ...actual,
+    LEARN_TEACHING_ADMISSION_CONTROLS: {
+      phaseDAdmission: false,
+      phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
+    },
+  }
+})
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: Object.fromEntries(Object.keys(value.LEARN_MEASUREMENT_CAPABILITIES).map(k => [k, false])) }
+})
+vi.mock('../shared/learn-phase-e-capabilities', async original => {
+  const value = await original<typeof import('../shared/learn-phase-e-capabilities')>()
+  return { ...value, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: Object.fromEntries(Object.keys(value.LEARN_PHASE_E_CAPABILITIES).map(k => [k, false])) }
 })
 
 const modules = import.meta.glob('./**/*.ts')

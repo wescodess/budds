@@ -10,8 +10,8 @@ export const LEARN_MEASUREMENT_STORAGE_LIMITS = {
 
 // These are storage capabilities, not runtime switches or admission authority.
 export const LEARN_MEASUREMENT_CAPABILITIES = {
-  enrollment: false, delivery: false, responses: false, scoring: false, reports: false,
-  todayCanvasChecks: false,
+  enrollment: true, delivery: true, responses: true, scoring: true, reports: true,
+  todayCanvasChecks: true,
 } as const
 
 type Entry = {

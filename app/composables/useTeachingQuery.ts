@@ -97,19 +97,25 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
     const current = ++generation
     stop?.()
     stop = undefined
-    data.value = null
-    error.value = null
-    if (toValue(options.enabled) === false) { pending.value = false; status.value = 'idle'; return }
+    if (toValue(options.enabled) === false) {
+      pending.value = false
+      status.value = 'idle'
+      data.value = null
+      error.value = null
+      return
+    }
     pending.value = true
     status.value = 'pending'
+    data.value = null
+    error.value = null
     const input = toValue(args)
     let revision = 0
     const idempotencyKey = `teaching_read_${crypto.randomUUID()}`
     const fail = (cause: unknown) => {
       if (current !== generation) return
-      data.value = null
       pending.value = false
       status.value = 'error'
+      data.value = null
       error.value = cause instanceof Error ? cause : new Error('Teaching content is unavailable.')
     }
     const unsubscribe = client.onUpdate(query, input, value => {
@@ -122,10 +128,10 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
     }, async cause => {
       if (current !== generation) return
       const receiptRevision = ++revision
-      data.value = null
       if (!String(cause).includes('help_delivery_required')) { fail(cause); return }
       pending.value = true
       status.value = 'pending'
+      data.value = null
       error.value = null
       const superseded = () => current !== generation || receiptRevision !== revision
       try {
@@ -151,5 +157,5 @@ export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGett
   }
   watch(() => [JSON.stringify(toValue(args)), toValue(options.enabled)], refresh, { immediate: true, flush: 'sync' })
   onScopeDispose(() => { disposed = true; generation++; stop?.(); stop = undefined })
-  return withFailure({ data, error, pending, status, refresh, execute: refresh, clear: () => { generation++; stop?.(); stop = undefined; data.value = null; error.value = null; pending.value = false; status.value = 'idle' } })
+  return withFailure({ data, error, pending, status, refresh, execute: refresh, clear: () => { generation++; stop?.(); stop = undefined; pending.value = false; status.value = 'idle'; data.value = null; error.value = null } })
 }

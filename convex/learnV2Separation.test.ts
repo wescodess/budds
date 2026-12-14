@@ -855,9 +855,10 @@ test('identical source snapshots cannot supply teaching across publication scope
     const { _id: _identityId, _creationTime: _identityTime, ...source } = (await ctx.db.get(f.graph.sourceIdentityId))!
     const { _id: _snapshotId, _creationTime: _snapshotTime, ...snapshot } = (await ctx.db.get(f.graph.sourceSnapshotId))!
     const { _id: _excerptId, _creationTime: _excerptTime, ...excerpt } = (await ctx.db.get(f.graph.sourceExcerptId))!
-    await ctx.db.replace(ordinary.graph.sourceIdentityId, { ...source, learningVoidId: ordinary.graph.learningVoidId })
+    await ctx.db.replace(ordinary.graph.sourceIdentityId, { ...source, learningVoidId: ordinary.graph.learningVoidId, canonicalUrl: 'https://ordinary-scope.example/source' })
     await ctx.db.replace(ordinary.graph.sourceSnapshotId, { ...snapshot, sourceIdentityId: ordinary.graph.sourceIdentityId,
-      learningVoidId: ordinary.graph.learningVoidId, blueprintRevisionId: ordinary.graph.blueprintRevisionId })
+      learningVoidId: ordinary.graph.learningVoidId, blueprintRevisionId: ordinary.graph.blueprintRevisionId,
+      privateLocator: 'https://ordinary-scope.example/source', contentHash: snapshot.contentHash ?? 'a'.repeat(64) })
     await ctx.db.replace(ordinary.graph.sourceExcerptId, { ...excerpt, sourceSnapshotId: ordinary.graph.sourceSnapshotId })
     const pilot = (await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
       q.eq('userId', userId).eq('objectiveId', f.graph.objectiveId)).unique())!

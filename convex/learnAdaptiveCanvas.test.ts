@@ -11,10 +11,40 @@ import { appendActivityResponseTargets } from '../tests/fixtures/learn-v2-activi
 import { tracePrivacyReads, invokePrivacyQuery, privacyHistoryFixture, addDistinctActivitySources } from '../tests/fixtures/learn-v2-privacy-reads'
 import { getCanvas } from './learnAdaptiveCanvas'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
-import { seedOrdinaryCanvas } from '../tests/fixtures/learn-v2-ordinary-canvas'
+import { seedOrdinaryCanvas as seedBaseOrdinaryCanvas } from '../tests/fixtures/learn-v2-ordinary-canvas'
+import type { Id } from './_generated/dataModel'
 import { getThread, listResumeCandidates } from './learnAdaptive'
 import { storedPlan } from './learnAdaptiveRecovery'
 import * as privacyReads from './lib/learnV2PrivacyReadContext'
+
+async function seedOrdinaryCanvas(...args: Parameters<typeof seedBaseOrdinaryCanvas>) {
+  const seeded = await seedBaseOrdinaryCanvas(...args)
+  const ctx = args[0]
+  const content = await ctx.db.get(seeded.sessionContentId)
+  if (content) {
+    const snapshots = await ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', content.userId).eq('learningVoidId', seeded.learningVoidId))
+      .collect()
+    const webIds: Id<'learnSourceSnapshots'>[] = []
+    for (const snap of snapshots) {
+      const identity = await ctx.db.get(snap.sourceIdentityId)
+      if (identity && identity.origin !== 'folder_document') {
+        const url = identity.canonicalUrl ?? `https://ordinary-canvas.example/${encodeURIComponent(identity.externalKey)}`
+        if (!identity.canonicalUrl) await ctx.db.patch(identity._id, { canonicalUrl: url })
+        await ctx.db.patch(snap._id, {
+          privateLocator: snap.privateLocator ?? url,
+          contentHash: snap.contentHash ?? `sha256:ordinary-canvas-${String(snap._id)}`,
+        })
+        webIds.push(snap._id)
+      }
+    }
+    await ctx.db.patch(content._id, webIds.length > 0
+      ? { publicSourceSnapshotIds: webIds, publicSourceAuditStatus: 'web_tracked' }
+      : { publicSourceAuditStatus: 'folder_only' })
+  }
+  return seeded
+}
 
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = { tokenIdentifier: 'https://auth.example.com|canvas-owner' }
@@ -25,8 +55,10 @@ const measurementPolicy = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
     get responses() { return measurementPolicy.responses } } }
 })
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 
 beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true'; measurementPolicy.responses = false })
 afterEach(() => { Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, originalManifest); vi.useRealTimers(); vi.restoreAllMocks() })
@@ -353,6 +385,7 @@ describe('ready V2 adaptive Canvas', () => {
         filename: 'gravity.txt', fileSize: 1, status: 'success', contentHash: 'a'.repeat(64), sourceRevision: `sha256:${'a'.repeat(64)}`, r2Key: 'canvas/gravity.txt' })
       await ctx.db.patch(source.sourceIdentityId, { origin: 'folder_document', folderDocumentId: documentId })
       await ctx.db.patch(source._id, { blueprintRevisionId: content.blueprintRevisionId, contentHash: 'a'.repeat(64), sourceRevision: `sha256:${'a'.repeat(64)}`, objectKey: 'canvas/gravity.txt' })
+      await ctx.db.patch(content._id, { publicSourceSnapshotIds: [ids.laterSourceSnapshotId], publicSourceAuditStatus: 'web_tracked' })
       await ctx.db.patch(ids.laterSourceSnapshotId, { blueprintRevisionId: content.blueprintRevisionId })
       await ctx.db.patch(content.objectiveId!, { assessmentContract: { version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
         instructions: 'Explain from the evidence.', passingScorePercent: 80, criteria: [{ key: 'correct', description: publicCriterion, weightPercent: 100 }] } })

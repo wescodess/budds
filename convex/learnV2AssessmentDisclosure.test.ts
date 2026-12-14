@@ -14,8 +14,11 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 const policy = vi.hoisted(() => ({ responses: true }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return policy.responses } } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
+    get responses() { return policy.responses } } }
 })
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 beforeEach(() => {
   policy.responses = true
   vi.useFakeTimers({ toFake: ['Date'] })
@@ -182,7 +185,28 @@ describe('registered assessment disclosure inventory', () => {
     const title = origin === 'folder_document' ? 'Orbital mechanics.md' : 'Orbital mechanics reference'
     await s.t.run(async ctx => {
       await ctx.db.patch(s.f.documentId, { filename: title })
-      await ctx.db.patch(s.f.sourceIdentityId, { origin, title: origin === 'folder_document' ? undefined : title, folderDocumentId: origin === 'folder_document' ? s.f.documentId : undefined })
+      await ctx.db.patch(s.f.sourceIdentityId, {
+        origin,
+        title: origin === 'folder_document' ? undefined : title,
+        folderDocumentId: origin === 'folder_document' ? s.f.documentId : undefined,
+        ...(origin === 'user_url' ? { canonicalUrl: 'https://orbital.example/reference' } : {}),
+      })
+      if (origin === 'user_url') {
+        await ctx.db.patch(s.f.sourceSnapshotId, {
+          publicLocator: 'https://orbital.example/reference',
+          privateLocator: 'https://orbital.example/reference',
+        })
+        await ctx.db.patch(s.f.scope.contextPins.sessionContentId, {
+          publicSourceAuditStatus: 'web_tracked',
+          publicSourceSnapshotIds: [s.f.sourceSnapshotId],
+        })
+      }
+      else {
+        await ctx.db.patch(s.f.scope.contextPins.sessionContentId, {
+          publicSourceAuditStatus: 'folder_only',
+          publicSourceSnapshotIds: undefined,
+        })
+      }
     })
     const expected = ['sealed_pending', 'scored', 'replaced'].includes(state) ? title : null
     const review = await readDisclosure(() => s.asOwner.query(api.learnV2Sources.listSourceReview, { blueprintRevisionId: s.f.scope.blueprintRevisionId, paginationOpts: { cursor: null, numItems: 8 } }))
@@ -433,6 +457,7 @@ describe('registered assessment disclosure inventory', () => {
         .index('by_userId_and_pilotSpaceId_and_assessmentPurpose', ['userId', 'pilotSpaceId', 'assessmentPurpose'])
         .index('by_userId_and_studySessionId_and_revision', ['userId', 'studySessionId', 'revision'])
         .index('by_userId_and_status', ['userId', 'status'])
+        .index('by_status_and_publicSourceAuditStatus', ['status', 'publicSourceAuditStatus'])
         .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
     })
     policy.responses = false
@@ -473,6 +498,7 @@ describe('registered assessment disclosure inventory', () => {
         surfaceManifestDigest: digest,
         verifierRequestDigest: digest,
         hasLearnerBriefDependencies: true,
+        publicSourceAuditStatus: 'folder_only',
         futurePrivate: canaries.nested,
         createdAt: now,
         publishedAt: now,
@@ -544,8 +570,9 @@ describe('registered assessment disclosure inventory', () => {
       })
       await ctx.db.patch(studySessionId, { startedSessionContentId: sessionContentId })
       await ctx.db.insert('sessionContentBlocks', { userId: owner.tokenIdentifier, sessionContentId, order: 0, kind: 'independent_application', content: 'Apply the concept.' })
-      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: owner.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'disclosure-833-source' })
-      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: owner.tokenIdentifier, sourceIdentityId, learningVoidId, revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: owner.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'disclosure-833-source', canonicalUrl: 'https://disclosure.example.invalid/source' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: owner.tokenIdentifier, sourceIdentityId, learningVoidId, revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://disclosure.example.invalid/source', contentHash: 'a'.repeat(64), createdAt: now })
+      await ctx.db.patch(sessionContentId, { publicSourceAuditStatus: 'web_tracked', publicSourceSnapshotIds: [sourceSnapshotId] })
       await ctx.db.insert('learnObjectiveSources', { userId: owner.tokenIdentifier, objectiveId, sourceSnapshotId, coverage: 'strong' })
       const excerptId = await ctx.db.insert('learnSourceExcerpts', { userId: owner.tokenIdentifier, sourceSnapshotId, locator: 'paragraph:1', excerpt: 'Supported excerpt.', rightsStatus: 'permitted' })
       const claimId = await ctx.db.insert('sessionContentClaims', { userId: owner.tokenIdentifier, sessionContentId, order: 1, claim: 'Supported claim.', verifierVersion: 'verifier.v1', confidence: 0.9 })

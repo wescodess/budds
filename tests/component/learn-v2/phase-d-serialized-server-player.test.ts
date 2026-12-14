@@ -83,6 +83,9 @@ vi.mock('../../../convex/lib/learnV2TeachingEpochRegistry', async (importOrigina
       get phaseDCanvasAdmission() {
         return flags.phaseDCanvasAdmission
       },
+      get phaseEAdmission() {
+        return false
+      },
     },
   }
 })
@@ -97,6 +100,8 @@ vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async (importOr
         if (prop === 'scoring') return flags.scoring
         if (prop === 'delivery') return flags.delivery
         if (prop === 'enrollment') return flags.enrollment
+        if (prop === 'reports') return false
+        if (prop === 'todayCanvasChecks') return false
         return Reflect.get(target, prop)
       },
     }),
@@ -868,7 +873,7 @@ describe('D15 AC2/AC4/AC6: TodaySession against actual serialized D12 Convex pro
     expect(offContent && 'teachingProjection' in offContent ? offContent.teachingProjection : undefined).toBeUndefined()
   }, 60_000)
 
-  it('AC6: keeps all Phase D production controls default-off and reports real teaching-vs-baseline comparison as ready to run (never passed)', async () => {
+  it('AC6: activates M1 closed-beta Phase D controls with frozen initial epoch and keeps live teaching-vs-baseline comparison unverified until real reports are sealed', async () => {
     // Load REAL unmocked production flag & registry modules directly so this test is order-independent (-t "AC6")
     const actualFlagMod = await vi.importActual<typeof import('../../../convex/lib/learnV2TeachingEpochFlag')>(
       '../../../convex/lib/learnV2TeachingEpochFlag',
@@ -876,10 +881,15 @@ describe('D15 AC2/AC4/AC6: TodaySession against actual serialized D12 Convex pro
     const actualRegistryMod = await vi.importActual<typeof import('../../../convex/lib/learnV2TeachingEpochRegistry')>(
       '../../../convex/lib/learnV2TeachingEpochRegistry',
     )
-    expect(actualFlagMod.HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
-    expect(actualRegistryMod.APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(0)
-    expect(actualRegistryMod.LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(false)
-    expect(actualRegistryMod.LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission).toBe(false)
+    expect(actualFlagMod.HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
+    expect(actualRegistryMod.APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(actualRegistryMod.APPROVED_LEARN_TEACHING_EPOCHS[0]).toMatchObject({
+      epochId: actualRegistryMod.M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+      digest: actualRegistryMod.M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+    })
+    expect(actualRegistryMod.LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission).toBe(true)
+    expect(actualRegistryMod.LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission).toBe(true)
+    expect(actualRegistryMod.LEARN_TEACHING_ADMISSION_CONTROLS.phaseEAdmission).toBe(true)
 
     // Verify D12 live comparison handoff strictly separates local fixture proof from real semantic/learning outcomes
     const handoff = buildPhaseDLiveComparisonHandoff({

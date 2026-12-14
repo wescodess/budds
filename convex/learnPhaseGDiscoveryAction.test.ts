@@ -355,7 +355,7 @@ afterEach(() => {
 
 describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0014)', () => {
   test('short-circuits with ZERO DB reads/writes and ZERO network calls when HAS_PHASE_G_CAPABILITIES === false', async () => {
-    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+    expect(phaseGFlags.actualHasPhaseG).toBe(true)
     phaseGFlags.enabled = false
 
     const t = convexTest(schema, modules)

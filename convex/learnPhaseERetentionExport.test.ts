@@ -6,7 +6,6 @@ import type { Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import schema from './schema'
 import {
-  HAS_PHASE_E_CAPABILITIES,
   LEARN_CONCEPT_MAPPING_POLICY_VERSION,
   LEARN_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_COLLECTIONS,
@@ -827,7 +826,7 @@ async function seedFullPhaseEGraph(
   }
 }
 
-test('all 18 Phase E tables are registered in export policy and presence flags with strict allowlists', () => {
+test('all 18 Phase E tables are registered in export policy and presence flags with strict allowlists', async () => {
   expect(LEARN_PHASE_E_COLLECTIONS).toHaveLength(18)
   expect(ALL_MANIFESTS).toHaveLength(18)
   expect(Object.keys(PHASE_E_EXPORT_FLAGS).sort()).toEqual([...LEARN_PHASE_E_COLLECTIONS].sort())
@@ -848,9 +847,12 @@ test('all 18 Phase E tables are registered in export policy and presence flags w
     expect(allowed.has('userId'), `${entry.table}.userId must be omitted`).toBe(false)
   }
 
-  // All Phase E capability flags remain default-off.
-  expect(HAS_PHASE_E_CAPABILITIES).toBe(false)
-  expect(Object.values(LEARN_PHASE_E_CAPABILITIES).every(flag => flag === false)).toBe(true)
+  // All Phase E capability flags are enabled for M1 Closed-Beta cutover (#817).
+  const actualPhaseE = await vi.importActual<typeof import('../shared/learn-phase-e-capabilities')>(
+    '../shared/learn-phase-e-capabilities',
+  )
+  expect(actualPhaseE.HAS_PHASE_E_CAPABILITIES).toBe(true)
+  expect(Object.values(actualPhaseE.LEARN_PHASE_E_CAPABILITIES).every(Boolean)).toBe(true)
 })
 
 test('exports field-allowlisted owner data across all 18 Phase E tables with flags off and zero leaked secrets or foreign rows', async () => {
@@ -1563,9 +1565,9 @@ test('invalidates all model-context frozen Briefs across 8 Phase D frozen Briefs
   })
 })
 
-test('post-rollback source, excerpt, and response purges run with all Phase E flags off via hasPhaseEDependencies without leaking the flag in export', async () => {
-  // All LEARN_PHASE_E_CAPABILITIES remain false throughout this test.
-  expect(Object.values(LEARN_PHASE_E_CAPABILITIES).every(flag => flag === false)).toBe(true)
+test('post-rollback source, excerpt, and response purges run with all Phase E flags rolled back off via hasPhaseEDependencies without leaking the flag in export', async () => {
+  // All mocked LEARN_PHASE_E_CAPABILITIES remain false throughout this post-rollback test.
+  expect(Object.values(LEARN_PHASE_E_CAPABILITIES).every(flag => !flag)).toBe(true)
 
   const t = convexTest({ schema, modules, transactionLimits: true })
   const g = await t.run(async (ctx) => {

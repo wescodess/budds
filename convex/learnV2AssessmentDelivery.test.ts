@@ -10,7 +10,7 @@ const policy = vi.hoisted(() => ({ responses: true, delivery: false, protocol: n
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, enrollment: true,
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, enrollment: true, todayCanvasChecks: false,
     get responses() { return policy.responses }, get delivery() { return policy.delivery } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
@@ -47,7 +47,7 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
     const result = await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)
     const metrics = await ctx.meta.getTransactionMetrics()
     expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
-      .toEqual({ ranges: 54, rows: 61, writes: 5 })
+      .toEqual({ ranges: 57, rows: 61, writes: 5 })
     return result
   })
   expect(first).toMatchObject({ status: 'granted', revision: 2 })

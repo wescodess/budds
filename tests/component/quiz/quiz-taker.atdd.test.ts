@@ -85,7 +85,7 @@ describe('QuizTaker — Story 6.2 happy-path ATDD', () => {
       props: { quizId: 'quiz_1' },
     })
 
-    expect(wrapper.html()).toMatch(/skeleton|animate-pulse/i)
+    expect(wrapper.html()).toMatch(/skeleton|animate-pulse|quiz-taker-loading/i)
   })
 
   it('[P0] renders one Question block per loaded question in answering mode', async () => {

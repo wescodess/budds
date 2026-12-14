@@ -10,6 +10,7 @@ import {
   hasPublicEvidence,
   hasRedirectHopGrants,
   hasSnapshotRightsKeys,
+  invalidatePhaseGSharedRowCache,
   isPhaseGMetaKey,
   markLearningVoidDownstreamAuditPending,
   ordinarySnapshotMatchesObservedRightsMetadata,
@@ -676,6 +677,7 @@ export async function invalidateOwnerEvidenceForSweeps(
         if (await sharedCacheRowMatchesPending(row)) {
           remaining--
           await ctx.db.delete(row._id)
+          invalidatePhaseGSharedRowCache(ctx)
         }
       }
     }
@@ -1050,7 +1052,7 @@ export async function invalidateOwnerEvidenceForSweeps(
           for (const row of batch.page) {
             remaining = Math.max(0, remaining - 1)
             if (row.rightsStatus !== 'permitted') continue
-            if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
+            if (await sharedCacheRowMatchesPending(row)) { await ctx.db.delete(row._id); invalidatePhaseGSharedRowCache(ctx) }
           }
           if (!batch.done) {
             nextContinuation = { stage, cursor: batch.continueCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
@@ -1073,7 +1075,7 @@ export async function invalidateOwnerEvidenceForSweeps(
         for (const row of batch.page) {
           remaining = Math.max(0, remaining - 1)
           if (row.rightsStatus !== 'permitted') continue
-          if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
+          if (await sharedCacheRowMatchesPending(row)) { await ctx.db.delete(row._id); invalidatePhaseGSharedRowCache(ctx) }
         }
         if (!batch.done) {
           nextContinuation = { stage, cursor: batch.continueCursor }
@@ -1094,7 +1096,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       for (const row of batch.page) {
         remaining = Math.max(0, remaining - 1)
         if (row.rightsStatus !== 'permitted') continue
-        if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
+        if (await sharedCacheRowMatchesPending(row)) { await ctx.db.delete(row._id); invalidatePhaseGSharedRowCache(ctx) }
       }
       if (!batch.done) {
         nextContinuation = { stage, cursor: batch.continueCursor }

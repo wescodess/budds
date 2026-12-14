@@ -1,6 +1,13 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
+
+const capabilities = vi.hoisted(() => ({ responses: true }) as Record<string, boolean>)
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  Object.assign(capabilities, actual.LEARN_MEASUREMENT_CAPABILITIES)
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: capabilities }
+})
 
 const denied = (reasonCode: string) => Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode } } })
 const pausedCopy = 'This is paused while you have a check open. Finish the check, then come back.'
@@ -70,8 +77,12 @@ describe('Learn V2 workspace reads', () => {
 
 describe('Review reads with responses off', () => {
   beforeEach(() => {
+    capabilities.responses = false
     dueItems.value = null
     dueError.value = null
+  })
+  afterEach(() => {
+    capabilities.responses = true
   })
 
   it('matches dev: a stale SSR error never hides review items that arrive later', async () => {

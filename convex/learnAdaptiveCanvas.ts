@@ -421,7 +421,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         || !scope || scope.session._id !== session._id || scope.content.revision !== args.expectedContentRevision
         || scope.opportunity.purpose.kind !== 'independent_application' || scope.opportunity.assessmentPins.kind !== 'session_application'
         || await measurementScopeReason(ctx, userId, scope.opportunity) || !await canvasPilotAllowed(ctx, userId, scope)
-        || !await isLearnV2ContentEvidenceReady(ctx, userId, scope.content, learningVoid._id, undefined, false, undefined, false, undefined, learningVoid)
+        || !await isLearnV2ContentEvidenceReady(ctx, userId, scope.content, learningVoid._id, undefined, false, undefined, false, blueprint, learningVoid)
         || !(await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok) return canvasUnavailable('session_unavailable')
       if (phaseDCanvasEnabled && !await isAdmittedSessionContinuationValid(ctx, userId, {
         learningVoid,
@@ -432,6 +432,7 @@ const startCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunct
         sessionContent: scope.content,
         expectedContentId: scope.content._id,
         expectedContentRevision: args.expectedContentRevision,
+        allowCompleted: true,
       })) return canvasUnavailable('session_unavailable')
       const saved = JSON.parse(prior.resultReference) as { threadId: string, activityId: string }
       if (saved.threadId !== scope.thread._id || saved.activityId !== scope.activity.activityId) return canvasUnavailable('receipt_conflict')
@@ -2155,6 +2156,9 @@ const attachCanvas = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunc
       const userId = access.userId
       ctx = measurementReadContext(ctx, userId)
       const session = await getLearnSession(ctx, args.studySessionId)
+      if (session?.userId === userId && !isLegacyTeachingAllowed([session.teachingExecutionRef], { surface: 'canvas' })) {
+        return canvasUnavailable('unavailable')
+      }
       if (session?.userId === userId && !session.assessmentOpportunityId) {
         const prepared = await prepareCanvasSessionForOwner(ctx, { ...args, idempotencyKey: `canvas_prepare_${(await privacyDigest(args.idempotencyKey)).slice(7)}` })
         if (prepared.kind !== 'prepared') return prepared

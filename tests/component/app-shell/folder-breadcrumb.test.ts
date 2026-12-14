@@ -2,7 +2,7 @@ import { beforeAll, describe, it, expect, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 
 const mockAllFolders = ref<any[]>([])
-const mockRoute = ref({ path: '/app', params: {} as Record<string, string> })
+const mockRoute = ref({ path: '/app', params: {} as Record<string, string>, meta: {} as Record<string, unknown> })
 
 mockNuxtImport('useFolders', () => {
   return () => ({
@@ -26,7 +26,7 @@ beforeAll(async () => {
 describe('App Shell Layout — AC4: Folder Breadcrumb Navigation', () => {
   it('[P0] should show "Home" link on folder page', async () => {
     mockAllFolders.value = []
-    mockRoute.value = { path: '/app/folders/folder123', params: { id: 'folder123' } }
+    mockRoute.value = { path: '/app/folders/folder123', params: { id: 'folder123' }, meta: {} }
     const DefaultLayout = await import('~/layouts/default.vue')
 
     const wrapper = await mountSuspended(DefaultLayout.default)
@@ -41,7 +41,7 @@ describe('App Shell Layout — AC4: Folder Breadcrumb Navigation', () => {
     mockAllFolders.value = [
       { _id: 'folder123', name: 'Math 101', parentId: undefined, userId: 'u1', documentCount: 0 },
     ]
-    mockRoute.value = { path: '/app/folders/folder123', params: { id: 'folder123' } }
+    mockRoute.value = { path: '/app/folders/folder123', params: { id: 'folder123' }, meta: {} }
     const DefaultLayout = await import('~/layouts/default.vue')
 
     const wrapper = await mountSuspended(DefaultLayout.default)
@@ -58,7 +58,7 @@ describe('App Shell Layout — AC4: Folder Breadcrumb Navigation', () => {
       { _id: 'child1', name: 'Physics', parentId: 'root1', userId: 'u1', documentCount: 0 },
       { _id: 'grand1', name: 'Mechanics', parentId: 'child1', userId: 'u1', documentCount: 0 },
     ]
-    mockRoute.value = { path: '/app/folders/grand1', params: { id: 'grand1' } }
+    mockRoute.value = { path: '/app/folders/grand1', params: { id: 'grand1' }, meta: {} }
     const DefaultLayout = await import('~/layouts/default.vue')
 
     const wrapper = await mountSuspended(DefaultLayout.default)

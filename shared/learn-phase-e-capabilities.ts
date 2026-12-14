@@ -5,12 +5,12 @@
  */
 
 export const LEARN_PHASE_E_CAPABILITIES = Object.freeze({
-  conceptIdentity: false,
-  fsrsReviewClock: false,
-  masteryLadder: false,
-  learnerModel: false,
-  learnerBriefModelContext: false,
-  proofOfLearningUi: false,
+  conceptIdentity: true,
+  fsrsReviewClock: true,
+  masteryLadder: true,
+  learnerModel: true,
+  learnerBriefModelContext: true,
+  proofOfLearningUi: true,
 } as const)
 
 export type LearnPhaseECapabilityKey = keyof typeof LEARN_PHASE_E_CAPABILITIES
@@ -19,7 +19,7 @@ export type LearnPhaseECapabilityKey = keyof typeof LEARN_PHASE_E_CAPABILITIES
  * Module-load-pure companion to `Object.values(LEARN_PHASE_E_CAPABILITIES).some(Boolean)`.
  * Locked by unit tests to match the capability map verbatim.
  */
-export const HAS_PHASE_E_CAPABILITIES = false
+export const HAS_PHASE_E_CAPABILITIES = true
 
 export const LEARN_PHASE_E_STORAGE_VERSION = 'learn-v2.phase-e-storage.v1' as const
 export const LEARN_PHASE_E_CLEANUP_BATCH_SIZE = 8 as const

@@ -58,11 +58,12 @@ export async function assessmentDeliveryFixture(options: { core?: 2 | 3, reserve
       blueprintRevisionId, blueprintRecordRevision: 1, status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now })
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now })
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: `synthetic-rule.v1${options.fixtureKey ?? ''}` })
+    const sourceUrl = `https://synthetic-rule.example.invalid/${encodeURIComponent(`v1${options.fixtureKey ?? ''}`)}`
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: `synthetic-rule.v1${options.fixtureKey ?? ''}`, canonicalUrl: sourceUrl })
     const sourceContentHash = await measurementDigest('Synthetic source: total = groups * members.')
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId, blueprintRevisionId, sourceIdentityId,
       revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
-      contentHash: sourceContentHash, sourceRevision: 'source.v1', createdAt: now })
+      privateLocator: sourceUrl, contentHash: sourceContentHash, sourceRevision: 'source.v1', createdAt: now })
     const excerpt = 'Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.'
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId, locator: 'rule:1', excerpt, rightsStatus: 'permitted' })
     await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
