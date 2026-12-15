@@ -1314,6 +1314,8 @@ function buildStripeInvoicePaymentsUrl(paymentIntentRef: string): string | null 
 function extractAssociationFromChargeObject(chargeObj: Record<string, unknown>): {
   readonly customerRef: string | null
   readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
   readonly followUpInvoiceRef: string | null
   readonly resolvedInvoiceId: string | null
   readonly hasExpandedInvoice: boolean
