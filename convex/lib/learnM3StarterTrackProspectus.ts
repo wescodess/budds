@@ -463,13 +463,26 @@ export function buildServerProspectusTrackCatalog(
     const rawPreview = projectPublicStarterTrackPreview(track, withdrawnCanonicalUrls)
     const slug = rawPreview.slug as FlagshipStarterTrackSlug
     const isSuppressed = rawPreview.availability === 'source_withdrawn_suppressed' || rawPreview.withdrawnSourceCount > 0
+    const suppressionSummary = rawPreview.suppressionNotice
+      ?? 'This starter track is temporarily suppressed pending a source rights review.'
     const preview: PublicStarterTrackPreview = isSuppressed
       ? {
           ...rawPreview,
+          subtitle: 'Track details paused pending source rights review.',
+          summary: suppressionSummary,
           availability: 'source_withdrawn_suppressed',
           enrollmentAllowed: false,
           masteryAuthorityReady: false,
+          suppressionNotice: suppressionSummary,
           sourceAttributionBadges: [],
+          syllabusOutline: rawPreview.syllabusOutline.map(milestone => ({
+            ...milestone,
+            objectives: milestone.objectives.map(objective => ({
+              ...objective,
+              sourceAliases: [],
+              evidenceStatus: 'source_withdrawn_suppressed' as const,
+            })),
+          })),
           publicDemonstration: null,
         }
       : rawPreview

@@ -12,6 +12,7 @@ import {
 import { api } from './_generated/api'
 import {
   assertServerProspectusCatalogInvariants,
+  buildServerProspectusTrackCatalog,
   getServerTrackSpecimen,
 } from './lib/learnM3StarterTrackProspectus'
 import {
@@ -51,6 +52,7 @@ function assertWithdrawnTrackRedactedInSerializedPayload(
   serialized: string,
   slug: FlagshipStarterTrackSlug,
   withdrawnCanonicalUrl: string,
+  suppressedCard?: unknown,
 ) {
   const track = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === slug)!
   const specimen = getServerTrackSpecimen(slug)
@@ -65,6 +67,22 @@ function assertWithdrawnTrackRedactedInSerializedPayload(
   expect(serialized).not.toContain(withdrawnCanonicalUrl)
   const withdrawnSource = track.sources.find(source => source.canonicalUrl === withdrawnCanonicalUrl)!
   expect(serialized).not.toContain(withdrawnSource.attribution)
+  expect(serialized).not.toContain(withdrawnSource.title)
+  expect(serialized).not.toContain(withdrawnSource.creator)
+
+  if (suppressedCard !== undefined) {
+    const serializedCard = JSON.stringify(suppressedCard)
+    expect(serializedCard).not.toContain(track.summary)
+    for (const source of track.sources) {
+      expect(serializedCard).not.toContain(source.sourceAlias)
+      expect(serializedCard).not.toContain(source.title)
+      expect(serializedCard).not.toContain(source.creator)
+      expect(serializedCard).not.toContain(source.publisher)
+      expect(serializedCard).not.toContain(source.attribution)
+      expect(serializedCard).not.toContain(source.canonicalUrl)
+      expect(serializedCard).not.toContain(source.publicLocator)
+    }
+  }
 }
 
 describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
@@ -145,7 +163,7 @@ describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
     expect(pythonCard.preview.publicDemonstration).not.toBeNull()
 
     const serialized = JSON.stringify(result)
-    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'cs-foundations', targetUrl)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'cs-foundations', targetUrl, csCard)
     expect(scanStarterTrackStandard20(result)).toEqual({ ok: true, violations: [] })
   })
 
@@ -174,7 +192,7 @@ describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
     expect(linearCard.specimen).toBeNull()
 
     const serialized = JSON.stringify(result)
-    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'linear-algebra', targetUrl)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'linear-algebra', targetUrl, linearCard)
   })
 
   test('reflects live withdrawObservedPublicAccess tombstones deterministically (including multi-source tracks) and ignores unrelated URLs', async () => {
@@ -217,8 +235,37 @@ describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
 
     const serialized = JSON.stringify(result)
     expect(serialized).not.toContain('https://unrelated-external-site.example.org/notes')
-    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'introductory-statistics', statsUrl)
-    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'distributed-systems-design', distUrl)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'introductory-statistics', statsUrl, statsCard)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'distributed-systems-design', distUrl, distCard)
     expect(scanStarterTrackStandard20(result)).toEqual({ ok: true, violations: [] })
+  })
+
+  test('redacts source titles, creators, publishers, aliases, and summaries across every single flagship track when suppressed', () => {
+    for (const track of FLAGSHIP_STARTER_TRACKS) {
+      for (const source of track.sources) {
+        const catalog = buildServerProspectusTrackCatalog([source.canonicalUrl])
+        const suppressedCard = catalog.find(item => item.preview.slug === track.slug)!
+
+        expect(suppressedCard.preview.availability).toBe('source_withdrawn_suppressed')
+        expect(suppressedCard.preview.enrollmentAllowed).toBe(false)
+        expect(suppressedCard.preview.sourceAttributionBadges).toEqual([])
+        expect(suppressedCard.preview.publicDemonstration).toBeNull()
+        expect(suppressedCard.specimen).toBeNull()
+        for (const milestone of suppressedCard.preview.syllabusOutline) {
+          for (const objective of milestone.objectives) {
+            expect(objective.sourceAliases).toEqual([])
+            expect(objective.evidenceStatus).toBe('source_withdrawn_suppressed')
+          }
+        }
+
+        const serializedCard = JSON.stringify(suppressedCard)
+        assertWithdrawnTrackRedactedInSerializedPayload(
+          serializedCard,
+          track.slug as FlagshipStarterTrackSlug,
+          source.canonicalUrl,
+          suppressedCard,
+        )
+      }
+    }
   })
 })
