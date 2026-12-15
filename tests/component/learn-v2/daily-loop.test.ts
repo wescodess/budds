@@ -2510,6 +2510,7 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     wrapper.unmount()
 
     // 2D: today.vue route wiring handles @open-subject-practice -> navigateTo('/app/learn/' + encodeURIComponent(learningVoidId)).
+    todayQueryDataRef.value = { status: 'empty' }
     const TodayPage = await import('~/pages/app/learn/today.vue')
     const wrapperPage = await mountSuspended(TodayPage.default, {
       global: {
@@ -2528,6 +2529,7 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     await flushPromises()
     expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void%2Fspecial%201')
     wrapperPage.unmount()
+    todayQueryDataRef.value = null
   })
 
   it('M2 Exit Blocker 4: today.vue preserves generation retry recovery, planPage, checkLock, and listedPointers when Daily Loop desk is enabled', async () => {

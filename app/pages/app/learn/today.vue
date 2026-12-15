@@ -100,6 +100,7 @@ const showDailyLoopDesk = computed(() =>
   Boolean(
     LEARN_M2_DAILY_LOOP_ENTRY_ENABLED
     && LearnM2DailyLoopEntry
+    && result.value
     && !sessionActive.value
     && !hasBlockingTodayGate.value,
   ),

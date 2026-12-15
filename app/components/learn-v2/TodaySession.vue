@@ -540,6 +540,7 @@ const showInSessionTutor = computed(() => Boolean(
   && !isTreatmentDelayedCheck.value
   && !isLockedAssessmentPurpose.value
   && !isPrerequisiteRecoveryActive()
+  && !isReplacementRecoveryActive()
   && !candidateNonPlayable.value
   && !(candidate.status === 'ready' && !started.value)
   && !(started.value && !phaseDSessionProjection.value && contentQueryPending.value)
@@ -1634,6 +1635,12 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
       }
 
       let submissionId = tutorOpportunitySubmissionId.value
+        ?? (phaseDSessionProjection.value?.status === 'available'
+          ? (phaseDSessionProjection.value.stageState.applicationSubmissionId ?? null)
+          : null)
+      if (submissionId && !tutorOpportunitySubmissionId.value) {
+        tutorOpportunitySubmissionId.value = submissionId
+      }
       if (!submissionId) {
         let expectedOppRevision = grantedAssessmentRevision.value
         if (expectedOppRevision === null) {
@@ -1644,8 +1651,9 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
               expectedOppRevision = state.revision
               grantedAssessmentRevision.value = state.revision
             }
-            if ('submissionId' in state && typeof state.submissionId === 'string' && state.submissionId.length > 0) {
-              submissionId = state.submissionId
+            const existingSubmissionId = state.work?.submissionId
+            if (typeof existingSubmissionId === 'string' && existingSubmissionId.length > 0) {
+              submissionId = existingSubmissionId
               tutorOpportunitySubmissionId.value = submissionId
             }
           }
@@ -1672,26 +1680,40 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
             }
             return
           }
-          if (receipt.kind !== 'accepted' || !receipt.submissionId) {
-            const reasonCode = receipt.kind === 'rejected' ? receipt.reasonCode : 'unavailable'
-            if (reasonCode === 'stale_revision') {
-              grantedAssessmentRevision.value = null
+          if (receipt.kind === 'rejected' && receipt.reasonCode === 'already_accepted') {
+            const reconciledState = await readTutorOpportunityState(targetOppId)
+            if (isStale()) return
+            const reconciledSubmissionId = reconciledState?.status === 'available'
+              ? reconciledState.work?.submissionId
+              : null
+            if (typeof reconciledSubmissionId === 'string' && reconciledSubmissionId.length > 0) {
+              submissionId = reconciledSubmissionId
+              tutorOpportunitySubmissionId.value = submissionId
+              tutorCheckKey.value = null
             }
-            tutorCheckKey.value = null
-            tutorCheckResult.value = null
-            tutorCheckError.value = {
-              kind: reasonCode === 'evidence_unavailable' ? 'blocked' : 'denied',
-              title: 'Check could not be accepted',
-              detail: reasonCode === 'evidence_unavailable'
-                ? 'Source evidence changed for this application. Review your sources before trying again.'
-                : 'Your draft is safe locally. Refresh this session before trying again.',
-              retryable: reasonCode === 'stale_revision',
-            }
-            return
           }
-          submissionId = receipt.submissionId
-          tutorOpportunitySubmissionId.value = submissionId
-          tutorCheckKey.value = null
+          if (!submissionId) {
+            if (receipt.kind !== 'accepted' || !receipt.submissionId) {
+              const reasonCode = receipt.kind === 'rejected' ? receipt.reasonCode : 'unavailable'
+              if (reasonCode === 'stale_revision') {
+                grantedAssessmentRevision.value = null
+              }
+              tutorCheckKey.value = null
+              tutorCheckResult.value = null
+              tutorCheckError.value = {
+                kind: reasonCode === 'evidence_unavailable' ? 'blocked' : 'denied',
+                title: 'Check could not be accepted',
+                detail: reasonCode === 'evidence_unavailable'
+                  ? 'Source evidence changed for this application. Review your sources before trying again.'
+                  : 'Your draft is safe locally. Refresh this session before trying again.',
+                retryable: reasonCode === 'stale_revision',
+              }
+              return
+            }
+            submissionId = receipt.submissionId
+            tutorOpportunitySubmissionId.value = submissionId
+            tutorCheckKey.value = null
+          }
         }
       }
 

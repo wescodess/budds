@@ -3267,4 +3267,123 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       treatmentContractRef.value = null
     }
   })
+
+  it('reconciles post-reload accepted-but-unscored opportunity from LearnV2ResponseState.work.submissionId without re-calling acceptMasterySubmission', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const acceptMutate = vi.fn()
+    const scoreAction = vi.fn().mockResolvedValue({
+      version: 'learn-v2.public-api.v1',
+      status: 'scored',
+      submissionId: 'sub_reconcile_1',
+      result: {
+        attemptId: 'att_reconcile_1',
+        scorePercent: 91,
+        thresholdPercent: 80,
+        scoreCommittedAt: Date.now(),
+        feedbackCodes: ['pass'],
+        criterionResults: [{ key: 'secret_r', label: 'SECRET_RECONCILE_RUBRIC', awarded: true }],
+      },
+    })
+    const legacyOrdinarySubmit = vi.fn()
+    const readResponseState = vi.fn().mockResolvedValue({
+      version: 'learn-v2.public-api.v1',
+      status: 'available',
+      target: { assessmentOpportunityId: 'opp_reload_reconcile_1' },
+      revision: 2,
+      state: 'accepted',
+      work: {
+        submissionId: 'sub_reconcile_1',
+        submittedAt: Date.now() - 10_000,
+        result: null,
+      },
+    })
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({
+      enabled: true,
+      workingState: {
+        ...makeWorkingState(),
+        draftText: 'Bayes updates prior odds by the likelihood ratio.',
+        confidence: 4,
+      },
+    })
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name === 'learnV2Teaching:getSessionContent') {
+        return {
+          data: ref({ status: 'available', content: { revision: 2, blocks: [] } }),
+          error: ref(null),
+        }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
+      if (name.includes('saveSessionWorkingState')) {
+        return {
+          mutate: vi.fn(async (args: Record<string, unknown>) => ({
+            enabled: true,
+            status: 'saved',
+            workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+          })),
+        }
+      }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:scoreMasterySubmission') return { mutate: scoreAction }
+      if (name === 'learnV2Mastery:submitMasteryAttempt') return { mutate: legacyOrdinarySubmit }
+      return { mutate: vi.fn() }
+    })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          assessmentOpportunityId: 'opp_reload_reconcile_1',
+          sessionRevision: 3,
+          contentRevision: 2,
+          planRecordRevision: 4,
+          blueprintRecordRevision: 5,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        flowCommands: {
+          readResponseState,
+        } as never,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(readResponseState).toHaveBeenCalledTimes(1)
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(legacyOrdinarySubmit).not.toHaveBeenCalled()
+    expect(scoreAction).toHaveBeenCalledTimes(1)
+    expect(scoreAction).toHaveBeenCalledWith(expect.objectContaining({
+      version: 'learn-v2.public-api.v1',
+      submissionId: 'sub_reconcile_1',
+    }))
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 91%')
+    expect(wrapper.text()).not.toContain('SECRET_RECONCILE_RUBRIC')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    wrapper.unmount()
+  })
 })

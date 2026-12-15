@@ -940,11 +940,11 @@ async function aggregateOwnedMisconceptions(
     // (or explicitly released ordinary post-seal independent_application opportunity attempts) may surface tags.
     if (!ALLOWED_MISCONCEPTION_ATTEMPT_KINDS.has(attempt.kind)) continue
     if ('measurementStorage' in attempt && attempt.measurementStorage !== undefined) continue
+    const tags = parseSafeMisconceptionTagsJson(attempt.misconceptionTagsJson)
+    if (tags.length === 0) continue
     if (attempt.assessmentOpportunityId !== undefined) {
       if (!(await isReleasedOrdinaryPostSealAttempt(attempt))) continue
     }
-    const tags = parseSafeMisconceptionTagsJson(attempt.misconceptionTagsJson)
-    if (tags.length === 0) continue
     const objMeta = await resolveObjectiveMeta(attempt.objectiveId)
     if (!objMeta) continue
     if (options.learningVoidId && objMeta.learningVoidId !== options.learningVoidId) continue
