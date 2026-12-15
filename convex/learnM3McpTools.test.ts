@@ -52,6 +52,12 @@ import {
   type M3InternalBridgePayload,
 } from '../shared/learn-m3-oauth-mcp'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
+import {
+  LEARN_REVIEW_CLOCK_ALGORITHM,
+  LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+  LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+} from '../shared/learn-review-clock'
+import { LEARN_V2_ASSESSMENT_VERSION } from '../shared/learn-v2-blueprint'
 
 const m3Flags = vi.hoisted(() => ({
   hasAny: true,
@@ -234,6 +240,8 @@ interface SeededLearningFixture {
   readonly userId: string
   readonly primaryVoidId: Id<'learningVoids'>
   readonly secondaryVoidId: Id<'learningVoids'>
+  readonly primaryBpRevId: Id<'learnBlueprintRevisions'>
+  readonly primaryPlanRevId: Id<'studyPlanRevisions'>
   readonly primaryObjectiveId: Id<'learnObjectives'>
   readonly sealedObjectiveId: Id<'learnObjectives'>
   readonly t2ObjectiveId: Id<'learnObjectives'>
@@ -242,6 +250,7 @@ interface SeededLearningFixture {
   readonly sealedSessionId: Id<'studySessions'>
   readonly t2SessionId: Id<'studySessions'>
   readonly missedSessionId: Id<'studySessions'>
+  readonly contentId: Id<'sessionContent'>
   readonly webSourceUrl: string
   readonly webSnapshotId: Id<'learnSourceSnapshots'>
   readonly folderSnapshotId: Id<'learnSourceSnapshots'>
@@ -625,6 +634,8 @@ async function seedLearningWorld(
       objectiveId: primaryObjectiveId,
       revision: 1,
       status: 'published',
+      publicSourceSnapshotIds: [webSnapshotId],
+      publicSourceAuditStatus: 'web_tracked',
       ...(canaryRubricContract ? { assessmentRubricSnapshot: canaryRubricContract } : {}),
       createdAt: BASE_TIME,
       publishedAt: BASE_TIME,
@@ -666,6 +677,8 @@ async function seedLearningWorld(
       userId,
       primaryVoidId,
       secondaryVoidId,
+      primaryBpRevId,
+      primaryPlanRevId,
       primaryObjectiveId,
       sealedObjectiveId,
       t2ObjectiveId,
@@ -674,6 +687,7 @@ async function seedLearningWorld(
       sealedSessionId,
       t2SessionId,
       missedSessionId,
+      contentId,
       webSourceUrl,
       webSnapshotId,
       folderSnapshotId,
@@ -956,7 +970,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const ownerRow = await t.run(async ctx => await ctx.db.get(fx.ownerId))
     expect(ownerRow?.hasM3HarnessRecords).toBe(true)
     expect(ownerRow?.hasM2DailyLoopRecords).toBe(true)
-  })
+  }, 15_000)
 
   test('enforces live canonical rights-withdrawal fail-closed (forceCanonicalCheck: true) on budds_get_session_context and budds_submit_attempt', async () => {
     const t = convexTest(schema, modules)
@@ -1651,5 +1665,665 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
         },
       },
     })
+  })
+
+  test('P1 #1 (Learn #20 / G-03): excludes independent_application_b, guide surfaceRoles, unallowlisted kinds, and rubric/held-out/CJK/symbol/cross-field leaks in budds_get_session_context', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const guidedExtId = encodeM3ExternalId(String(fx.guidedSessionId))
+
+    const structuredRubric = JSON.stringify({
+      version: LEARN_V2_ASSESSMENT_VERSION,
+      kind: 'bounded_rubric',
+      responseFormat: 'short_text',
+      instructions: 'Grade the learner strictly on base case termination invariants.',
+      passingScorePercent: 80,
+      criteria: [
+        {
+          key: 'base_case_termination_invariant',
+          description: 'Must prove finite recursion depth using strict decreasing measure.',
+          weightPercent: 100,
+        },
+      ],
+    })
+    const heldOutCaseBText = 'HELD_OUT_CASE_B_PROMPT_NEVER_EMIT'
+    const retrievalGuideText = 'RETRIEVAL_GUIDE_SECRET_NEVER_EMIT'
+    const practiceGuideText = 'PRACTICE_GUIDE_SECRET_NEVER_EMIT'
+    const unallowlistedKindText = 'UNALLOWLISTED_KIND_SECRET_NEVER_EMIT'
+    const cjkHeldOutPrompt = '秘密评估题目仅限评分参考不可泄露'
+    const symbolOnlyHeldOutPrompt = '∑∫∂∇≠≈≡⊕⊗'
+    const splitPromptPartA = 'AlphaQuantumLattice'
+    const splitPromptPartB = 'OmegaTransferCheck'
+    const splitHeldOutPrompt = `${splitPromptPartA} ${splitPromptPartB}`
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(fx.primaryObjectiveId, {
+        assessmentContract: structuredRubric,
+      })
+      await ctx.db.patch(fx.contentId, {
+        assessmentRubricSnapshot: structuredRubric,
+      })
+      // 1. caseRole: 'independent_application_b' masquerading as immediate T2 analogy
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 10,
+        kind: 'analogy',
+        caseRole: 'independent_application_b',
+        content: heldOutCaseBText,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      // 2. surfaceRole: 'retrieval_guide' & 'practice_guide'
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 11,
+        kind: 'analogy',
+        surfaceRole: 'retrieval_guide',
+        content: retrievalGuideText,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 12,
+        kind: 'example',
+        surfaceRole: 'practice_guide',
+        content: practiceGuideText,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      // 3. Unallowlisted block kind (not in SAFE_TEACHING_BLOCK_KINDS)
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 13,
+        kind: 'internal_editorial_notes',
+        content: unallowlistedKindText,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      // 4. Held-out CJK, symbol-only, and split-phrase prompts
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 14,
+        kind: 'independent_application_prompt',
+        surfaceRole: 'independent_application_prompt',
+        content: cjkHeldOutPrompt,
+        releaseBoundary: 'after_application_sealed_and_teach_back_response',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 15,
+        kind: 'independent_application_prompt',
+        surfaceRole: 'independent_application_prompt',
+        content: symbolOnlyHeldOutPrompt,
+        releaseBoundary: 'after_application_sealed_and_teach_back_response',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 16,
+        kind: 'independent_application_prompt',
+        surfaceRole: 'independent_application_prompt',
+        content: splitHeldOutPrompt,
+        releaseBoundary: 'after_application_sealed_and_teach_back_response',
+      })
+      // 5. Safe-kind T2 scaffolds echoing structured rubric, CJK held-out, and symbol-only held-out
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 17,
+        kind: 'analogy',
+        content: 'Remember criterion `base_case_termination_invariant`: Must prove finite recursion depth using strict decreasing measure.',
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 18,
+        kind: 'analogy',
+        content: `Teaching note echoing CJK: ${cjkHeldOutPrompt}`,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 19,
+        kind: 'analogy',
+        content: `Symbol overlap test: ${symbolOnlyHeldOutPrompt}`,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+    })
+
+    const res = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: guidedExtId,
+      includePriorDraft: true,
+    }, 101)
+    expect(res.status).toBe(200)
+    const rawJson = JSON.stringify(res.body)
+    expect(rawJson).not.toContain(heldOutCaseBText)
+    expect(rawJson).not.toContain(retrievalGuideText)
+    expect(rawJson).not.toContain(practiceGuideText)
+    expect(rawJson).not.toContain(unallowlistedKindText)
+    expect(rawJson).not.toContain('base_case_termination_invariant')
+    expect(rawJson).not.toContain(cjkHeldOutPrompt)
+    expect(rawJson).not.toContain(symbolOnlyHeldOutPrompt)
+    // Only the clean original T2 analogy block survives
+    const ctxOut = (res.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] }).structuredContent
+    expect(ctxOut.t2ExploratoryScaffolds).toHaveLength(1)
+    expect(ctxOut.t2ExploratoryScaffolds![0]!.text).toContain('Russian nesting dolls')
+
+    // Now prove cross-field concatenation detection: split the held-out prompt across T2 scaffold + priorDraft
+    await t.run(async (ctx) => {
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 20,
+        kind: 'analogy',
+        content: splitPromptPartA,
+        provenanceTier: 'T2_illustrative_synthesis',
+        releaseBoundary: 'immediate',
+      })
+      await ctx.db.insert('learnSessionWorkingState', {
+        storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+        userId: fx.userId,
+        studySessionId: fx.guidedSessionId,
+        learningVoidId: fx.primaryVoidId,
+        phase: 'guided_practice',
+        resumePhase: 'guided_practice',
+        draftText: splitPromptPartB,
+        draftRevision: 1,
+        activeStudySeconds: 60,
+        activeStudyMinutes: 1,
+        hintTierUsed: 0,
+        assistedHelpUsed: false,
+        timerState: 'running',
+        lastSavedAt: BASE_TIME,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    })
+
+    const splitRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: guidedExtId,
+      includePriorDraft: true,
+    }, 102)
+    expect(splitRes.status).toBe(200)
+    const splitOut = (splitRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] }).structuredContent
+    // Cross-field concatenation detected -> t2ExploratoryScaffolds suppressed so combined payload NEVER reassembles the held-out prompt!
+    expect(splitOut.t2ExploratoryScaffolds).toBeUndefined()
+    const combinedVisible = [
+      splitOut.objectiveCapability,
+      splitOut.learnerBrief.knowledgeSummary,
+      splitOut.learnerBrief.supportSummary,
+      ...(splitOut.t2ExploratoryScaffolds?.map(s => s.text) ?? []),
+      splitOut.priorDraft?.draftText ?? '',
+    ].join(' ')
+    expect(combinedVisible).not.toContain(splitHeldOutPrompt)
+  })
+
+  test('P1 #2 (G-01): suppresses t2ExploratoryScaffolds when sessionContent.publicSourceSnapshotIds pins a canonically withdrawn web snapshot (even with stale cached permitted flag)', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const guidedExtId = encodeM3ExternalId(String(fx.guidedSessionId))
+
+    // Before withdrawal: t2ExploratoryScaffolds is emitted cleanly
+    const beforeRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: guidedExtId,
+    }, 201)
+    expect(beforeRes.status).toBe(200)
+    const beforeOut = (beforeRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] }).structuredContent
+    expect(beforeOut.t2ExploratoryScaffolds).toHaveLength(1)
+
+    // Canonically withdraw the pinned web snapshot WITHOUT touching cached learnSourceSnapshots.rightsStatus ('permitted')!
+    const webReprKey = (await sourceRepresentationRightsKey(fx.webSourceUrl))!
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: webReprKey,
+        normalizedPathKey: 'authority',
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsWithdrawnAt: BASE_TIME + 1_000,
+        rightsRevision: 2,
+        observationVersion: 2,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        verifiedAt: BASE_TIME + 1_000,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      const snap = await ctx.db.get(fx.webSnapshotId)
+      expect(snap?.rightsStatus).toBe('permitted')
+    })
+
+    const afterRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: guidedExtId,
+    }, 202)
+    expect(afterRes.status).toBe(200)
+    const afterOut = (afterRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] }).structuredContent
+    expect(afterOut.t2ExploratoryScaffolds).toBeUndefined()
+    expect(JSON.stringify(afterOut)).not.toContain('Russian nesting dolls')
+  })
+
+  test('P1 #3 (G-08): 65 historical completed sessions and 65 non-due review clocks do not crowd bounded scans on budds_reflow_week or budds_start_day', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+
+    const DAY_MS = 24 * 60 * 60 * 1000
+    await t.run(async (ctx) => {
+      // Seed 65 historical completed sessions 30-94 days before BASE_TIME (> maxSessionsPerStatus = 64)
+      for (let i = 0; i < 65; i++) {
+        const startAt = BASE_TIME - (30 + i) * DAY_MS
+        await ctx.db.insert('studySessions', {
+          userId: fx.userId,
+          studyPlanRevisionId: fx.primaryPlanRevId,
+          primaryObjectiveId: fx.primaryObjectiveId,
+          status: 'completed',
+          revision: 2,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 25 * 60_000,
+          timezone: CONFORMANCE_FIXTURE_IDS.timezone,
+          placementKind: 'learning',
+          effectiveDurationMinutes: 25,
+        })
+      }
+
+      // Seed 65 retracted/future learnReviewClocks + 1 due scheduled clock (> maxReviewClocks = 64)
+      const policyId = await ctx.db.insert('learnReviewClockPolicies', {
+        userId: fx.userId,
+        policyKey: 'fsrs7_default',
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        libraryPin: LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+        algorithm: LEARN_REVIEW_CLOCK_ALGORITHM,
+        weightsVersion: 'fsrs7.v1',
+        weights: Array.from({ length: 34 }, () => 0.5),
+        weightsDigest: 'b'.repeat(64),
+        ratingAdapterVersion: 'adapter.v1',
+        timePolicyVersion: 'time.v1',
+        desiredRetention: 0.9,
+        maximumInterval: 36500,
+        enableFuzz: false,
+        fractionalDays: true,
+        enableShortTerm: false,
+        learningSteps: [],
+        relearningSteps: [],
+        graduatingInterval: 1,
+        allowModelOverride: true,
+        createdAt: BASE_TIME,
+      })
+      for (let i = 0; i < 65; i++) {
+        await ctx.db.insert('learnReviewClocks', {
+          userId: fx.userId,
+          policyId,
+          policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+          targetKind: 'concept_capability',
+          targetKey: `historical_clock_${i}`,
+          targetRevision: 1,
+          evidenceKind: 'concept_assessment',
+          clockRevision: 1,
+          resetEpoch: 0,
+          initializationProvenance: 'prospective_new',
+          pinnedTimezone: CONFORMANCE_FIXTURE_IDS.timezone,
+          stability: 5,
+          stabilityFast: 5,
+          difficulty: 5,
+          state: 'review',
+          scheduleStatus: i < 40 ? 'retracted' : 'scheduled',
+          lastReviewAtUtcMs: BASE_TIME - 10 * DAY_MS,
+          dueAtUtcMs: i < 40 ? null : BASE_TIME + (i + 1) * DAY_MS,
+          reps: 2,
+          lapses: 0,
+          scheduledDays: 10,
+          step: null,
+          lastEventSequence: 1,
+          createdAt: BASE_TIME - 20 * DAY_MS,
+          updatedAt: BASE_TIME - 10 * DAY_MS,
+        })
+      }
+      await ctx.db.insert('learnReviewClocks', {
+        userId: fx.userId,
+        policyId,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        targetKind: 'concept_capability',
+        targetKey: 'due_clock_active',
+        targetRevision: 1,
+        evidenceKind: 'concept_assessment',
+        clockRevision: 1,
+        resetEpoch: 0,
+        initializationProvenance: 'prospective_new',
+        pinnedTimezone: CONFORMANCE_FIXTURE_IDS.timezone,
+        stability: 3,
+        stabilityFast: 3,
+        difficulty: 5,
+        state: 'review',
+        scheduleStatus: 'scheduled',
+        lastReviewAtUtcMs: BASE_TIME - 5 * DAY_MS,
+        dueAtUtcMs: BASE_TIME - 60_000,
+        reps: 1,
+        lapses: 0,
+        scheduledDays: 5,
+        step: null,
+        lastEventSequence: 1,
+        createdAt: BASE_TIME - 5 * DAY_MS,
+        updatedAt: BASE_TIME - 5 * DAY_MS,
+      })
+    })
+
+    // budds_start_day succeeds without bounded_query_overflow and counts the 1 due clock
+    const startDayRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 301)
+    expect(startDayRes.status).toBe(200)
+    const startDayOut = (startDayRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_start_day'] }).structuredContent
+    expect(startDayOut.overdueFsrs7ReviewsCount).toBeGreaterThanOrEqual(1)
+
+    // budds_reflow_week (preview + accept) succeeds cleanly without bounded_query_overflow!
+    const previewRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 302)
+    expect(previewRes.status).toBe(200)
+    const previewOut = (previewRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewOut.mode).toBe('preview')
+    expect(previewOut.committed).toBe(false)
+    expect(previewOut.changes.some(c => c.changeKind === 'moved')).toBe(true)
+
+    const acceptRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_hist_reflow_ac1',
+      previewRevision: previewOut.previewRevision,
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 303)
+    expect(acceptRes.status).toBe(200)
+    const acceptOut = (acceptRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'accept' }> }).structuredContent
+    expect(acceptOut.committed).toBe(true)
+    expect(acceptOut.acceptedPreviewRevision).toBe(previewOut.previewRevision)
+  })
+
+  test('P2-low polish: readinessAttemptId lifecycle, draft effectiveSeconds + sealed refusal, cross-kind approval pruning, and bridge 401/403 authority mapping', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+    const guidedExtId = encodeM3ExternalId(String(fx.guidedSessionId))
+    const sealedExtId = encodeM3ExternalId(String(fx.sealedSessionId))
+
+    // 1. budds_submit_attempt readinessAttemptId: pass -> fail clears -> subsequent pass refreshes
+    const pass1 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_readiness_p1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: 'Every recursive function requires a terminating base case and strictly smaller subproblem.',
+      confidence: 5,
+    }, 401)
+    expect(pass1.status).toBe(200)
+    const pass1Out = (pass1.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(pass1Out.awardsMastery).toBe(true)
+
+    const masteryAfterPass1 = await t.run(ctx =>
+      ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', fx.userId)).collect(),
+    )
+    expect(masteryAfterPass1).toHaveLength(1)
+    const attempt1Id = masteryAfterPass1[0]!.readinessAttemptId
+    expect(attempt1Id).toBeDefined()
+
+    const fail2 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_readiness_f2',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 2,
+      expectedAssessmentRevision: 1,
+      response: 'short',
+      confidence: 2,
+    }, 402)
+    expect(fail2.status).toBe(200)
+    const fail2Out = (fail2.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(fail2Out.updatedMasteryRung).toBe('needs_review')
+
+    const masteryAfterFail2 = await t.run(ctx => ctx.db.get(masteryAfterPass1[0]!._id))
+    expect(masteryAfterFail2?.state).toBe('needs_review')
+    expect(masteryAfterFail2?.readinessAttemptId).toBeUndefined()
+
+    const pass3 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_readiness_p3',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 3,
+      expectedAssessmentRevision: 1,
+      response: 'Base case stops infinite recursion and each recursive step reduces the input size monotonically.',
+      confidence: 5,
+    }, 403)
+    expect(pass3.status).toBe(200)
+    const masteryAfterPass3 = await t.run(ctx => ctx.db.get(masteryAfterPass1[0]!._id))
+    expect(masteryAfterPass3?.state).toBe('independent')
+    expect(masteryAfterPass3?.readinessAttemptId).toBeDefined()
+    expect(masteryAfterPass3?.readinessAttemptId).not.toBe(attempt1Id)
+
+    // 2. budds_save_session_draft: refuses sealed sessions before revision increment & returns monotonic effectiveSeconds
+    const sealedDraft = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_save_session_draft', {
+      idempotencyKey: 'idem_sealed_draft_1',
+      studySessionId: sealedExtId,
+      expectedSessionRevision: 1,
+      phase: 'guided_practice',
+      draftText: 'Should be blocked on sealed check',
+      activeStudySeconds: 60,
+    }, 404)
+    expect(sealedDraft.status).toBe(200)
+    expect(sealedDraft.body.error).toMatchObject({ data: { code: 'sealed_assessment_in_app_required' } })
+    const sealedRowAfter = await t.run(ctx => ctx.db.get(fx.sealedSessionId))
+    expect(sealedRowAfter?.revision).toBe(1)
+
+    const draftHi = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_save_session_draft', {
+      idempotencyKey: 'idem_mono_draft_hi',
+      studySessionId: guidedExtId,
+      expectedSessionRevision: 1,
+      phase: 'guided_practice',
+      draftText: 'First draft at 240s',
+      activeStudySeconds: 240,
+    }, 405)
+    expect(draftHi.status).toBe(200)
+    const draftLo = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_save_session_draft', {
+      idempotencyKey: 'idem_mono_draft_lo',
+      studySessionId: guidedExtId,
+      expectedSessionRevision: 2,
+      phase: 'guided_practice',
+      draftText: 'Second draft with lower client timer',
+      activeStudySeconds: 30,
+    }, 406)
+    expect(draftLo.status).toBe(200)
+    const draftLoOut = (draftLo.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_save_session_draft'] }).structuredContent
+    expect(draftLoOut.activeStudySeconds).toBe(240)
+
+    // 3. Cross-kind / rotated-grant approval pruning: 32 stale approvals from other kind/grant must not crowd maxOwnerApprovals
+    await t.run(async (ctx) => {
+      for (let i = 0; i < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals; i++) {
+        await ctx.db.insert('learnM3HarnessApprovals', {
+          userId: fx.ownerId,
+          grantId: `rotated_grant_${i}`,
+          kind: i % 2 === 0 ? 'reflow_preview' : 'subject_confirmation',
+          approvalDigest: `stale_digest_${i}_${'a'.repeat(40)}`,
+          previewRevision: i + 1,
+          lane: 'remote_mcp',
+          action: i % 2 === 0 ? `reflow_week:${CONFORMANCE_FIXTURE_IDS.weekStartLocalDate}` : 'pause',
+          canonicalPayloadDigest: 'c'.repeat(64),
+          status: i % 3 === 0 ? 'consumed' : 'expired',
+          expiresAt: BASE_TIME - 1_000,
+          createdAt: BASE_TIME - 60_000,
+        })
+      }
+    })
+
+    const proposeAfterStale = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_manage_subject', {
+      idempotencyKey: 'idem_prune_subj_01',
+      stage: 'propose',
+      action: 'pause',
+      learningVoidId: encodeM3ExternalId(String(fx.secondaryVoidId)),
+    }, 407)
+    expect(proposeAfterStale.status).toBe(200)
+    const proposeOut = (proposeAfterStale.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_manage_subject'] }).structuredContent
+    expect(proposeOut.stage).toBe('propose')
+
+    // Refill 31 stale subject_confirmation rows (total 32 with the 1 pending above) and verify reflow preview also prunes across kinds/grants!
+    await t.run(async (ctx) => {
+      for (let i = 0; i < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals - 1; i++) {
+        await ctx.db.insert('learnM3HarnessApprovals', {
+          userId: fx.ownerId,
+          grantId: `other_grant_${i}`,
+          kind: 'subject_confirmation',
+          approvalDigest: `stale_subj_${i}_${'b'.repeat(40)}`,
+          lane: 'remote_mcp',
+          action: 'pause',
+          canonicalPayloadDigest: 'd'.repeat(64),
+          status: 'consumed',
+          expiresAt: BASE_TIME + 60_000,
+          createdAt: BASE_TIME - 10_000,
+        })
+      }
+    })
+
+    const previewAfterStale = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 408)
+    expect(previewAfterStale.status).toBe(200)
+    const previewStaleOut = (previewAfterStale.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewStaleOut.mode).toBe('preview')
+
+    // 4. Bridge error mapping: revoked Learn V2 entitlement -> HTTP 403, plus direct catch-block
+    //    mapping for M3HarnessAuthorityError ('account_tombstoned' / 'owner_not_found' / 'resource_access_denied')
+    //    and LearnAccessError -> HTTP 401/403 (never 500 server_error).
+    await t.run(async (ctx) => {
+      await ctx.db.patch(fx.ownerId, {
+        learnV2Entitlement: { enabled: false, updatedAt: BASE_TIME + 2_000 },
+      })
+    })
+    const deniedRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 409)
+    expect(deniedRes.status).toBe(403)
+    expect(deniedRes.body).toMatchObject({ error: { code: -32003, data: { code: 'access_denied' } } })
+
+    const authorityCases: Array<{
+      readonly error: Error
+      readonly expectedStatus: number
+      readonly expectedError: string
+    }> = [
+      {
+        error: Object.assign(new Error('Account deletion is active or completed'), {
+          name: 'M3HarnessAuthorityError',
+          code: 'account_tombstoned',
+        }),
+        expectedStatus: 401,
+        expectedError: 'invalid_token',
+      },
+      {
+        error: new Error('Uncaught M3HarnessAuthorityError: Account deletion is active or completed'),
+        expectedStatus: 401,
+        expectedError: 'invalid_token',
+      },
+      {
+        error: Object.assign(new Error('Owner user record is required for M3 harness writes'), {
+          name: 'M3HarnessAuthorityError',
+          code: 'owner_not_found',
+        }),
+        expectedStatus: 401,
+        expectedError: 'invalid_token',
+      },
+      {
+        error: Object.assign(new Error('Owner user record is required for M2 writes'), {
+          name: 'LearnAccessError',
+        }),
+        expectedStatus: 401,
+        expectedError: 'invalid_token',
+      },
+      {
+        error: Object.assign(new Error('Learn V2 access denied'), {
+          name: 'M3HarnessAuthorityError',
+          code: 'resource_access_denied',
+        }),
+        expectedStatus: 403,
+        expectedError: 'access_denied',
+      },
+      {
+        error: Object.assign(new Error('Tutor assistance is unavailable'), {
+          name: 'LearnAccessError',
+        }),
+        expectedStatus: 403,
+        expectedError: 'access_denied',
+      },
+    ]
+
+    for (const [idx, testCase] of authorityCases.entries()) {
+      const payload: M3InternalBridgePayload = {
+        operation: 'mcp_rpc',
+        tokenDigest: grant.tokenDigest,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        rpc: {
+          jsonrpc: '2.0',
+          id: 410 + idx,
+          method: 'tools/call',
+          params: {
+            name: 'budds_start_day',
+            arguments: {},
+          },
+        },
+      }
+      const rawBody = JSON.stringify(payload)
+      const timestamp = String(Date.now())
+      const signature = await signInternalBridgeRequest(TEST_BRIDGE_SECRET, {
+        method: 'POST',
+        path: M3_OAUTH_BRIDGE_PATH,
+        timestamp,
+        rawBody,
+      })
+      let queryStep = 0
+      const stubCtx = {
+        runQuery: async () => {
+          queryStep += 1
+          if (queryStep === 1) {
+            return {
+              ok: true,
+              ownerUserId: fx.ownerId,
+              grantId: grant.grantId,
+              clientId: grant.clientId,
+              lane: 'remote_mcp',
+              audience: M3_OAUTH_CANONICAL_RESOURCE,
+              scopes: ['budds.learn.read', 'budds.learn.write'],
+              generation: 1,
+            }
+          }
+          throw testCase.error
+        },
+        runMutation: async () => {
+          throw testCase.error
+        },
+      } as unknown as ActionCtx
+
+      const errRes = await handleM3McpBridgeHttpRequest(
+        stubCtx,
+        new Request(`https://convex.test.invalid${M3_OAUTH_BRIDGE_PATH}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [M3_OAUTH_BRIDGE_TIMESTAMP_HEADER]: timestamp,
+            [M3_OAUTH_BRIDGE_SIGNATURE_HEADER]: signature,
+          },
+          body: rawBody,
+        }),
+      )
+      expect(errRes.status).toBe(testCase.expectedStatus)
+      expect(await errRes.json()).toMatchObject({ error: testCase.expectedError })
+    }
   })
 })

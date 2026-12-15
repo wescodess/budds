@@ -17,7 +17,11 @@ import {
   projectLearnSessionState,
   readLearnSessionFromOriginal,
 } from './lib/learnV2SessionStates'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import {
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
+import { markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import {
   assertInternalNonTombstonedHarnessOwner,
   markUserHasM3HarnessRecords,
@@ -28,6 +32,8 @@ import {
 import {
   LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
 } from '../shared/learn-m2-capabilities'
+import { detectLearnStandard20Leak } from '../shared/learn-m2-tutor'
+import { LEARN_REVIEW_CLOCK_STREAMS } from '../shared/learn-review-clock'
 import {
   computeGuiltFreeMissedSessionReflow,
   evaluateSubjectFeasibility,
@@ -122,6 +128,30 @@ const HELD_OUT_BLOCK_KINDS = new Set<string>([
   'answer_key',
   'grading_guide',
   'scoring_spec',
+])
+
+const HELD_OUT_SURFACE_ROLES = new Set<string>([
+  'independent_application_prompt',
+  'retrieval_guide',
+  'prediction_guide',
+  'practice_guide',
+  'teach_back_guide',
+])
+
+const SAFE_TEACHING_BLOCK_KINDS = new Set<string>([
+  'concept_explanation',
+  'explanation',
+  'core_concept',
+  'example',
+  'worked_example',
+  'summary',
+  'overview',
+  'mental_model',
+  'analogy',
+  'prerequisite_bridge',
+  'practice_prompt',
+  'simulation',
+  'interactive_simulation',
 ])
 
 const HINT_CODE_TO_NUMBER: Readonly<Record<M3HarnessHintTierCode, 1 | 2 | 3 | 4>> = Object.freeze({
@@ -466,12 +496,8 @@ async function isSourceSnapshotCleanLiveInTx(
 async function stampOwnerMarkersForM3Write(
   ctx: MutationCtx,
   owner: Doc<'users'>,
-  options: { readonly touchesM2Tables?: boolean } = {},
 ): Promise<void> {
-  const liveOwner = await markUserHasM3HarnessRecords(ctx, owner._id)
-  if (options.touchesM2Tables && liveOwner.hasM2DailyLoopRecords !== true) {
-    await ctx.db.patch(liveOwner._id, { hasM2DailyLoopRecords: true })
-  }
+  await markUserHasM3HarnessRecords(ctx, owner._id)
 }
 
 async function checkIdempotencyReceipt<T extends BuddsHarnessMcpToolName>(
@@ -719,33 +745,77 @@ interface OwnedSessionEntry {
   readonly isCurrentPlan: boolean
 }
 
+interface SessionSliceSpec {
+  readonly status: Doc<'studySessions'>['status']
+  readonly minStartAt?: number
+  readonly maxStartAt?: number
+  readonly maxExclusive?: boolean
+}
+
+function sessionMatchesSlice(session: Doc<'studySessions'>, slice: SessionSliceSpec): boolean {
+  if (session.status !== slice.status) return false
+  if (slice.minStartAt !== undefined && session.scheduledStartAt < slice.minStartAt) return false
+  if (slice.maxStartAt !== undefined) {
+    if (slice.maxExclusive ? session.scheduledStartAt >= slice.maxStartAt : session.scheduledStartAt > slice.maxStartAt) {
+      return false
+    }
+  }
+  return true
+}
+
 async function loadOwnedSessionsByStatusesBounded(
   ctx: QueryCtx | MutationCtx,
   userId: string,
   voidById: ReadonlyMap<Id<'learningVoids'>, Doc<'learningVoids'>>,
-  statuses: readonly Doc<'studySessions'>['status'][],
+  slices: readonly SessionSliceSpec[],
 ): Promise<OwnedSessionEntry[]> {
+  type ScheduledStartRange<R> = {
+    gte: (field: 'scheduledStartAt', value: number) => {
+      lt: (field: 'scheduledStartAt', value: number) => R
+      lte: (field: 'scheduledStartAt', value: number) => R
+    } & R
+    lt: (field: 'scheduledStartAt', value: number) => R
+    lte: (field: 'scheduledStartAt', value: number) => R
+  } & R
+  const applySliceRange = <R>(
+    base: ScheduledStartRange<R>,
+    slice: SessionSliceSpec,
+  ): R => {
+    if (slice.minStartAt !== undefined && slice.maxStartAt !== undefined) {
+      return slice.maxExclusive
+        ? base.gte('scheduledStartAt', slice.minStartAt).lt('scheduledStartAt', slice.maxStartAt)
+        : base.gte('scheduledStartAt', slice.minStartAt).lte('scheduledStartAt', slice.maxStartAt)
+    }
+    if (slice.minStartAt !== undefined) return base.gte('scheduledStartAt', slice.minStartAt)
+    if (slice.maxStartAt !== undefined) {
+      return slice.maxExclusive
+        ? base.lt('scheduledStartAt', slice.maxStartAt)
+        : base.lte('scheduledStartAt', slice.maxStartAt)
+    }
+    return base
+  }
+
   const [sessionPages, compactPages] = await Promise.all([
-    Promise.all(statuses.map(status =>
+    Promise.all(slices.map(slice =>
       readBoundedRows(
         takeCount => ctx.db
           .query('studySessions')
           .withIndex('by_userId_and_status_and_scheduledStartAt', q =>
-            q.eq('userId', userId).eq('status', status))
+            applySliceRange(q.eq('userId', userId).eq('status', slice.status), slice))
           .take(takeCount),
         M3_MCP_TOOL_BOUNDED_LIMITS.maxSessionsPerStatus,
-        `studySessions.${status}`,
+        `studySessions.${slice.status}`,
       ),
     )),
-    Promise.all(statuses.map(status =>
+    Promise.all(slices.map(slice =>
       readBoundedRows(
         takeCount => ctx.db
           .query('learnSessionStates')
           .withIndex('by_userId_and_status_and_scheduledStartAt', q =>
-            q.eq('userId', userId).eq('status', status))
+            applySliceRange(q.eq('userId', userId).eq('status', slice.status), slice))
           .take(takeCount),
         M3_MCP_TOOL_BOUNDED_LIMITS.maxSessionsPerStatus,
-        `learnSessionStates.${status}`,
+        `learnSessionStates.${slice.status}`,
       ),
     )),
   ])
@@ -767,13 +837,14 @@ async function loadOwnedSessionsByStatusesBounded(
         ? (compactBySessionId.get(raw._id) ?? await readLearnSessionFromOriginal(ctx, raw))
         : raw
       if (!resolved || resolved.userId !== userId || hasStoredPilotScope(resolved)) continue
+      if (!slices.some(slice => sessionMatchesSlice(resolved, slice))) continue
       candidateById.set(resolved._id, resolved)
     }
   }
   for (const compact of compactBySessionId.values()) {
-    if (!candidateById.has(compact._id)) {
-      candidateById.set(compact._id, compact)
-    }
+    if (candidateById.has(compact._id)) continue
+    if (!slices.some(slice => sessionMatchesSlice(compact, slice))) continue
+    candidateById.set(compact._id, compact)
   }
 
   const planRevCache = new Map<Id<'studyPlanRevisions'>, Doc<'studyPlanRevisions'> | null>()
@@ -910,19 +981,27 @@ export const internalStartDay = internalQuery({
     const [
       { row: weeklyProfile },
       { subjects, voidById },
-      reviewClocks,
+      dueReviewClockPages,
       auditSlots,
     ] = await Promise.all([
       resolveOwnedBudgetBounded(ctx, userId),
       loadOwnedPortfolioBounded(ctx, userId),
-      readBoundedRows(
-        takeCount => ctx.db
-          .query('learnReviewClocks')
-          .withIndex('by_userId', q => q.eq('userId', userId))
-          .take(takeCount),
-        M3_MCP_TOOL_BOUNDED_LIMITS.maxReviewClocks,
-        'learnReviewClocks',
-      ),
+      Promise.all(LEARN_REVIEW_CLOCK_STREAMS.map(evidenceKind =>
+        readBoundedRows(
+          takeCount => ctx.db
+            .query('learnReviewClocks')
+            .withIndex('by_userId_and_evidenceKind_and_scheduleStatus_and_dueAtUtcMs', q =>
+              q
+                .eq('userId', userId)
+                .eq('evidenceKind', evidenceKind)
+                .eq('scheduleStatus', 'scheduled')
+                .gte('dueAtUtcMs', 0)
+                .lte('dueAtUtcMs', now))
+            .take(takeCount),
+          M3_MCP_TOOL_BOUNDED_LIMITS.maxReviewClocks,
+          `learnReviewClocks.${evidenceKind}`,
+        ),
+      )),
       readBoundedRows(
         takeCount => ctx.db
           .query('learnMasteryLadderAuditSlots')
@@ -932,6 +1011,7 @@ export const internalStartDay = internalQuery({
         'learnMasteryLadderAuditSlots',
       ),
     ])
+    const reviewClocks = dueReviewClockPages.flat()
 
     const energyMode: M3HarnessEnergyMode = args.input.energyMode
       ?? weeklyProfile?.dailyEnergySelection?.mode
@@ -943,7 +1023,11 @@ export const internalStartDay = internalQuery({
       ctx,
       userId,
       voidById,
-      ['in_progress', 'ready', 'planned'],
+      [
+        { status: 'in_progress' },
+        { status: 'ready' },
+        { status: 'planned' },
+      ],
     )
     const currentSessions = ownedSessions.filter(entry => entry.isCurrentPlan)
 
@@ -1163,13 +1247,14 @@ export const internalGetSessionContext = internalMutation({
 
     // Admit ready non-sealed sessions cleanly to `in_progress` without perturbing pinned sessionRevision.
     if (session.status === 'ready' && !sealed) {
-      await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: false })
+      await stampOwnerMarkersForM3Write(ctx, owner)
       await patchLearnSession(ctx, session, { status: 'in_progress' })
     }
 
     const [
       workingState,
       assessmentRevision,
+      rawBlueprintRev,
       objectiveSources,
       sessionContentRows,
       scopedMastery,
@@ -1178,6 +1263,7 @@ export const internalGetSessionContext = internalMutation({
     ] = await Promise.all([
       readWorkingStateUnique(ctx, userId, session._id),
       resolveAssessmentRevision(ctx, userId, session),
+      ctx.db.get(objective.blueprintRevisionId),
       readBoundedRows(
         takeCount => ctx.db
           .query('learnObjectiveSources')
@@ -1216,6 +1302,9 @@ export const internalGetSessionContext = internalMutation({
         'learnLearnerModelPreferences',
       ),
     ])
+    const blueprintRev = rawBlueprintRev && rawBlueprintRev.userId === userId && !hasStoredPilotScope(rawBlueprintRev)
+      ? rawBlueprintRev
+      : null
 
     // Live canonical rights-withdrawal check (`forceCanonicalCheck: true` via `isSourceSnapshotCleanLiveInTx`)
     // across all candidate snapshots bound to this objective (never trusting cached `permitted` flags!).
@@ -1274,39 +1363,64 @@ export const internalGetSessionContext = internalMutation({
       }
     }
 
-    // Project strictly non-held-out T2 exploratory scaffolds with mandatory ADR-0009 labels.
-    const t2ExploratoryScaffolds: NonNullable<BuddsHarnessMcpToolOutputMap['budds_get_session_context']['t2ExploratoryScaffolds']> = []
-    const latestContent = sessionContentRows.find(row => row.status === 'published' || row.status === 'ready')
+    // Project strictly non-held-out T2 exploratory scaffolds with mandatory ADR-0009 labels
+    // ONLY after verifying live canonical public-source authority on the sessionContent record (G-01).
+    const heldOutPrompts: string[] = []
+    const candidateT2Scaffolds: NonNullable<BuddsHarnessMcpToolOutputMap['budds_get_session_context']['t2ExploratoryScaffolds']> = []
+    const latestContent = sessionContentRows.find(row =>
+      row.userId === userId
+      && !hasStoredPilotScope(row)
+      && (row.status === 'published' || row.status === 'ready'),
+    ) ?? null
     if (latestContent) {
-      const blocks = await readBoundedRows(
-        takeCount => ctx.db
-          .query('sessionContentBlocks')
-          .withIndex('by_userId_and_sessionContentId_and_order', q =>
-            q.eq('userId', userId).eq('sessionContentId', latestContent._id))
-          .take(takeCount),
-        M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
-        'sessionContentBlocks',
+      const publicAuthority = await verifySessionContentPublicSourcesLive(
+        ctx,
+        userId,
+        latestContent,
+        learningVoid._id,
+        {
+          blueprint: blueprintRev,
+          learningVoid,
+          forceCanonicalCheck: true,
+        },
       )
-      for (const block of blocks) {
-        if (t2ExploratoryScaffolds.length >= M3_HARNESS_LIMITS.maxT2Scaffolds) break
-        if (
-          hasStoredPilotScope(block)
-          || HELD_OUT_BLOCK_KINDS.has(block.kind)
-          || (block.releaseBoundary !== undefined && block.releaseBoundary !== 'immediate')
-          || block.provenanceTier !== 'T2_illustrative_synthesis'
-          || !block.content
-          || block.content.trim().length === 0
-        ) {
-          continue
+      if (publicAuthority.ok) {
+        const blocks = await readBoundedRows(
+          takeCount => ctx.db
+            .query('sessionContentBlocks')
+            .withIndex('by_userId_and_sessionContentId_and_order', q =>
+              q.eq('userId', userId).eq('sessionContentId', latestContent._id))
+            .take(takeCount),
+          M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
+          'sessionContentBlocks',
+        )
+        for (const block of blocks) {
+          if (hasStoredPilotScope(block)) continue
+          const text = block.content?.trim()
+          if (!text) continue
+          const isHeldOut = HELD_OUT_BLOCK_KINDS.has(block.kind)
+            || block.caseRole === 'independent_application_b'
+            || (block.releaseBoundary !== undefined && block.releaseBoundary !== 'immediate')
+            || (block.surfaceRole !== undefined && HELD_OUT_SURFACE_ROLES.has(block.surfaceRole))
+          if (isHeldOut) {
+            heldOutPrompts.push(text)
+            continue
+          }
+          if (
+            SAFE_TEACHING_BLOCK_KINDS.has(block.kind)
+            && block.provenanceTier === 'T2_illustrative_synthesis'
+            && candidateT2Scaffolds.length < M3_HARNESS_LIMITS.maxT2Scaffolds
+          ) {
+            candidateT2Scaffolds.push({
+              provenanceTier: 'T2',
+              provenanceLabel: M3_HARNESS_T2_REQUIRED_LABEL,
+              t2TeachingUse: mapBlockKindToT2Use(block.kind),
+              awardsMastery: false,
+              countsAsT0Evidence: false,
+              text: sanitizeSafeText(text, 'Exploratory analogy', M3_HARNESS_LIMITS.maxT2ScaffoldChars),
+            })
+          }
         }
-        t2ExploratoryScaffolds.push({
-          provenanceTier: 'T2',
-          provenanceLabel: M3_HARNESS_T2_REQUIRED_LABEL,
-          t2TeachingUse: mapBlockKindToT2Use(block.kind),
-          awardsMastery: false,
-          countsAsT0Evidence: false,
-          text: sanitizeSafeText(block.content, 'Exploratory analogy', M3_HARNESS_LIMITS.maxT2ScaffoldChars),
-        })
       }
     }
 
@@ -1314,7 +1428,7 @@ export const internalGetSessionContext = internalMutation({
       ?? (sealed ? 'independent_check' : session.status === 'in_progress' ? 'guided_practice' : 'orient')
 
     const includePriorDraft = args.input.includePriorDraft ?? true
-    const priorDraft = includePriorDraft && workingState
+    const rawPriorDraft = includePriorDraft && workingState
       ? {
           phase: workingState.phase,
           draftText: sanitizeSafeText(workingState.draftText, '', M3_HARNESS_LIMITS.maxDraftChars),
@@ -1332,12 +1446,13 @@ export const internalGetSessionContext = internalMutation({
       .map(row => sanitizeSafeText(row.tag, 'concept_gap', 80))
 
     const currentRung = mapMasteryStateToRung(scopedMastery.record?.state)
-    const knowledgeSummary = sanitizeSafeText(
+    const rawObjectiveCapability = sanitizeSafeText(objective.capability ?? objective.title, 'Master this objective', 1_000)
+    const rawKnowledgeSummary = sanitizeSafeText(
       `Current mastery rung for ${objective.title}: ${currentRung}.`,
       'Practising current learning objective.',
       M3_HARNESS_LIMITS.maxLearnerBriefSummaryChars,
     )
-    const supportSummary = sanitizeSafeText(
+    const rawSupportSummary = sanitizeSafeText(
       activeMisconceptionTags.length > 0
         ? `Watch for recurring patterns: ${activeMisconceptionTags.join(', ')}.`
         : 'Use step-by-step checks grounded in accepted source evidence before independent verification.',
@@ -1345,19 +1460,103 @@ export const internalGetSessionContext = internalMutation({
       M3_HARNESS_LIMITS.maxLearnerBriefSummaryChars,
     )
 
-    const explicitPreferences: string[] = []
+    const rawExplicitPreferences: string[] = []
     for (const pref of explicitPrefRows) {
-      if (explicitPreferences.length >= M3_HARNESS_LIMITS.maxExplicitPreferences) break
+      if (rawExplicitPreferences.length >= M3_HARNESS_LIMITS.maxExplicitPreferences) break
       if (pref.state !== 'active') continue
       if (pref.paceValue) {
-        explicitPreferences.push(sanitizeSafeText(`Preferred pace: ${pref.paceValue}`, 'Standard pace', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
+        rawExplicitPreferences.push(sanitizeSafeText(`Preferred pace: ${pref.paceValue}`, 'Standard pace', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
       }
       else if (pref.exampleInterests && pref.exampleInterests.length > 0) {
-        explicitPreferences.push(sanitizeSafeText(`Example interests: ${pref.exampleInterests.slice(0, 3).join(', ')}`, 'Practical examples', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
+        rawExplicitPreferences.push(sanitizeSafeText(`Example interests: ${pref.exampleInterests.slice(0, 3).join(', ')}`, 'Practical examples', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
       }
       else if (pref.cataloguePreferenceId) {
-        explicitPreferences.push(sanitizeSafeText(`Preference: ${pref.cataloguePreferenceId}`, 'Concise explanations', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
+        rawExplicitPreferences.push(sanitizeSafeText(`Preference: ${pref.cataloguePreferenceId}`, 'Concise explanations', M3_HARNESS_LIMITS.maxExplicitPreferenceChars))
       }
+    }
+
+    // Learn Standard #20 / G-03 isolation gate across ALL learner-visible projected text fields
+    // (including held-out block prose, structured rubrics, CJK/symbol-only prompts, and cross-field concatenation).
+    const rubrics: unknown[] = [objective.assessmentContract, latestContent?.assessmentRubricSnapshot]
+    const hasStandard20Leak = (texts: ReadonlyArray<{ label: string, text: string }>): boolean =>
+      detectLearnStandard20Leak({
+        texts,
+        rubrics,
+        heldOutPrompts,
+      }).leaked
+
+    let objectiveCapability = hasStandard20Leak([{ label: 'context:objectiveCapability', text: rawObjectiveCapability }])
+      ? 'Master this objective'
+      : rawObjectiveCapability
+    let knowledgeSummary = hasStandard20Leak([{ label: 'context:knowledgeSummary', text: rawKnowledgeSummary }])
+      ? 'Practising current learning objective.'
+      : rawKnowledgeSummary
+    let supportSummary = hasStandard20Leak([{ label: 'context:supportSummary', text: rawSupportSummary }])
+      ? 'Step-by-step grounded tutoring support.'
+      : rawSupportSummary
+    let explicitPreferences = rawExplicitPreferences.filter(
+      pref => !hasStandard20Leak([{ label: 'context:explicitPreference', text: pref }]),
+    )
+    let safePermittedExcerpts = permittedExcerpts.filter(item =>
+      !hasStandard20Leak([
+        { label: 'context:excerptTitle', text: item.sourceTitle },
+        { label: 'context:excerptText', text: item.excerptText },
+        { label: 'context:excerptSpaced', text: `${item.sourceTitle} ${item.excerptText}` },
+        { label: 'context:excerptCompact', text: `${item.sourceTitle}${item.excerptText}` },
+      ]),
+    )
+    let t2ExploratoryScaffolds = candidateT2Scaffolds.filter(
+      scaffold => !hasStandard20Leak([{ label: 'context:t2Scaffold', text: scaffold.text }]),
+    )
+    let priorDraft = rawPriorDraft
+      && !hasStandard20Leak([{ label: 'context:priorDraft', text: rawPriorDraft.draftText }])
+      ? rawPriorDraft
+      : null
+
+    const hasCombinedPayloadLeak = (): boolean => {
+      const fragments: string[] = [
+        objectiveCapability,
+        knowledgeSummary,
+        supportSummary,
+        ...explicitPreferences,
+        ...safePermittedExcerpts.flatMap(item => [item.sourceTitle, item.excerptText]),
+        ...t2ExploratoryScaffolds.map(item => item.text),
+        ...(priorDraft ? [priorDraft.draftText] : []),
+      ].filter(text => text.trim().length > 0)
+      if (fragments.length === 0) return false
+      const reversed = [...fragments].reverse()
+      return hasStandard20Leak([
+        ...fragments.map((text, idx) => ({ label: `context:fragment_${idx}`, text })),
+        ...(fragments.length > 1
+          ? [
+              { label: 'context:combined_spaced', text: fragments.join(' ') },
+              { label: 'context:combined_compact', text: fragments.join('') },
+              { label: 'context:combined_rev_spaced', text: reversed.join(' ') },
+              { label: 'context:combined_rev_compact', text: reversed.join('') },
+            ]
+          : []),
+      ])
+    }
+
+    if (hasCombinedPayloadLeak()) {
+      t2ExploratoryScaffolds = []
+    }
+    if (hasCombinedPayloadLeak()) {
+      priorDraft = null
+      explicitPreferences = []
+    }
+    if (hasCombinedPayloadLeak()) {
+      safePermittedExcerpts = []
+      objectiveCapability = 'Master this objective'
+      knowledgeSummary = 'Practising current learning objective.'
+      supportSummary = 'Step-by-step grounded tutoring support.'
+    }
+    if (hasCombinedPayloadLeak()) {
+      return toolError(
+        'learn_standard_20_violation',
+        'Session context blocked by Learn Standard #20 isolation policy',
+        false,
+      )
     }
 
     const output: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] = {
@@ -1369,12 +1568,12 @@ export const internalGetSessionContext = internalMutation({
       assessmentRevision,
       objectiveId: encodeM3ExternalId(String(objective._id)),
       // Learn Standard #20: strictly project objective capability/title only — NEVER assessmentContract.
-      objectiveCapability: sanitizeSafeText(objective.capability ?? objective.title, 'Master this objective', 1_000),
+      objectiveCapability,
       currentPhase,
       assessmentMode: sealed ? 'sealed_in_app_preferred' : 'guided_or_practice',
       sealedDeepLinkUrl: sealed ? buildSealedDeepLink(session._id) : null,
       externalHintDeliveryAllowed: !sealed,
-      permittedExcerpts,
+      permittedExcerpts: safePermittedExcerpts,
       ...(t2ExploratoryScaffolds.length > 0 ? { t2ExploratoryScaffolds } : {}),
       priorDraft,
       learnerBrief: {
@@ -1485,7 +1684,8 @@ export const internalRecordHint = internalMutation({
       ? Math.max(...existingTurns.map(t => t.turnSequence)) + 1
       : 1
 
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: true })
+    await stampOwnerMarkersForM3Write(ctx, owner)
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     await patchLearnSession(ctx, session, {
       revision: nextSessionRevision,
@@ -1743,7 +1943,7 @@ export const internalSubmitAttempt = internalMutation({
 
     const nextSessionRevision = currentSessionRevision + 1
 
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: false })
+    await stampOwnerMarkersForM3Write(ctx, owner)
 
     await patchLearnSession(ctx, session, {
       revision: nextSessionRevision,
@@ -1786,19 +1986,28 @@ export const internalSubmitAttempt = internalMutation({
 
     const nextMasteryRevision = (scopedMastery.record?.recordRevision ?? 0) + 1
     if (scopedMastery.record) {
+      const nextStateQualifies = nextMasteryState === 'independent' || nextMasteryState === 'retained'
+      const readinessPatch = awardsMastery
+        ? {
+            readinessAttemptId: attemptId,
+            ...(scopedMastery.record.firstIndependentPassAt === undefined
+              ? {
+                  firstIndependentPassAt: now,
+                  firstIndependentLocalDate: attemptLocalDate,
+                  firstIndependentTimezone: timezone,
+                }
+              : {}),
+          }
+        : (!nextStateQualifies && scopedMastery.record.readinessAttemptId !== undefined)
+            ? { readinessAttemptId: undefined }
+            : {}
+
       await ctx.db.patch(scopedMastery.record._id, {
         state: nextMasteryState,
         recordRevision: nextMasteryRevision,
         lastAttemptAt: now,
         lastAttemptId: attemptId,
-        ...(awardsMastery && scopedMastery.record.firstIndependentPassAt === undefined
-          ? {
-              firstIndependentPassAt: now,
-              firstIndependentLocalDate: attemptLocalDate,
-              firstIndependentTimezone: timezone,
-              readinessAttemptId: attemptId,
-            }
-          : {}),
+        ...readinessPatch,
         nextReviewAt,
         updatedAt: now,
       })
@@ -1943,7 +2152,8 @@ export const internalLogMisconception = internalMutation({
     }
 
     // Advisory Layer 2 ONLY — NEVER mutates masteryRecords or knowledge authority.
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: true })
+    await stampOwnerMarkersForM3Write(ctx, owner)
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     let savedId: Id<'learnMisconceptionResolutions'>
     const existing = existingRows[0]
@@ -2054,6 +2264,14 @@ export const internalSaveSessionDraft = internalMutation({
     }
     const { session, learningVoid } = resolved
 
+    if (isSealedSession(session)) {
+      return toolError(
+        'sealed_assessment_in_app_required',
+        'External session draft writes are refused during a sealed in-app delayed retention check',
+        false,
+      )
+    }
+
     const currentRevision = Math.max(1, session.revision)
     if (args.input.expectedSessionRevision !== currentRevision) {
       return toolError(
@@ -2065,12 +2283,16 @@ export const internalSaveSessionDraft = internalMutation({
 
     const existing = await readWorkingStateUnique(ctx, userId, session._id)
     const nextSessionRevision = currentRevision + 1
-    const effectiveSeconds = Math.max(existing?.activeStudySeconds ?? 0, args.input.activeStudySeconds)
+    const effectiveSeconds = Math.min(
+      M3_HARNESS_LIMITS.maxActiveStudySeconds,
+      Math.max(0, Math.floor(existing?.activeStudySeconds ?? 0), Math.floor(args.input.activeStudySeconds)),
+    )
     const resumePhase = args.input.phase === 'paused_partial'
       ? (existing?.resumePhase ?? (existing?.phase === 'paused_partial' ? 'orient' : existing?.phase ?? 'orient'))
       : args.input.phase
 
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: true })
+    await stampOwnerMarkersForM3Write(ctx, owner)
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     await patchLearnSession(ctx, session, {
       revision: nextSessionRevision,
@@ -2118,7 +2340,7 @@ export const internalSaveSessionDraft = internalMutation({
       studySessionId: encodeM3ExternalId(String(session._id)),
       sessionRevision: nextSessionRevision,
       phase: args.input.phase,
-      activeStudySeconds: args.input.activeStudySeconds,
+      activeStudySeconds: effectiveSeconds,
       handoffReady: true,
       savedAt: now,
       idempotentReplay: false,
@@ -2265,7 +2487,7 @@ export const internalManageSubject = internalMutation({
       )
       let remainingApprovals = ownerApprovals.length
       for (const row of ownerApprovals) {
-        if (row.kind === 'subject_confirmation' && (row.expiresAt <= now || row.status === 'consumed' || row.status === 'expired' || row.status === 'revoked')) {
+        if (row.expiresAt <= now || row.status === 'consumed' || row.status === 'expired' || row.status === 'revoked') {
           await ctx.db.delete(row._id)
           remainingApprovals -= 1
         }
@@ -2281,7 +2503,7 @@ export const internalManageSubject = internalMutation({
       const approvalDigest = await sha256Hex(`m3-subject-confirm.v1:${confirmationToken}`)
       const expiresAt = now + SUBJECT_CONFIRMATION_TTL_MS
 
-      await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: false })
+      await stampOwnerMarkersForM3Write(ctx, owner)
 
       await ctx.db.insert('learnM3HarnessApprovals', {
         userId: owner._id,
@@ -2393,7 +2615,8 @@ export const internalManageSubject = internalMutation({
       )
     }
 
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: true })
+    await stampOwnerMarkersForM3Write(ctx, owner)
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     await ctx.db.patch(approval._id, {
       status: 'consumed',
@@ -2569,7 +2792,19 @@ async function computeDeterministicReflowPlan(
     ctx,
     userId,
     voidById,
-    ['missed', 'needs_reschedule', 'planned', 'ready', 'in_progress', 'completed'],
+    [
+      { status: 'missed' },
+      { status: 'needs_reschedule' },
+      { status: 'planned', maxStartAt: weekEndMs, maxExclusive: true },
+      { status: 'ready', maxStartAt: weekEndMs, maxExclusive: true },
+      { status: 'in_progress', maxStartAt: weekEndMs, maxExclusive: true },
+      {
+        status: 'completed',
+        minStartAt: weekStartMs - MAX_SESSION_DURATION_PADDING_MS,
+        maxStartAt: weekEndMs,
+        maxExclusive: true,
+      },
+    ],
   )
 
   const priorityByVoid = new Map<string, M2SubjectPriority>(subjects.map(s => [s.learningVoidId, s.priority]))
@@ -2822,7 +3057,7 @@ export const internalReflowWeek = internalMutation({
         )
       }
 
-      await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: false })
+      await stampOwnerMarkersForM3Write(ctx, owner)
 
       await ctx.db.patch(matchingPreview._id, {
         status: 'consumed',
@@ -2916,20 +3151,34 @@ export const internalReflowWeek = internalMutation({
     const grantPreviews = ownerApprovals.filter(
       row => row.grantId === args.grantId && row.kind === 'reflow_preview',
     )
-    const highestConsumedRevision = grantPreviews.reduce((max, row) => {
-      if (row.status === 'consumed' && row.previewRevision !== undefined) {
-        return Math.max(max, row.previewRevision)
+    let highestConsumedRevision = 0
+    let highestConsumedRowId: Id<'learnM3HarnessApprovals'> | null = null
+    for (const row of grantPreviews) {
+      if (row.status === 'consumed' && row.previewRevision !== undefined && row.previewRevision >= highestConsumedRevision) {
+        highestConsumedRevision = row.previewRevision
+        highestConsumedRowId = row._id
       }
-      return max
-    }, 0)
+    }
     const nextPreviewRevision = highestConsumedRevision + 1
 
     let remainingApprovals = ownerApprovals.length
-    for (const row of grantPreviews) {
-      if (row.status === 'pending' || row.expiresAt <= now) {
+    for (const row of ownerApprovals) {
+      const isCurrentGrantPendingPreview = row.grantId === args.grantId
+        && row.kind === 'reflow_preview'
+        && row.status === 'pending'
+      const isKeepableHighWaterConsumed = row._id === highestConsumedRowId && row.expiresAt > now
+      const isTerminalOrExpired = row.expiresAt <= now
+        || row.status === 'expired'
+        || row.status === 'revoked'
+        || (row.status === 'consumed' && !isKeepableHighWaterConsumed)
+      if (isCurrentGrantPendingPreview || isTerminalOrExpired) {
         await ctx.db.delete(row._id)
         remainingApprovals -= 1
       }
+    }
+    if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals && highestConsumedRowId !== null) {
+      await ctx.db.delete(highestConsumedRowId)
+      remainingApprovals -= 1
     }
     if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) {
       throw new M3HarnessAuthorityError(
@@ -2942,7 +3191,7 @@ export const internalReflowWeek = internalMutation({
       `m3-reflow-preview.v1:${args.grantId}:${nextPreviewRevision}:${plan.weekStartLocalDate}:${plan.digest}`,
     )
 
-    await stampOwnerMarkersForM3Write(ctx, owner, { touchesM2Tables: false })
+    await stampOwnerMarkersForM3Write(ctx, owner)
 
     await ctx.db.insert('learnM3HarnessApprovals', {
       userId: owner._id,

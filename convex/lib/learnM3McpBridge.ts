@@ -584,16 +584,48 @@ export async function handleM3McpBridgeHttpRequest(
   }
   catch (error) {
     const rawMessage = error instanceof Error ? error.message : 'Internal MCP bridge error'
-    if (rawMessage.includes('bounded_query_overflow')) {
+    const errorName = error instanceof Error ? error.name : ''
+    const errorCode = (
+      typeof error === 'object'
+      && error !== null
+      && 'code' in error
+      && typeof (error as { code?: unknown }).code === 'string'
+    )
+      ? (error as { code: string }).code
+      : null
+
+    if (errorCode === 'bounded_query_overflow' || rawMessage.includes('bounded_query_overflow')) {
       return noStoreJsonResponse(503, {
         error: 'bounded_query_overflow',
         error_description: 'Bounded query limit exceeded',
       })
     }
-    if (rawMessage.includes('account_tombstoned') || rawMessage.includes('owner_not_found')) {
+    if (
+      errorCode === 'account_tombstoned'
+      || errorCode === 'owner_not_found'
+      || errorCode === 'anonymous_caller'
+      || rawMessage.includes('account_tombstoned')
+      || rawMessage.includes('owner_not_found')
+      || rawMessage.includes('Account deletion is active or completed')
+      || rawMessage.includes('Owner user record is required')
+      || rawMessage.includes('Owner user record not found')
+      || rawMessage.includes('Authentication is required')
+    ) {
       return noStoreJsonResponse(401, {
         error: 'invalid_token',
         error_description: 'Account is unavailable',
+      })
+    }
+    if (
+      errorCode === 'resource_access_denied'
+      || errorName === 'LearnAccessError'
+      || rawMessage.includes('LearnAccessError')
+      || rawMessage.includes('Learn V2 access denied')
+      || rawMessage.includes('Resource not found or access denied')
+    ) {
+      return noStoreJsonResponse(403, {
+        error: 'access_denied',
+        error_description: 'Access denied',
       })
     }
     return noStoreJsonResponse(500, {
