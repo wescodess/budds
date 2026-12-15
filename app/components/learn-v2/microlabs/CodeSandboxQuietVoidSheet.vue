@@ -423,7 +423,7 @@ function handleBackToSession(): void {
 
 const controller = {
   lifecycle: readonly(uiLifecycle),
-  sandboxStatus: sandbox.status,
+  sandboxStatus: computed(() => (uiLifecycle.value === 'suppressed' ? 'suppressed' : sandbox.status.value)),
   controllerEpoch: combinedEpoch,
   templateFingerprint,
   projectedTemplate: activeProjection,

@@ -547,9 +547,9 @@ export function evaluateCodeSandboxTemplateGate(
       unavailableMessage: null,
       withdrawnSourceCount: Math.max(1, safeProjection.withdrawnSourceCount),
       suppressionNotice: WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE,
-      // Pass validated envelope so useLearnM4WasmSandbox synchronously runs its own
-      // withdrawal teardown and terminates any active worker/iframe cleanly.
-      sandboxTemplate: validatedEnvelope,
+      // Pass null so zero raw withdrawn template or canonical JSON is retained in gateResult
+      // or useLearnM4WasmSandbox's watcher cache while still synchronously triggering teardown.
+      sandboxTemplate: null,
       projection: null,
     }
   }

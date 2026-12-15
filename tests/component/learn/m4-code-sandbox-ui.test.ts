@@ -722,6 +722,18 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
           expect(renderedHtml, `DOM leaked "${fragment}"`).not.toContain(fragment)
         }
 
+        // Gate result must never retain the raw withdrawn template in reactive state or watcher caches
+        const liveSuppressedGate = evaluateCodeSandboxTemplateGate(
+          rightsTemplate,
+          [rightsTemplate.sourceDependencies[0]!.canonicalUrl],
+          'Custom SQL Curriculum Track',
+        )
+        expect(liveSuppressedGate.status).toBe('suppressed')
+        expect(liveSuppressedGate.sandboxTemplate).toBeNull()
+        expect(liveSuppressedGate.projection).toBeNull()
+        expect(liveSuppressedGate.opaqueFingerprint).toBe('')
+        expect(wrapper.vm.controller.sandboxStatus.value).toBe('suppressed')
+
         // Exposed controller holds ZERO raw JSON / withdrawn data
         expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
         const exposedJson = JSON.stringify({
