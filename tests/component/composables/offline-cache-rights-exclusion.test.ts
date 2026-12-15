@@ -166,15 +166,19 @@ describe('useOfflineCache rights-dependent IndexedDB and CacheStorage exclusion'
     expect(cache.cacheStatus.value.get('s1')).toBe(false)
   })
 
-  it('refuses and deletes an already-stored IndexedDB record that carries rightsDependent: true', async () => {
+  it('refuses and deletes an already-stored IndexedDB record (and its stored audio) that carries rightsDependent: true', async () => {
+    const audioUrl = 'https://audio.test/seeded-rights.wav'
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('seeded audio bytes', { status: 200 })))
     const cache = useOfflineCache()
-    // Seed key store via an ordinary section first.
-    await cache.cacheSectionContent('s_seed', 'c_seed', 'Seed', baseSection.contentBlocks, [], baseSection.scope)
+    // Seed key store and audio entry via an ordinary section first.
+    await cache.cacheSectionContent('s_seed', 'c_seed', 'Seed', baseSection.contentBlocks, [audioUrl], baseSection.scope)
+    expect(await cache.getAudioFromCache(audioUrl)).toBeDefined()
 
     await seedRawEncryptedSection({
       ...baseSection,
       sectionId: 's_rights',
       rightsDependent: true,
+      contentBlocks: [{ type: 'audio', order: 0, audioUrls: [audioUrl] }],
     })
     await seedRawEncryptedSection({
       ...baseSection,
@@ -183,6 +187,7 @@ describe('useOfflineCache rights-dependent IndexedDB and CacheStorage exclusion'
     })
 
     expect(await cache.getCachedSection('s_rights')).toBeNull()
+    expect(await cache.getAudioFromCache(audioUrl)).toBeUndefined()
     expect(await cache.getCachedSection('s_scope_rights')).toBeNull()
     const status = await cache.checkCacheStatus(['s_rights', 's_scope_rights', 's_seed'])
     expect(status.get('s_rights')).toBe(false)
@@ -232,6 +237,133 @@ describe('useOfflineCache rights-dependent IndexedDB and CacheStorage exclusion'
     // Once audio returns Cache-Control: private, no-store, it must be purged and not re-cached.
     await cache.cacheSectionContent('s1', 'c1', 'Title', baseSection.contentBlocks, [audioUrl], baseSection.scope)
     expect(await cache.getAudioFromCache(audioUrl)).toBeUndefined()
+  })
+
+  it('purges previously cached audio when a refresh responds 403 with Cache-Control: private, no-store', async () => {
+    const audioUrl = 'https://audio.test/revoked-403.wav'
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('ordinary cached audio', {
+        status: 200,
+        headers: { 'Cache-Control': 'private, max-age=300' },
+      }))
+      .mockResolvedValueOnce(new Response('Forbidden', {
+        status: 403,
+        headers: { 'Cache-Control': 'private, no-store' },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const cache = useOfflineCache()
+    const blocks: CachedSection['contentBlocks'] = [{ type: 'audio', order: 0, audioUrls: [audioUrl] }]
+    await cache.cacheSectionContent('s1', 'c1', 'Title', blocks, [audioUrl], baseSection.scope)
+    expect(await cache.getAudioFromCache(audioUrl)).toBeDefined()
+
+    // A non-OK 403 carrying Cache-Control: private, no-store must still purge stale encrypted audio.
+    await cache.cacheSectionContent('s1', 'c1', 'Title', blocks, [audioUrl], baseSection.scope)
+    expect(await cache.getAudioFromCache(audioUrl)).toBeUndefined()
+  })
+
+  it('deletes both section and previously stored audio when removeCachedSection is called without audio URLs', async () => {
+    const audioUrlA = 'https://audio.test/stored-a.wav'
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('audio A bytes', { status: 200 })))
+
+    const cache = useOfflineCache()
+    const blocksWithAudioA: CachedSection['contentBlocks'] = [
+      { type: 'audio', order: 0, audioUrls: [audioUrlA] },
+    ]
+    await cache.cacheSectionContent('s1', 'c1', 'Ordinary lesson', blocksWithAudioA, [audioUrlA], baseSection.scope)
+    expect(await cache.getCachedSection('s1')).not.toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeDefined()
+
+    await cache.removeCachedSection('s1')
+    expect(await cache.getCachedSection('s1')).toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeUndefined()
+    expect(cache.cacheStatus.value.get('s1')).toBe(false)
+  })
+
+  it('deletes section, previously stored audio URL A, and incoming audio URL B on rightsDependent exclusion', async () => {
+    const audioUrlA = 'https://audio.test/stored-a.wav'
+    const audioUrlB = 'https://audio.test/incoming-b.wav'
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(`bytes:${url}`, { status: 200 })))
+
+    const cache = useOfflineCache()
+    // Seed both audio URL A (attached to s1) and audio URL B (already in AUDIO_STORE).
+    await cache.cacheSectionContent(
+      's_seed_b',
+      'c_seed',
+      'Seed B',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlB] }],
+      [audioUrlB],
+      baseSection.scope,
+    )
+    await cache.cacheSectionContent(
+      's1',
+      'c1',
+      'Ordinary lesson',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlA] }],
+      [audioUrlA],
+      baseSection.scope,
+    )
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeDefined()
+    expect(await cache.getAudioFromCache(audioUrlB)).toBeDefined()
+
+    // Incoming rightsDependent payload lists only audio URL B; both stored A and incoming B must be purged.
+    await cache.cacheSectionContent(
+      's1',
+      'c1',
+      'Rights-dependent lesson',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlB] }],
+      [audioUrlB],
+      baseSection.scope,
+      { rightsDependent: true },
+    )
+    expect(await cache.getCachedSection('s1')).toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeUndefined()
+    expect(await cache.getAudioFromCache(audioUrlB)).toBeUndefined()
+    expect(cache.cacheStatus.value.get('s1')).toBe(false)
+
+    // Also verify when incoming rightsDependent payload passes empty audioUrls [].
+    await cache.cacheSectionContent(
+      's1',
+      'c1',
+      'Ordinary lesson again',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlA] }],
+      [audioUrlA],
+      baseSection.scope,
+    )
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeDefined()
+
+    await cache.cacheSectionContent(
+      's1',
+      'c1',
+      'Rights-dependent empty audio',
+      [{ type: 'text', content: 'No audio in new payload', order: 0 }],
+      [],
+      baseSection.scope,
+      { rightsDependent: true },
+    )
+    expect(await cache.getCachedSection('s1')).toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeUndefined()
+    expect(cache.cacheStatus.value.get('s1')).toBe(false)
+  })
+
+  it('drops an in-flight audio download that resolves after section-level exclusion', async () => {
+    const audioUrl = 'https://audio.test/in-flight-section.wav'
+    const download = Promise.withResolvers<Response>()
+    const fetchMock = vi.fn().mockReturnValue(download.promise)
+    vi.stubGlobal('fetch', fetchMock)
+
+    const writer = useOfflineCache()
+    const blocks: CachedSection['contentBlocks'] = [{ type: 'audio', order: 0, audioUrls: [audioUrl] }]
+    const write = writer.cacheSectionContent('s1', 'c1', 'Ordinary lesson', blocks, [audioUrl], baseSection.scope)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    await useOfflineCache().removeCachedSection('s1')
+    download.resolve(new Response('late audio bytes', { status: 200 }))
+    await write
+
+    expect(await writer.getCachedSection('s1')).toBeNull()
+    expect(await writer.getAudioFromCache(audioUrl)).toBeUndefined()
+    expect(writer.cacheStatus.value.get('s1')).not.toBe(true)
   })
 
   it('clearOfflineData deletes legacy audio cache plus both budds-learn-sections-v1 and budds-learn-sections-v2', async () => {

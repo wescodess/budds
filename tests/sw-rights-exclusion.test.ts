@@ -146,11 +146,13 @@ function createSwHarness(fetchImpl: (request: SimulatedRequest) => Promise<Respo
 }
 
 describe('public/sw.js rights-dependent Learn offline exclusion', () => {
-  test('install seeds app shell and activate purges legacy budds-learn-sections-v1 and budds-learn-audio-v1 caches', async () => {
+  test('install seeds app shell and activate purges legacy budds-shell-v1, budds-learn-sections-v1, and budds-learn-audio-v1 caches', async () => {
     const sw = createSwHarness()
     await sw.dispatchLifecycle('install')
     expect(sw.skipWaiting).toHaveBeenCalledOnce()
 
+    const legacyShell = await sw.caches.open('budds-shell-v1')
+    await legacyShell.put('/_nuxt/legacy-shell.js', new Response('stale shell asset', { status: 200 }))
     const legacySections = await sw.caches.open('budds-learn-sections-v1')
     await legacySections.put('/app/learn/today', new Response('stale learn today html', { status: 200 }))
     const legacyAudio = await sw.caches.open('budds-learn-audio-v1')
@@ -160,7 +162,8 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
 
     await sw.dispatchLifecycle('activate')
     expect(sw.claim).toHaveBeenCalledOnce()
-    expect(await sw.caches.keys()).toEqual(['budds-shell-v1', 'budds-learn-sections-v2'])
+    expect(await sw.caches.keys()).toEqual(['budds-shell-v2', 'budds-learn-sections-v2'])
+    expect(sw.caches.stores.has('budds-shell-v1')).toBe(false)
     expect(sw.caches.stores.has('budds-learn-sections-v1')).toBe(false)
     expect(sw.caches.stores.has('budds-learn-audio-v1')).toBe(false)
   })
@@ -211,7 +214,7 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
       expect(result.intercepted, `${path} (${destination}) should not be intercepted`).toBe(false)
     }
 
-    const shellCache = sw.caches.stores.get('budds-shell-v1')!
+    const shellCache = sw.caches.stores.get('budds-shell-v2')!
     expect(shellCache.entries.has(`${ORIGIN}/api/audio-overview/media/a1`)).toBe(false)
     expect(shellCache.entries.has(`${ORIGIN}/app/learn/today`)).toBe(false)
     expect(shellCache.entries.has(`${ORIGIN}/app/learn/tracks/1`)).toBe(false)
@@ -256,13 +259,13 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
     const noStoreAsset = await sw.dispatchFetch('/_nuxt/private-chunk.js', { destination: 'script' })
     expect(noStoreAsset.intercepted).toBe(true)
     expect(await noStoreAsset.response?.text()).toBe('secret script')
-    expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}/_nuxt/private-chunk.js`)).toBe(false)
+    expect(sw.caches.stores.get('budds-shell-v2')?.entries.has(`${ORIGIN}/_nuxt/private-chunk.js`)).toBe(false)
 
     sw.fetchMock.mockResolvedValueOnce(new Response('server error', { status: 500 }))
     const errorAsset = await sw.dispatchFetch('/_nuxt/broken-chunk.js', { destination: 'script' })
     expect(errorAsset.intercepted).toBe(true)
     expect(errorAsset.response?.status).toBe(500)
-    expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}/_nuxt/broken-chunk.js`)).toBe(false)
+    expect(sw.caches.stores.get('budds-shell-v2')?.entries.has(`${ORIGIN}/_nuxt/broken-chunk.js`)).toBe(false)
   })
 
   test('ordinary non-no-store folder course sections and static assets continue caching and serving offline', async () => {
@@ -324,7 +327,7 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
     ] as const) {
       const res = await sw.dispatchFetch(path, { destination })
       expect(res.intercepted).toBe(false)
-      expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}${path}`)).toBe(false)
+      expect(sw.caches.stores.get('budds-shell-v2')?.entries.has(`${ORIGIN}${path}`)).toBe(false)
     }
   })
 
@@ -333,13 +336,13 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
       throw new Error('Offline')
     })
     await sw.dispatchLifecycle('install')
-    const shellCache = await sw.caches.open('budds-shell-v1')
+    const shellCache = await sw.caches.open('budds-shell-v2')
     await shellCache.put(
       new Request(`${ORIGIN}/_nuxt/private.js`),
       new Response('secret', { status: 200, headers: { 'Cache-Control': 'private, no-store' } }),
     )
 
     await expect(sw.dispatchFetch('/_nuxt/private.js', { destination: 'script' })).rejects.toThrow('Offline')
-    expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}/_nuxt/private.js`)).toBe(false)
+    expect(sw.caches.stores.get('budds-shell-v2')?.entries.has(`${ORIGIN}/_nuxt/private.js`)).toBe(false)
   })
 })

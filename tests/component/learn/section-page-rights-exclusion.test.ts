@@ -201,4 +201,69 @@ describe('section page rights-dependent offline exclusion', () => {
     )
     expect(setOffline).toHaveBeenCalledWith({ sectionId: 'section_1', offlineAvailable: true })
   })
+
+  it.each([
+    [
+      'flat 403 pilot_space_generation_off denial',
+      Object.assign(new Error('Content is unavailable.'), {
+        statusCode: 403,
+        data: { code: 'pilot_space_generation_off' },
+      }),
+    ],
+    [
+      'H3-wrapped 403 pilot_space_generation_off denial',
+      Object.assign(new Error('HTTP 403'), {
+        statusCode: 403,
+        data: { statusCode: 403, message: 'Content is unavailable.', data: { code: 'pilot_space_generation_off' } },
+      }),
+    ],
+    [
+      '403 learn_teaching_unavailable denial',
+      Object.assign(new Error('Content is unavailable.'), {
+        statusCode: 403,
+        data: { code: 'learn_teaching_unavailable' },
+      }),
+    ],
+    [
+      '401 unauthorized denial',
+      Object.assign(new Error('Unauthorized'), {
+        statusCode: 401,
+      }),
+    ],
+  ])('purges cached section and course on explicit route denial (%s)', async (_label, denialError) => {
+    fetchRawPayload.mockRejectedValue(denialError)
+    const wrapper = await mountPage()
+    await wrapper.get('[data-testid="complete-section-button"]').trigger('click')
+    await flushPromises()
+
+    expect(cacheSectionContent).not.toHaveBeenCalled()
+    expect(setOffline).not.toHaveBeenCalled()
+    expect(forgetCachedCourse).toHaveBeenCalledWith('course_1')
+    expect(removeCachedSection).toHaveBeenCalledWith('section_1')
+    expect(wrapper.find('[data-testid="section-page-read-retry"]').exists()).toBe(true)
+
+    // Going offline after explicit denial must not re-hydrate a cached copy.
+    isOnline.value = false
+    section.data.value = null
+    await nextTick()
+    await flushPromises()
+    expect(getCachedSection).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['network error without statusCode', new Error('Failed to fetch')],
+    ['statusCode 0 transport abort', Object.assign(new Error('Network aborted'), { statusCode: 0 })],
+    ['transient 503 server error', Object.assign(new Error('Service Unavailable'), { statusCode: 503, data: { code: 'upstream_unavailable' } })],
+  ])('preserves previously cached ordinary section on genuine transport failure (%s)', async (_label, transportError) => {
+    fetchRawPayload.mockRejectedValue(transportError)
+    const wrapper = await mountPage()
+    await wrapper.get('[data-testid="complete-section-button"]').trigger('click')
+    await flushPromises()
+
+    expect(cacheSectionContent).not.toHaveBeenCalled()
+    expect(setOffline).not.toHaveBeenCalled()
+    expect(forgetCachedCourse).not.toHaveBeenCalled()
+    expect(removeCachedSection).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="section-page-read-error"]').exists()).toBe(false)
+  })
 })

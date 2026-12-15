@@ -145,6 +145,36 @@ const setOfflineMutation = import.meta.client
   : createSsrMutationStub<typeof api.courseSections.setOfflineAvailable>()
 
 const isCompleting = ref(false)
+const EXPLICIT_CACHE_DENIAL_STATUS_CODES = new Set([401, 403, 404, 409])
+
+function isExplicitCacheRouteDenial(cause: unknown): boolean {
+  if (!cause || typeof cause !== 'object') return false
+  const error = cause as {
+    statusCode?: unknown
+    status?: unknown
+    response?: { status?: unknown }
+    data?: {
+      statusCode?: unknown
+      code?: unknown
+      data?: { code?: unknown }
+    }
+  }
+  const statusCode = [
+    error.statusCode,
+    error.status,
+    error.response?.status,
+    error.data?.statusCode,
+  ].find((value): value is number => typeof value === 'number' && Number.isFinite(value))
+
+  const rawCode = error.data?.code ?? error.data?.data?.code
+  const hasStructuredCode = typeof rawCode === 'string' && rawCode.trim().length > 0
+
+  if (statusCode !== undefined) {
+    if (statusCode === 0 || statusCode >= 500) return false
+    return EXPLICIT_CACHE_DENIAL_STATUS_CODES.has(statusCode)
+  }
+  return hasStructuredCode
+}
 
 async function cacheForOffline() {
   if (!import.meta.client || revokedFailure.value) return
@@ -200,8 +230,23 @@ async function cacheForOffline() {
       offlineAvailable: true,
     })
   } catch (cause) {
-    const failure = enforceTeachingAuthority && !superseded() ? teachingReadFailure(cause) : null
-    if (failure?.revoked) cacheFailure.value = failure
+    if (!enforceTeachingAuthority) return
+    const failure = teachingReadFailure(cause)
+    if (failure?.revoked) {
+      if (!superseded()) cacheFailure.value = failure
+      return
+    }
+    if (isExplicitCacheRouteDenial(cause)) {
+      if (!superseded()) {
+        cacheFailure.value = {
+          reason: 'unavailable',
+          retryable: true,
+          revoked: true,
+          message: null,
+        }
+      }
+      await Promise.resolve(removeCachedSection?.(requestedSectionId)).catch(() => {})
+    }
     // Transport errors leave an otherwise authorized offline copy available.
   }
 }
