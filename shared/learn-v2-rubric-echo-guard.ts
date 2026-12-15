@@ -742,17 +742,17 @@ export function detectPrivateRubricEcho(input: {
 }
 
 const PRIVATE_SCORING_METADATA_PATTERNS: ReadonlyArray<{ label: string, pattern: RegExp }> = [
-  { label: 'acceptedSets', pattern: /\baccepted[_.:-]?sets\b/i },
-  { label: 'privateScoring', pattern: /\bprivate[_.:-]?scoring\b/i },
-  { label: 'referenceSolution', pattern: /\breference[_.:-]?solution\b/i },
-  { label: 'normalizationVersion', pattern: /\bnormalization[_.:-]?version\b/i },
-  { label: 'isCorrect', pattern: /\bis[_.:-]?correct\b/i },
-  { label: 'correctOptionId', pattern: /\bcorrect[_.:-]?option(?:[_.:-]?id)?\b/i },
-  { label: 'correctKey', pattern: /\bcorrect[_.:-]?key\b/i },
-  { label: 'correctAnswer', pattern: /\bcorrect[_.:-]?answer\b/i },
-  { label: 'rubricSnapshot', pattern: /\brubric[_.:-]?snapshot\b/i },
-  { label: 'scorePercent', pattern: /\bscore[_.:-]?percent\b/i },
-  { label: 'thresholdPercent', pattern: /\bthreshold[_.:-]?percent\b/i },
+  { label: 'acceptedSets', pattern: /(?<![\p{L}\p{N}])accepted[_.:-]?sets(?![\p{L}\p{N}])/iu },
+  { label: 'privateScoring', pattern: /(?<![\p{L}\p{N}])private[_.:-]?scoring(?![\p{L}\p{N}])/iu },
+  { label: 'referenceSolution', pattern: /(?<![\p{L}\p{N}])reference[_.:-]?solution(?![\p{L}\p{N}])/iu },
+  { label: 'normalizationVersion', pattern: /(?<![\p{L}\p{N}])normalization[_.:-]?version(?![\p{L}\p{N}])/iu },
+  { label: 'isCorrect', pattern: /(?<![\p{L}\p{N}])is[_.:-]?correct(?![\p{L}\p{N}])/iu },
+  { label: 'correctOptionId', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?option(?:[_.:-]?id)?(?![\p{L}\p{N}])/iu },
+  { label: 'correctKey', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?key(?![\p{L}\p{N}])/iu },
+  { label: 'correctAnswer', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?answer(?![\p{L}\p{N}])/iu },
+  { label: 'rubricSnapshot', pattern: /(?<![\p{L}\p{N}])rubric[_.:-]?snapshot(?![\p{L}\p{N}])/iu },
+  { label: 'scorePercent', pattern: /(?<![\p{L}\p{N}])score[_.:-]?percent(?![\p{L}\p{N}])/iu },
+  { label: 'thresholdPercent', pattern: /(?<![\p{L}\p{N}])threshold[_.:-]?percent(?![\p{L}\p{N}])/iu },
 ]
 
 const ACCEPTED_KEY_CORRECTNESS_MARKER_RE = /(?:(?<![\p{L}\p{N}])(?:correct(?:\s+(?:option|choice|key|answer))?|accepted(?:\s+(?:set|key|option|answer))?|right\s+(?:option|choice|answer)|answer\s*[:=]|key\s*[:=]|solution\s*[:=]|select\s+this\s+(?:option|answer))(?![\p{L}\p{N}])|(?:正确答案|参考答案|评分标准|评分细则|采分点))/giu
@@ -937,7 +937,7 @@ export function detectMeasurementDeliveredOptionsLeak(input: {
     compilePrivateSecretMatcher('private_derivation_echo', input.derivation),
   ].filter((matcher): matcher is CompiledPrivateSecretMatcher => matcher !== null)
 
-  for (const entry of combinedTexts) {
+  for (const entry of allTexts) {
     for (const matcher of secretMatchers) {
       const match = checkTextAgainstPrivateSecret(entry.label, entry.text, matcher)
       if (match) return { leaked: true, match }
@@ -952,10 +952,16 @@ export function detectMeasurementDeliveredOptionsLeak(input: {
     const uniqueAcceptedKeys = [...new Set(input.privateScoring.acceptedSets.flat())]
       .map(key => stripInvisible(key).trim())
       .filter(key => key.length > 0)
-    const acceptedKeyRes = uniqueAcceptedKeys.map(key => ({
-      key,
-      pattern: new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(key)}(?![\\p{L}\\p{N}_-])`, 'giu'),
-    }))
+    const acceptedKeyRes = uniqueAcceptedKeys.map((key) => {
+      const isSingleChar = Array.from(key).length === 1
+      return {
+        key,
+        isSingleChar,
+        pattern: isSingleChar
+          ? new RegExp(`(?:(?<![\\p{L}\\p{N}])(?:(?:correct|accepted|right)\\s+(?:option|choice|key|answer)\\s*(?:is|[:=])|(?:answer|key|solution)\\s*[:=])|(?:正确答案|参考答案)\\s*(?:是|[:：=])?)\\s*["'\`(\\[{]*${escapeRegex(key)}(?![\\p{L}\\p{N}_-])`, 'giu')
+          : new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(key)}(?![\\p{L}\\p{N}_-])`, 'giu'),
+      }
+    })
 
     for (const entry of combinedTexts) {
       const cleaned = stripInvisible(entry.text)
@@ -966,8 +972,14 @@ export function detectMeasurementDeliveredOptionsLeak(input: {
       if (normRe?.test(cleaned)) {
         return { leaked: true, match: { label: entry.label, kind: 'private_scoring_metadata', matchedValue: normVersion } }
       }
-      for (const { key, pattern } of acceptedKeyRes) {
+      for (const { key, isSingleChar, pattern } of acceptedKeyRes) {
         pattern.lastIndex = 0
+        if (isSingleChar) {
+          if (pattern.test(cleaned)) {
+            return { leaked: true, match: { label: entry.label, kind: 'private_accepted_key_echo', matchedValue: key } }
+          }
+          continue
+        }
         let match: RegExpExecArray | null
         while ((match = pattern.exec(cleaned)) !== null) {
           if (hasGradingMarkerNear(markerSpans, match.index, match.index + match[0].length)) {

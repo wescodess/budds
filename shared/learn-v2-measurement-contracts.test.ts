@@ -464,6 +464,50 @@ describe('purpose-specific public disclosure', () => {
       referenceSolution: '⊗⊕≡→⇒',
       derivation: 'symbol derivation',
     }).leaked).toBe(true)
+    for (const leakingOptionId of ['opt_a_is_correct', 'opt_isCorrect', 'opt_correct_answer']) {
+      expect(detectMeasurementDeliveredOptionsLeak({
+        prompt: 'Which mechanism explains the rate change?',
+        declaredStimulus: null,
+        deliveredOptions: [{ optionId: leakingOptionId, text: 'Alpha' }, { optionId: 'opt_b', text: 'Beta' }],
+        rubrics: [],
+        privateScoring: { kind: 'keyed', acceptedSets: [[leakingOptionId]], normalizationVersion: 'normalize.v1' },
+        referenceSolution: 'Private answer.',
+        derivation: 'Private derivation.',
+      }).leaked).toBe(true)
+    }
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which mechanism explains the rate change?',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'enzyme_b_denatures_above_37_c', text: 'Alpha' }, { optionId: 'opt_b', text: 'Beta' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['enzyme_b_denatures_above_37_c']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'Enzyme B denatures above 37 C.',
+      derivation: 'Stepwise derivation.',
+    }).leaked).toBe(true)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which statement is correct about a catalyst?',
+      declaredStimulus: null,
+      deliveredOptions: [
+        { optionId: 'a', text: 'A catalyst lowers activation energy.' },
+        { optionId: 'b', text: 'It raises activation energy.' },
+      ],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['a']], normalizationVersion: 'keyed.v1' },
+      referenceSolution: 'Catalysts provide an alternate pathway with lower activation energy.',
+      derivation: 'Standard kinetics derivation.',
+    }).leaked).toBe(false)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Select the right choice (correct answer: a).',
+      declaredStimulus: null,
+      deliveredOptions: [
+        { optionId: 'a', text: 'A catalyst lowers activation energy.' },
+        { optionId: 'b', text: 'It raises activation energy.' },
+      ],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['a']], normalizationVersion: 'keyed.v1' },
+      referenceSolution: 'Catalysts lower activation energy.',
+      derivation: 'Standard kinetics derivation.',
+    }).leaked).toBe(true)
   })
   it('constructs objective summaries without forwarding raw assessment contracts', () => {
     const result = projectObjectiveSummary({ objectiveId: 'objective1', title: 'Capability', capability: 'Apply a rule', depth: 'working', revision: 1, assessmentContract: 'RUBRIC_CANARY' })
