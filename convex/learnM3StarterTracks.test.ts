@@ -1310,4 +1310,236 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     })
     expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(3)
   })
+
+  test('redacts permitted fetched provenance-tracked source identity immediately after withdrawObservedPublicAccess before owner sweep (P1 Invariant #2)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const track = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'python-programming')!
+    const source = track.sources[0]!
+    const fetchedUrl = 'https://fetched-immediate-withdraw.example.org/guide/chapter-1'
+    const fetchedTitle = 'Immediate Fetched Guide — Example Open Press'
+    await seedVerifiedStarterSource(t, source, {
+      digest: '1a'.repeat(32),
+      excerpt: 'Verified Python starter excerpt enabling enrollment.',
+    })
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'python-programming',
+      idempotencyKey: 'fetched-immediate-withdraw-001',
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected enrollment')
+
+    // Insert a permitted, provenance-tracked snapshot in `fetched` status (as left by `fetchSource`)
+    const fetchedSnapshotId = await t.run(async (ctx) => {
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: fetchedUrl,
+        fetched: fetchedUrl,
+        hash: '2b'.repeat(32),
+        rightsProvenance: 'link_license',
+        license: 'CC-BY-4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        rightsPolicyVersion: 'budds.oer-commercial-rights.v1',
+        now: BASE_TIME,
+        mode: 'admit',
+      })
+      if (committed.kind !== 'ok') throw new Error(`Expected canonical admit, got ${committed.kind}`)
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        learningVoidId: enrolled.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'fetched-immediate-test',
+        canonicalUrl: fetchedUrl,
+        publicLocator: fetchedUrl,
+        privateLocator: fetchedUrl,
+        title: fetchedTitle,
+      })
+      return await ctx.db.insert('learnSourceSnapshots', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        sourceIdentityId: identityId,
+        learningVoidId: enrolled.learningVoidId,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        revision: 1,
+        recordRevision: 1,
+        status: 'fetched',
+        effectiveStatus: 'fetched',
+        contentHash: '2b'.repeat(32),
+        sourceRevision: `sha256:${'2b'.repeat(32)}`,
+        publicLocator: fetchedUrl,
+        privateLocator: fetchedUrl,
+        contentType: 'text/html',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        rightsPolicyVersion: 'budds.oer-commercial-rights.v1',
+        conflictStatus: 'clear',
+        trustClassification: 'untrusted_source_data',
+        publicAccess: {
+          submitted: { key: committed.targetPathEntry.key, revision: committed.targetPathEntry.revision },
+          fetched: { key: committed.targetPathEntry.key, revision: committed.targetPathEntry.revision },
+          hops: committed.grants.map(({ key, revision, pathOnly }) => ({
+            key,
+            revision,
+            ...(pathOnly ? { pathOnly } : {}),
+          })),
+          rightsMetadataHash: committed.rightsMetadataHash,
+        },
+        publicRightsKey: committed.primaryRightsKey,
+        publicRightsRevision: committed.primaryRightsRevision,
+        rightsKeysIndexed: true as const,
+        fetchedAt: BASE_TIME,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    })
+
+    // Before withdrawal, `fetched` snapshot title is visible
+    const beforeMission = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    const beforeFetched = beforeMission?.sources.items.find(item => item._id === fetchedSnapshotId)
+    expect(beforeFetched?.effectiveStatus).toBe('fetched')
+    expect(beforeFetched?.title).toBe(fetchedTitle)
+
+    // Immediately withdraw canonical access WITHOUT running the owner sweep yet
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [fetchedUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 1_000,
+      })
+    })
+
+    const afterImmediateMission = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    const afterImmediateFetched = afterImmediateMission?.sources.items.find(item => item._id === fetchedSnapshotId)
+    expect(afterImmediateFetched).toBeDefined()
+    expect(afterImmediateFetched?.effectiveStatus).toBe('unavailable')
+    expect(afterImmediateFetched?.rightsStatus).toBe('prohibited')
+    expect(afterImmediateFetched?.title).toBeNull()
+    expect(afterImmediateFetched?.publicLocator).toBeNull()
+    expect(afterImmediateFetched?.excerpt).toBeNull()
+    const serialized = JSON.stringify(afterImmediateFetched)
+    expect(serialized).not.toContain('Immediate Fetched Guide')
+    expect(serialized).not.toContain('Example Open Press')
+    expect(serialized).not.toContain('fetched-immediate-withdraw.example.org')
+  })
+
+  test('completes calibration on 3 remaining supported objectives after discrete mathematics source is withdrawn mid-flow on CS Foundations (P2 Invariant #4)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    vi.stubEnv('LEARN_V2_CALIBRATION_MODEL', 'mock-calibration')
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'cs-foundations')!
+    expect(csTrack.sources.length).toBeGreaterThanOrEqual(2)
+    await seedVerifiedStarterSource(t, csTrack.sources[0]!, {
+      digest: '3c'.repeat(32),
+      excerpt: 'Algorithms, data structures, recursion, and complexity analysis.',
+    })
+    await seedVerifiedStarterSource(t, csTrack.sources[1]!, {
+      digest: '4d'.repeat(32),
+      excerpt: 'Discrete mathematics induction and graph theory proofs.',
+    })
+
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cs-foundations-mid-calibration-withdraw',
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected CS Foundations enrollment')
+
+    const accepted = await asLearner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedVoidRevision: 1,
+      expectedRecordRevision: 1,
+      idempotencyKey: 'cs-foundations-accept-map',
+    })
+    expect(accepted.status).toBe('accepted')
+
+    const missionBeforeWithdraw = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionBeforeWithdraw?.learningVoid.status).toBe('calibration')
+
+    const withdrawnSourceId = String(
+      missionBeforeWithdraw?.sources.items.find(item => item.title?.includes(csTrack.sources[1]!.title))?._id ?? '',
+    )
+    const survivingSourceId = String(
+      missionBeforeWithdraw?.sources.items.find(item => item.title?.includes(csTrack.sources[0]!.title))?._id ?? '',
+    )
+    expect(withdrawnSourceId).not.toBe('')
+    expect(survivingSourceId).not.toBe('')
+
+    const unsupportedObjectives = (missionBeforeWithdraw?.map?.objectives ?? []).filter(obj =>
+      obj.sourceLinks.some(link => String(link.sourceSnapshotId) === withdrawnSourceId)
+      && !obj.sourceLinks.some(link => link.coverage !== 'gap' && String(link.sourceSnapshotId) === survivingSourceId),
+    )
+    const supportedObjectives = (missionBeforeWithdraw?.map?.objectives ?? []).filter(obj =>
+      obj.sourceLinks.some(link => link.coverage !== 'gap' && String(link.sourceSnapshotId) === survivingSourceId),
+    )
+    expect(unsupportedObjectives.length).toBeGreaterThanOrEqual(1)
+    expect(supportedObjectives.length).toBeGreaterThanOrEqual(3)
+
+    // Withdraw discrete mathematics source (`sources[1]`, supporting the first 2 objectives) BEFORE calibration starts
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [csTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 2_000,
+      })
+    })
+
+    // Under `responses: true`, getMission preserves learnV2TeachingSourceScope fail-closed denial on a broken required map dependency
+    await expect(
+      asLearner.query(api.learnV2Journey.getMission, {
+        learningVoidId: enrolled.learningVoidId,
+      }),
+    ).rejects.toMatchObject({ data: { admission: { status: 'denied', reasonCode: 'unavailable' } } })
+
+    // Attempting calibration on an objective whose sole source was withdrawn fails closed
+    await expect(
+      asLearner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: unsupportedObjectives[0]!._id,
+        expectedBlueprintRecordRevision: accepted.recordRevision,
+        expectedVoidRevision: 2,
+        idempotencyKey: 'cal-attempt-withdrawn-obj',
+        response: 'Proof by strong induction.',
+        confidence: 3,
+      }),
+    ).rejects.toThrow(/Calibration evidence is unavailable/i)
+
+    // Submitting 3 real calibration attempts on the remaining supported objectives completes calibration cleanly
+    for (let i = 0; i < 3; i++) {
+      const scored = await asLearner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: supportedObjectives[i]!._id,
+        expectedBlueprintRecordRevision: accepted.recordRevision,
+        expectedVoidRevision: 2,
+        idempotencyKey: `cal-attempt-supported-${i}`,
+        response: `Structured algorithmic analysis for objective ${i + 1}.`,
+        confidence: 4,
+      })
+      expect(scored).toMatchObject({
+        result: 'provisionally_known',
+        replayed: false,
+      })
+    }
+
+    const completed = await asLearner.mutation(api.learnV2MapCalibration.completeCalibration, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedBlueprintRecordRevision: accepted.recordRevision,
+      expectedVoidRevision: 2,
+      idempotencyKey: 'cs-foundations-complete-calibration',
+    })
+    expect(completed).toMatchObject({
+      _id: enrolled.learningVoidId,
+      status: 'plan_review',
+      revision: 3,
+    })
+  })
 })

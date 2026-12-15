@@ -160,7 +160,7 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
     let withdrawn = hasPhaseGProvenance
       && (source.rightsStatus === 'prohibited' || source.publicRightsKey === 'denied')
     if (!withdrawn) {
-      withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
+      withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated' || rawStatus === 'fetched')
         && source.rightsStatus === 'permitted'
         && hasPhaseGProvenance
         && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
