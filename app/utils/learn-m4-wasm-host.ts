@@ -737,6 +737,7 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
   ): boolean {
     return activeWorker !== null
       && !activeWorker.closed
+      && !retiredChannelTokens.has(activeWorker.channelToken)
       && activeWorker.runtime === runtime
       && limits.workerLifetime === 'recycle_on_fault'
       && activeWorker.faultCountInWorker < limits.maxFaultsBeforeRecycle
@@ -1027,9 +1028,12 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         if (!spawnAbortController.signal.aborted) {
           spawnAbortController.abort(error)
         }
-        if (boundWorker) {
-          boundWorker.faultCountInWorker += 1
-          closeWorker(boundWorker, reason, true)
+        const workerToClose = boundWorker ?? (
+          activeWorker && activeWorker.channelToken === plannedChannelToken ? activeWorker : null
+        )
+        if (workerToClose) {
+          workerToClose.faultCountInWorker += 1
+          closeWorker(workerToClose, reason, true)
         }
         else {
           retiredChannelTokens.add(plannedChannelToken)
@@ -1157,7 +1161,7 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         },
       )
         .then((worker) => {
-          if (settled || disposed || input.signal?.aborted || spawnAbortController.signal.aborted) {
+          if (settled || disposed || worker.closed || input.signal?.aborted || spawnAbortController.signal.aborted) {
             const reason: WasmSandboxTerminateReason = terminationReason ?? (disposed ? 'host_unmount' : 'user_cancelled')
             closeWorker(worker, reason, true)
             if (!settled) {

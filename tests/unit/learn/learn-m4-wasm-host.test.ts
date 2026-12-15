@@ -1251,6 +1251,63 @@ describe('M4-04B watchdog, AbortError cancellation, worker recycling, UTF-8 trun
       }
     }
   })
+
+  test('closes warm worker synchronously on immediate abort so back-to-back restart never binds a closed port, and preserves warm worker on pre-flight maxEnvelopeBytes rejection', async () => {
+    const host = createTestHost({
+      maxEnvelopeBytes: 1024,
+      resourceLimits: {
+        workerLifetime: 'recycle_on_fault',
+        timeoutMs: 1_500,
+      },
+      transportFactory: createInProcessWasmSandboxTransportFactory(),
+    })
+
+    try {
+      // Warm up worker #1 under recycle_on_fault
+      const warm = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("warm")',
+      })
+      expect(warm.kind).toBe('result')
+      expect(warm.workerId).toBe(1)
+      expect(host.getDiagnostics().activeWorkerId).toBe(1)
+      expect(host.getDiagnostics().totalWorkersSpawned).toBe(1)
+
+      // Oversized pre-flight rejection preserves the healthy warm worker #1 untouched
+      await expect(host.execute({
+        runtime: 'js_sandbox',
+        code: `console.log("${'z'.repeat(1200)}")`,
+      })).rejects.toThrow(/maxEnvelopeBytes/i)
+      expect(host.getDiagnostics().activeWorkerId).toBe(1)
+      expect(host.getDiagnostics().totalWorkersSpawned).toBe(1)
+
+      // Synchronous cancel-and-restart before microtasks flush must close worker #1
+      // and execute Run #2 cleanly on a fresh worker #2 with a fresh channel token
+      const ac1 = new AbortController()
+      const run1Promise = host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("cancelled")',
+        signal: ac1.signal,
+      })
+      ac1.abort()
+      const run2Promise = host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("restarted")',
+      })
+
+      await expect(run1Promise).rejects.toMatchObject({ name: 'AbortError' })
+      const run2 = await run2Promise
+      expect(run2.kind).toBe('result')
+      if (run2.kind !== 'result') throw new Error('Expected restarted run result')
+      expect(run2.result.stdout).toBe('restarted\n')
+      expect(run2.workerId).toBe(2)
+      expect(host.getDiagnostics().totalWorkersSpawned).toBe(2)
+      expect(host.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      host.dispose()
+    }
+  })
 })
 
 describe('M4-04B reactive controller composable (useLearnM4WasmSandbox)', () => {
