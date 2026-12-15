@@ -16,7 +16,26 @@ import {
   parseBoundedJsonBody,
   verifyInternalBridgeRequest,
 } from '../../shared/learn-m3-oauth-mcp'
-import { M3HarnessAuthorityError } from '../learnM3HarnessFoundation'
+
+type M3HarnessAuthorityErrorLike = Error & {
+  readonly code:
+    | 'anonymous_caller'
+    | 'owner_not_found'
+    | 'resource_access_denied'
+    | 'account_tombstoned'
+    | 'duplicate_authority_record'
+    | 'bounded_query_overflow'
+    | 'invalid_input'
+    | 'generation_conflict'
+}
+
+function isM3HarnessAuthorityError(error: unknown): error is M3HarnessAuthorityErrorLike {
+  if (!(error instanceof Error) || error.name !== 'M3HarnessAuthorityError') {
+    return false
+  }
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string'
+}
 
 function noStoreJsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -84,7 +103,7 @@ async function readBoundedWebRequestBytes(
 }
 
 function mapByokAuthorityErrorToResponse(error: unknown): Response {
-  if (error instanceof M3HarnessAuthorityError) {
+  if (isM3HarnessAuthorityError(error)) {
     switch (error.code) {
       case 'anonymous_caller':
         return noStoreJsonResponse(401, {
