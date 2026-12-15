@@ -39,7 +39,15 @@ import {
  *   assessment items, private rubrics, answer keys, and delayed checks.
  */
 
-export const MAX_PROSPECTUS_TOPIC_LENGTH = 200 as const
+export const MAX_PROSPECTUS_TOPIC_LENGTH = 160 as const
+export const PROSPECTUS_MAX_TOPIC_LENGTH = MAX_PROSPECTUS_TOPIC_LENGTH
+
+export type ProspectusWithdrawalAuthorityStatus = 'pending' | 'resolved' | 'unavailable'
+export type ProspectusLearnAccessState = 'guest' | 'checking' | 'allowed' | 'denied'
+
+export const PROSPECTUS_AUTHORITY_PENDING_NOTICE = 'Verifying OER source availability…' as const
+export const PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE = 'Source availability verification is temporarily unavailable. Track excerpts and enrollment are paused.' as const
+export const PROSPECTUS_ACCESS_DENIED_NOTICE = 'Personal University enrollment is not enabled for this account yet.' as const
 
 export const PROSPECTUS_CADENCE_PRESETS = Object.freeze([
   '45m',
@@ -153,7 +161,7 @@ export interface ProspectusPricingTierView {
 }
 
 export interface ProspectusRouteTarget {
-  readonly path: '/login' | '/app/learn/create' | '/app/learn' | '/app/learn/today'
+  readonly path: '/login' | '/app' | '/app/learn/create' | '/app/learn' | '/app/learn/today'
   readonly query?: Readonly<Record<string, string>>
 }
 
@@ -712,13 +720,29 @@ export function formatEffectiveMonthlyFromAnnual(plan: M3BillingPlanDefinition):
   return `$${(plan.annualPriceCents / 1200).toFixed(2)}/mo`
 }
 
+const ALL_FLAGSHIP_STARTER_TRACK_CANONICAL_URLS: readonly string[] = Object.freeze(
+  [...new Set(FLAGSHIP_STARTER_TRACKS.flatMap(track => track.sources.map(source => source.canonicalUrl)))].sort(),
+)
+
 export function buildProspectusTrackCatalog(
   withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string>,
+  authorityStatus: ProspectusWithdrawalAuthorityStatus = 'resolved',
 ): readonly ProspectusTrackCardView[] {
-  const previews = listPublicStarterTrackPreviews(withdrawnCanonicalUrls)
-  return Object.freeze(previews.map((preview) => {
-    const slug = preview.slug as FlagshipStarterTrackSlug
-    const specimen = preview.availability === 'source_withdrawn_suppressed'
+  const effectiveWithdrawn = authorityStatus === 'resolved'
+    ? withdrawnCanonicalUrls
+    : ALL_FLAGSHIP_STARTER_TRACK_CANONICAL_URLS
+  const previews = listPublicStarterTrackPreviews(effectiveWithdrawn)
+  return Object.freeze(previews.map((rawPreview) => {
+    const slug = rawPreview.slug as FlagshipStarterTrackSlug
+    const preview: PublicStarterTrackPreview = authorityStatus === 'resolved'
+      ? rawPreview
+      : Object.freeze({
+          ...rawPreview,
+          suppressionNotice: authorityStatus === 'pending'
+            ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
+            : PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
+        })
+    const specimen = authorityStatus !== 'resolved' || preview.availability === 'source_withdrawn_suppressed'
       ? null
       : TRACK_SPECIMENS[slug]
     const uniqueLicenses: StarterTrackLicenseId[] = []
@@ -729,24 +753,40 @@ export function buildProspectusTrackCatalog(
         uniqueLicenses.push(badge.licenseId)
       }
     }
-    const sourceSummaryLine = preview.sourceAttributionBadges.length > 0
-      ? preview.sourceAttributionBadges.map(badge => `${badge.title} (${badge.publisher})`).join(' · ')
-      : 'Source attribution suspended pending rights review'
-    const compactSourceLine = preview.sourceAttributionBadges.length > 0
-      ? preview.sourceAttributionBadges.map(badge => badge.title).join(' · ')
-      : 'Source attribution paused pending review'
-    const licenseSummaryLine = uniqueLicenses.length > 0
-      ? uniqueLicenses.join(' · ')
-      : 'Source withdrawn'
+    const sourceSummaryLine = authorityStatus === 'pending'
+      ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
+      : authorityStatus === 'unavailable'
+        ? PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE
+        : preview.sourceAttributionBadges.length > 0
+          ? preview.sourceAttributionBadges.map(badge => `${badge.title} (${badge.publisher})`).join(' · ')
+          : 'Source attribution suspended pending rights review'
+    const compactSourceLine = authorityStatus === 'pending'
+      ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
+      : authorityStatus === 'unavailable'
+        ? 'Source verification temporarily unavailable'
+        : preview.sourceAttributionBadges.length > 0
+          ? preview.sourceAttributionBadges.map(badge => badge.title).join(' · ')
+          : 'Source attribution paused pending review'
+    const licenseSummaryLine = authorityStatus === 'pending'
+      ? 'Verifying sources…'
+      : authorityStatus === 'unavailable'
+        ? 'Verification paused'
+        : uniqueLicenses.length > 0
+          ? uniqueLicenses.join(' · ')
+          : 'Source withdrawn'
     const totalObjectives = preview.syllabusOutline.reduce(
       (sum, milestone) => sum + milestone.objectives.length,
       0,
     )
-    const verificationBadgeLabel = preview.availability === 'source_withdrawn_suppressed'
-      ? 'Source withdrawn'
-      : preview.masteryAuthorityReady
-        ? 'T0 Snapshot Verified'
-        : 'OER · Pending live ingestion'
+    const verificationBadgeLabel = authorityStatus === 'pending'
+      ? 'Verifying availability…'
+      : authorityStatus === 'unavailable'
+        ? 'Verification unavailable'
+        : preview.availability === 'source_withdrawn_suppressed'
+          ? 'Source withdrawn'
+          : preview.masteryAuthorityReady
+            ? 'T0 Snapshot Verified'
+            : 'OER · Pending live ingestion'
 
     return Object.freeze({
       preview,
@@ -765,6 +805,8 @@ export function buildProspectusTrackCatalog(
 }
 
 export const PROSPECTUS_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog()
+export const PROSPECTUS_PENDING_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog(undefined, 'pending')
+export const PROSPECTUS_UNAVAILABLE_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog(undefined, 'unavailable')
 
 export function getProspectusTrackBySlug(
   slug: string,

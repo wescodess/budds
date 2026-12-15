@@ -1,28 +1,56 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { AlertTriangle, ExternalLink } from '@lucide/vue'
 import {
+  PROSPECTUS_AUTHORITY_PENDING_NOTICE,
+  PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
   PROSPECTUS_BTN_OUTLINE,
   PROSPECTUS_CITE_PILL,
   PROSPECTUS_FOCUS_RING,
   PROSPECTUS_TAG_CHIP,
+  type ProspectusLearnAccessState,
   type ProspectusTrackCardView,
+  type ProspectusWithdrawalAuthorityStatus,
 } from '~/utils/learn-m3-prospectus'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   tracks: readonly ProspectusTrackCardView[]
   selectedSlug: string
   activeTrack: ProspectusTrackCardView
   isSignedIn: boolean
   checkingAccess: boolean
-}>()
+  learnAccessState?: ProspectusLearnAccessState
+  withdrawalAuthorityStatus?: ProspectusWithdrawalAuthorityStatus
+}>(), {
+  learnAccessState: undefined,
+  withdrawalAuthorityStatus: 'resolved',
+})
 
 const emit = defineEmits<{
   'select-track': [slug: string]
   'start-track': [track: ProspectusTrackCardView]
 }>()
 
+const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
+  if (props.learnAccessState) return props.learnAccessState
+  if (props.checkingAccess) return 'checking'
+  return props.isSignedIn ? 'allowed' : 'guest'
+})
+
+const isCheckingAccess = computed(() => resolvedLearnAccessState.value === 'checking')
+const isLearnAllowed = computed(() => resolvedLearnAccessState.value === 'allowed')
+const isLearnDenied = computed(() => resolvedLearnAccessState.value === 'denied')
+const isAuthorityResolved = computed(() => props.withdrawalAuthorityStatus === 'resolved')
+
+const isStartTrackDisabled = computed(
+  () => isCheckingAccess.value
+    || isLearnDenied.value
+    || !isAuthorityResolved.value
+    || !props.activeTrack.preview.enrollmentAllowed,
+)
+
 function handleStartTrack() {
-  if (props.checkingAccess || !props.activeTrack.preview.enrollmentAllowed) return
+  if (isStartTrackDisabled.value) return
   emit('start-track', props.activeTrack)
 }
 </script>
@@ -120,7 +148,30 @@ function handleStartTrack() {
           </div>
 
           <div
-            v-if="activeTrack.preview.availability === 'source_withdrawn_suppressed'"
+            v-if="withdrawalAuthorityStatus === 'pending'"
+            role="status"
+            data-testid="dossier-authority-notice"
+            class="rounded-lg border border-border bg-background p-3.5"
+          >
+            <p class="break-words text-sm text-muted-foreground">
+              {{ PROSPECTUS_AUTHORITY_PENDING_NOTICE }}
+            </p>
+          </div>
+
+          <div
+            v-else-if="withdrawalAuthorityStatus === 'unavailable'"
+            role="alert"
+            data-testid="dossier-authority-notice"
+            class="flex items-start gap-2.5 rounded-lg border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-background p-3.5"
+          >
+            <AlertTriangle class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <p class="min-w-0 flex-1 break-words text-sm text-foreground">
+              {{ PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE }}
+            </p>
+          </div>
+
+          <div
+            v-else-if="activeTrack.preview.availability === 'source_withdrawn_suppressed'"
             role="alert"
             data-testid="dossier-withdrawal-alert"
             class="flex items-start gap-2.5 rounded-lg border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-background p-3.5"
@@ -166,7 +217,15 @@ function handleStartTrack() {
               </li>
             </ul>
             <p v-else class="text-sm text-muted-foreground">
-              Source metadata is hidden while a rights withdrawal review is active.
+              <template v-if="withdrawalAuthorityStatus === 'pending'">
+                {{ PROSPECTUS_AUTHORITY_PENDING_NOTICE }}
+              </template>
+              <template v-else-if="withdrawalAuthorityStatus === 'unavailable'">
+                {{ PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE }}
+              </template>
+              <template v-else>
+                Source metadata is hidden while a rights withdrawal review is active.
+              </template>
             </p>
           </div>
 
@@ -219,17 +278,23 @@ function handleStartTrack() {
             <button
               type="button"
               data-testid="dossier-start-track-btn"
-              :disabled="checkingAccess || !activeTrack.preview.enrollmentAllowed"
+              :disabled="isStartTrackDisabled"
               :class="PROSPECTUS_BTN_OUTLINE"
               @click="handleStartTrack"
             >
-              <template v-if="checkingAccess">
+              <template v-if="isCheckingAccess">
                 Checking session…
               </template>
-              <template v-else-if="!activeTrack.preview.enrollmentAllowed">
+              <template v-else-if="isLearnDenied">
+                Enrollment unavailable
+              </template>
+              <template v-else-if="withdrawalAuthorityStatus === 'pending'">
+                Verifying sources…
+              </template>
+              <template v-else-if="!isAuthorityResolved || !activeTrack.preview.enrollmentAllowed">
                 Temporarily paused
               </template>
-              <template v-else-if="isSignedIn">
+              <template v-else-if="isLearnAllowed">
                 Add track to Today’s Desk
               </template>
               <template v-else>

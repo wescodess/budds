@@ -2,19 +2,25 @@
 import { computed } from 'vue'
 import { AlertTriangle } from '@lucide/vue'
 import {
+  PROSPECTUS_AUTHORITY_PENDING_NOTICE,
+  PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
   PROSPECTUS_CADENCE_OPTIONS,
   PROSPECTUS_CITE_PILL,
   PROSPECTUS_FOCUS_RING,
   PROSPECTUS_MASTERY_LADDER_RUNGS,
   type ProspectusCadencePreset,
   type ProspectusTrackCardView,
+  type ProspectusWithdrawalAuthorityStatus,
 } from '~/utils/learn-m3-prospectus'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   track: ProspectusTrackCardView
   cadence: ProspectusCadencePreset
   hintIndex: number
-}>()
+  withdrawalAuthorityStatus?: ProspectusWithdrawalAuthorityStatus
+}>(), {
+  withdrawalAuthorityStatus: 'resolved',
+})
 
 const emit = defineEmits<{
   'update:cadence': [preset: ProspectusCadencePreset]
@@ -26,12 +32,20 @@ const activeCadenceOption = computed(
 )
 
 const isSuppressed = computed(
-  () => !props.track.specimen || props.track.preview.availability === 'source_withdrawn_suppressed',
+  () => props.withdrawalAuthorityStatus !== 'resolved'
+    || !props.track.specimen
+    || props.track.preview.availability === 'source_withdrawn_suppressed',
 )
 
-const suppressionNoticeText = computed(
-  () => props.track.preview.suppressionNotice ?? 'This starter track is temporarily suppressed pending a source rights review.',
-)
+const suppressionNoticeText = computed(() => {
+  if (props.withdrawalAuthorityStatus === 'pending') {
+    return PROSPECTUS_AUTHORITY_PENDING_NOTICE
+  }
+  if (props.withdrawalAuthorityStatus === 'unavailable') {
+    return PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE
+  }
+  return props.track.preview.suppressionNotice ?? 'This starter track is temporarily suppressed pending a source rights review.'
+})
 
 const safeHintIndex = computed(() => {
   const stepCount = props.track.specimen?.hintSteps.length ?? 0
@@ -103,7 +117,30 @@ const activeHintStep = computed(
       </div>
 
       <div
-        v-if="isSuppressed"
+        v-if="withdrawalAuthorityStatus === 'pending'"
+        role="status"
+        data-testid="specimen-authority-notice"
+        class="rounded-lg border border-border bg-background p-3.5"
+      >
+        <p class="break-words text-sm text-muted-foreground">
+          {{ suppressionNoticeText }}
+        </p>
+      </div>
+
+      <div
+        v-else-if="withdrawalAuthorityStatus === 'unavailable'"
+        role="alert"
+        data-testid="specimen-authority-notice"
+        class="flex items-start gap-2.5 rounded-lg border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-background p-3.5"
+      >
+        <AlertTriangle class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+        <p class="min-w-0 flex-1 break-words text-sm text-foreground">
+          {{ suppressionNoticeText }}
+        </p>
+      </div>
+
+      <div
+        v-else-if="isSuppressed"
         role="alert"
         data-testid="specimen-withdrawal-alert"
         class="flex items-start gap-2.5 rounded-lg border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-background p-3.5"

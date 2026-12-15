@@ -11,10 +11,13 @@ import {
 } from '~~/shared/learn-m3-starter-tracks'
 import {
   MAX_PROSPECTUS_TOPIC_LENGTH,
+  PROSPECTUS_AUTHORITY_PENDING_NOTICE,
   PROSPECTUS_AUTHORITY_STATEMENT,
+  PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
   PROSPECTUS_CADENCE_OPTIONS,
   PROSPECTUS_FAQ_ITEMS,
   PROSPECTUS_HARNESS_LANES,
+  PROSPECTUS_MAX_TOPIC_LENGTH,
   PROSPECTUS_MODALITIES,
   PROSPECTUS_STARTER_TRACKS,
   assertProspectusStaticDataInvariants,
@@ -137,14 +140,45 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
     expect(untouchedCard.preview.enrollmentAllowed).toBe(true)
     expect(untouchedCard.preview.publicDemonstration).not.toBeNull()
     expect(untouchedCard.specimen).not.toBeNull()
+
+    // Unresolved authority ('pending' & 'unavailable') fails closed across all 10 tracks
+    for (const [status, expectedNotice] of [
+      ['pending', PROSPECTUS_AUTHORITY_PENDING_NOTICE],
+      ['unavailable', PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE],
+    ] as const) {
+      const unresolvedCatalog = buildProspectusTrackCatalog(undefined, status)
+      expect(unresolvedCatalog).toHaveLength(10)
+      for (const card of unresolvedCatalog) {
+        expect(card.specimen).toBeNull()
+        expect(card.preview.sourceAttributionBadges).toEqual([])
+        expect(card.preview.publicDemonstration).toBeNull()
+        expect(card.preview.enrollmentAllowed).toBe(false)
+        expect(card.preview.suppressionNotice).toBe(expectedNotice)
+      }
+    }
   })
 
-  it('sanitizes worst-case topic inputs and generates strict internal guest vs signed-in routes', () => {
+  it('sanitizes worst-case topic inputs with 160-char create-page alignment and generates strict internal guest vs signed-in routes', () => {
+    expect(MAX_PROSPECTUS_TOPIC_LENGTH).toBe(160)
+    expect(PROSPECTUS_MAX_TOPIC_LENGTH).toBe(160)
     const hostile = `  \u202E\u0000Distributed\n\tConsensus   ${'A'.repeat(300)}  `
     const normalized = normalizeProspectusTopic(hostile)
+    expect(normalized.length).toBe(160)
     expect(normalized.length).toBe(MAX_PROSPECTUS_TOPIC_LENGTH)
     expect(normalized.startsWith('Distributed Consensus ')).toBe(true)
     expect(/[\p{Cc}\p{Cf}]/u.test(normalized)).toBe(false)
+
+    // Exact 160-character topic survives without silent truncation
+    const exact160 = `Linear Algebra ${'B'.repeat(145)}`
+    expect(exact160.length).toBe(160)
+    expect(normalizeProspectusTopic(exact160)).toBe(exact160)
+    expect(buildProspectusTopicRoute({
+      isSignedIn: true,
+      topic: exact160,
+    })).toEqual({
+      path: '/app/learn/create',
+      query: { topic: exact160 },
+    })
 
     // Signed-out routes stay clean /login without rejected redirect or dropped params
     expect(buildProspectusTopicRoute({

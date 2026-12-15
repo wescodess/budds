@@ -475,6 +475,16 @@ const addedReadOnlyExportOutcomes: Readonly<Record<string, Sample['outcome']>> =
   },
 }
 
+const addedReadOnlyPublicCatalogOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'learnM3StarterTracks:getPublicStarterTrackWithdrawals': {
+    status: 'ok',
+    value: {
+      withdrawnCanonicalUrls: [],
+      checkedAt: 1_800_000_000_001,
+    },
+  },
+}
+
 const helpAdmissionIndexSubstitutions = [
   ['accountDeletionJobs.by_userId', 'users.by_tokenIdentifier_and_hasTodayAdmissions'],
 ] as const
@@ -688,6 +698,7 @@ test('every affected registration replays pinned capability-off evidence', { tim
     ...Object.keys(disabled),
     ...Object.keys(pilotOnlyDisabledOutcomes),
     ...Object.keys(addedReadOnlyExportOutcomes),
+    ...Object.keys(addedReadOnlyPublicCatalogOutcomes),
   ])
   for (const registration of registrations) {
     const { name } = registration
@@ -696,7 +707,8 @@ test('every affected registration replays pinned capability-off evidence', { tim
     const expected = hasDevPeer ? cases[name] ?? untouchedDevDisabledCases[name] : disabled[name]
     const pilotOnlyOutcome = !hasDevPeer && !expected ? pilotOnlyDisabledOutcomes[name] : undefined
     const readOnlyExportOutcome = !hasDevPeer && !expected ? addedReadOnlyExportOutcomes[name] : undefined
-    if (!expected && !pilotOnlyOutcome && !readOnlyExportOutcome) continue
+    const readOnlyPublicCatalogOutcome = !hasDevPeer && !expected ? addedReadOnlyPublicCatalogOutcomes[name] : undefined
+    if (!expected && !pilotOnlyOutcome && !readOnlyExportOutcome && !readOnlyPublicCatalogOutcome) continue
     const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
     assertExpectedPath(name, sample)
     if (pilotOnlyOutcome) {
@@ -717,6 +729,15 @@ test('every affected registration replays pinned capability-off evidence', { tim
       expect(sample.cost.documents, name).toBeLessThanOrEqual(6)
       expect(sample.cost.ranges, name).toBeLessThanOrEqual(8)
       expect(sample.cost.bytes, name).toBeLessThanOrEqual(4096)
+    } else if (readOnlyPublicCatalogOutcome) {
+      expect(sample.outcome, name).toStrictEqual(readOnlyPublicCatalogOutcome)
+      expect(sample.documents, name).toEqual([])
+      expect(sample.jobs, name).toEqual([])
+      expect(sample.cost.writes, name).toBe(0)
+      expect(sample.cost.scheduled, name).toBe(0)
+      expect(sample.cost.documents, name).toBe(0)
+      expect(sample.cost.ranges, name).toBeLessThanOrEqual(45)
+      expect(sample.cost.bytes, name).toBe(0)
     } else {
       if (!hasDevPeer) assertDisabled(name, sample)
       const expectedSample = hasDevPeer

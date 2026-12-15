@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { api } from '#convex/api'
 import type { M3BillingInterval } from '~~/shared/learn-m3-billing'
 import { STARTER_TRACK_FLAGSHIP_SLUGS } from '~~/shared/learn-m3-starter-tracks'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
 import {
   formatLearnerDisplayLabel,
+  type ProspectusLearnAccessState,
   type ProspectusRouteTarget,
+  type ProspectusWithdrawalAuthorityStatus,
 } from '~/utils/learn-m3-prospectus'
 
 definePageMeta({ layout: false })
@@ -23,27 +26,81 @@ useHead({
   ],
 })
 
+type PublicStarterTrackWithdrawalsResponse = {
+  withdrawnCanonicalUrls: string[]
+  checkedAt: number
+}
+
+function isValidWithdrawalsResponse(value: unknown): value is PublicStarterTrackWithdrawalsResponse {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  return Array.isArray(candidate.withdrawnCanonicalUrls)
+    && candidate.withdrawnCanonicalUrls.every(item => typeof item === 'string')
+}
+
+function createStarterTrackWithdrawalsQuery() {
+  if (!import.meta.client) {
+    return {
+      data: ref<PublicStarterTrackWithdrawalsResponse | null>(null),
+      pending: ref(true),
+      error: ref<unknown>(null),
+    }
+  }
+  try {
+    return useConvexQuery(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {}, { ssr: false })
+  }
+  catch (error) {
+    return {
+      data: ref<PublicStarterTrackWithdrawalsResponse | null>(null),
+      pending: ref(false),
+      error: ref<unknown>(error),
+    }
+  }
+}
+
 const route = useRoute()
 const router = useRouter()
 const { mode: themeMode, toggleTheme } = useAppTheme()
 const { loggedIn, ready, user } = useUserSession()
-const { checkingAccess: checkingLearnAccess } = useLearnV2Access()
+const { allowed: learnAccessAllowed, checkingAccess: checkingLearnAccess } = useLearnV2Access()
+const withdrawalsQuery = createStarterTrackWithdrawalsQuery()
+
 const hydrated = ref(false)
 onMounted(() => {
   hydrated.value = true
 })
 const renderedThemeMode = computed<'dark' | 'light'>(() => (hydrated.value ? themeMode.value : 'light'))
 
-const isSignedIn = computed(() => ready.value === true && loggedIn.value === true)
-const checkingAccess = computed(() => {
-  if (ready.value !== true) return true
-  if (loggedIn.value === true && checkingLearnAccess.value) return true
-  return false
+const learnAccessState = computed<ProspectusLearnAccessState>(() => {
+  if (ready.value !== true || (loggedIn.value === true && checkingLearnAccess.value)) {
+    return 'checking'
+  }
+  if (loggedIn.value !== true) {
+    return 'guest'
+  }
+  return learnAccessAllowed.value === true ? 'allowed' : 'denied'
 })
 
+const isSignedIn = computed(() => learnAccessState.value === 'allowed')
+const checkingAccess = computed(() => learnAccessState.value === 'checking')
+
 const learnerLabel = computed(() =>
-  isSignedIn.value ? formatLearnerDisplayLabel(user.value) : null,
+  ready.value === true && loggedIn.value === true ? formatLearnerDisplayLabel(user.value) : null,
 )
+
+const withdrawalAuthorityStatus = computed<ProspectusWithdrawalAuthorityStatus>(() => {
+  if (!import.meta.client || !hydrated.value) return 'pending'
+  if (withdrawalsQuery.error?.value) return 'unavailable'
+  if (withdrawalsQuery.pending?.value) return 'pending'
+  if (isValidWithdrawalsResponse(withdrawalsQuery.data?.value)) return 'resolved'
+  return withdrawalsQuery.data?.value === undefined ? 'pending' : 'unavailable'
+})
+
+const withdrawnCanonicalUrls = computed<readonly string[]>(() => (
+  withdrawalAuthorityStatus.value === 'resolved'
+    ? (withdrawalsQuery.data?.value as PublicStarterTrackWithdrawalsResponse).withdrawnCanonicalUrls
+    : []
+))
 
 const initialBillingInterval = computed<M3BillingInterval>(() =>
   route.query.billing === 'annual' ? 'annual' : 'monthly',
@@ -58,6 +115,7 @@ let navigationGeneration = 0
 
 async function handleNavigate(target: ProspectusRouteTarget) {
   if (checkingAccess.value) return
+  if (learnAccessState.value === 'denied' && target.path.startsWith('/app/learn')) return
   const token = ++navigationGeneration
   try {
     await router.push({
@@ -77,7 +135,10 @@ async function handleNavigate(target: ProspectusRouteTarget) {
   <UniversityProspectusShell
     :is-signed-in="isSignedIn"
     :checking-access="checkingAccess"
+    :learn-access-state="learnAccessState"
     :learner-label="learnerLabel"
+    :withdrawn-canonical-urls="withdrawnCanonicalUrls"
+    :withdrawal-authority-status="withdrawalAuthorityStatus"
     :initial-billing-interval="initialBillingInterval"
     :initial-track-slug="initialTrackSlug"
     :theme-mode="renderedThemeMode"

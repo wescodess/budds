@@ -11,14 +11,18 @@ import {
   PROSPECTUS_FOCUS_RING,
   buildProspectusPricingTiers,
   getMaxAnnualSavingsDollars,
+  type ProspectusLearnAccessState,
 } from '~/utils/learn-m3-prospectus'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   billingInterval: M3BillingInterval
   isSignedIn: boolean
   checkingAccess: boolean
+  learnAccessState?: ProspectusLearnAccessState
   checkoutNotice: string | null
-}>()
+}>(), {
+  learnAccessState: undefined,
+})
 
 const emit = defineEmits<{
   'update:billingInterval': [interval: M3BillingInterval]
@@ -26,11 +30,21 @@ const emit = defineEmits<{
   'dismiss-checkout-notice': []
 }>()
 
-const tiers = computed(() => buildProspectusPricingTiers(props.billingInterval, props.isSignedIn))
+const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
+  if (props.learnAccessState) return props.learnAccessState
+  if (props.checkingAccess) return 'checking'
+  return props.isSignedIn ? 'allowed' : 'guest'
+})
+
+const isCheckingAccess = computed(() => resolvedLearnAccessState.value === 'checking')
+const isLearnAllowed = computed(() => resolvedLearnAccessState.value === 'allowed')
+const isLearnDenied = computed(() => resolvedLearnAccessState.value === 'denied')
+
+const tiers = computed(() => buildProspectusPricingTiers(props.billingInterval, isLearnAllowed.value))
 const maxAnnualSavings = getMaxAnnualSavingsDollars()
 
 function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean) {
-  if (props.checkingAccess || isCurrentFreeDefault) return
+  if (isCheckingAccess.value || isLearnDenied.value || isCurrentFreeDefault) return
   emit('select-plan', tier)
 }
 </script>
@@ -99,7 +113,7 @@ function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean
       </div>
 
       <div
-        v-if="checkoutNotice"
+        v-if="checkoutNotice && isLearnAllowed"
         role="alert"
         data-testid="pricing-checkout-notice"
         class="mb-5 flex flex-wrap items-start justify-between gap-4 rounded-xl border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-card p-4 text-foreground"
@@ -182,15 +196,18 @@ function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean
           <button
             type="button"
             :data-testid="`pricing-cta-${tier.plan.tier}`"
-            :disabled="checkingAccess || tier.isCurrentFreeDefault"
+            :disabled="isCheckingAccess || isLearnDenied || tier.isCurrentFreeDefault"
             :class="tier.recommended ? PROSPECTUS_BTN_PRIMARY : PROSPECTUS_BTN_OUTLINE"
             @click="handleSelectPlan(tier.plan.tier, tier.isCurrentFreeDefault)"
           >
-            <template v-if="checkingAccess">
+            <template v-if="isCheckingAccess">
               Checking session…
             </template>
+            <template v-else-if="isLearnDenied">
+              Enrollment unavailable
+            </template>
             <template v-else>
-              {{ isSignedIn ? tier.signedInCtaLabel : tier.guestCtaLabel }}
+              {{ isLearnAllowed ? tier.signedInCtaLabel : tier.guestCtaLabel }}
             </template>
           </button>
 

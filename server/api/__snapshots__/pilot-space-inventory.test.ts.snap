@@ -525,6 +525,9 @@ learnM3OAuth
   listHarnessOAuthGrants [shared guard]
   revokeHarnessOAuthGrant [shared guard]: grantId -> identifier or key
 
+learnM3StarterTracks
+  getPublicStarterTrackWithdrawals [shared guard]
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key

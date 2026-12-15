@@ -10,19 +10,25 @@ import {
 } from '@lucide/vue'
 import type { M3BillingInterval, M3BillingPlanTier } from '~~/shared/learn-m3-billing'
 import {
+  MAX_PROSPECTUS_TOPIC_LENGTH,
+  PROSPECTUS_ACCESS_DENIED_NOTICE,
   PROSPECTUS_BTN_GHOST,
   PROSPECTUS_BTN_OUTLINE,
   PROSPECTUS_BTN_PRIMARY,
   PROSPECTUS_FOCUS_RING,
+  PROSPECTUS_PENDING_STARTER_TRACKS,
   PROSPECTUS_STARTER_TRACKS,
+  PROSPECTUS_UNAVAILABLE_STARTER_TRACKS,
   buildProspectusPlanRoute,
   buildProspectusTopicRoute,
   buildProspectusTrackCatalog,
   getProspectusTrackBySlug,
   normalizeProspectusTopic,
   type ProspectusCadencePreset,
+  type ProspectusLearnAccessState,
   type ProspectusRouteTarget,
   type ProspectusTrackCardView,
+  type ProspectusWithdrawalAuthorityStatus,
 } from '~/utils/learn-m3-prospectus'
 import ProspectusArchitectureBands from './ProspectusArchitectureBands.vue'
 import ProspectusFaqSection from './ProspectusFaqSection.vue'
@@ -33,14 +39,18 @@ import ProspectusTrackCatalog from './ProspectusTrackCatalog.vue'
 const props = withDefaults(defineProps<{
   isSignedIn: boolean
   checkingAccess: boolean
+  learnAccessState?: ProspectusLearnAccessState
   learnerLabel?: string | null
   withdrawnCanonicalUrls?: readonly string[] | null
+  withdrawalAuthorityStatus?: ProspectusWithdrawalAuthorityStatus
   initialBillingInterval?: M3BillingInterval
   initialTrackSlug?: string
   themeMode?: 'dark' | 'light'
 }>(), {
+  learnAccessState: undefined,
   learnerLabel: null,
   withdrawnCanonicalUrls: null,
+  withdrawalAuthorityStatus: 'pending',
   initialBillingInterval: 'monthly',
   initialTrackSlug: 'linear-algebra',
   themeMode: 'dark',
@@ -51,11 +61,27 @@ const emit = defineEmits<{
   'toggle-theme': []
 }>()
 
+const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
+  if (props.learnAccessState) return props.learnAccessState
+  if (props.checkingAccess) return 'checking'
+  return props.isSignedIn ? 'allowed' : 'guest'
+})
+
+const isCheckingAccess = computed(() => resolvedLearnAccessState.value === 'checking')
+const isLearnAllowed = computed(() => resolvedLearnAccessState.value === 'allowed')
+const isLearnDenied = computed(() => resolvedLearnAccessState.value === 'denied')
+
 const catalog = computed(() => {
+  if (props.withdrawalAuthorityStatus === 'pending') {
+    return PROSPECTUS_PENDING_STARTER_TRACKS
+  }
+  if (props.withdrawalAuthorityStatus === 'unavailable') {
+    return PROSPECTUS_UNAVAILABLE_STARTER_TRACKS
+  }
   if (!props.withdrawnCanonicalUrls || props.withdrawnCanonicalUrls.length === 0) {
     return PROSPECTUS_STARTER_TRACKS
   }
-  return buildProspectusTrackCatalog(props.withdrawnCanonicalUrls)
+  return buildProspectusTrackCatalog(props.withdrawnCanonicalUrls, 'resolved')
 })
 
 const selectedTrackSlug = ref<string>(getProspectusTrackBySlug(props.initialTrackSlug, catalog.value).preview.slug)
@@ -88,9 +114,9 @@ watch(
 )
 
 watch(
-  () => props.isSignedIn,
-  (signedIn) => {
-    if (!signedIn) {
+  resolvedLearnAccessState,
+  (state) => {
+    if (state !== 'allowed') {
       checkoutNotice.value = null
     }
   },
@@ -103,6 +129,11 @@ const activeTrack = computed<ProspectusTrackCardView>(() =>
 const learnerBadgeText = computed(() => {
   const cleaned = props.learnerLabel ? normalizeProspectusTopic(props.learnerLabel) : ''
   return cleaned.length > 0 ? `${cleaned} · Explorer` : 'Signed-in learner · Explorer'
+})
+
+const deniedLearnerBadgeText = computed(() => {
+  const cleaned = props.learnerLabel ? normalizeProspectusTopic(props.learnerLabel) : ''
+  return cleaned.length > 0 ? cleaned : 'Signed-in account'
 })
 
 function handleSelectTrack(slug: string) {
@@ -132,7 +163,7 @@ function handleUpdateBillingInterval(interval: M3BillingInterval) {
 }
 
 function handleTopicSubmit() {
-  if (props.checkingAccess) return
+  if (isCheckingAccess.value || isLearnDenied.value) return
   const currentGen = ++interactionGeneration
   const normalizedTopic = normalizeProspectusTopic(topicInput.value)
   topicValidationError.value = null
@@ -141,7 +172,7 @@ function handleTopicSubmit() {
     return
   }
   const target = buildProspectusTopicRoute({
-    isSignedIn: props.isSignedIn,
+    isSignedIn: isLearnAllowed.value,
     topic: normalizedTopic,
   })
   if (currentGen !== interactionGeneration) return
@@ -149,10 +180,17 @@ function handleTopicSubmit() {
 }
 
 function handleStartTrack(track: ProspectusTrackCardView) {
-  if (props.checkingAccess || !track.preview.enrollmentAllowed) return
+  if (
+    isCheckingAccess.value
+    || isLearnDenied.value
+    || props.withdrawalAuthorityStatus !== 'resolved'
+    || !track.preview.enrollmentAllowed
+  ) {
+    return
+  }
   const currentGen = ++interactionGeneration
   const target = buildProspectusTopicRoute({
-    isSignedIn: props.isSignedIn,
+    isSignedIn: isLearnAllowed.value,
     topic: track.preview.title,
     trackSlug: track.preview.slug,
   })
@@ -161,10 +199,10 @@ function handleStartTrack(track: ProspectusTrackCardView) {
 }
 
 function handleSelectPlan(tier: M3BillingPlanTier) {
-  if (props.checkingAccess) return
+  if (isCheckingAccess.value || isLearnDenied.value) return
   const currentGen = ++interactionGeneration
 
-  if (props.isSignedIn) {
+  if (isLearnAllowed.value) {
     if (tier === 'free') return
     const tierLabel = tier === 'studio' ? 'Studio' : 'Harness Pro'
     checkoutNotice.value = `${tierLabel} (${billingInterval.value}) self-serve billing activation is rolling out for beta accounts. Your Free Explorer tier ($0) and Personal University desk work normally—open your desk or continue on Explorer.`
@@ -180,8 +218,9 @@ function handleSelectPlan(tier: M3BillingPlanTier) {
   emit('navigate', target)
 }
 
-function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today') {
-  if (props.checkingAccess) return
+function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/learn/today') {
+  if (isCheckingAccess.value) return
+  if (isLearnDenied.value && path.startsWith('/app/learn')) return
   const currentGen = ++interactionGeneration
   const target: ProspectusRouteTarget = { path }
   if (currentGen !== interactionGeneration) return
@@ -252,7 +291,7 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
             <span class="font-inter text-xs font-medium">{{ themeMode === 'dark' ? 'Light' : 'Dark' }}</span>
           </button>
 
-          <template v-if="checkingAccess">
+          <template v-if="isCheckingAccess">
             <span
               role="status"
               data-tone="neutral"
@@ -264,14 +303,14 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
             <button
               type="button"
               data-testid="header-pending-cta"
-              :disabled="checkingAccess"
+              :disabled="isCheckingAccess"
               :class="PROSPECTUS_BTN_OUTLINE"
             >
               Start learning free
             </button>
           </template>
 
-          <template v-else-if="isSignedIn">
+          <template v-else-if="isLearnAllowed">
             <span
               data-testid="header-learner-pill"
               class="inline-flex min-h-10 max-w-full items-center gap-2 break-words rounded-xl border border-border bg-card px-3 py-1.5 font-inter text-xs font-medium text-foreground"
@@ -286,6 +325,22 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
             >
               Open Today’s Desk
             </button>
+          </template>
+
+          <template v-else-if="isLearnDenied">
+            <span
+              data-testid="header-learner-pill"
+              class="inline-flex min-h-10 max-w-full items-center gap-2 break-words rounded-xl border border-border bg-card px-3 py-1.5 font-inter text-xs font-medium text-foreground"
+            >
+              {{ deniedLearnerBadgeText }}
+            </span>
+            <NuxtLink
+              to="/app"
+              data-testid="header-workspace-link"
+              :class="PROSPECTUS_BTN_OUTLINE"
+            >
+              Return to workspace
+            </NuxtLink>
           </template>
 
           <template v-else>
@@ -347,7 +402,7 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
                   id="prospectus-topic-input"
                   v-model="topicInput"
                   type="text"
-                  maxlength="200"
+                  :maxlength="MAX_PROSPECTUS_TOPIC_LENGTH"
                   autocomplete="off"
                   data-testid="prospectus-topic-input"
                   aria-describedby="prospectus-topic-help"
@@ -358,13 +413,16 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
                 <button
                   type="submit"
                   data-testid="hero-primary-cta"
-                  :disabled="checkingAccess"
+                  :disabled="isCheckingAccess || isLearnDenied"
                   :class="PROSPECTUS_BTN_PRIMARY"
                 >
-                  <template v-if="checkingAccess">
+                  <template v-if="isCheckingAccess">
                     Checking session…
                   </template>
-                  <template v-else-if="isSignedIn">
+                  <template v-else-if="isLearnDenied">
+                    Enrollment unavailable
+                  </template>
+                  <template v-else-if="isLearnAllowed">
                     <span>Build subject plan</span>
                     <ArrowRight class="size-4 shrink-0" aria-hidden="true" />
                   </template>
@@ -374,6 +432,15 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
                   </template>
                 </button>
               </div>
+
+              <p
+                v-if="isLearnDenied"
+                role="status"
+                data-testid="prospectus-access-denied-notice"
+                class="rounded-lg border border-border bg-background px-3 py-2 font-inter text-xs font-medium text-foreground"
+              >
+                {{ PROSPECTUS_ACCESS_DENIED_NOTICE }}
+              </p>
 
               <p
                 v-if="topicValidationError"
@@ -390,10 +457,13 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
                   data-testid="prospectus-topic-help"
                   class="min-w-0 flex-1 break-words font-inter text-xs font-medium text-muted-foreground"
                 >
-                  <template v-if="checkingAccess">
+                  <template v-if="isCheckingAccess">
                     Confirming your Budds session before enabling subject creation actions…
                   </template>
-                  <template v-else-if="isSignedIn">
+                  <template v-else-if="isLearnDenied">
+                    You can browse the prospectus, starter track index, and pricing below, or return to your workspace.
+                  </template>
+                  <template v-else-if="isLearnAllowed">
                     Signed in on Free Explorer. Create a new subject plan above or jump straight back into your Personal University desk.
                   </template>
                   <template v-else>
@@ -402,7 +472,7 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
                 </p>
 
                 <div
-                  v-if="isSignedIn && !checkingAccess"
+                  v-if="isLearnAllowed"
                   class="flex flex-wrap items-center gap-2"
                   data-testid="hero-signed-in-shortcuts"
                 >
@@ -446,6 +516,7 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
             :track="activeTrack"
             :cadence="selectedCadence"
             :hint-index="activeHintIndex"
+            :withdrawal-authority-status="withdrawalAuthorityStatus"
             @update:cadence="handleUpdateCadence"
             @update:hint-index="handleUpdateHintIndex"
           />
@@ -458,16 +529,19 @@ function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today'
         :tracks="catalog"
         :selected-slug="selectedTrackSlug"
         :active-track="activeTrack"
-        :is-signed-in="isSignedIn"
-        :checking-access="checkingAccess"
+        :is-signed-in="isLearnAllowed"
+        :checking-access="isCheckingAccess"
+        :learn-access-state="resolvedLearnAccessState"
+        :withdrawal-authority-status="withdrawalAuthorityStatus"
         @select-track="handleSelectTrack"
         @start-track="handleStartTrack"
       />
 
       <ProspectusPricingLedger
         :billing-interval="billingInterval"
-        :is-signed-in="isSignedIn"
-        :checking-access="checkingAccess"
+        :is-signed-in="isLearnAllowed"
+        :checking-access="isCheckingAccess"
+        :learn-access-state="resolvedLearnAccessState"
         :checkout-notice="checkoutNotice"
         @update:billing-interval="handleUpdateBillingInterval"
         @select-plan="handleSelectPlan"

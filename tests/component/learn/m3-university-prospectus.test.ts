@@ -11,6 +11,9 @@ import UniversityProspectusShell from '~/components/learn/prospectus/UniversityP
 import LearnCreatePage from '~/pages/app/learn/create.vue'
 import UniversityPage from '~/pages/university.vue'
 import {
+  PROSPECTUS_ACCESS_DENIED_NOTICE,
+  PROSPECTUS_AUTHORITY_PENDING_NOTICE,
+  PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
   buildProspectusTrackCatalog,
   findForbiddenProspectusNcMatches,
   findForbiddenProspectusScopeMatches,
@@ -45,10 +48,19 @@ const createMissionState = ref<{
 const createAllowedState = ref(true)
 const createCheckingState = ref(false)
 
+const withdrawalQueryState = {
+  data: ref<{ withdrawnCanonicalUrls: string[], checkedAt: number } | null>({
+    withdrawnCanonicalUrls: [],
+    checkedAt: 1_800_000_000_001,
+  }),
+  pending: ref(false),
+  error: ref<unknown>(null),
+}
+
 mockNuxtImport('useUserSession', () => () => authState)
 mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
 mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
-mockNuxtImport('useConvexQuery', () => () => ({ data: ref(null), pending: ref(false), error: ref(null) }))
+mockNuxtImport('useConvexQuery', () => () => withdrawalQueryState)
 mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useLearnV2Journey', () => () => ({
@@ -86,6 +98,12 @@ describe('M3-C Personal University Prospectus UI', () => {
     createMissionState.value = null
     createAllowedState.value = true
     createCheckingState.value = false
+    withdrawalQueryState.data.value = {
+      withdrawnCanonicalUrls: [],
+      checkedAt: 1_800_000_000_001,
+    }
+    withdrawalQueryState.pending.value = false
+    withdrawalQueryState.error.value = null
   })
 
   afterEach(() => {
@@ -97,6 +115,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -155,6 +174,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -191,6 +211,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -247,6 +268,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: true,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -270,6 +292,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -296,6 +319,7 @@ describe('M3-C Personal University Prospectus UI', () => {
         isSignedIn: true,
         checkingAccess: false,
         learnerLabel: 'M. Okafor',
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -361,6 +385,7 @@ describe('M3-C Personal University Prospectus UI', () => {
         checkingAccess: false,
         initialTrackSlug: 'cs-foundations',
         withdrawnCanonicalUrls: [withdrawnUrl],
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
 
@@ -416,8 +441,11 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: true,
         checkingAccess: false,
+        withdrawalAuthorityStatus: 'resolved',
       },
     })
+
+    expect(wrapper.get('[data-testid="prospectus-topic-input"]').attributes('maxlength')).toBe('160')
 
     // Control-chars-only input surfaces inline error without navigating
     await wrapper.get('[data-testid="prospectus-topic-input"]').setValue('\u202E\u200B\u0007')
@@ -426,13 +454,13 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.find('[data-testid="prospectus-topic-error"]').exists()).toBe(true)
     expect(wrapper.emitted('navigate')).toBeUndefined()
 
-    // Long unbreakable stress topic is sanitized & truncated to <= 200 chars on signed-in /app/learn/create handoff
+    // Long unbreakable stress topic is sanitized & truncated to <= 160 chars matching /app/learn/create
     const stressTopic = `DistributedConsensusAlgorithmsAndByzantineFaultTolerance_${'X'.repeat(300)}`
     await wrapper.get('[data-testid="prospectus-topic-input"]').setValue(stressTopic)
     await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
     const navCall = wrapper.emitted('navigate')?.[0]?.[0] as { path: string, query?: Record<string, string> }
     expect(navCall.path).toBe('/app/learn/create')
-    expect(navCall.query?.topic?.length).toBeLessThanOrEqual(200)
+    expect(navCall.query?.topic?.length).toBe(160)
 
     // Rapid clicks settle monotonically on final selection without throwing
     await Promise.all([
@@ -497,6 +525,161 @@ describe('M3-C Personal University Prospectus UI', () => {
     // 5. Theme toggle wires directly to useAppTheme().toggleTheme
     await wrapper.get('[data-testid="prospectus-theme-toggle"]').trigger('click')
     expect(themeState.toggleTheme).toHaveBeenCalledTimes(1)
+
+    pushSpy.mockRestore()
+  })
+
+  it('fails closed on /university while canonical withdrawal authority is pending or unavailable, then unlocks on clean resolution (G-01 / Invariant #2)', async () => {
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra')
+    const baselineSpecimen = baselineLinear.specimen!
+    const baselineSource = baselineLinear.preview.sourceAttributionBadges[0]!
+    const baselineDemo = baselineLinear.preview.publicDemonstration!
+
+    // 1. Pending state suppresses specimen, attributions, public demo, and enrollment CTA while overview/pricing stay readable
+    withdrawalQueryState.pending.value = true
+    withdrawalQueryState.data.value = null
+    withdrawalQueryState.error.value = null
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const pendingHtml = wrapper.html()
+    const pendingText = wrapper.text()
+
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('status')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_PENDING_NOTICE)
+    expect(wrapper.get('[data-testid="dossier-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_PENDING_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    expect(pendingText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(pendingHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(pendingText).not.toContain(baselineSpecimen.passageReference)
+    expect(pendingText).not.toContain(baselineSource.attribution)
+    expect(pendingText).not.toContain(baselineDemo.prompt)
+
+    // Non-OER overview, 4-lane architecture, pricing ledger, and FAQ remain readable
+    expect(wrapper.find('[data-testid="prospectus-hero-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-lanes-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-pricing-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-faq-section"]').exists()).toBe(true)
+
+    // 2. Query error transitions to 'unavailable' and remains fail-closed
+    withdrawalQueryState.pending.value = false
+    withdrawalQueryState.error.value = new Error('Convex network unreachable')
+    await nextTick()
+
+    const errorHtml = wrapper.html()
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(errorHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(errorHtml).not.toContain(baselineDemo.prompt)
+
+    // 3. Clean authority resolution restores specimen, attributions, public demo, and enrollment CTA
+    withdrawalQueryState.error.value = null
+    withdrawalQueryState.data.value = {
+      withdrawnCanonicalUrls: [],
+      checkedAt: 1_800_000_000_500,
+    }
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="specimen-authority-notice"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="specimen-passage-excerpt"]').text()).toContain(baselineSpecimen.passageExcerpt)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('projects live canonical withdrawals through /university and suppresses both hero specimen and track dossier with zero leaked strings (G-01 / Invariant #2)', async () => {
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    const withdrawnUrl = linearTrack.sources[0]!.canonicalUrl
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra')
+    const baselineSpecimen = baselineLinear.specimen!
+    const baselineDemo = baselineLinear.preview.publicDemonstration!
+
+    withdrawalQueryState.pending.value = false
+    withdrawalQueryState.error.value = null
+    withdrawalQueryState.data.value = {
+      withdrawnCanonicalUrls: [withdrawnUrl],
+      checkedAt: 1_800_000_001_000,
+    }
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const renderedHtml = wrapper.html()
+    const renderedText = wrapper.text()
+
+    expect(wrapper.get('[data-testid="specimen-withdrawal-alert"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="dossier-withdrawal-alert"]').attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    expect(renderedText).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineDemo.prompt)
+    for (const step of baselineSpecimen.hintSteps) {
+      expect(renderedHtml).not.toContain(step.stepHeading)
+      expect(renderedHtml).not.toContain(step.guidanceText)
+    }
+
+    // Switching to an unaffected track still renders its specimen and attributions normally
+    await wrapper.get('[data-testid="prospectus-track-row-python-programming"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Python Programming')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('handles resolved-denied signed-in users on /university without /app/learn dead-ends while keeping prospectus browsable (Invariant #4)', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_denied', name: 'Grace Hopper' }
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = false
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const router = wrapper.vm.$router
+    const pushSpy = vi.spyOn(router, 'push').mockImplementation(routerPushSpy as never)
+
+    // Accessible status notice rendered and topbar routes safely to /app (not /app/learn/*)
+    const deniedNotice = wrapper.get('[data-testid="prospectus-access-denied-notice"]')
+    expect(deniedNotice.attributes('role')).toBe('status')
+    expect(deniedNotice.text()).toContain(PROSPECTUS_ACCESS_DENIED_NOTICE)
+
+    const workspaceLink = wrapper.get('[data-testid="header-workspace-link"]')
+    expect(workspaceLink.text()).toContain('Return to workspace')
+    expect(workspaceLink.attributes('href')).toBe('/app')
+    expect(wrapper.find('[data-testid="header-resume-desk-cta"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="hero-signed-in-shortcuts"]').exists()).toBe(false)
+
+    // All /app/learn/* creation, track-enrollment, and pricing plan CTAs are disabled
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-free"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Submitting form or clicking disabled CTAs never navigates to /app/learn/*
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    await wrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
+    await wrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    expect(pushSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(false)
+
+    // Public prospectus browsing (track switching, cadence toggles, billing switch) stays fully interactive
+    await wrapper.get('[data-testid="prospectus-track-row-cs-foundations"]').trigger('click')
+    await wrapper.get('[data-testid="billing-toggle-annual"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Computer Science Foundations')
+    expect(wrapper.get('[data-testid="pricing-price-harness_pro"]').text()).toBe('$89')
 
     pushSpy.mockRestore()
   })
