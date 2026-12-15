@@ -2684,22 +2684,22 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
                 })
                 return {
                   status: 'completed',
-                  stdout: 'Clean line: "answerKey":"B" The correct answer is B — ' + '😀'.repeat(20),
-                  stderr: 'rubricCriteria: ["must mention join"]',
+                  stdout: 'Clean summary line with emoji padding — ' + '😀'.repeat(20),
+                  stderr: 'minor warning note',
                   tables: [
                     {
                       name: 'query_result',
                       columns: ['dept', 'note'],
                       rows: [
-                        ['CS', 'tolerances: 0.05 ok'],
+                        ['CS', 'row1-ok'],
                         ['Math', 'row2'],
                         ['Bio', 'row3-should-be-trimmed'],
                       ],
                     },
                   ],
                   elapsedMs: 7,
-                  // Extra #20 key on returned outcome MUST be structurally dropped by worker
-                  answerKey: 'SHOULD_NEVER_LEAK',
+                  // Extra unknown key on returned outcome MUST be structurally dropped by worker
+                  extraDriverNote: 'SHOULD_NEVER_LEAK',
                 }
               },
             },
@@ -2758,8 +2758,8 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
         expect(jsOutcome.result.stdout).toContain('Result: 24')
       }
 
-      // 4. Custom driver: truncation + #20 scrubbing + extra-key stripping inside generated worker.js
-      const scrubbedOutcome = await host.execute({
+      // 4. Custom driver: UTF-8 truncation + row capping + extra-key stripping inside generated worker.js
+      const truncatedOutcome = await host.execute({
         runtime: 'sqlite_wasm',
         code: 'SELECT 1;',
         resourceLimits: {
@@ -2771,16 +2771,13 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
       expect(customDriverCalls).toHaveLength(1)
       expect(customDriverCalls[0]?.hasLimits).toBe(true)
       expect(customDriverCalls[0]?.hasSignal).toBe(true)
-      expect(scrubbedOutcome.kind).toBe('result')
-      if (scrubbedOutcome.kind === 'result') {
-        expect(scrubbedOutcome.result.status).toBe('output_truncated')
-        expect(scrubbedOutcome.result.truncated).toBe(true)
-        expect(utf8ByteLength(scrubbedOutcome.result.stdout) + utf8ByteLength(scrubbedOutcome.result.stderr)).toBeLessThanOrEqual(48)
-        expect(scrubbedOutcome.result.stdout).not.toMatch(/answerKey|correct answer/i)
-        expect(scrubbedOutcome.result.stderr).not.toMatch(/rubricCriteria/i)
-        expect(scrubbedOutcome.result.tables[0]?.rows).toHaveLength(2)
-        expect(scrubbedOutcome.result.tables[0]?.rows[0]?.[1]).not.toMatch(/tolerances:/i)
-        expect('answerKey' in scrubbedOutcome.result).toBe(false)
+      expect(truncatedOutcome.kind).toBe('result')
+      if (truncatedOutcome.kind === 'result') {
+        expect(truncatedOutcome.result.status).toBe('output_truncated')
+        expect(truncatedOutcome.result.truncated).toBe(true)
+        expect(utf8ByteLength(truncatedOutcome.result.stdout) + utf8ByteLength(truncatedOutcome.result.stderr)).toBeLessThanOrEqual(48)
+        expect(truncatedOutcome.result.tables[0]?.rows).toHaveLength(2)
+        expect('extraDriverNote' in truncatedOutcome.result).toBe(false)
       }
 
       // 5. Warm worker reuse under recycle_on_fault via generated bootstrap + worker
@@ -3452,5 +3449,117 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
     expect(emitWorkerBError).not.toBeNull()
     emitWorkerBError!()
     expect(workerBTerminated).toBe(true)
+  })
+
+  test('fails closed with protocol_violation and zero value leakage when #20 disclosure markers appear in stdout, stderr, table cells, or split across fields', async () => {
+    const cases: Array<{
+      readonly label: string
+      readonly outcome: Record<string, unknown>
+      readonly forbiddenSentinels: readonly string[]
+    }> = [
+      {
+        label: 'stdout key + prose answer values',
+        outcome: {
+          status: 'completed',
+          stdout: 'Output: "answerKey":"SENTINEL_SECRET_ANSWER_9471" The correct answer is SENTINEL_PROSE_ANSWER_4812',
+          stderr: '',
+          tables: [],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['answerKey', 'correct answer', 'SENTINEL_SECRET_ANSWER_9471', 'SENTINEL_PROSE_ANSWER_4812'],
+      },
+      {
+        label: 'stderr rubricCriteria value',
+        outcome: {
+          status: 'completed',
+          stdout: 'ok',
+          stderr: 'rubricCriteria: ["SENTINEL_RUBRIC_CRITERION_7721"]',
+          tables: [],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['rubricCriteria', 'SENTINEL_RUBRIC_CRITERION_7721'],
+      },
+      {
+        label: 'table cell tolerances numeric + quoted value',
+        outcome: {
+          status: 'completed',
+          stdout: '',
+          stderr: '',
+          tables: [
+            {
+              name: 'query_result',
+              columns: ['dept', 'note'],
+              rows: [['CS', 'tolerances: 0.037194 "tolerances":"SENTINEL_TOLERANCE_0_0371" ok']],
+            },
+          ],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['tolerances', '0.037194', 'SENTINEL_TOLERANCE_0_0371'],
+      },
+      {
+        label: 'cross-field split disclosure across stdout and stderr',
+        outcome: {
+          status: 'completed',
+          stdout: 'The correct',
+          stderr: 'answer is SENTINEL_SPLIT_8842',
+          tables: [],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['The correct', 'SENTINEL_SPLIT_8842'],
+      },
+    ]
+
+    const defaultRegistry = createDefaultWasmSandboxDriverRegistry()
+    const env = installGeneratedVmBrowserHarness({
+      getWorkerConfig(spawnIndex) {
+        const currentCase = cases[spawnIndex]
+        if (currentCase) {
+          return {
+            drivers: {
+              sqlite_wasm: async () => currentCase.outcome,
+            },
+          }
+        }
+        return { drivers: defaultRegistry }
+      },
+    })
+
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      transportFactory: createBrowserIframeWasmSandboxTransportFactory(),
+    })
+
+    try {
+      for (const testCase of cases) {
+        const res = await host.execute({
+          runtime: 'sqlite_wasm',
+          code: 'SELECT 1;',
+        })
+        expect(res.kind, testCase.label).toBe('fault')
+        if (res.kind === 'fault') {
+          expect(res.fault.faultCode, testCase.label).toBe('protocol_violation')
+          const serialized = JSON.stringify(res)
+          for (const sentinel of testCase.forbiddenSentinels) {
+            expect(serialized, `${testCase.label} leaked ${sentinel}`).not.toContain(sentinel)
+          }
+        }
+      }
+
+      // Subsequent clean run recovers cleanly on a fresh worker
+      const recovery = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("clean-after-s20-fault");',
+      })
+      expect(recovery.kind).toBe('result')
+      if (recovery.kind === 'result') {
+        expect(recovery.result.stdout).toContain('clean-after-s20-fault')
+      }
+    }
+    finally {
+      host.dispose()
+      env.restore()
+    }
   })
 })
