@@ -203,6 +203,11 @@ function beginSession() {
 function completeSession() {
   sessionActive.value = true
 }
+function continueAfterGradedActivity() {
+  sessionActive.value = false
+  retainedCandidate.value = liveCandidate.value
+  retainedNativeCheckActive.value = liveCandidate.value ? nativeCheckActive.value : false
+}
 function leaveSession() {
   sessionActive.value = false
   retainedCandidate.value = null
@@ -259,7 +264,7 @@ function leaveSession() {
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>
     </template>
     <template v-else-if="candidate">
-      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @leave="leaveSession" />
+      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @continue-next="continueAfterGradedActivity" @leave="leaveSession" />
       <div class="mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6">
         <LearnV2CalendarProjectionCard :study-session-id="candidate.studySessionId" :scheduled-start-at="candidate.scheduledStartAt" />
       </div>
