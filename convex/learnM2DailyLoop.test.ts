@@ -1117,7 +1117,7 @@ describe('4 & 5. Misconception register (#20 isolation) & weekly review summary'
         userId: USER_A.tokenIdentifier,
         blueprintRevisionId: subj.blueprintRevisionId,
         objectiveId: subj.objectiveId,
-        kind: 'calibration',
+        kind: 'independent_application',
         attemptedAt: day1Start + 180_000,
         idempotencyKey: 'att-malformed',
         misconceptionTagsJson: '{not-valid-json',
@@ -2475,6 +2475,29 @@ describe('Stage B security, lineage & per-week cap regressions', () => {
         idempotencyKey: 'attempt-measurement_delayed',
         misconceptionTagsJson: JSON.stringify(['MEASUREMENT_DELAYED_CANARY_TAG']),
       })
+
+      // (j) Unlinked (no assessmentOpportunityId / submissionId) legacy retained_transfer and calibration attempts
+      //     carrying misconception tags MUST be excluded BEFORE branching on assessmentOpportunityId!
+      await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: subj.blueprintRevisionId,
+        objectiveId: subj.objectiveId,
+        kind: 'retained_transfer',
+        attemptedAt: dayStart + 25_000,
+        idempotencyKey: 'attempt-unlinked-retained-transfer',
+        serverScorePercent: 55,
+        misconceptionTagsJson: JSON.stringify(['UNLINKED_RETAINED_TRANSFER_CANARY_TAG']),
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: subj.blueprintRevisionId,
+        objectiveId: subj.objectiveId,
+        kind: 'calibration',
+        attemptedAt: dayStart + 30_000,
+        idempotencyKey: 'attempt-unlinked-calibration',
+        serverScorePercent: 45,
+        misconceptionTagsJson: JSON.stringify(['UNLINKED_CALIBRATION_CANARY_TAG']),
+      })
     })
 
     const asA = t.withIdentity(USER_A)
@@ -2506,6 +2529,8 @@ describe('Stage B security, lineage & per-week cap regressions', () => {
       'PILOT_OPP_TAG',
       'MEASUREMENT_COLD_CANARY_TAG',
       'MEASUREMENT_DELAYED_CANARY_TAG',
+      'UNLINKED_RETAINED_TRANSFER_CANARY_TAG',
+      'UNLINKED_CALIBRATION_CANARY_TAG',
       'SECRET_CRIT',
     ]) {
       expect(combined).not.toContain(forbidden)

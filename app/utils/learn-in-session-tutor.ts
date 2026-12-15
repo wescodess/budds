@@ -59,6 +59,13 @@ export interface M2TutorCheckReasoningRequest {
   freshModeActive: boolean
   handoffToken: string | null
   confidence?: number
+  workingPhase?: M2SessionPhase
+}
+
+export interface M2TutorIndependentPromptActivation {
+  token: number
+  promptText: string
+  preserveDraft?: boolean
 }
 
 export interface M2TutorPinnedExcerptDto {

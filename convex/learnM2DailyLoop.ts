@@ -64,9 +64,7 @@ const MAX_POST_SEAL_SOURCE_LOOKUP = 1
 const SAFE_MISCONCEPTION_TAG_RE = /^[A-Za-z0-9._:/ -]{1,100}$/u
 const ALLOWED_MISCONCEPTION_ATTEMPT_KINDS = new Set<string | undefined>([
   undefined,
-  'calibration',
   'independent_application',
-  'retained_transfer',
 ])
 const MINUTE_MS = 60_000
 
@@ -936,13 +934,15 @@ async function aggregateOwnedMisconceptions(
 
   for (const attempt of attemptsRaw) {
     if (hasStoredPilotScope(attempt)) continue
-    // Learn Standard #20 / G-03: Fail-closed allowlist — only ordinary formative/application attempts
-    // (or explicitly released ordinary post-seal independent_application opportunity attempts) may surface tags.
+    // Learn Standard #20 / G-03: Fail-closed allowlist — exclude held-out retained_transfer,
+    // calibration, and measurement kinds BEFORE branching on assessmentOpportunityId.
+    // Only ordinary formative/application attempts (or explicitly released ordinary post-seal
+    // independent_application opportunity attempts) may surface tags.
     if (!ALLOWED_MISCONCEPTION_ATTEMPT_KINDS.has(attempt.kind)) continue
     if ('measurementStorage' in attempt && attempt.measurementStorage !== undefined) continue
     const tags = parseSafeMisconceptionTagsJson(attempt.misconceptionTagsJson)
     if (tags.length === 0) continue
-    if (attempt.assessmentOpportunityId !== undefined) {
+    if (attempt.assessmentOpportunityId !== undefined || attempt.submissionId !== undefined) {
       if (!(await isReleasedOrdinaryPostSealAttempt(attempt))) continue
     }
     const objMeta = await resolveObjectiveMeta(attempt.objectiveId)

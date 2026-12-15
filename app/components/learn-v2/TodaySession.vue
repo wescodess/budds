@@ -33,6 +33,7 @@ import type {
   M2TutorCheckErrorDto,
   M2TutorCheckReasoningRequest,
   M2TutorCheckResultDto,
+  M2TutorIndependentPromptActivation,
 } from '~/utils/learn-in-session-tutor'
 import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import type { LearnRichCitationSelectPayload, LearnRichDeliveryReport } from '~/utils/render-learn-mermaid'
@@ -226,6 +227,8 @@ const tutorOpportunityScoreKey = ref<string | null>(null)
 let tutorCheckUnwrittenPayload: string | null = null
 let tutorCheckGeneration = 0
 const tutorLoadedFreshPrompt = ref<string | null>(null)
+const tutorIndependentPromptActivation = shallowRef<M2TutorIndependentPromptActivation | null>(null)
+let tutorIndependentPromptActivationSeq = 0
 const tutorFreshPromptCache = ref<{ sessionId: string, handoffToken: string, attemptCycle: number, prompt: string } | null>(null)
 const tutorLastDeliveredFreshPrompt = ref<string | null>(null)
 const tutorLastDeliveredHandoffKey = ref<string | null>(null)
@@ -258,6 +261,7 @@ watch(() => candidate.studySessionId, () => {
   tutorCheckUnwrittenPayload = null
   tutorFreshPromptGeneration += 1
   tutorLoadedFreshPrompt.value = null
+  tutorIndependentPromptActivation.value = null
   tutorFreshPromptCache.value = null
   tutorLastDeliveredFreshPrompt.value = null
   tutorLastDeliveredHandoffKey.value = null
@@ -377,6 +381,7 @@ watch(contentRevoked, (revoked) => {
   tutorOpportunityScoreKey.value = null
   tutorFreshPromptGeneration += 1
   tutorLoadedFreshPrompt.value = null
+  tutorIndependentPromptActivation.value = null
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
@@ -428,6 +433,7 @@ watch(
     tutorOpportunityScoreKey.value = null
     tutorFreshPromptGeneration += 1
     tutorLoadedFreshPrompt.value = null
+    tutorIndependentPromptActivation.value = null
     tutorFreshPromptCache.value = null
     tutorLastDeliveredFreshPrompt.value = null
     tutorLastDeliveredHandoffKey.value = null
@@ -516,11 +522,28 @@ const resolvedInSessionTutorEnabled = computed(() =>
 const resolvedInSessionTutorComponent = computed<Component | null>(() =>
   inSessionTutorComponent ?? InSessionTutorEntry,
 )
+const phaseDActiveTestOpen = computed(() => Boolean(
+  phaseDSessionProjection.value?.status === 'available'
+  && phaseDSessionProjection.value.stageState.activeTestOpen,
+))
+watch(
+  phaseDActiveTestOpen,
+  (active) => {
+    if (!active) return
+    tutorCheckGeneration += 1
+    if (tutorCheckPending.value) busy.value = false
+    tutorCheckPending.value = false
+    tutorFreshPromptGeneration += 1
+    tutorLoadedFreshPrompt.value = null
+    tutorIndependentPromptActivation.value = null
+  },
+  { flush: 'sync' },
+)
 const phaseDPreApplicationFormativePending = computed(() => {
   const proj = phaseDSessionProjection.value
   if (!proj) return false
   if (proj.status !== 'available') return true
-  if (proj.stageState.applicationSealed || proj.stageState.activeTestOpen) return false
+  if (proj.stageState.applicationSealed) return false
   if (
     proj.stageState.retrievalApplicability === 'retrieval_target_unknown'
     || proj.stageState.retrievalApplicability === 'retrieval_evidence_unavailable'
@@ -544,6 +567,7 @@ const showInSessionTutor = computed(() => Boolean(
   && !candidateNonPlayable.value
   && !(candidate.status === 'ready' && !started.value)
   && !(started.value && !phaseDSessionProjection.value && contentQueryPending.value)
+  && !phaseDActiveTestOpen.value
   && !phaseDPreApplicationFormativePending.value,
 ))
 const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
@@ -1162,6 +1186,7 @@ function recordGrantedOpportunityMetadata(meta: {
   deliveryGrantId?: string | null
 }) {
   if (grantedAssessmentId.value !== meta.assessmentOpportunityId) {
+    grantedAssessmentRevision.value = null
     tutorOpportunitySubmissionId.value = null
     tutorOpportunityScoreKey.value = null
     tutorCheckKey.value = null
@@ -1173,6 +1198,109 @@ function recordGrantedOpportunityMetadata(meta: {
   }
   if (typeof meta.deliveryGrantId === 'string' && meta.deliveryGrantId.trim().length > 0) {
     grantedDeliveryId.value = meta.deliveryGrantId
+  }
+}
+
+async function readTutorIndependentApplicationPrompt(
+  sessionId: string,
+  oppId?: string,
+): Promise<LearnIndependentApplicationPromptResult | null> {
+  const handlePromptResult = (res: LearnIndependentApplicationPromptResult | null): LearnIndependentApplicationPromptResult | null => {
+    if (!res) return null
+    if (res.status === 'available') {
+      if (res.studySessionId && res.studySessionId !== sessionId) return null
+      if (oppId && res.assessmentOpportunityId !== oppId) return null
+      if (res.assessmentOpportunityId) {
+        recordGrantedOpportunityMetadata({
+          assessmentOpportunityId: res.assessmentOpportunityId,
+          revision: res.revision,
+          deliveryGrantId: res.deliveryGrantId,
+        })
+      }
+    }
+    return res
+  }
+
+  const promptReader = flowCommands?.readIndependentApplicationPrompt
+  if (promptReader) {
+    try {
+      const res = await promptReader({
+        studySessionId: sessionId,
+        ...(oppId ? { assessmentOpportunityId: oppId } : {}),
+        flow: 'today',
+      })
+      return handlePromptResult(res)
+    }
+    catch {
+      return null
+    }
+  }
+  if (convexClient && phaseDSessionProjection.value?.status === 'available') {
+    try {
+      const activeContract = readTeachingContract(treatmentContract)
+      const res = activeContract
+        ? unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
+            await convexClient.query(api.learnV2Teaching.getIndependentApplicationPrompt, {
+              contract: activeContract,
+              studySessionId: sessionId as never,
+              ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
+              flow: 'today',
+            } as never),
+            'result',
+          )
+        : await convexClient.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+            studySessionId: sessionId as never,
+            ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
+            flow: 'today',
+          } as never) as LearnIndependentApplicationPromptResult
+      return handlePromptResult(res)
+    }
+    catch {
+      return null
+    }
+  }
+  return null
+}
+
+function activateDisplayedTutorIndependentPrompt(
+  promptText: string,
+  opts: { preserveDraft?: boolean, handoffKey?: string } = {},
+): boolean {
+  const trimmed = promptText.trim()
+  if (trimmed.length === 0) return false
+  tutorLoadedFreshPrompt.value = trimmed
+  tutorLastDeliveredFreshPrompt.value = trimmed
+  if (opts.handoffKey) {
+    tutorLastDeliveredHandoffKey.value = opts.handoffKey
+  }
+  tutorCheckResult.value = null
+  tutorCheckError.value = null
+  tutorIndependentPromptActivation.value = {
+    token: ++tutorIndependentPromptActivationSeq,
+    promptText: trimmed,
+    preserveDraft: opts.preserveDraft === true,
+  }
+  return true
+}
+
+function resolveTutorPendingScoringCopy(
+  status: 'scoring_pending' | 'retryable_failure' | 'reconciliation_required',
+): { summaryTitle: string, summaryDetail: string } {
+  if (status === 'retryable_failure') {
+    return {
+      summaryTitle: 'Response saved · scoring needs retry',
+      summaryDetail: 'Your response is safely saved on the server, but scoring could not finish on that attempt. Retry scoring without resubmitting your answer.',
+    }
+  }
+  if (status === 'reconciliation_required') {
+    return {
+      summaryTitle: 'Response saved · checking final score',
+      summaryDetail: 'Your response is safely saved on the server, and the final scoring receipt still needs reconciliation. Retry scoring safely to confirm the result.',
+    }
+  }
+  return {
+    summaryTitle: 'Response saved · scoring still in progress',
+    summaryDetail: 'Your reasoning was received by the server, and scoring is still running. Keep this page open or retry safely.',
   }
 }
 
@@ -1275,7 +1403,7 @@ async function openTutorDeliveryGrant(
 }
 
 async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, attemptCycle: number }): Promise<string | null> {
-  if (isUnmounted || checkingAccess.value || contentRevoked.value || projectionHardRevoked.value) return null
+  if (isUnmounted || checkingAccess.value || contentRevoked.value || projectionHardRevoked.value || phaseDActiveTestOpen.value) return null
   const sessionId = candidate.studySessionId
   const handoffToken = handoff.handoffToken.trim()
   const attemptCycle = handoff.attemptCycle
@@ -1327,6 +1455,7 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     || contentGen !== contentGeneration
     || contentRevoked.value
     || projectionHardRevoked.value
+    || phaseDActiveTestOpen.value
     || candidate.studySessionId !== sessionId
 
   if (candidate.status === 'ready' && !started.value) {
@@ -1334,61 +1463,7 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     if (isStale() || !startedRes.started) return null
   }
 
-  const readPromptFromServer = async (oppId?: string): Promise<LearnIndependentApplicationPromptResult | null> => {
-    const promptReader = flowCommands?.readIndependentApplicationPrompt
-    if (promptReader) {
-      try {
-        const res = await promptReader({
-          studySessionId: sessionId,
-          ...(oppId ? { assessmentOpportunityId: oppId } : {}),
-          flow: 'today',
-        })
-        if (res?.status === 'available' && res.assessmentOpportunityId) {
-          recordGrantedOpportunityMetadata({
-            assessmentOpportunityId: res.assessmentOpportunityId,
-            revision: res.revision,
-            deliveryGrantId: res.deliveryGrantId,
-          })
-        }
-        return res
-      }
-      catch {
-        return null
-      }
-    }
-    if (convexClient && phaseDSessionProjection.value?.status === 'available') {
-      try {
-        const activeContract = readTeachingContract(treatmentContract)
-        const res = activeContract
-          ? unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
-              await convexClient.query(api.learnV2Teaching.getIndependentApplicationPrompt, {
-                contract: activeContract,
-                studySessionId: sessionId as never,
-                ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
-                flow: 'today',
-              } as never),
-              'result',
-            )
-          : await convexClient.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
-              studySessionId: sessionId as never,
-              ...(oppId ? { assessmentOpportunityId: oppId as never } : {}),
-              flow: 'today',
-            } as never) as LearnIndependentApplicationPromptResult
-        if (res?.status === 'available' && res.assessmentOpportunityId) {
-          recordGrantedOpportunityMetadata({
-            assessmentOpportunityId: res.assessmentOpportunityId,
-            revision: res.revision,
-            deliveryGrantId: res.deliveryGrantId,
-          })
-        }
-        return res
-      }
-      catch {
-        return null
-      }
-    }
-    return null
-  }
+  const readPromptFromServer = (oppId?: string) => readTutorIndependentApplicationPrompt(sessionId, oppId)
 
   const hasPendingGrantForHandoff = tutorOpenCasePendingCommand.value?.handoffKey === handoffKey
   if (hasPendingGrantForHandoff) {
@@ -1480,37 +1555,46 @@ function projectOpportunityScoreOutcomeToTutorResult(outcome: Extract<LearnSessi
 
 async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) {
   if (isUnmounted || checkingAccess.value || tutorCheckPending.value || busy.value) return
-  if (contentRevoked.value || projectionHardRevoked.value) {
+  if (contentRevoked.value || projectionHardRevoked.value || phaseDActiveTestOpen.value) {
     tutorCheckResult.value = null
     tutorCheckError.value = {
       kind: 'blocked',
-      title: 'Source evidence changed',
-      detail: 'Checking is paused because linked source evidence is unavailable. Review your sources before trying again.',
+      title: phaseDActiveTestOpen.value ? 'Check paused while another check is open' : 'Source evidence changed',
+      detail: phaseDActiveTestOpen.value
+        ? 'Finish your open check before submitting reasoning in this session.'
+        : 'Checking is paused because linked source evidence is unavailable. Review your sources before trying again.',
       retryable: false,
     }
     return
   }
 
+  const existingSubmissionId = tutorOpportunitySubmissionId.value
+    ?? (phaseDSessionProjection.value?.status === 'available'
+      ? (phaseDSessionProjection.value.stageState.applicationSubmissionId ?? null)
+      : null)
+
   const response = payload.draftText.trim()
-  if (!response) {
-    tutorCheckResult.value = null
-    tutorCheckError.value = {
-      kind: 'validation',
-      title: 'Write your reasoning first',
-      detail: 'Enter your working response before checking it with the server.',
-      retryable: false,
+  if (!existingSubmissionId) {
+    if (!response) {
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: 'validation',
+        title: 'Write your reasoning first',
+        detail: 'Enter your working response before checking it with the server.',
+        retryable: false,
+      }
+      return
     }
-    return
-  }
-  if (response.length > 12_000) {
-    tutorCheckResult.value = null
-    tutorCheckError.value = {
-      kind: 'validation',
-      title: 'Response is too long to check',
-      detail: 'Shorten your reasoning to 12,000 characters or fewer and try again.',
-      retryable: false,
+    if (response.length > 12_000) {
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: 'validation',
+        title: 'Response is too long to check',
+        detail: 'Shorten your reasoning to 12,000 characters or fewer and try again.',
+        retryable: false,
+      }
+      return
     }
-    return
   }
   if (!isOnline.value) {
     tutorCheckResult.value = null
@@ -1540,7 +1624,101 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
     || contentGen !== contentGeneration
     || contentRevoked.value
     || projectionHardRevoked.value
+    || phaseDActiveTestOpen.value
     || candidate.studySessionId !== sessionId
+
+  const activeContract = readTeachingContract(treatmentContract)
+  const scoreSubmission = async (submissionId: string, idempotencyKey: string): Promise<LearnSessionScoreOutcome> => {
+    const scoreInput = {
+      version: 'learn-v2.public-api.v1' as const,
+      submissionId,
+      idempotencyKey,
+    }
+    if (flowCommands?.scoreSubmission) {
+      return await flowCommands.scoreSubmission(scoreInput)
+    }
+    if (activeContract) {
+      return unwrapTeachingResult<LearnSessionScoreOutcome>(
+        await treatmentScoreMasterySubmission.mutate({ contract: activeContract, ...scoreInput } as never),
+        'scoring',
+      )
+    }
+    return await ordinaryScoreMasterySubmission.mutate(scoreInput as never) as LearnSessionScoreOutcome
+  }
+  const scoreAndProjectOpportunitySubmission = async (submissionId: string): Promise<void> => {
+    tutorOpportunityScoreKey.value ??= makeKey('learn-v2-tutor-score')
+    const scoring = await scoreSubmission(submissionId, tutorOpportunityScoreKey.value)
+    if (isStale()) return
+
+    if (
+      scoring.status === 'scoring_pending'
+      || scoring.status === 'retryable_failure'
+      || scoring.status === 'reconciliation_required'
+    ) {
+      const pendingCopy = resolveTutorPendingScoringCopy(scoring.status)
+      scorePending.value = true
+      tutorCheckError.value = null
+      tutorCheckResult.value = {
+        status: 'scoring_pending',
+        scorePercent: null,
+        state: null,
+        nextReviewAt: null,
+        replayed: false,
+        misconceptionFeedback: [],
+        summaryTitle: pendingCopy.summaryTitle,
+        summaryDetail: pendingCopy.summaryDetail,
+      }
+      return
+    }
+    if (scoring.status !== 'scored') {
+      tutorOpportunitySubmissionId.value = null
+      tutorOpportunityScoreKey.value = null
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: 'blocked',
+        title: 'Could not check your reasoning right now',
+        detail: 'Refresh or review this session before checking again.',
+        retryable: false,
+      }
+      return
+    }
+
+    const projected = projectOpportunityScoreOutcomeToTutorResult(scoring)
+    if (projected.excluded) {
+      tutorOpportunitySubmissionId.value = null
+      tutorOpportunityScoreKey.value = null
+      scorePending.value = false
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: 'blocked',
+        title: 'Check could not be counted',
+        detail: 'This submission could not be counted toward mastery. Review your session before trying again.',
+        retryable: false,
+      }
+      return
+    }
+
+    feedback.value = {
+      scorePercent: projected.scorePercent ?? undefined,
+      state: projected.stateLabel ?? undefined,
+    }
+    scorePending.value = false
+    tutorCheckError.value = null
+    tutorCheckKey.value = null
+    tutorOpportunitySubmissionId.value = null
+    tutorOpportunityScoreKey.value = null
+    tutorCheckResult.value = {
+      status: 'completed',
+      scorePercent: projected.scorePercent,
+      state: projected.stateLabel,
+      nextReviewAt: null,
+      replayed: false,
+      misconceptionFeedback: [],
+      summaryTitle: projected.summaryTitle,
+      summaryDetail: projected.summaryDetail,
+    }
+    emit('completed')
+  }
 
   tutorCheckPending.value = true
   busy.value = true
@@ -1564,18 +1742,137 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
       }
     }
 
+    // Reconcile any already-accepted/sealed submission ID FIRST (even when
+    // candidate.assessmentOpportunityId is absent on ordinary reload) without
+    // ever calling openIndependentApplication or acceptMasterySubmission.
+    if (existingSubmissionId) {
+      tutorOpportunitySubmissionId.value = existingSubmissionId
+      await scoreAndProjectOpportunitySubmission(existingSubmissionId)
+      return
+    }
+
     const isPhaseDSession = phaseDSessionProjection.value?.status === 'available'
+    const hasDisplayedIndependentPrompt = Boolean(
+      payload.freshModeActive
+      && tutorLoadedFreshPrompt.value
+      && tutorLoadedFreshPrompt.value.trim().length > 0,
+    )
+    const mustDisplayIndependentPromptFirst = isPhaseDSession
+      ? !hasDisplayedIndependentPrompt
+      : Boolean(!payload.freshModeActive && tutorLoadedFreshPrompt.value)
     let targetOppId = assessmentOpportunityId.value ?? null
-    if (!targetOppId && isPhaseDSession) {
+
+    if (isPhaseDSession || mustDisplayIndependentPromptFirst) {
+      // 1. If we already know targetOppId while still outside displayed independent mode,
+      //    check response state first so an already-accepted submission reconciles cleanly.
+      if (targetOppId && mustDisplayIndependentPromptFirst) {
+        const existingState = await readTutorOpportunityState(targetOppId)
+        if (isStale()) return
+        if (existingState?.status === 'available') {
+          if (typeof existingState.revision === 'number' && Number.isFinite(existingState.revision)) {
+            grantedAssessmentRevision.value = existingState.revision
+          }
+          const acceptedId = existingState.work?.submissionId
+          if (typeof acceptedId === 'string' && acceptedId.length > 0) {
+            tutorOpportunitySubmissionId.value = acceptedId
+            await scoreAndProjectOpportunitySubmission(acceptedId)
+            return
+          }
+        }
+      }
+
       const openHandoffKey = `${sessionId}:check:${payload.handoffToken ?? 'direct'}`
-      targetOppId = await openTutorDeliveryGrant(sessionId, openHandoffKey, isStale)
-      if (isStale()) return
-      if (!targetOppId) {
+      const hasPendingOpenCommand = tutorOpenCasePendingCommand.value?.handoffKey === openHandoffKey
+      let resolvedPromptResult: LearnIndependentApplicationPromptResult | null = null
+      let openedBrandNewOpportunity = false
+
+      if (hasPendingOpenCommand && !targetOppId) {
+        const reconciledOppId = await openTutorDeliveryGrant(sessionId, openHandoffKey, isStale)
+        if (isStale() || tutorOpenCasePendingCommand.value?.handoffKey === openHandoffKey) {
+          if (!isStale()) {
+            tutorCheckResult.value = null
+            tutorCheckError.value = {
+              kind: 'blocked',
+              title: 'Independent application is not open yet',
+              detail: 'Complete required session practice before checking your independent response.',
+              retryable: true,
+            }
+          }
+          return
+        }
+        if (reconciledOppId) {
+          targetOppId = reconciledOppId
+          openedBrandNewOpportunity = true
+          resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, reconciledOppId)
+          if (isStale()) return
+        }
+      }
+
+      // 2. Recover any already-open grant from the session-scoped prompt reader BEFORE
+      //    attempting openIndependentApplication (prevents duplicate-open failure on ordinary reload).
+      if (!resolvedPromptResult && isPhaseDSession && (!targetOppId || mustDisplayIndependentPromptFirst)) {
+        resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, targetOppId ?? undefined)
+        if (isStale()) return
+        if (resolvedPromptResult?.status === 'available') {
+          targetOppId = resolvedPromptResult.assessmentOpportunityId
+          if (resolvedPromptResult.phase !== 'test_open') {
+            const sealedState = await readTutorOpportunityState(targetOppId)
+            if (isStale()) return
+            const sealedSubmissionId = sealedState?.status === 'available' ? sealedState.work?.submissionId : null
+            if (typeof sealedSubmissionId === 'string' && sealedSubmissionId.length > 0) {
+              tutorOpportunitySubmissionId.value = sealedSubmissionId
+              await scoreAndProjectOpportunitySubmission(sealedSubmissionId)
+              return
+            }
+          }
+        }
+      }
+
+      // 3. If still no open opportunity on a Phase D session, open the independent application now
+      //    and fetch its authorized server prompt — NEVER sealing a guided draft against an unseen prompt.
+      if (!targetOppId && isPhaseDSession) {
+        const openedOppId = await openTutorDeliveryGrant(sessionId, openHandoffKey, isStale)
+        if (isStale()) return
+        if (!openedOppId) {
+          tutorCheckResult.value = null
+          tutorCheckError.value = {
+            kind: 'blocked',
+            title: 'Independent application is not open yet',
+            detail: 'Complete required session practice before checking your independent response.',
+            retryable: true,
+          }
+          return
+        }
+        targetOppId = openedOppId
+        openedBrandNewOpportunity = true
+        resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, openedOppId)
+        if (isStale()) return
+      }
+
+      // 4. Display the authorized independent prompt FIRST whenever the learner has not yet
+      //    seen and entered independent mode for it (preserving the guided draft separately).
+      const authorizedPromptText = (resolvedPromptResult?.status === 'available' ? resolvedPromptResult.prompt.trim() : '')
+        || (isPhaseDSession ? readCurrentServerFreshPrompt() : (tutorLoadedFreshPrompt.value?.trim() ?? ''))
+      const promptChangedFromDisplayed = Boolean(
+        openedBrandNewOpportunity
+        && authorizedPromptText
+        && authorizedPromptText !== (tutorLoadedFreshPrompt.value?.trim() ?? ''),
+      )
+
+      if (mustDisplayIndependentPromptFirst || openedBrandNewOpportunity || promptChangedFromDisplayed) {
+        if (authorizedPromptText.length > 0) {
+          const preserveIndependentDraft = !openedBrandNewOpportunity && payload.workingPhase === 'independent_check'
+          activateDisplayedTutorIndependentPrompt(authorizedPromptText, {
+            preserveDraft: preserveIndependentDraft,
+            handoffKey: openHandoffKey,
+          })
+          return
+        }
         tutorCheckResult.value = null
         tutorCheckError.value = {
           kind: 'blocked',
-          title: 'Independent application is not open yet',
-          detail: 'Complete required session practice before checking your independent response.',
+          title: 'Independent prompt is not ready yet',
+          detail: 'Your guided draft is preserved. Try again to load the authorized independent prompt before checking.',
           retryable: true,
         }
         return
@@ -1603,7 +1900,6 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
     // Opportunity-bound path (Phase D & treatment/ordinary opportunity applications):
     // ALWAYS use acceptMasterySubmission -> scoreMasterySubmission, never legacy submitMasteryAttempt.
     if (targetOppId) {
-      const activeContract = readTeachingContract(treatmentContract)
       const acceptSubmission = async (submission: ReturnType<typeof buildFinalApplicationSubmission>): Promise<LearnResponseReceipt> => {
         if (flowCommands?.submitFinalBundle) {
           return await flowCommands.submitFinalBundle(submission)
@@ -1615,23 +1911,6 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
           )
         }
         return await ordinaryAcceptMasterySubmission.mutate({ submission } as never) as LearnResponseReceipt
-      }
-      const scoreSubmission = async (submissionId: string, idempotencyKey: string): Promise<LearnSessionScoreOutcome> => {
-        const scoreInput = {
-          version: 'learn-v2.public-api.v1' as const,
-          submissionId,
-          idempotencyKey,
-        }
-        if (flowCommands?.scoreSubmission) {
-          return await flowCommands.scoreSubmission(scoreInput)
-        }
-        if (activeContract) {
-          return unwrapTeachingResult<LearnSessionScoreOutcome>(
-            await treatmentScoreMasterySubmission.mutate({ contract: activeContract, ...scoreInput } as never),
-            'scoring',
-          )
-        }
-        return await ordinaryScoreMasterySubmission.mutate(scoreInput as never) as LearnSessionScoreOutcome
       }
 
       let submissionId = tutorOpportunitySubmissionId.value
@@ -1651,9 +1930,9 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
               expectedOppRevision = state.revision
               grantedAssessmentRevision.value = state.revision
             }
-            const existingSubmissionId = state.work?.submissionId
-            if (typeof existingSubmissionId === 'string' && existingSubmissionId.length > 0) {
-              submissionId = existingSubmissionId
+            const existingSubId = state.work?.submissionId
+            if (typeof existingSubId === 'string' && existingSubId.length > 0) {
+              submissionId = existingSubId
               tutorOpportunitySubmissionId.value = submissionId
             }
           }
@@ -1717,77 +1996,7 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
         }
       }
 
-      tutorOpportunityScoreKey.value ??= makeKey('learn-v2-tutor-score')
-      const scoring = await scoreSubmission(submissionId, tutorOpportunityScoreKey.value)
-      if (isStale()) return
-
-      if (
-        scoring.status === 'scoring_pending'
-        || scoring.status === 'retryable_failure'
-        || scoring.status === 'reconciliation_required'
-      ) {
-        scorePending.value = true
-        tutorCheckError.value = null
-        tutorCheckResult.value = {
-          status: 'scoring_pending',
-          scorePercent: null,
-          state: null,
-          nextReviewAt: null,
-          replayed: false,
-          misconceptionFeedback: [],
-          summaryTitle: 'Response saved · scoring still in progress',
-          summaryDetail: 'Your reasoning was received by the server, and scoring is still running. Keep this page open or retry safely.',
-        }
-        return
-      }
-      if (scoring.status !== 'scored') {
-        tutorOpportunitySubmissionId.value = null
-        tutorOpportunityScoreKey.value = null
-        tutorCheckResult.value = null
-        tutorCheckError.value = {
-          kind: 'blocked',
-          title: 'Could not check your reasoning right now',
-          detail: 'Refresh or review this session before checking again.',
-          retryable: false,
-        }
-        return
-      }
-
-      const projected = projectOpportunityScoreOutcomeToTutorResult(scoring)
-      if (projected.excluded) {
-        tutorOpportunitySubmissionId.value = null
-        tutorOpportunityScoreKey.value = null
-        scorePending.value = false
-        tutorCheckResult.value = null
-        tutorCheckError.value = {
-          kind: 'blocked',
-          title: 'Check could not be counted',
-          detail: 'This submission could not be counted toward mastery. Review your session before trying again.',
-          retryable: false,
-        }
-        return
-      }
-
-      feedback.value = {
-        scorePercent: projected.scorePercent ?? undefined,
-        state: projected.stateLabel ?? undefined,
-      }
-      scorePending.value = false
-      tutorCheckError.value = null
-      tutorCheckKey.value = null
-      tutorOpportunitySubmissionId.value = null
-      tutorOpportunityScoreKey.value = null
-      tutorCheckResult.value = {
-        status: 'completed',
-        scorePercent: projected.scorePercent,
-        state: projected.stateLabel,
-        nextReviewAt: null,
-        replayed: false,
-        misconceptionFeedback: [],
-        summaryTitle: projected.summaryTitle,
-        summaryDetail: projected.summaryDetail,
-      }
-      emit('completed')
+      await scoreAndProjectOpportunitySubmission(submissionId)
       return
     }
 
@@ -1910,6 +2119,7 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
     :fallback-objective-title="candidate.objectiveTitle"
     :fallback-capability="candidate.capability ?? ''"
     :fresh-prompt-text="tutorLoadedFreshPrompt ?? ''"
+    :independent-prompt-activation="tutorIndependentPromptActivation"
     :resolve-fresh-problem-prompt="resolveTutorFreshProblemPrompt"
     :check-pending="tutorCheckPending"
     :check-result="tutorCheckResult"

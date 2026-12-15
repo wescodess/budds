@@ -3386,4 +3386,608 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
 
     wrapper.unmount()
   })
+
+  it('PR #904 P1-1: guided draft is NEVER sealed against an unseen independent application — opens & displays authorized prompt first, preserves guided draft separately, and requires a distinct response', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const phaseDProjection = {
+      ...buildAllTeachingApiFixtures().today.afterPracticeAccepted,
+      studySessionId: SESSION_ID,
+    }
+    const guidedDraft = 'My guided notes about the river contaminant lesson highlight.'
+    const authorizedPrompt = 'Authorized unseen independent case: a quality sensor detects 96% of defective chips and falsely flags 5% of good chips when 4% are defective.'
+    const distinctIndependentResponse = 'Out of 1,000 chips, 40 are defective (~38 flagged) and 960 are good (~48 falsely flagged), so a flagged chip is still more likely good.'
+
+    let openedOppId: string | null = null
+    const openAppSpy = vi.fn(async (request: { studySessionId: string }) => {
+      openedOppId = 'opp_guided_to_ind_1'
+      return {
+        status: 'opened' as const,
+        version: 'learn-v2.open-independent-application.v1' as const,
+        policyVersion: 'learn-v2.open-independent-application.v1' as const,
+        assessmentOpportunityId: openedOppId,
+        deliveryGrantId: 'grant_guided_to_ind_1',
+        studySessionId: request.studySessionId,
+        revision: 1,
+        openedAt: Date.now(),
+        replayed: false,
+      }
+    })
+    const readPromptSpy = vi.fn(async (input: { studySessionId: string, assessmentOpportunityId?: string }) => {
+      if (!openedOppId) {
+        return { status: 'withheld' as const, reasonCode: 'delivery_grant_required' }
+      }
+      return {
+        status: 'available' as const,
+        studySessionId: input.studySessionId,
+        assessmentOpportunityId: openedOppId,
+        deliveryGrantId: 'grant_guided_to_ind_1',
+        policyVersion: 'learn-v2.open-independent-application.v1',
+        phase: 'test_open',
+        revision: 1,
+        caseId: 'case_guided_to_ind_1',
+        prompt: authorizedPrompt,
+        promptDigest: 'sha256:guided_to_ind_1',
+      }
+    })
+    const acceptMutate = vi.fn(async () => ({
+      kind: 'accepted',
+      version: 'learn-v2.responses.v1',
+      submissionId: 'sub_guided_to_ind_1',
+      revision: 2,
+    }))
+    const scoreAction = vi.fn(async () => ({
+      version: 'learn-v2.public-api.v1',
+      status: 'scored',
+      submissionId: 'sub_guided_to_ind_1',
+      result: {
+        attemptId: 'att_guided_to_ind_1',
+        scorePercent: 93,
+        thresholdPercent: 80,
+        scoreCommittedAt: Date.now(),
+        feedbackCodes: ['pass'],
+      },
+    }))
+    const legacySubmitAction = vi.fn()
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({
+      enabled: true,
+      workingState: makeWorkingState({ phase: 'guided_practice', draftText: guidedDraft }),
+    })
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) {
+        return { data: ref({ revision: 2, blocks: [], teachingProjection: phaseDProjection }), error: ref(null) }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
+      if (name.includes('saveSessionWorkingState')) {
+        return {
+          mutate: vi.fn(async (args: Record<string, unknown>) => ({
+            enabled: true,
+            status: 'saved',
+            workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+          })),
+        }
+      }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:scoreMasterySubmission') return { mutate: scoreAction }
+      if (name === 'learnV2Mastery:submitMasteryAttempt') return { mutate: legacySubmitAction }
+      return { mutate: vi.fn() }
+    })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 3,
+          contentRevision: 2,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: phaseDProjection as never,
+        flowCommands: {
+          openIndependentApplication: openAppSpy,
+          readIndependentApplicationPrompt: readPromptSpy,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // Before clicking Check my reasoning: guided draft is in textarea and unseen independent prompt is NOT displayed.
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe(guidedDraft)
+    expect(wrapper.text()).not.toContain(authorizedPrompt)
+
+    // Click 1 in guided mode: opens & displays authorized independent prompt FIRST, clears draft for distinct response,
+    // and NEVER submits the guided draft to acceptMasterySubmission!
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(scoreAction).not.toHaveBeenCalled()
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(authorizedPrompt)
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('')
+    expect((wrapper.get('[data-testid="mc-submit-draft-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Switching back to guided case restores the preserved guided draft separately,
+    // and clicking Check my reasoning from guided mode STILL refuses to submit the guided draft!
+    await wrapper.get('[data-testid="mc-return-guided-btn"]').trigger('click')
+    await nextTick()
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe(guidedDraft)
+
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('')
+
+    // After seeing the authorized independent prompt, learner enters a distinct independent response and submits.
+    await wrapper.get('[data-testid="mc-learner-draft"]').setValue(distinctIndependentResponse)
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(acceptMutate).toHaveBeenCalledTimes(1)
+    expect(acceptMutate).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        version: 'learn-v2.responses.v1',
+        response: expect.objectContaining({
+          target: { assessmentOpportunityId: 'opp_guided_to_ind_1' },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: distinctIndependentResponse },
+          confidence: 3,
+        }),
+      }),
+    })
+    expect(scoreAction).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 93%')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    wrapper.unmount()
+  })
+
+  it('PR #904 P1-2a & Tier 2 copy: ordinary Phase D reload with stageState.applicationSubmissionId and NO candidate.assessmentOpportunityId skips open/accept, reconciles scoring with truthful retryable/reconciliation copy and identical score idempotencyKey', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const sealedBase = buildAllTeachingApiFixtures().today.afterAllGuidesReleased
+    const sealedReloadProjection = {
+      ...sealedBase,
+      studySessionId: SESSION_ID,
+      stageState: {
+        ...sealedBase.stageState,
+        applicationSealed: true,
+        applicationSubmissionId: 'sub_ordinary_reload_1',
+      },
+    }
+
+    const openAppSpy = vi.fn(async () => ({
+      status: 'denied' as const,
+      reasonCode: 'application_already_sealed',
+    }))
+    const readPromptSpy = vi.fn()
+    const acceptMutate = vi.fn()
+    const legacySubmitAction = vi.fn()
+    const scoreAction = vi.fn()
+      .mockResolvedValueOnce({
+        version: 'learn-v2.public-api.v1',
+        status: 'retryable_failure',
+        submissionId: 'sub_ordinary_reload_1',
+        reasonCodes: ['scorer_transient_error'],
+      })
+      .mockResolvedValueOnce({
+        version: 'learn-v2.public-api.v1',
+        status: 'reconciliation_required',
+        submissionId: 'sub_ordinary_reload_1',
+        reasonCodes: ['provider_outcome_requires_reconciliation'],
+      })
+      .mockResolvedValueOnce({
+        version: 'learn-v2.public-api.v1',
+        status: 'scored',
+        submissionId: 'sub_ordinary_reload_1',
+        result: {
+          attemptId: 'att_ordinary_reload_1',
+          scorePercent: 89,
+          thresholdPercent: 80,
+          scoreCommittedAt: Date.now(),
+          feedbackCodes: ['pass'],
+          criterionResults: [{ key: 'secret_ord', label: 'SECRET_ORDINARY_RELOAD_RUBRIC', awarded: true }],
+        },
+      })
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({
+      enabled: true,
+      workingState: makeWorkingState({ phase: 'independent_check', draftText: 'Saved sealed response from before reload.' }),
+    })
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) {
+        return { data: ref({ revision: 2, blocks: [], teachingProjection: sealedReloadProjection }), error: ref(null) }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
+      if (name.includes('saveSessionWorkingState')) {
+        return {
+          mutate: vi.fn(async (args: Record<string, unknown>) => ({
+            enabled: true,
+            status: 'saved',
+            workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+          })),
+        }
+      }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:scoreMasterySubmission') return { mutate: scoreAction }
+      if (name === 'learnV2Mastery:submitMasteryAttempt') return { mutate: legacySubmitAction }
+      return { mutate: vi.fn() }
+    })
+
+    // Ordinary reload candidate intentionally OMITS candidate.assessmentOpportunityId!
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 4,
+          contentRevision: 2,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: sealedReloadProjection as never,
+        flowCommands: {
+          openIndependentApplication: openAppSpy as never,
+          readIndependentApplicationPrompt: readPromptSpy,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // Attempt 1: goes straight to scoreMasterySubmission with sub_ordinary_reload_1 -> retryable_failure copy.
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).not.toHaveBeenCalled()
+    expect(readPromptSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(scoreAction).toHaveBeenCalledTimes(1)
+    expect(scoreAction).toHaveBeenCalledWith(expect.objectContaining({
+      version: 'learn-v2.public-api.v1',
+      submissionId: 'sub_ordinary_reload_1',
+    }))
+    const scoreKey1 = scoreAction.mock.calls[0]![0].idempotencyKey
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Response saved · scoring needs retry')
+    expect(wrapper.get('[data-testid="mc-check-feedback-detail"]').text()).toContain('Retry scoring without resubmitting')
+    expect(wrapper.emitted('completed')).toBeUndefined()
+
+    // Attempt 2: retryable retry -> reconciliation_required copy with exact same score idempotencyKey.
+    await wrapper.get('[data-testid="mc-check-retry-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(scoreAction).toHaveBeenCalledTimes(2)
+    expect(scoreAction.mock.calls[1]![0].idempotencyKey).toBe(scoreKey1)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Response saved · checking final score')
+    expect(wrapper.get('[data-testid="mc-check-feedback-detail"]').text()).toContain('needs reconciliation')
+    expect(wrapper.emitted('completed')).toBeUndefined()
+
+    // Attempt 3: final retry scores cleanly using identical score idempotencyKey and zero #20 leakage.
+    await wrapper.get('[data-testid="mc-check-retry-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(scoreAction).toHaveBeenCalledTimes(3)
+    expect(scoreAction.mock.calls[2]![0].idempotencyKey).toBe(scoreKey1)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 89%')
+    expect(wrapper.text()).not.toContain('SECRET_ORDINARY_RELOAD_RUBRIC')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    wrapper.unmount()
+  })
+
+  it('PR #904 P1-2b: ordinary Phase D reload with an already-open independent application and NO candidate.assessmentOpportunityId recovers via session-scoped prompt reader without calling openIndependentApplication', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const openReloadProjection = {
+      ...buildAllTeachingApiFixtures().today.afterPracticeAccepted,
+      studySessionId: SESSION_ID,
+    }
+    const alreadyOpenPrompt = 'Recovered already-open independent prompt: calculate posterior probability with 3% base rate and 90% sensitivity.'
+
+    const openAppSpy = vi.fn(async () => ({
+      status: 'denied' as const,
+      reasonCode: 'application_already_open',
+    }))
+    const readPromptSpy = vi.fn(async (input: { studySessionId: string, assessmentOpportunityId?: string }) => ({
+      status: 'available' as const,
+      studySessionId: input.studySessionId,
+      assessmentOpportunityId: 'opp_open_reload_1',
+      deliveryGrantId: 'grant_open_reload_1',
+      policyVersion: 'learn-v2.open-independent-application.v1',
+      phase: 'test_open',
+      revision: 2,
+      caseId: 'case_open_reload_1',
+      prompt: alreadyOpenPrompt,
+      promptDigest: 'sha256:open_reload_1',
+    }))
+    const acceptMutate = vi.fn(async () => ({
+      kind: 'accepted',
+      version: 'learn-v2.responses.v1',
+      submissionId: 'sub_open_reload_1',
+      revision: 3,
+    }))
+    const scoreAction = vi.fn(async () => ({
+      version: 'learn-v2.public-api.v1',
+      status: 'scored',
+      submissionId: 'sub_open_reload_1',
+      result: {
+        attemptId: 'att_open_reload_1',
+        scorePercent: 95,
+        thresholdPercent: 80,
+        scoreCommittedAt: Date.now(),
+        feedbackCodes: ['pass'],
+      },
+    }))
+    const legacySubmitAction = vi.fn()
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({
+      enabled: true,
+      workingState: makeWorkingState({
+        phase: 'independent_check',
+        draftText: 'My recovered independent response for the 3% base-rate problem.',
+      }),
+    })
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) {
+        return { data: ref({ revision: 2, blocks: [], teachingProjection: openReloadProjection }), error: ref(null) }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
+      if (name.includes('saveSessionWorkingState')) {
+        return {
+          mutate: vi.fn(async (args: Record<string, unknown>) => ({
+            enabled: true,
+            status: 'saved',
+            workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+          })),
+        }
+      }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:scoreMasterySubmission') return { mutate: scoreAction }
+      if (name === 'learnV2Mastery:submitMasteryAttempt') return { mutate: legacySubmitAction }
+      return { mutate: vi.fn() }
+    })
+
+    // Ordinary reload candidate intentionally OMITS candidate.assessmentOpportunityId!
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 4,
+          contentRevision: 2,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: openReloadProjection as never,
+        flowCommands: {
+          openIndependentApplication: openAppSpy as never,
+          readIndependentApplicationPrompt: readPromptSpy,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // Click 1: recovers existing open grant via session-scoped prompt reader (NO assessmentOpportunityId),
+    // displays the recovered authorized prompt FIRST without calling openIndependentApplication or acceptMasterySubmission!
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(readPromptSpy).toHaveBeenCalledTimes(1)
+    expect(readPromptSpy).toHaveBeenCalledWith({ studySessionId: SESSION_ID, flow: 'today' })
+    expect(openAppSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(alreadyOpenPrompt)
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('My recovered independent response for the 3% base-rate problem.')
+
+    // Click 2: with recovered opp_open_reload_1 & displayed prompt, submits cleanly at expectedRevision: 2!
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(openAppSpy).not.toHaveBeenCalled()
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(acceptMutate).toHaveBeenCalledTimes(1)
+    expect(acceptMutate).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        version: 'learn-v2.responses.v1',
+        response: expect.objectContaining({
+          target: { assessmentOpportunityId: 'opp_open_reload_1' },
+          expectedRevision: 2,
+          payload: { kind: 'text', text: 'My recovered independent response for the 3% base-rate problem.' },
+          confidence: 3,
+        }),
+      }),
+    })
+    expect(scoreAction).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 95%')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    wrapper.unmount()
+  })
+
+  it('PR #904 P1-3: stageState.activeTestOpen === true excludes Margin Companion, fires zero tutor queries, and renders SessionFlowPlayer canonical pause', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const activeTestOpenProjection = {
+      ...buildAllTeachingApiFixtures().today.activeTestOpen,
+      studySessionId: SESSION_ID,
+    }
+
+    const tutorQueryNames: string[] = []
+    const sessionContentData = ref<unknown>({
+      revision: 1,
+      blocks: [],
+      teachingProjection: activeTestOpenProjection,
+    })
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext') || name.includes('getSessionWorkingState')) {
+        tutorQueryNames.push(name)
+        return { data: ref(null), error: ref(null) }
+      }
+      if (name.includes('getSessionContent')) {
+        return { data: sessionContentData, error: ref(null) }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 2,
+          contentRevision: 1,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: activeTestOpenProjection as never,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    expect(tutorQueryNames).toEqual([])
+    expect(wrapper.find('[data-testid="learn-session-test-open-paused"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="learn-session-test-open-paused"]').text()).toContain('Paused while your check is open')
+
+    wrapper.unmount()
+
+    // Also verify reactive transition: if activeTestOpen flips true while Margin Companion is open,
+    // Margin Companion unmounts immediately and SessionFlowPlayer renders its canonical pause.
+    const openPracticeProjection = {
+      ...buildAllTeachingApiFixtures().today.afterPracticeAccepted,
+      studySessionId: SESSION_ID,
+    }
+    sessionContentData.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: openPracticeProjection,
+    }
+    const reactiveWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 2,
+          contentRevision: 1,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: openPracticeProjection as never,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    expect(reactiveWrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(true)
+
+    sessionContentData.value = {
+      revision: 2,
+      blocks: [],
+      teachingProjection: activeTestOpenProjection,
+    }
+    await reactiveWrapper.setProps({ teachingProjection: activeTestOpenProjection as never })
+    await flushPromises()
+
+    expect(reactiveWrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    expect(reactiveWrapper.find('[data-testid="learn-session-test-open-paused"]').exists()).toBe(true)
+    reactiveWrapper.unmount()
+  })
 })
