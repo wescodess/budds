@@ -1151,7 +1151,7 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       },
     })
 
-    // Valid tools/call hits PR 3 dispatch hook and fails closed with `not_implemented_in_pr2`.
+    // Valid tools/call dispatches to the real M3 PR 3 domain adapter and returns canonical MCP result.
     const validToolRes = await callSignedBridge(t, {
       operation: 'mcp_rpc',
       tokenDigest: a2Digest,
@@ -1170,13 +1170,13 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     expect(await validToolRes.json()).toMatchObject({
       jsonrpc: '2.0',
       id: 5,
-      error: {
-        code: -32601,
-        data: {
-          code: 'not_implemented_in_pr2',
-          tool: 'budds_start_day',
-          lane: 'remote_mcp',
+      result: {
+        isError: false,
+        structuredContent: {
           contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+          lane: 'remote_mcp',
+          energyMode: 'minimum_15',
+          recommendedDurationMinutes: 15,
         },
       },
     })

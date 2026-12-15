@@ -419,9 +419,14 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
     expect(await mcpToolCallRes.json()).toMatchObject({
       jsonrpc: '2.0',
       id: 11,
-      error: {
-        code: -32601,
-        data: { code: 'not_implemented_in_pr2', contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION },
+      result: {
+        isError: false,
+        structuredContent: {
+          contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+          lane: 'remote_mcp',
+          energyMode: 'standard_25',
+          recommendedDurationMinutes: 25,
+        },
       },
     })
 
