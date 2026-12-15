@@ -239,6 +239,18 @@ export interface MultimodalAudioQuotaView {
   readonly result: AudioMilestoneQuotaResult | null
 }
 
+export interface MultimodalAudioMediaAdapter {
+  readonly play: () => Promise<void> | void
+  readonly pause: () => void
+  readonly load: () => void
+  readonly setSrc: (src: string | null) => void
+  readonly getSrc: () => string | null
+  readonly setCurrentTime: (seconds: number) => void
+  readonly getCurrentTime: () => number
+  readonly setPlaybackRate: (rate: number) => void
+  readonly getPlaybackRate: () => number
+}
+
 export interface SafeProjectionResult<T> {
   readonly status: 'empty' | 'suppressed' | 'ready' | 'rejected'
   readonly data: T | null
@@ -830,6 +842,75 @@ function pushTrimmedStringField(bucket: string[], value: unknown): void {
   }
 }
 
+const SLIDE_ORDERED_VISITED_KEYS: ReadonlySet<string> = new Set([
+  'shortTitle',
+  'title',
+  'focalHeading',
+  'focalExpression',
+  'diagramItems',
+  'diagram',
+  'takeaways',
+  'speakerNotes',
+  'fallbackText',
+])
+
+const SLIDE_DIAGRAM_ITEM_ORDERED_KEYS: ReadonlySet<string> = new Set([
+  'label',
+  'value',
+  'detail',
+  'caption',
+])
+
+function extractOrderedSlideVisibleText(slide: Record<string, unknown>): string[] {
+  const ordered: string[] = []
+  pushTrimmedStringField(ordered, slide.shortTitle)
+  pushTrimmedStringField(ordered, slide.title)
+  pushTrimmedStringField(ordered, slide.focalHeading)
+  pushTrimmedStringField(ordered, slide.focalExpression)
+
+  if (Array.isArray(slide.diagramItems)) {
+    for (const item of slide.diagramItems) {
+      if (isPlainRecord(item)) {
+        pushTrimmedStringField(ordered, item.label)
+        pushTrimmedStringField(ordered, item.value)
+        pushTrimmedStringField(ordered, item.detail)
+        pushTrimmedStringField(ordered, item.caption)
+        for (const [key, entry] of Object.entries(item)) {
+          if (SLIDE_DIAGRAM_ITEM_ORDERED_KEYS.has(key) || COMBINED_SCAN_SKIP_METADATA_KEYS.has(key)) {
+            continue
+          }
+          collectVisibleTextSegments(entry, ordered)
+        }
+      }
+      else {
+        collectVisibleTextSegments(item, ordered)
+      }
+    }
+  }
+
+  if (slide.diagram !== undefined) {
+    collectVisibleTextSegments(slide.diagram, ordered)
+  }
+
+  if (Array.isArray(slide.takeaways)) {
+    for (const takeaway of slide.takeaways) {
+      collectVisibleTextSegments(takeaway, ordered)
+    }
+  }
+
+  pushTrimmedStringField(ordered, slide.speakerNotes)
+  pushTrimmedStringField(ordered, slide.fallbackText)
+
+  for (const [key, entry] of Object.entries(slide)) {
+    if (SLIDE_ORDERED_VISITED_KEYS.has(key) || COMBINED_SCAN_SKIP_METADATA_KEYS.has(key)) {
+      continue
+    }
+    collectVisibleTextSegments(entry, ordered)
+  }
+
+  return ordered
+}
+
 interface ExtractedArtifactHeadingStructure {
   readonly anchor: readonly string[]
   readonly primary: readonly string[]
@@ -846,6 +927,7 @@ function extractRawArtifactHeadingStructure(rawArtifact: unknown): ExtractedArti
 
   pushTrimmedStringField(anchor, rawArtifact.title)
   pushTrimmedStringField(anchor, rawArtifact.summary)
+  pushTrimmedStringField(anchor, rawArtifact.textOnlyFallbackSummary)
 
   pushTrimmedStringField(primary, rawArtifact.title)
   pushTrimmedStringField(primary, rawArtifact.summary)
@@ -859,6 +941,7 @@ function extractRawArtifactHeadingStructure(rawArtifact: unknown): ExtractedArti
   pushTrimmedStringField(primary, rawArtifact.followUpPrompt)
   pushTrimmedStringField(primary, rawArtifact.transcriptExcerpt)
 
+  const activeViewingGroup: string[] = []
   for (const field of [
     rawArtifact.preWatchPredictionPrompt,
     rawArtifact.takeawaysPrompt,
@@ -867,33 +950,19 @@ function extractRawArtifactHeadingStructure(rawArtifact: unknown): ExtractedArti
     rawArtifact.accessibleTranscript,
   ]) {
     if (typeof field === 'string' && field.trim().length > 0) {
-      subGroups.push([field.trim()])
+      activeViewingGroup.push(field.trim())
     }
+  }
+  if (activeViewingGroup.length > 0) {
+    subGroups.push(activeViewingGroup)
   }
 
   if (Array.isArray(rawArtifact.slides)) {
     for (const slide of rawArtifact.slides) {
       if (!isPlainRecord(slide)) continue
-      const slideHeadings: string[] = []
-      pushTrimmedStringField(slideHeadings, slide.shortTitle)
-      pushTrimmedStringField(slideHeadings, slide.title)
-      pushTrimmedStringField(slideHeadings, slide.focalHeading)
-      pushTrimmedStringField(slideHeadings, slide.focalExpression)
-      if (slideHeadings.length > 0) {
-        subGroups.push(slideHeadings)
-      }
-      const slideTitleAnchor = slideHeadings[0]
-      for (const copyField of [slide.speakerNotes, slide.fallbackText]) {
-        if (typeof copyField === 'string' && copyField.trim().length > 0) {
-          subGroups.push(slideTitleAnchor ? [slideTitleAnchor, copyField.trim()] : [copyField.trim()])
-        }
-      }
-      if (Array.isArray(slide.takeaways)) {
-        for (const takeaway of slide.takeaways) {
-          if (typeof takeaway === 'string' && takeaway.trim().length > 0) {
-            subGroups.push(slideTitleAnchor ? [slideTitleAnchor, takeaway.trim()] : [takeaway.trim()])
-          }
-        }
+      const slideVisibleText = extractOrderedSlideVisibleText(slide)
+      if (slideVisibleText.length > 0) {
+        subGroups.push(slideVisibleText)
       }
     }
   }
@@ -966,10 +1035,9 @@ export function assertMultimodalHeadingBoundaryClean(
         'Multimodal studio full heading boundary',
       )
     }
-    const titleOnlyAnchor = anchor.slice(0, 1)
     for (const group of subGroups) {
       assertCombinedMultimodalStandard20Clean(
-        [subjectTitle, milestoneTitle, ...titleOnlyAnchor, ...group],
+        [subjectTitle, milestoneTitle, ...anchor, ...group],
         'Multimodal studio artifact sub-heading boundary',
       )
     }
@@ -1757,7 +1825,7 @@ export function projectSafeSlideGuide(
       })),
     }
 
-    assertMultimodalStandard20Clean(projected, 'Projected visual slide guide')
+    assertCombinedMultimodalStandard20Clean(projected, 'Projected visual slide guide')
     return {
       status: 'ready',
       data: projected,
@@ -2477,9 +2545,62 @@ export function projectSafeMaintenanceDrillDeck(
 // Quota Evaluation, Chapter/Citation Mapping & SM-2 Helpers
 // ============================================================================
 
+export function createHtmlAudioMediaAdapter(audioEl: HTMLAudioElement): MultimodalAudioMediaAdapter {
+  return {
+    play: () => {
+      if (typeof audioEl.play !== 'function') return undefined
+      return audioEl.play()
+    },
+    pause: () => {
+      if (typeof audioEl.pause === 'function') {
+        audioEl.pause()
+      }
+    },
+    load: () => {
+      if (typeof audioEl.load === 'function') {
+        audioEl.load()
+      }
+    },
+    setSrc: (src: string | null) => {
+      if (src) {
+        if (audioEl.getAttribute('src') !== src) {
+          audioEl.setAttribute('src', src)
+        }
+      }
+      else {
+        audioEl.removeAttribute('src')
+      }
+    },
+    getSrc: () => audioEl.getAttribute('src'),
+    setCurrentTime: (seconds: number) => {
+      try {
+        audioEl.currentTime = seconds
+      }
+      catch {
+        // Ignore unready / non-writable media environments
+      }
+    },
+    getCurrentTime: () => (Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0),
+    setPlaybackRate: (rate: number) => {
+      try {
+        audioEl.playbackRate = rate
+      }
+      catch {
+        // Ignore unready / non-writable media environments
+      }
+    },
+    getPlaybackRate: () => (Number.isFinite(audioEl.playbackRate) ? audioEl.playbackRate : 1),
+  }
+}
+
+export function resolveRequiredLectureMinutes(lecture: PublicMilestoneLecture): number {
+  return Math.max(1, Math.ceil(resolveLectureDurationSeconds(lecture) / 60))
+}
+
 export function evaluateSafeAudioQuota(
   quotaInput: AudioMilestoneQuotaInput | null | undefined,
   checkingAccess: boolean,
+  projectedLecture?: PublicMilestoneLecture | null,
 ): MultimodalAudioQuotaView {
   if (checkingAccess) {
     return {
@@ -2496,9 +2617,59 @@ export function evaluateSafeAudioQuota(
     }
   }
 
-  const result = evaluateAudioMilestoneQuota(quotaInput ?? null)
+  if (!projectedLecture || projectedLecture.availability !== 'available') {
+    return {
+      status: 'quota_exceeded',
+      canPlayAudio: false,
+      quotaExceeded: false,
+      pillText: 'Audio brief unavailable',
+      dotClass: 'bg-muted-foreground',
+      ctaLabel: 'Audio unavailable',
+      bannerTone: 'attention',
+      bannerTitle: 'Audio brief unavailable',
+      bannerCopy: 'Audio playback requires an available projected lecture. The Visual Slide Guide and Maintenance Drill stay ready.',
+      result: null,
+    }
+  }
+
+  const requiredLectureMinutes = resolveRequiredLectureMinutes(projectedLecture)
+  const effectiveQuotaInput: AudioMilestoneQuotaInput | null = quotaInput
+    ? {
+        ...quotaInput,
+        requestedDurationMinutes: requiredLectureMinutes,
+      }
+    : null
+
+  const result = evaluateAudioMilestoneQuota(effectiveQuotaInput)
 
   if (result.allowed) {
+    const suppliedRequested = quotaInput?.requestedDurationMinutes
+    if (
+      typeof suppliedRequested !== 'number'
+      || !Number.isSafeInteger(suppliedRequested)
+      || suppliedRequested !== requiredLectureMinutes
+    ) {
+      return {
+        status: 'quota_exceeded',
+        canPlayAudio: false,
+        quotaExceeded: true,
+        pillText: `Quota mismatch · ${requiredLectureMinutes} min lecture`,
+        dotClass: 'bg-destructive',
+        ctaLabel: 'Quota mismatch',
+        bannerTone: 'attention',
+        bannerTitle: 'Audio quota authorization mismatch',
+        bannerCopy: `Server-confirmed quota authorization does not match this ${requiredLectureMinutes}-minute lecture. The synced transcript, Visual Slide Guide, and Maintenance Drill stay ready.`,
+        result: Object.freeze({
+          ...result,
+          allowed: false,
+          reason: 'invalid_quota_input',
+          fundingSource: 'none',
+          remainingStudioMinutesAfter: result.remainingStudioMinutes,
+          remainingMediaPackMinutesAfter: result.remainingMediaPackMinutes,
+        }),
+      }
+    }
+
     const limit = quotaInput?.studioIncludedMinutesLimit ?? AUDIO_MILESTONE_LECTURE_LIMITS.studioMonthlyIncludedMinutes
     const pillText = result.fundingSource === 'studio_included'
       ? `${result.remainingStudioMinutes} / ${limit} min remaining · Studio`
@@ -2529,7 +2700,7 @@ export function evaluateSafeAudioQuota(
         ctaLabel: 'Quota exceeded',
         bannerTone: 'attention',
         bannerTitle: 'Monthly Studio audio quota exceeded',
-        bannerCopy: 'Your included monthly Studio audio minutes are used for this billing period. The synced transcript, Visual Slide Guide, and Maintenance Drill stay ready.',
+        bannerCopy: `This ${requiredLectureMinutes}-minute lecture requires more audio minutes than remain in your current allowance. The synced transcript, Visual Slide Guide, and Maintenance Drill stay ready.`,
         result,
       }
     }

@@ -276,7 +276,7 @@ const SAMPLE_AUDIO_T0: AudioMilestoneLecture = {
   targetDurationMinutes: 9,
   hostFormat: 'two_host_grounded',
   awardsMastery: false,
-  audioUrl: null,
+  audioUrl: 'https://media.budds.example.org/audio/bayes-m2.mp3',
   transcriptSegments: [
     {
       segmentIndex: 0,
@@ -642,20 +642,50 @@ describe('M4-05C Multimodal Studio real Chromium + WCAG 2.1 AA + Quiet Void Foli
             ).toBeGreaterThanOrEqual(44)
           }
 
+          if (scenario.name === 'audio-brief-active') {
+            const activeAudioAudit = await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="multimodal-audio-element"]')
+              return {
+                exists: Boolean(el),
+                preload: el?.getAttribute('preload') ?? null,
+                src: el?.getAttribute('src') ?? null,
+              }
+            })
+            expect(activeAudioAudit.exists).toBe(true)
+            expect(activeAudioAudit.preload).toBe('none')
+            expect(activeAudioAudit.src).toBe('https://media.budds.example.org/audio/bayes-m2.mp3')
+          }
+
+          if (scenario.name === 'audio-brief-quota-exceeded' || scenario.name === 'audio-brief-pending-access') {
+            const blockedAudioAudit = await page.evaluate(() => {
+              const el = document.querySelector('[data-testid="multimodal-audio-element"]')
+              return {
+                src: el?.getAttribute('src') ?? null,
+                html: document.body.innerHTML,
+              }
+            })
+            expect(blockedAudioAudit.src).toBeNull()
+            expect(blockedAudioAudit.html).not.toContain('media.budds.example.org')
+          }
+
           if (scenario.name === 'audio-brief-suppressed') {
             const suppressedAudit = await page.evaluate(() => ({
               title: document.querySelector('[data-testid="multimodal-suppression-title"]')?.textContent?.trim() ?? '',
               notice: document.querySelector('[data-testid="multimodal-suppression-notice"]')?.textContent?.trim() ?? '',
               bodyText: document.body.textContent ?? '',
+              bodyHtml: document.body.innerHTML,
               audioFrameCount: document.querySelectorAll('[data-testid="multimodal-audio-frame"]').length,
+              audioElementCount: document.querySelectorAll('[data-testid="multimodal-audio-element"]').length,
               sourcesCount: document.querySelectorAll('[data-testid="multimodal-audio-sources"]').length,
             }))
             expect(suppressedAudit.title).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.audio_milestone_lecture)
             expect(suppressedAudit.notice).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.audio_milestone_lecture)
             expect(suppressedAudit.audioFrameCount).toBe(0)
+            expect(suppressedAudit.audioElementCount).toBe(0)
             expect(suppressedAudit.sourcesCount).toBe(0)
             expect(suppressedAudit.bodyText).not.toContain('Why Rare Base Rates Outweigh High Test Sensitivity')
             expect(suppressedAudit.bodyText).not.toContain('Suppose a screening test catches')
+            expect(suppressedAudit.bodyHtml).not.toContain('media.budds.example.org')
           }
 
           if (screenshotDir && scenario.captureScreenshot) {
@@ -704,9 +734,12 @@ describe('M4-05C Multimodal Studio real Chromium + WCAG 2.1 AA + Quiet Void Foli
     expect(metrics.dockBg).toBe(metrics.bodyBg)
     expect(metrics.tablistCount).toBe(0)
 
-    // Keyboard ArrowRight / ArrowLeft stepping on Slide Guide
+    // Keyboard ArrowRight / ArrowLeft stepping scoped to Slide Guide pane (never hijacks mode switcher)
     await page.getByTestId('multimodal-mode-slides').click()
     await page.getByTestId('multimodal-slides-frame').waitFor({ state: 'visible' })
+    await page.keyboard.press('ArrowRight')
+    expect(await page.getByTestId('multimodal-slide-counter').textContent()).toContain('Slide 1 of 2')
+    await page.getByTestId('multimodal-slides-pane').focus()
     await page.keyboard.press('ArrowRight')
     expect(await page.getByTestId('multimodal-slide-counter').textContent()).toContain('Slide 2 of 2')
     await page.keyboard.press('ArrowLeft')

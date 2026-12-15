@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import {
   AlertTriangle,
   ChevronDown,
@@ -43,6 +43,7 @@ const props = defineProps<{
   checkingAccess: boolean
   controlsDisabled: boolean
   playbackDisabled: boolean
+  authorizedAudioUrl: string | null
   quotaView: MultimodalAudioQuotaView
   provenanceMeta: MultimodalProvenanceBadgeMeta
   highlightedCitation: number | null
@@ -53,6 +54,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  'bind-audio-element': [element: HTMLAudioElement | null]
+  'media-timeupdate': [currentTime: number]
+  'media-ended': []
+  'media-error': []
   'toggle-playback': []
   'skip-back': []
   'skip-forward': []
@@ -65,6 +70,7 @@ const emit = defineEmits<{
 const paneId = useId()
 const scrubberId = `${paneId}-audio-scrubber`
 const transcriptViewportRef = ref<HTMLElement | null>(null)
+const audioElementRef = ref<HTMLAudioElement | null>(null)
 
 const focusRingClass = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background'
 
@@ -102,6 +108,28 @@ watch(
   },
 )
 
+onMounted(() => {
+  emit('bind-audio-element', audioElementRef.value)
+})
+
+onBeforeUnmount(() => {
+  emit('bind-audio-element', null)
+})
+
+function handleAudioTimeUpdate(event: Event): void {
+  const target = event.target as HTMLAudioElement | null
+  if (!target || !Number.isFinite(target.currentTime)) return
+  emit('media-timeupdate', target.currentTime)
+}
+
+function handleAudioEnded(): void {
+  emit('media-ended')
+}
+
+function handleAudioError(): void {
+  emit('media-error')
+}
+
 function handleScrubInput(event: Event): void {
   if (props.playbackDisabled) return
   const target = event.target as HTMLInputElement | null
@@ -123,6 +151,18 @@ function handleDetailsToggle(event: Event): void {
     data-testid="multimodal-audio-pane"
     class="flex flex-col gap-4"
   >
+    <audio
+      ref="audioElementRef"
+      data-testid="multimodal-audio-element"
+      preload="none"
+      class="sr-only"
+      aria-hidden="true"
+      :src="authorizedAudioUrl ?? undefined"
+      @timeupdate="handleAudioTimeUpdate"
+      @ended="handleAudioEnded"
+      @error="handleAudioError"
+    />
+
     <!-- Server-confirmed pending access or quota exceeded banner -->
     <div
       v-if="quotaView.bannerTone"

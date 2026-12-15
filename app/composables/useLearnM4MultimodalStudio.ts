@@ -31,6 +31,7 @@ import {
   assertMultimodalHeadingBoundaryClean,
   buildSlideGuideFromActiveViewingLesson,
   computeMultimodalStudioFingerprint,
+  createHtmlAudioMediaAdapter,
   evaluateSafeAudioQuota,
   extractRawArtifactHeadingPairs,
   formatSpeakerRole,
@@ -51,6 +52,7 @@ import {
   validateSecondaryStudioText,
   type MultimodalAudioChapter,
   type MultimodalAudioChapterInput,
+  type MultimodalAudioMediaAdapter,
   type MultimodalAudioQuotaView,
   type MultimodalDrillDeckItem,
   type MultimodalDrillRatedEvent,
@@ -82,6 +84,7 @@ export interface UseLearnM4MultimodalStudioOptions {
   readonly initialMode?: MultimodalStudioMode
   readonly nowMs?: MaybeRefOrGetter<number | undefined>
   readonly playbackTickMs?: number
+  readonly mediaAdapter?: MultimodalAudioMediaAdapter | null
   readonly onModeChange?: (mode: MultimodalStudioMode) => void
   readonly onDrillRated?: (event: MultimodalDrillRatedEvent) => void
 }
@@ -143,7 +146,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   const oralTeachBackSuppressed = ref(false)
 
   // Quota state (server-confirmed via evaluateAudioMilestoneQuota)
-  const quotaView = shallowRef<MultimodalAudioQuotaView>(evaluateSafeAudioQuota(null, true))
+  const quotaView = shallowRef<MultimodalAudioQuotaView>(evaluateSafeAudioQuota(null, true, null))
 
   // Audio brief interactive state
   const isPlaying = ref(false)
@@ -163,6 +166,9 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   const lastRatingNote = ref('')
 
   let playbackTimer: ReturnType<typeof setInterval> | null = null
+  let boundAudioElement: HTMLAudioElement | null = null
+  let boundElementAdapter: MultimodalAudioMediaAdapter | null = null
+  let lastSyncedAudioSrc: string | null = null
   let lastAppliedModeFingerprints: Record<MultimodalStudioMode, string> = {
     audio: '',
     slides: '',
@@ -173,16 +179,133 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   let lastRatedCardId: string | null = null
   let lastKnownDrillCardIds = new Set<string>()
 
-  function stopPlayback(): void {
+  function getActiveMediaAdapter(): MultimodalAudioMediaAdapter | null {
+    return options.mediaAdapter ?? boundElementAdapter
+  }
+
+  function resolveAuthorizedAudioUrl(): string | null {
+    if (
+      lifecycle.value !== 'ready'
+      || activeMode.value !== 'audio'
+      || !quotaView.value.canPlayAudio
+      || !projectedLecture.value
+      || projectedLecture.value.availability !== 'available'
+    ) {
+      return null
+    }
+    return projectedLecture.value.audioUrl ?? null
+  }
+
+  function teardownMediaAdapter(
+    adapter: MultimodalAudioMediaAdapter,
+    clearSrc: boolean,
+    wasPlaying: boolean,
+  ): void {
+    const hasActiveSrc = lastSyncedAudioSrc !== null || adapter.getSrc() !== null
+    if (clearSrc) {
+      if (wasPlaying || hasActiveSrc) {
+        try {
+          adapter.pause()
+        }
+        catch {
+          // Fail-closed: never throw during media teardown
+        }
+        try {
+          adapter.setSrc(null)
+        }
+        catch {
+          // Ignore DOM cleanup errors
+        }
+        try {
+          adapter.load()
+        }
+        catch {
+          // Ignore media reload errors
+        }
+      }
+      return
+    }
+    if (wasPlaying || hasActiveSrc) {
+      try {
+        adapter.pause()
+      }
+      catch {
+        // Fail-closed: never throw during media pause
+      }
+    }
+  }
+
+  function teardownMedia(clearSrc: boolean, wasPlaying: boolean): void {
+    const adapters: MultimodalAudioMediaAdapter[] = []
+    if (options.mediaAdapter) adapters.push(options.mediaAdapter)
+    if (boundElementAdapter && boundElementAdapter !== options.mediaAdapter) {
+      adapters.push(boundElementAdapter)
+    }
+    for (const adapter of adapters) {
+      teardownMediaAdapter(adapter, clearSrc, wasPlaying)
+    }
+    if (clearSrc) {
+      lastSyncedAudioSrc = null
+    }
+  }
+
+  function syncAuthorizedMediaSource(): void {
+    const nextSrc = resolveAuthorizedAudioUrl()
+    if (!nextSrc) {
+      teardownMedia(true, isPlaying.value)
+      return
+    }
+    const adapter = getActiveMediaAdapter()
+    if (!adapter) return
+    if (lastSyncedAudioSrc !== nextSrc || adapter.getSrc() !== nextSrc) {
+      try {
+        adapter.setSrc(nextSrc)
+      }
+      catch {
+        // Ignore DOM src sync errors
+      }
+      lastSyncedAudioSrc = nextSrc
+    }
+    adapter.setPlaybackRate(playbackRate.value)
+  }
+
+  function stopPlayback(stopOptions?: { readonly clearSrc?: boolean }): void {
+    const wasPlaying = isPlaying.value
     if (playbackTimer !== null) {
       clearInterval(playbackTimer)
       playbackTimer = null
     }
     isPlaying.value = false
+    teardownMedia(stopOptions?.clearSrc === true, wasPlaying)
+  }
+
+  function bindAudioElement(el: HTMLAudioElement | null): void {
+    if (el === null) {
+      if (boundElementAdapter) {
+        teardownMediaAdapter(boundElementAdapter, true, isPlaying.value)
+      }
+      boundAudioElement = null
+      boundElementAdapter = null
+      if (!options.mediaAdapter) {
+        lastSyncedAudioSrc = null
+      }
+      return
+    }
+
+    if (boundAudioElement && boundAudioElement !== el && boundElementAdapter) {
+      teardownMediaAdapter(boundElementAdapter, true, isPlaying.value)
+    }
+    boundAudioElement = el
+    boundElementAdapter = createHtmlAudioMediaAdapter(el)
+    syncAuthorizedMediaSource()
+    const nextSrc = resolveAuthorizedAudioUrl()
+    if (nextSrc && currentSeconds.value > 0) {
+      boundElementAdapter.setCurrentTime(currentSeconds.value)
+    }
   }
 
   function resetAudioInteractiveState(): void {
-    stopPlayback()
+    stopPlayback({ clearSrc: true })
     currentSeconds.value = 0
     playbackRate.value = 1
     highlightedCitation.value = null
@@ -276,7 +399,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       wipeAllClientState()
       safeSubjectTitle.value = MULTIMODAL_DEFAULT_SUBJECT_TITLE
       safeMilestoneTitle.value = MULTIMODAL_DEFAULT_MILESTONE_TITLE
-      quotaView.value = evaluateSafeAudioQuota(null, true)
+      quotaView.value = evaluateSafeAudioQuota(null, true, null)
       lifecycle.value = 'disabled'
       lastEnabled = false
       lastLifecycle = 'disabled'
@@ -508,10 +631,10 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       }
     }
 
-    // 5. Evaluate Studio audio quota view
-    quotaView.value = evaluateSafeAudioQuota(rawQuotaInput, checkingAccess)
+    // 5. Evaluate Studio audio quota view bound strictly to actual projected lecture duration
+    quotaView.value = evaluateSafeAudioQuota(rawQuotaInput, checkingAccess, projectedLecture.value)
     if (!quotaView.value.canPlayAudio) {
-      stopPlayback()
+      stopPlayback({ clearSrc: true })
     }
 
     // 6. Resolve active mode suppression, empty, pending_access, or ready state
@@ -547,7 +670,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       if (transitioning) {
         controllerEpoch.value += 1
       }
-      stopPlayback()
+      stopPlayback({ clearSrc: true })
       // Synchronously clear opaque fingerprint and liveAnnouncement so zero stale source text persists
       templateFingerprint.value = ''
       liveAnnouncement.value = ''
@@ -583,6 +706,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       if (lastLifecycle !== nextState || templateFingerprint.value !== '') {
         controllerEpoch.value += 1
       }
+      stopPlayback({ clearSrc: true })
       templateFingerprint.value = ''
       liveAnnouncement.value = ''
       lifecycle.value = nextState
@@ -628,7 +752,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     templateFingerprint.value = nextActiveFingerprint
 
     if (checkingAccess) {
-      stopPlayback()
+      stopPlayback({ clearSrc: true })
       lifecycle.value = 'pending_access'
       lastLifecycle = 'pending_access'
       return
@@ -636,6 +760,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
     lifecycle.value = 'ready'
     lastLifecycle = 'ready'
+    syncAuthorizedMediaSource()
   }
 
   // Synchronous watcher using strictly opaque 128-bit fingerprints (`msfp_*`) so
@@ -709,7 +834,9 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
-      stopPlayback()
+      stopPlayback({ clearSrc: true })
+      boundAudioElement = null
+      boundElementAdapter = null
     })
   }
 
@@ -718,9 +845,12 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   const controlsDisabled = computed(() => lifecycle.value !== 'ready')
   const audioPlaybackDisabled = computed(() =>
     lifecycle.value !== 'ready'
+    || activeMode.value !== 'audio'
     || projectedLecture.value === null
+    || projectedLecture.value.availability !== 'available'
     || !quotaView.value.canPlayAudio,
   )
+  const authorizedAudioUrl = computed<string | null>(() => resolveAuthorizedAudioUrl())
 
   const activeProvenanceMeta = computed<MultimodalProvenanceBadgeMeta>(() => {
     if (activeMode.value === 'audio' && projectedLecture.value) {
@@ -793,7 +923,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (!isEnabled.value || lifecycle.value === 'unavailable') return
     if (!isValidMode(nextMode) || activeMode.value === nextMode) return
     if (nextMode !== 'audio') {
-      stopPlayback()
+      stopPlayback({ clearSrc: true })
     }
     highlightedCitation.value = null
     citationsOpen.value = false
@@ -803,12 +933,44 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   }
 
   // ---- Artifact 1: Audio Brief actions ----
-  function startPlaybackTimer(): void {
+  function startMediaPlayback(): void {
     stopPlayback()
     if (audioPlaybackDisabled.value) return
     const capturedEpoch = controllerEpoch.value
+    const src = resolveAuthorizedAudioUrl()
+    const adapter = getActiveMediaAdapter()
+
     isPlaying.value = true
     liveAnnouncement.value = `Playing audio brief at ${playbackRate.value === 1 ? '1.0' : playbackRate.value}x speed.`
+
+    if (src && adapter) {
+      try {
+        adapter.setSrc(src)
+        lastSyncedAudioSrc = src
+        adapter.setPlaybackRate(playbackRate.value)
+        adapter.setCurrentTime(currentSeconds.value)
+        const playResult = adapter.play()
+        if (playResult && typeof (playResult as Promise<void>).then === 'function') {
+          void (playResult as Promise<void>).catch(() => {
+            if (
+              controllerEpoch.value !== capturedEpoch
+              || lifecycle.value !== 'ready'
+              || activeMode.value !== 'audio'
+              || !isPlaying.value
+            ) {
+              return
+            }
+            stopPlayback()
+            liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
+          })
+        }
+      }
+      catch {
+        stopPlayback()
+        liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
+      }
+      return
+    }
 
     playbackTimer = setInterval(() => {
       if (
@@ -831,6 +993,39 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     }, playbackTickMs)
   }
 
+  function handleMediaTimeUpdate(rawSeconds: number): void {
+    if (
+      lifecycle.value !== 'ready'
+      || activeMode.value !== 'audio'
+      || !projectedLecture.value
+      || !quotaView.value.canPlayAudio
+    ) {
+      return
+    }
+    if (!Number.isFinite(rawSeconds) || rawSeconds < 0) return
+    currentSeconds.value = Math.max(0, Math.min(lectureDurationSeconds.value, rawSeconds))
+  }
+
+  function handleMediaEnded(): void {
+    if (lifecycle.value !== 'ready' || activeMode.value !== 'audio' || !projectedLecture.value) return
+    stopPlayback({ clearSrc: false })
+    currentSeconds.value = lectureDurationSeconds.value
+    liveAnnouncement.value = 'Audio brief playback completed.'
+  }
+
+  function handleMediaError(): void {
+    if (
+      lifecycle.value !== 'ready'
+      || activeMode.value !== 'audio'
+      || !quotaView.value.canPlayAudio
+      || !resolveAuthorizedAudioUrl()
+    ) {
+      return
+    }
+    stopPlayback({ clearSrc: false })
+    liveAnnouncement.value = 'Audio playback unavailable. The synced transcript remains ready.'
+  }
+
   function togglePlayback(): void {
     if (audioPlaybackDisabled.value) return
     if (isPlaying.value) {
@@ -841,7 +1036,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (currentSeconds.value >= lectureDurationSeconds.value) {
       currentSeconds.value = 0
     }
-    startPlaybackTimer()
+    startMediaPlayback()
   }
 
   function seekToSeconds(rawSeconds: number, announceCue = false): void {
@@ -849,6 +1044,10 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (!Number.isFinite(rawSeconds)) return
     const clamped = Math.max(0, Math.min(lectureDurationSeconds.value, Math.round(rawSeconds)))
     currentSeconds.value = clamped
+    const adapter = getActiveMediaAdapter()
+    if (resolveAuthorizedAudioUrl() && adapter) {
+      adapter.setCurrentTime(clamped)
+    }
     if (announceCue) {
       const segIdx = resolveActiveTranscriptSegmentIndex(projectedLecture.value.transcriptSegments, clamped)
       const seg = segIdx >= 0 ? projectedLecture.value.transcriptSegments[segIdx] : null
@@ -872,8 +1071,9 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (audioPlaybackDisabled.value || !isValidPlaybackRate(rate)) return
     playbackRate.value = rate
     liveAnnouncement.value = `Playback speed set to ${rate === 1 ? '1.0' : rate}x.`
-    if (isPlaying.value) {
-      startPlaybackTimer()
+    const adapter = getActiveMediaAdapter()
+    if (resolveAuthorizedAudioUrl() && adapter) {
+      adapter.setPlaybackRate(rate)
     }
   }
 
@@ -984,6 +1184,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     isEnabled,
     controlsDisabled,
     audioPlaybackDisabled,
+    authorizedAudioUrl,
     quotaView: computed(() => quotaView.value),
     activeProvenanceMeta,
     projectedLecture: computed(() => projectedLecture.value),
@@ -1020,6 +1221,10 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     activeDrillSm2Options,
     // Actions
     setMode,
+    bindAudioElement,
+    handleMediaTimeUpdate,
+    handleMediaEnded,
+    handleMediaError,
     togglePlayback,
     stopPlayback,
     seekToSeconds,

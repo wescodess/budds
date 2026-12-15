@@ -17,6 +17,7 @@ import {
   MULTIMODAL_FOOTER_NOTE,
   MULTIMODAL_UNGRADED_LABEL,
   type MultimodalAudioChapterInput,
+  type MultimodalAudioMediaAdapter,
   type MultimodalDrillRatedEvent,
   type MultimodalStudioMode,
 } from '~/utils/learn-m4-multimodal-ui'
@@ -43,6 +44,7 @@ const props = defineProps<{
   initialMode?: MultimodalStudioMode
   nowMs?: number
   playbackTickMs?: number
+  mediaAdapter?: MultimodalAudioMediaAdapter | null
 }>()
 
 const emit = defineEmits<{
@@ -77,6 +79,7 @@ const controller = useLearnM4MultimodalStudio({
   initialMode: props.initialMode,
   nowMs: () => props.nowMs,
   playbackTickMs: props.playbackTickMs,
+  mediaAdapter: props.mediaAdapter,
   onModeChange: mode => emit('mode-change', mode),
   onDrillRated: payload => emit('drill-rated', payload),
 })
@@ -445,6 +448,7 @@ defineExpose({
           :checking-access="checkingAccess"
           :controls-disabled="controller.controlsDisabled.value"
           :playback-disabled="controller.audioPlaybackDisabled.value"
+          :authorized-audio-url="controller.authorizedAudioUrl.value"
           :quota-view="controller.quotaView.value"
           :provenance-meta="controller.activeProvenanceMeta.value"
           :highlighted-citation="controller.highlightedCitation.value"
@@ -452,6 +456,10 @@ defineExpose({
           :oral-prompt="controller.projectedOralPrompt.value"
           :oral-feedback="controller.projectedOralFeedback.value"
           :oral-suppressed="controller.oralTeachBackSuppressed.value"
+          @bind-audio-element="controller.bindAudioElement($event)"
+          @media-timeupdate="controller.handleMediaTimeUpdate($event)"
+          @media-ended="controller.handleMediaEnded()"
+          @media-error="controller.handleMediaError()"
           @toggle-playback="controller.togglePlayback()"
           @skip-back="controller.skipBackward()"
           @skip-forward="controller.skipForward()"

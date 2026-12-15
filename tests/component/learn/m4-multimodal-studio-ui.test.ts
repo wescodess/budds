@@ -34,6 +34,7 @@ import {
   projectSafeOralTeachBackFeedback,
   projectSafeOralTeachBackPrompt,
   type MultimodalAudioChapterInput,
+  type MultimodalAudioMediaAdapter,
   type MultimodalDrillCardInputRecord,
   type MultimodalSlideGuideEnvelope,
   type MultimodalStudioMode,
@@ -422,6 +423,7 @@ function mountFolio(overrides: Partial<{
   initialMode: MultimodalStudioMode
   nowMs: number
   playbackTickMs: number
+  mediaAdapter: MultimodalAudioMediaAdapter | null
 }> = {}) {
   return mount(MultimodalStudioQuietVoidFolio, {
     attachTo: document.body,
@@ -443,6 +445,7 @@ function mountFolio(overrides: Partial<{
       initialMode: overrides.initialMode ?? 'audio',
       nowMs: overrides.nowMs ?? BASE_NOW_MS,
       playbackTickMs: overrides.playbackTickMs ?? 100,
+      mediaAdapter: overrides.mediaAdapter ?? null,
     },
   })
 }
@@ -565,34 +568,58 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(wrapper.get('[data-testid="multimodal-quota-pill"]').text()).toContain('84 / 120 min remaining · Studio')
       expect(wrapper.findAll('[role="tablist"]')).toHaveLength(0)
 
+      const audioEl = wrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      const playSpy = vi.spyOn(audioEl, 'play').mockImplementation(() => Promise.resolve())
+      const pauseSpy = vi.spyOn(audioEl, 'pause').mockImplementation(() => undefined)
+      expect(audioEl.getAttribute('preload')).toBe('none')
+      expect(audioEl.getAttribute('src')).toBe('https://media.budds.example.org/audio/bayes-m2.mp3')
+
       // Cue click seeks directly to segment 2 (105s) and highlights it
       await wrapper.get('[data-testid="multimodal-audio-cue-btn-2"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-audio-cue-2"]').attributes('data-active')).toBe('true')
       expect(wrapper.get('[data-testid="multimodal-audio-time-readout"]').text()).toContain('01:45')
       expect(wrapper.get('[data-testid="multimodal-live-region"]').text()).toContain('01:45')
+      expect(audioEl.currentTime).toBe(105)
 
       // Skip forward +15s -> 120s (02:00), skip back -15s -> 105s (01:45)
       await wrapper.get('[data-testid="multimodal-audio-skip-forward"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-audio-time-readout"]').text()).toContain('02:00')
+      expect(audioEl.currentTime).toBe(120)
       await wrapper.get('[data-testid="multimodal-audio-skip-back"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-audio-time-readout"]').text()).toContain('01:45')
+      expect(audioEl.currentTime).toBe(105)
 
-      // Set playback speed to 1.5x and play for 2 ticks -> advances 3s (108s = 01:48)
+      // Set playback speed to 1.5x and play -> real <audio> element receives playbackRate, currentTime, and play()
       await wrapper.get('[data-testid="multimodal-audio-speed-1.5"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-audio-speed-1.5"]').attributes('aria-pressed')).toBe('true')
+      expect(audioEl.playbackRate).toBe(1.5)
       await wrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-audio-play"]').text()).toContain('Pause')
-      vi.advanceTimersByTime(210)
+      expect(playSpy).toHaveBeenCalledTimes(1)
+
+      // Media timeupdate advances synced readout & transcript highlight cleanly (108s = 01:48)
+      audioEl.currentTime = 108
+      audioEl.dispatchEvent(new Event('timeupdate'))
       await nextTick()
       expect(wrapper.get('[data-testid="multimodal-audio-time-readout"]').text()).toContain('01:48')
 
-      // Scrub to 60s -> active cue becomes segment 1 (52..105)
+      // Scrub to 60s -> updates audioEl.currentTime and highlights segment 1 (52..105)
       await wrapper.get('[data-testid="multimodal-audio-scrubber"]').setValue('60')
+      expect(audioEl.currentTime).toBe(60)
       expect(wrapper.get('[data-testid="multimodal-audio-cue-1"]').attributes('data-active')).toBe('true')
 
-      // Pause cleanly
+      // Pause cleanly invokes audioEl.pause()
       await wrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(pauseSpy).toHaveBeenCalled()
       expect(wrapper.get('[data-testid="multimodal-audio-play"]').text()).toContain('Play')
+
+      // Ended event stops playback and announces completion
+      await wrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(wrapper.vm.controller.isPlaying.value).toBe(true)
+      audioEl.dispatchEvent(new Event('ended'))
+      await nextTick()
+      expect(wrapper.vm.controller.isPlaying.value).toBe(false)
+      expect(wrapper.get('[data-testid="multimodal-live-region"]').text()).toContain('completed')
 
       // Click citation [2] -> opens Sources disclosure and highlights citation 2
       await wrapper.get('[data-testid="multimodal-audio-cite-2-2"]').trigger('click')
@@ -646,6 +673,204 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(freeTierWrapper.get('[data-testid="multimodal-quota-banner"]').text()).toContain('Studio tier or media pack required')
       expect(freeTierWrapper.get('[data-testid="multimodal-audio-play"]').attributes('disabled')).toBeDefined()
       expect(freeTierWrapper.get('[data-testid="multimodal-audio-play"]').text()).toContain('Studio required')
+      expect(freeTierWrapper.get('[data-testid="multimodal-audio-element"]').attributes('src')).toBeUndefined()
+    })
+
+    it('binds Studio audio quota authorization strictly to projected lecture duration and stops playback on live lecture swap or quota drop (Invariant 2)', async () => {
+      // 1. 9-minute (540s) lecture with only 2 remaining Studio minutes & quotaInput.requestedDurationMinutes: 2 MUST NOT play
+      const underAuthorizedWrapper = mountFolio({
+        audioLecture: buildSampleAudioLecture('T0'), // targetDurationMinutes: 9 (540s)
+        quotaInput: buildQuotaInput({
+          requestedDurationMinutes: 2,
+          studioIncludedMinutesLimit: 120,
+          studioMinutesUsedThisPeriod: 118, // only 2 minutes remaining
+        }),
+      })
+
+      expect(underAuthorizedWrapper.vm.controller.quotaView.value.canPlayAudio).toBe(false)
+      expect(underAuthorizedWrapper.vm.controller.audioPlaybackDisabled.value).toBe(true)
+      expect(underAuthorizedWrapper.get('[data-testid="multimodal-audio-play"]').attributes('disabled')).toBeDefined()
+      expect(underAuthorizedWrapper.get('[data-testid="multimodal-quota-banner"]').text()).toContain('Monthly Studio audio quota exceeded')
+      expect(underAuthorizedWrapper.get('[data-testid="multimodal-audio-element"]').attributes('src')).toBeUndefined()
+      expect(underAuthorizedWrapper.html()).not.toContain('media.budds.example.org')
+
+      await underAuthorizedWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      underAuthorizedWrapper.vm.controller.togglePlayback()
+      expect(underAuthorizedWrapper.vm.controller.isPlaying.value).toBe(false)
+
+      // 2. 9-minute lecture with ample remaining minutes (84 min) but mismatched requestedDurationMinutes: 2 MUST NOT play
+      const mismatchedWrapper = mountFolio({
+        audioLecture: buildSampleAudioLecture('T0'),
+        quotaInput: buildQuotaInput({
+          requestedDurationMinutes: 2,
+          studioIncludedMinutesLimit: 120,
+          studioMinutesUsedThisPeriod: 36,
+        }),
+      })
+      expect(mismatchedWrapper.vm.controller.quotaView.value.canPlayAudio).toBe(false)
+      expect(mismatchedWrapper.get('[data-testid="multimodal-audio-play"]').attributes('disabled')).toBeDefined()
+      expect(mismatchedWrapper.get('[data-testid="multimodal-quota-banner"]').text()).toContain('Audio quota authorization mismatch')
+      expect(mismatchedWrapper.get('[data-testid="multimodal-audio-element"]').attributes('src')).toBeUndefined()
+      mismatchedWrapper.vm.controller.togglePlayback()
+      expect(mismatchedWrapper.vm.controller.isPlaying.value).toBe(false)
+
+      // 3. Live lecture swap from an authorized 2-min lecture to a 9-min lecture synchronously stops playback & strips <audio> src
+      const shortLecture = buildSampleAudioLecture('T0')
+      shortLecture.lectureId = 'lec-bayes-short-2m'
+      shortLecture.targetDurationMinutes = 2
+      shortLecture.audioUrl = 'https://media.budds.example.org/audio/bayes-2m.mp3'
+      shortLecture.transcriptSegments = [
+        {
+          segmentIndex: 0,
+          speaker: 'host_a',
+          startSeconds: 0,
+          endSeconds: 60,
+          text: 'At 1% prevalence, false positives outnumber true positives roughly five to one.',
+          citedSourceUrls: [SOURCE_URL_1],
+        },
+        {
+          segmentIndex: 1,
+          speaker: 'host_b',
+          startSeconds: 60,
+          endSeconds: 115,
+          text: 'Odds multiplication shows why specificity drives rare-event precision.',
+          citedSourceUrls: [SOURCE_URL_2],
+        },
+      ]
+
+      const swapWrapper = mountFolio({
+        audioLecture: shortLecture,
+        audioChapters: [{ id: 'ch-short', title: 'Short overview', startSeconds: 0, endSeconds: 115 }],
+        quotaInput: buildQuotaInput({
+          requestedDurationMinutes: 2,
+          studioIncludedMinutesLimit: 120,
+          studioMinutesUsedThisPeriod: 118, // 2 min remaining: enough for 2-min lecture, NOT 9-min lecture
+        }),
+      })
+
+      const swapAudioEl = swapWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      const playSpy = vi.spyOn(swapAudioEl, 'play').mockImplementation(() => Promise.resolve())
+      const pauseSpy = vi.spyOn(swapAudioEl, 'pause').mockImplementation(() => undefined)
+      const loadSpy = vi.spyOn(swapAudioEl, 'load').mockImplementation(() => undefined)
+
+      expect(swapWrapper.vm.controller.quotaView.value.canPlayAudio).toBe(true)
+      expect(swapAudioEl.getAttribute('src')).toBe('https://media.budds.example.org/audio/bayes-2m.mp3')
+      await swapWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(playSpy).toHaveBeenCalledTimes(1)
+      expect(swapWrapper.vm.controller.isPlaying.value).toBe(true)
+
+      // Swap live to the 9-minute lecture -> synchronously stops playback, strips src, calls load()
+      await swapWrapper.setProps({
+        audioLecture: buildSampleAudioLecture('T0'),
+        audioChapters: buildSampleChapters(),
+      })
+      expect(swapWrapper.vm.controller.isPlaying.value).toBe(false)
+      expect(swapWrapper.vm.controller.quotaView.value.canPlayAudio).toBe(false)
+      expect(pauseSpy).toHaveBeenCalled()
+      expect(loadSpy).toHaveBeenCalled()
+      expect(swapAudioEl.getAttribute('src')).toBeNull()
+      expect(swapWrapper.html()).not.toContain('media.budds.example.org')
+      expect(swapWrapper.get('[data-testid="multimodal-audio-play"]').attributes('disabled')).toBeDefined()
+    })
+
+    it('synchronously pauses, strips src, and calls load() on <audio> across withdrawal, enabled=false, quota exceeded, mode switch, and rejected play() (Invariant 4)', async () => {
+      // 1. Rejected HTMLAudioElement.play() fails gracefully without crashing or unhandled rejection
+      const rejectWrapper = mountFolio()
+      const rejectAudioEl = rejectWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      vi.spyOn(rejectAudioEl, 'play').mockImplementation(() => Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError')))
+      vi.spyOn(rejectAudioEl, 'pause').mockImplementation(() => undefined)
+      await rejectWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      await Promise.resolve()
+      await nextTick()
+      expect(rejectWrapper.vm.controller.isPlaying.value).toBe(false)
+      expect(rejectWrapper.get('[data-testid="multimodal-live-region"]').text()).toContain('synced transcript remains ready')
+
+      // 2. Canonical rights withdrawal synchronously calls pause(), removes src, calls load(), leaving ZERO audioUrl in DOM
+      const withdrawWrapper = mountFolio()
+      const withdrawAudioEl = withdrawWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      vi.spyOn(withdrawAudioEl, 'play').mockImplementation(() => Promise.resolve())
+      const withdrawPauseSpy = vi.spyOn(withdrawAudioEl, 'pause').mockImplementation(() => undefined)
+      const withdrawLoadSpy = vi.spyOn(withdrawAudioEl, 'load').mockImplementation(() => undefined)
+      expect(withdrawAudioEl.getAttribute('src')).toBe('https://media.budds.example.org/audio/bayes-m2.mp3')
+
+      await withdrawWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(withdrawWrapper.vm.controller.isPlaying.value).toBe(true)
+
+      await withdrawWrapper.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      expect(withdrawPauseSpy).toHaveBeenCalled()
+      expect(withdrawLoadSpy).toHaveBeenCalled()
+      expect(withdrawAudioEl.getAttribute('src')).toBeNull()
+      expect(withdrawWrapper.html()).not.toContain('media.budds.example.org')
+
+      // 3. enabled: true -> false synchronously pauses, strips src, calls load(), leaving ZERO audioUrl in DOM
+      const disableWrapper = mountFolio()
+      const disableAudioEl = disableWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      vi.spyOn(disableAudioEl, 'play').mockImplementation(() => Promise.resolve())
+      const disablePauseSpy = vi.spyOn(disableAudioEl, 'pause').mockImplementation(() => undefined)
+      const disableLoadSpy = vi.spyOn(disableAudioEl, 'load').mockImplementation(() => undefined)
+      await disableWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+
+      await disableWrapper.setProps({ enabled: false })
+      expect(disablePauseSpy).toHaveBeenCalled()
+      expect(disableLoadSpy).toHaveBeenCalled()
+      expect(disableAudioEl.getAttribute('src')).toBeNull()
+      expect(disableWrapper.html()).not.toContain('media.budds.example.org')
+
+      // 4. Quota exceeded synchronously pauses, strips src, calls load(), leaving ZERO audioUrl in DOM while pane stays mounted
+      const quotaDropWrapper = mountFolio()
+      const quotaAudioEl = quotaDropWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      vi.spyOn(quotaAudioEl, 'play').mockImplementation(() => Promise.resolve())
+      const quotaPauseSpy = vi.spyOn(quotaAudioEl, 'pause').mockImplementation(() => undefined)
+      const quotaLoadSpy = vi.spyOn(quotaAudioEl, 'load').mockImplementation(() => undefined)
+      await quotaDropWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(quotaDropWrapper.vm.controller.isPlaying.value).toBe(true)
+
+      await quotaDropWrapper.setProps({
+        quotaInput: buildQuotaInput({ studioMinutesUsedThisPeriod: 120 }),
+      })
+      expect(quotaDropWrapper.vm.controller.isPlaying.value).toBe(false)
+      expect(quotaPauseSpy).toHaveBeenCalled()
+      expect(quotaLoadSpy).toHaveBeenCalled()
+      expect(quotaAudioEl.getAttribute('src')).toBeNull()
+      expect(quotaDropWrapper.html()).not.toContain('media.budds.example.org')
+
+      // 5. Mode switch away from 'audio' synchronously pauses, strips src, calls load(), leaving ZERO audioUrl in DOM
+      const modeWrapper = mountFolio()
+      const modeAudioEl = modeWrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      vi.spyOn(modeAudioEl, 'play').mockImplementation(() => Promise.resolve())
+      const modePauseSpy = vi.spyOn(modeAudioEl, 'pause').mockImplementation(() => undefined)
+      const modeLoadSpy = vi.spyOn(modeAudioEl, 'load').mockImplementation(() => undefined)
+      await modeWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+
+      await modeWrapper.get('[data-testid="multimodal-mode-slides"]').trigger('click')
+      expect(modePauseSpy).toHaveBeenCalled()
+      expect(modeLoadSpy).toHaveBeenCalled()
+      expect(modeAudioEl.getAttribute('src')).toBeNull()
+      expect(modeWrapper.html()).not.toContain('media.budds.example.org')
+
+      // 6. Injectable mediaAdapter receives full transport lifecycle cleanly
+      const adapterState = { src: null as string | null, currentTime: 0, playbackRate: 1 }
+      const customAdapter: MultimodalAudioMediaAdapter = {
+        play: vi.fn(() => Promise.resolve()),
+        pause: vi.fn(),
+        load: vi.fn(),
+        setSrc: vi.fn((src) => { adapterState.src = src }),
+        getSrc: () => adapterState.src,
+        setCurrentTime: vi.fn((seconds) => { adapterState.currentTime = seconds }),
+        getCurrentTime: () => adapterState.currentTime,
+        setPlaybackRate: vi.fn((rate) => { adapterState.playbackRate = rate }),
+        getPlaybackRate: () => adapterState.playbackRate,
+      }
+      const adapterWrapper = mountFolio({ mediaAdapter: customAdapter })
+      expect(customAdapter.setSrc).toHaveBeenCalledWith('https://media.budds.example.org/audio/bayes-m2.mp3')
+      await adapterWrapper.get('[data-testid="multimodal-audio-speed-1.25"]').trigger('click')
+      expect(customAdapter.setPlaybackRate).toHaveBeenCalledWith(1.25)
+      await adapterWrapper.get('[data-testid="multimodal-audio-play"]').trigger('click')
+      expect(customAdapter.play).toHaveBeenCalledTimes(1)
+      await adapterWrapper.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      expect(customAdapter.pause).toHaveBeenCalled()
+      expect(customAdapter.setSrc).toHaveBeenLastCalledWith(null)
+      expect(customAdapter.load).toHaveBeenCalled()
     })
   })
 
@@ -661,13 +886,26 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       await wrapper.get('[data-testid="multimodal-slide-next"]').trigger('click')
       expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 2 of 3')
 
-      // ArrowRight steps to Slide 3, ArrowLeft steps back to Slide 2
+      // ArrowRight / ArrowLeft scoped to slide study surface container
+      const slidePane = wrapper.get('[data-testid="multimodal-slides-pane"]')
+      ;(slidePane.element as HTMLElement).focus()
+      await slidePane.trigger('keydown', { key: 'ArrowRight' })
+      expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 3 of 3')
+      await slidePane.trigger('keydown', { key: 'ArrowLeft' })
+      expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 2 of 3')
+
+      // Guard: window-level ArrowRight and controls outside the slide pane MUST NOT hijack slides
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
       await nextTick()
-      expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 3 of 3')
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))
+      expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 2 of 3')
+
+      const externalButton = document.createElement('button')
+      document.body.appendChild(externalButton)
+      externalButton.focus()
+      externalButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
       await nextTick()
       expect(wrapper.get('[data-testid="multimodal-slide-counter"]').text()).toContain('Slide 2 of 3')
+      externalButton.remove()
 
       // Guard: typing inside an <input> must NOT hijack ArrowLeft/ArrowRight
       const externalInput = document.createElement('input')
@@ -1186,6 +1424,81 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       await wChap.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
       expect(wChap.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
       expect(wChap.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+    })
+
+    it('rejects split #20 disclosure across milestoneTitle + slide diagramItems label/value/detail AND milestoneTitle + focalHeading + speakerNotes BEFORE withdrawal suppression (P1 G-03)', async () => {
+      // 1. Exact repro 1: milestoneTitle ("correct") + slide diagram node label ("answer is B")
+      const diagramLabelSlides = buildSampleSlideGuide('T0')
+      diagramLabelSlides.slides[0]!.diagramItems[0] = {
+        ...diagramLabelSlides.slides[0]!.diagramItems[0]!,
+        label: 'answer is B',
+      }
+      const wDiagramLabel = mountFolio({
+        initialMode: 'slides',
+        subjectTitle: 'Probability & Bayesian Reasoning',
+        milestoneTitle: 'correct',
+        slideGuide: diagramLabelSlides,
+      })
+      expect(wDiagramLabel.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wDiagramLabel.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wDiagramLabel.vm.controller.projectedSlideGuide.value).toBeNull()
+      expect(wDiagramLabel.vm.controller.projectedLecture.value).toBeNull()
+      expect(wDiagramLabel.vm.controller.projectedDrillDeck.value).toBeNull()
+      expect(wDiagramLabel.vm.controller.templateFingerprint.value).toBe('')
+      expect(wDiagramLabel.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wDiagramLabel.text()).not.toContain('answer is B')
+
+      // With subsequent canonical rights withdrawal: MUST remain unavailable / disclosure_rejected
+      await wDiagramLabel.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
+      expect(wDiagramLabel.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wDiagramLabel.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wDiagramLabel.vm.controller.templateFingerprint.value).toBe('')
+      expect(wDiagramLabel.text()).not.toContain('answer is B')
+
+      // 2. Exact repro 2: milestoneTitle ("an") + slide focalHeading ("swer") + slide speakerNotes ("_key: B because prevalence is low.")
+      const tripleSplitSlides = buildSampleSlideGuide('T0')
+      tripleSplitSlides.slides[0]!.focalHeading = 'swer'
+      tripleSplitSlides.slides[0]!.speakerNotes = '_key: B because prevalence is low.'
+      const wTripleSplit = mountFolio({
+        initialMode: 'slides',
+        subjectTitle: 'Probability & Bayesian Reasoning',
+        milestoneTitle: 'an',
+        slideGuide: tripleSplitSlides,
+      })
+      expect(wTripleSplit.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wTripleSplit.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wTripleSplit.vm.controller.projectedSlideGuide.value).toBeNull()
+      expect(wTripleSplit.vm.controller.projectedLecture.value).toBeNull()
+      expect(wTripleSplit.vm.controller.projectedDrillDeck.value).toBeNull()
+      expect(wTripleSplit.vm.controller.templateFingerprint.value).toBe('')
+      expect(wTripleSplit.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wTripleSplit.text()).not.toContain('_key: B')
+      expect(wTripleSplit.text()).not.toContain('swer')
+
+      // With subsequent canonical rights withdrawal: MUST remain unavailable / disclosure_rejected
+      await wTripleSplit.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
+      expect(wTripleSplit.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wTripleSplit.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wTripleSplit.vm.controller.templateFingerprint.value).toBe('')
+      expect(wTripleSplit.text()).not.toContain('_key: B')
+
+      // 3. Diagram detail + value split across milestoneTitle ("an") + diagramItem value ("swer") + diagramItem detail ("_key: B")
+      const diagramDetailSlides = buildSampleSlideGuide('T0')
+      diagramDetailSlides.slides[1]!.diagramItems[1] = {
+        ...diagramDetailSlides.slides[1]!.diagramItems[1]!,
+        value: 'swer',
+        detail: '_key: B under rare prevalence',
+      }
+      const wDiagramDetail = mountFolio({
+        initialMode: 'slides',
+        subjectTitle: 'Probability & Bayesian Reasoning',
+        milestoneTitle: 'an',
+        slideGuide: diagramDetailSlides,
+      })
+      expect(wDiagramDetail.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wDiagramDetail.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wDiagramDetail.vm.controller.templateFingerprint.value).toBe('')
+      expect(wDiagramDetail.text()).not.toContain('_key: B')
     })
 
     it('produces strictly opaque 128-bit msfp_* fingerprints containing zero raw substrings', () => {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import {
   ChevronDown,
   ChevronLeft,
@@ -34,6 +34,7 @@ const emit = defineEmits<{
   'update-citations-open': [open: boolean]
 }>()
 
+const paneRootRef = ref<HTMLElement | null>(null)
 const prevButtonRef = ref<HTMLButtonElement | null>(null)
 const nextButtonRef = ref<HTMLButtonElement | null>(null)
 
@@ -84,9 +85,11 @@ function isTypingOrArrowControlTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="slider"]'))
 }
 
-function handleWindowKeydown(event: KeyboardEvent): void {
+function handlePaneKeydown(event: KeyboardEvent): void {
   if (props.controlsDisabled || event.defaultPrevented) return
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  const pane = paneRootRef.value
+  if (!pane || !(event.target instanceof Node) || !pane.contains(event.target)) return
   if (isTypingOrArrowControlTarget(event.target)) return
 
   if (event.key === 'ArrowLeft' && !isFirstSlide.value) {
@@ -98,18 +101,6 @@ function handleWindowKeydown(event: KeyboardEvent): void {
     emit('next-slide')
   }
 }
-
-onMounted(() => {
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleWindowKeydown)
-  }
-})
-
-onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleWindowKeydown)
-  }
-})
 
 async function handlePreviousClick(): Promise<void> {
   if (props.controlsDisabled || isFirstSlide.value) return
@@ -145,8 +136,11 @@ function handleDetailsToggle(event: Event): void {
 <template>
   <div
     v-if="currentSlide"
+    ref="paneRootRef"
+    tabindex="-1"
     data-testid="multimodal-slides-pane"
-    class="flex flex-col gap-4"
+    class="flex flex-col gap-4 focus-visible:outline-none"
+    @keydown="handlePaneKeydown"
   >
     <div
       v-if="checkingAccess"
