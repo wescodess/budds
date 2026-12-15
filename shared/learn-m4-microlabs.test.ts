@@ -826,4 +826,123 @@ describe('G-01 Canonical rights-withdrawal fail-closed projection (projectPublic
     expect(suppressedT2.accessibleFallback).toBeNull()
     expect(suppressedT2.provenanceLabel).toBe(MICROLAB_T2_PROVENANCE_LABEL)
   })
+
+  test('Stage 0 regressions: queryless tombstones suppress query-bearing deps, sorted query params match, and fragments/default ports match', () => {
+    const t0Template = buildRightsDependentTemplate('T0', 'bfs-queue-traversal')
+
+    // 1. Query-stripped canonical tombstone must suppress query-bearing dependency `?v=2`.
+    const suppressedByQueryless = projectPublicMicroLabTemplate(t0Template, [
+      'https://open-algorithms.example.org/chapters/queues',
+    ])
+    expect(suppressedByQueryless.availability).toBe('source_withdrawn_suppressed')
+    expect(suppressedByQueryless.withdrawnSourceCount).toBe(1)
+    expect(suppressedByQueryless.spec).toBeNull()
+    expect(suppressedByQueryless.accessibleFallback).toBeNull()
+
+    // 2. Fragment and explicit default port `:443` on withdrawn URL suppress cleanly.
+    const suppressedByPortFragment = projectPublicMicroLabTemplate(t0Template, [
+      'https://open-algorithms.example.org:443/chapters/queues#section-2',
+    ])
+    expect(suppressedByPortFragment.availability).toBe('source_withdrawn_suppressed')
+    expect(suppressedByPortFragment.spec).toBeNull()
+
+    // 3. Reordered query parameters (`?b=2&a=1` vs `?a=1&b=2`) match cleanly.
+    const multiQueryTemplate = {
+      ...t0Template,
+      sourceDependencies: [
+        {
+          canonicalUrl: 'https://open-algorithms.example.org/chapters/queues?a=1&b=2',
+          license: 'CC-BY-4.0',
+          attribution: 'Open Algorithms Collective',
+        },
+      ],
+    }
+    const suppressedByReorderedQuery = projectPublicMicroLabTemplate(multiQueryTemplate, [
+      'https://open-algorithms.example.org/chapters/queues?b=2&a=1',
+    ])
+    expect(suppressedByReorderedQuery.availability).toBe('source_withdrawn_suppressed')
+    expect(suppressedByReorderedQuery.spec).toBeNull()
+  })
+
+  test('Stage 0 regressions: subnormal Monte Carlo bounds, subnormal Bayes prior overflow, null Monte Carlo overrides, and pow 0^0/0^-1/10^1000', () => {
+    // 1. Subnormal uniform span must never yield NaN bin indices or drop trials.
+    const subnormalMc = evaluateProbabilityBayesSimulator({
+      engine: 'probability_bayes_simulator',
+      mode: 'monte_carlo_distribution',
+      variableLabel: 'Subnormal uniform span',
+      distribution: { kind: 'uniform', min: 0, max: Number.MIN_VALUE },
+      trials: 128,
+      bins: 32,
+      seed: 42,
+    })
+    expect(subnormalMc.mode).toBe('monte_carlo_distribution')
+    if (subnormalMc.mode === 'monte_carlo_distribution') {
+      const totalCount = subnormalMc.histogram.reduce((sum, bin) => sum + bin.count, 0)
+      expect(totalCount).toBe(128)
+      expect(subnormalMc.histogram.every(bin => Number.isFinite(bin.count) && Number.isFinite(bin.relativeFrequency))).toBe(true)
+    }
+
+    // 2. Explicit null Monte Carlo override must fail validation instead of silently falling back.
+    expect(() => evaluateProbabilityBayesSimulator({
+      engine: 'probability_bayes_simulator',
+      mode: 'monte_carlo_distribution',
+      variableLabel: 'Null override guard',
+      distribution: { kind: 'bernoulli', p: 0.5 },
+      trials: 64,
+      bins: 8,
+      seed: 7,
+    }, { trials: null as unknown as number })).toThrow()
+
+    // 3. Subnormal discrete Bayes prior must emit null (never Infinity) for bayesFactorVsPrior.
+    const subnormalBayes = evaluateProbabilityBayesSimulator({
+      engine: 'probability_bayes_simulator',
+      mode: 'discrete_bayes',
+      evidenceLabel: 'Rare signal',
+      hypotheses: [
+        { id: 'h1', label: 'Baseline', prior: 1, likelihood: 0 },
+        { id: 'h2', label: 'Rare', prior: 1e-320, likelihood: 1 },
+      ],
+    })
+    expect(subnormalBayes.mode).toBe('discrete_bayes')
+    if (subnormalBayes.mode === 'discrete_bayes') {
+      const rare = subnormalBayes.hypotheses.find(h => h.id === 'h2')
+      expect(rare?.posterior).toBe(1)
+      expect(rare?.bayesFactorVsPrior).toBeNull()
+    }
+
+    // 4. Curve plotter pow edge cases: 0^0, 0^(-1), (-1)^0.5, and 10^1000 must all return null.
+    const powResult = evaluateCurveSliderPlotter({
+      engine: 'curve_slider_plotter',
+      domain: { xMin: 0, xMax: 1 },
+      xAxisLabel: 'x',
+      yAxisLabel: 'y',
+      sampleCount: 16,
+      parameters: [],
+      curves: [
+        {
+          id: 'zero-pow-zero',
+          label: '0^0',
+          expression: { op: 'pow', left: { op: 'const', value: 0 }, right: { op: 'const', value: 0 } },
+        },
+        {
+          id: 'zero-pow-neg',
+          label: '0^-1',
+          expression: { op: 'pow', left: { op: 'const', value: 0 }, right: { op: 'const', value: -1 } },
+        },
+        {
+          id: 'neg-pow-half',
+          label: '(-1)^0.5',
+          expression: { op: 'pow', left: { op: 'const', value: -1 }, right: { op: 'const', value: 0.5 } },
+        },
+        {
+          id: 'overflow-pow',
+          label: '10^1000',
+          expression: { op: 'pow', left: { op: 'const', value: 10 }, right: { op: 'const', value: 1000 } },
+        },
+      ],
+    })
+    for (const curve of powResult.curves) {
+      expect(curve.points.every(pt => pt.y === null)).toBe(true)
+    }
+  })
 })

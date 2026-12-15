@@ -250,6 +250,34 @@ export function normalizeMicroLabCanonicalUrl(rawUrl: string): string {
   }
 }
 
+function normalizeMicroLabCanonicalUrlForMatching(rawUrl: string): {
+  readonly normalizedWithSortedQuery: string
+  readonly querylessPathUrl: string | null
+  readonly hasQuery: boolean
+} {
+  const trimmed = rawUrl.trim()
+  try {
+    const parsed = new URL(trimmed)
+    const normalizedPath = parsed.pathname.replace(/\/+$/u, '') || '/'
+    const querylessPathUrl = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}`
+    if (!parsed.search) {
+      return { normalizedWithSortedQuery: querylessPathUrl, querylessPathUrl, hasQuery: false }
+    }
+    const sortedParams = new URLSearchParams(parsed.searchParams)
+    sortedParams.sort()
+    const serializedQuery = sortedParams.toString()
+    return {
+      normalizedWithSortedQuery: serializedQuery ? `${querylessPathUrl}?${serializedQuery}` : querylessPathUrl,
+      querylessPathUrl,
+      hasQuery: serializedQuery.length > 0,
+    }
+  }
+  catch {
+    const lower = trimmed.toLowerCase()
+    return { normalizedWithSortedQuery: lower, querylessPathUrl: null, hasQuery: false }
+  }
+}
+
 const httpsUrlSchema = z
   .string()
   .refine(isValidMicroLabHttpsUrl, 'URL must be a valid public HTTPS URL without credentials or fragments')
@@ -976,6 +1004,7 @@ function evaluateCurveAstNode(
       const left = evaluateCurveAstNode(node.left, x, params)
       const right = evaluateCurveAstNode(node.right, x, params)
       if (left === null || right === null) return null
+      if (left === 0 && right <= 0) return null
       const result = Math.pow(left, right)
       return Number.isFinite(result) ? normalizeZero(result) : null
     }
@@ -1855,8 +1884,11 @@ export function evaluateProbabilityBayesSimulator(
     const evaluatedHypotheses: EvaluatedBayesHypothesis[] = effectiveSpec.hypotheses.map((h, idx) => {
       const joint = joints[idx]!
       const posterior = evidenceImpossible ? null : normalizeZero(joint / evidenceProbability)
-      const bayesFactorVsPrior = posterior !== null && h.prior > 0
-        ? normalizeZero(posterior / h.prior)
+      const rawBayesFactor = posterior !== null && h.prior > 0
+        ? posterior / h.prior
+        : null
+      const bayesFactorVsPrior = rawBayesFactor !== null && Number.isFinite(rawBayesFactor)
+        ? normalizeZero(rawBayesFactor)
         : null
       return {
         id: h.id,
@@ -1917,10 +1949,10 @@ export function evaluateProbabilityBayesSimulator(
     const typedOverrides = overrides as MonteCarloOverrides
     const mergedCandidate = {
       ...baseSpec,
-      trials: typedOverrides.trials ?? baseSpec.trials,
-      bins: typedOverrides.bins ?? baseSpec.bins,
-      seed: typedOverrides.seed ?? baseSpec.seed,
-      distribution: typedOverrides.distribution ?? baseSpec.distribution,
+      trials: typedOverrides.trials !== undefined ? typedOverrides.trials : baseSpec.trials,
+      bins: typedOverrides.bins !== undefined ? typedOverrides.bins : baseSpec.bins,
+      seed: typedOverrides.seed !== undefined ? typedOverrides.seed : baseSpec.seed,
+      distribution: typedOverrides.distribution !== undefined ? typedOverrides.distribution : baseSpec.distribution,
     }
     effectiveSpec = validateProbabilityBayesSimulatorSpec(mergedCandidate) as MonteCarloSpec
   }
@@ -1957,10 +1989,11 @@ export function evaluateProbabilityBayesSimulator(
     p95: computeLinearQuantile(sorted, 0.95),
   }
 
-  // Determine deterministic finite histogram bounds even when all samples are equal.
+  // Determine deterministic finite histogram bounds even when all samples are equal
+  // or when positive subnormal spans underflow binWidth to 0.
   let histMin = minVal
   let histMax = maxVal
-  if (histMin === histMax) {
+  if (histMin === histMax || !((histMax - histMin) / effectiveSpec.bins > 0) || !Number.isFinite((histMax - histMin) / effectiveSpec.bins)) {
     histMin = normalizeZero(minVal - 0.5)
     histMax = normalizeZero(maxVal + 0.5)
   }
@@ -1970,7 +2003,7 @@ export function evaluateProbabilityBayesSimulator(
   for (let i = 0; i < effectiveSpec.trials; i++) {
     const value = samples[i]!
     let binIndex = Math.floor((value - histMin) / binWidth)
-    if (binIndex < 0) binIndex = 0
+    if (!Number.isFinite(binIndex) || binIndex < 0) binIndex = 0
     if (binIndex >= effectiveSpec.bins) binIndex = effectiveSpec.bins - 1
     counts[binIndex] = counts[binIndex]! + 1
   }
@@ -2176,21 +2209,30 @@ export function projectPublicMicroLabTemplate(
   const envelope = validateMicroLabTemplateEnvelope(envelopeInput)
 
   const normalizedWithdrawn = new Set<string>()
+  const normalizedWithdrawnQueryless = new Set<string>()
   if (withdrawnCanonicalUrls) {
     for (const rawUrl of withdrawnCanonicalUrls) {
       if (typeof rawUrl !== 'string') continue
       const trimmed = rawUrl.trim()
       if (!trimmed) continue
+      const matched = normalizeMicroLabCanonicalUrlForMatching(trimmed)
       normalizedWithdrawn.add(normalizeMicroLabCanonicalUrl(trimmed))
+      normalizedWithdrawn.add(matched.normalizedWithSortedQuery)
       normalizedWithdrawn.add(trimmed.toLowerCase())
+      if (!matched.hasQuery && matched.querylessPathUrl !== null) {
+        normalizedWithdrawnQueryless.add(matched.querylessPathUrl)
+      }
     }
   }
 
   let withdrawnSourceCount = 0
   for (const dep of envelope.sourceDependencies) {
     const normalized = normalizeMicroLabCanonicalUrl(dep.canonicalUrl)
+    const depMatched = normalizeMicroLabCanonicalUrlForMatching(dep.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
+      || normalizedWithdrawn.has(depMatched.normalizedWithSortedQuery)
       || normalizedWithdrawn.has(dep.canonicalUrl.trim().toLowerCase())
+      || (depMatched.querylessPathUrl !== null && normalizedWithdrawnQueryless.has(depMatched.querylessPathUrl))
     if (isWithdrawn) {
       withdrawnSourceCount += 1
     }
