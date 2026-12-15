@@ -7,8 +7,11 @@ import {
   BUDDS_HARNESS_MCP_TOOLS,
   detectForbiddenCallerIdentityKeys,
   validateHarnessMcpToolInput,
+  validateHarnessMcpToolOutput,
+  type BuddsHarnessMcpError,
   type BuddsHarnessMcpToolInputMap,
   type BuddsHarnessMcpToolName,
+  type M3HarnessErrorCode,
 } from '../../shared/learn-m3-harness-mcp'
 import {
   buildMcpInitializeResult,
@@ -75,24 +78,84 @@ function mapOAuthErrorToHttpStatus(error: string): number {
   }
 }
 
+function mapHarnessErrorCodeToJsonRpcCode(code: M3HarnessErrorCode): number {
+  switch (code) {
+    case 'invalid_input':
+    case 'forbidden_identity_field':
+    case 'confirmation_token_required':
+      return -32602
+    case 'invalid_output':
+    case 'learn_standard_20_violation':
+    case 't2_mastery_forbidden':
+      return -32603
+    default:
+      return -32010
+  }
+}
+
+type M3McpToolDispatchResult =
+  | { readonly ok: true, readonly data: unknown }
+  | { readonly ok: false, readonly error: BuddsHarnessMcpError }
+
 /**
- * Narrow transport dispatch seam for the 8 frozen `budds.harness-mcp.v1` domain
- * adapters. PR 2 wires authenticated verification, scope checks, and Learn #12
- * validation end-to-end and fails closed with `not_implemented_in_pr2`; PR 3
- * replaces this dispatch switch with the 8 authoritative Convex domain adapters.
+ * Authoritative dispatch from the authenticated MCP HTTP bridge to the 8 frozen
+ * `budds.harness-mcp.v1` Convex domain tool adapters (`convex/learnM3McpTools.ts`).
+ * Owner identity (`ownerUserId`), `grantId`, and `lane` are derived EXCLUSIVELY
+ * from `verified` (never from tool input).
  */
-function dispatchM3McpToolAdapter<T extends BuddsHarnessMcpToolName>(
+async function dispatchM3McpToolAdapter<T extends BuddsHarnessMcpToolName>(
+  ctx: ActionCtx,
   verified: VerifiedM3McpGrantContext,
   toolName: T,
-  _validatedInput: BuddsHarnessMcpToolInputMap[T],
-) {
-  return {
-    ok: false as const,
-    code: 'not_implemented_in_pr2' as const,
-    message: `Tool "${toolName}" domain adapter is not yet enabled (wired in M3 PR 3)`,
-    tool: toolName,
+  validatedInput: BuddsHarnessMcpToolInputMap[T],
+): Promise<M3McpToolDispatchResult> {
+  const baseArgs = {
+    ownerUserId: verified.ownerUserId,
+    grantId: verified.grantId,
     lane: verified.lane,
-    contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+  }
+
+  switch (toolName) {
+    case 'budds_start_day':
+      return await ctx.runQuery(internal.learnM3McpTools.internalStartDay, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_start_day'],
+      })
+    case 'budds_get_session_context':
+      return await ctx.runMutation(internal.learnM3McpTools.internalGetSessionContext, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_get_session_context'],
+      })
+    case 'budds_record_hint':
+      return await ctx.runMutation(internal.learnM3McpTools.internalRecordHint, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_record_hint'],
+      })
+    case 'budds_submit_attempt':
+      return await ctx.runMutation(internal.learnM3McpTools.internalSubmitAttempt, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_submit_attempt'],
+      })
+    case 'budds_log_misconception':
+      return await ctx.runMutation(internal.learnM3McpTools.internalLogMisconception, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_log_misconception'],
+      })
+    case 'budds_save_session_draft':
+      return await ctx.runMutation(internal.learnM3McpTools.internalSaveSessionDraft, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_save_session_draft'],
+      })
+    case 'budds_manage_subject':
+      return await ctx.runMutation(internal.learnM3McpTools.internalManageSubject, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_manage_subject'],
+      })
+    case 'budds_reflow_week':
+      return await ctx.runMutation(internal.learnM3McpTools.internalReflowWeek, {
+        ...baseArgs,
+        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_reflow_week'],
+      })
   }
 }
 
@@ -465,24 +528,74 @@ export async function handleM3McpBridgeHttpRequest(
       )
     }
 
-    const dispatchResult = dispatchM3McpToolAdapter(verified, rawToolName, validatedInput.data)
+    const dispatchResult = await dispatchM3McpToolAdapter(ctx, verified, rawToolName, validatedInput.data)
+    if (!dispatchResult.ok) {
+      if (dispatchResult.error.code === 'capability_disabled') {
+        return noStoreJsonResponse(404, { error: 'not_found', error_description: 'Not found' })
+      }
+      return noStoreJsonResponse(200, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        error: {
+          code: mapHarnessErrorCodeToJsonRpcCode(dispatchResult.error.code),
+          message: sanitizeOAuthLogOrError(dispatchResult.error.message),
+          data: {
+            code: dispatchResult.error.code,
+            retryable: dispatchResult.error.retryable,
+            tool: rawToolName,
+            lane: verified.lane,
+            contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+          },
+        },
+      })
+    }
+
+    // Fail-closed output gate BEFORE serialization: enforces strict `.strict()` schemas
+    // and recursive Learn Standard #20 isolation across primary, nested, escaped, and
+    // concatenated fields. Never leaks raw unvalidated adapter output.
+    const validatedOutput = validateHarnessMcpToolOutput(rawToolName, dispatchResult.data)
+    if (!validatedOutput.ok) {
+      return noStoreJsonResponse(200, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        error: {
+          code: -32603,
+          message: 'Internal MCP output contract validation failed',
+          data: {
+            code: validatedOutput.error.code,
+            retryable: false,
+            tool: rawToolName,
+            lane: verified.lane,
+            contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+          },
+        },
+      })
+    }
+
     return noStoreJsonResponse(200, {
       jsonrpc: '2.0',
       id: rpcId,
-      error: {
-        code: -32601,
-        message: sanitizeOAuthLogOrError(dispatchResult.message),
-        data: {
-          code: dispatchResult.code,
-          tool: dispatchResult.tool,
-          lane: dispatchResult.lane,
-          contractVersion: dispatchResult.contractVersion,
-        },
+      result: {
+        content: [{ type: 'text', text: JSON.stringify(validatedOutput.data) }],
+        structuredContent: validatedOutput.data,
+        isError: false,
       },
     })
   }
   catch (error) {
     const rawMessage = error instanceof Error ? error.message : 'Internal MCP bridge error'
+    if (rawMessage.includes('bounded_query_overflow')) {
+      return noStoreJsonResponse(503, {
+        error: 'bounded_query_overflow',
+        error_description: 'Bounded query limit exceeded',
+      })
+    }
+    if (rawMessage.includes('account_tombstoned') || rawMessage.includes('owner_not_found')) {
+      return noStoreJsonResponse(401, {
+        error: 'invalid_token',
+        error_description: 'Account is unavailable',
+      })
+    }
     return noStoreJsonResponse(500, {
       error: 'server_error',
       error_description: sanitizeOAuthLogOrError(rawMessage),

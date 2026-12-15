@@ -58,6 +58,7 @@ import type * as learnM2ExpandingMaps from "../learnM2ExpandingMaps.js";
 import type * as learnM2Exports from "../learnM2Exports.js";
 import type * as learnM2Tutor from "../learnM2Tutor.js";
 import type * as learnM3HarnessFoundation from "../learnM3HarnessFoundation.js";
+import type * as learnM3McpTools from "../learnM3McpTools.js";
 import type * as learnM3OAuth from "../learnM3OAuth.js";
 import type * as learnPhaseGDiscoveryAction from "../learnPhaseGDiscoveryAction.js";
 import type * as learnPhaseGEmptyKb from "../learnPhaseGEmptyKb.js";
@@ -186,6 +187,7 @@ declare const fullApi: ApiFromModules<{
   learnM2Exports: typeof learnM2Exports;
   learnM2Tutor: typeof learnM2Tutor;
   learnM3HarnessFoundation: typeof learnM3HarnessFoundation;
+  learnM3McpTools: typeof learnM3McpTools;
   learnM3OAuth: typeof learnM3OAuth;
   learnPhaseGDiscoveryAction: typeof learnPhaseGDiscoveryAction;
   learnPhaseGEmptyKb: typeof learnPhaseGEmptyKb;
