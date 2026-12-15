@@ -59,6 +59,7 @@ const props = defineProps({
 
 const emit = defineEmits<{
   'start-session': [payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }]
+  'open-subject-practice': [learningVoidId: string]
 }>()
 
 const hasAccessOverride = props.allowed !== null || props.checkingAccess !== null
@@ -130,7 +131,7 @@ defineExpose({
       :selected-tradeoff-id="dailyLoop.selectedTradeoffId.value"
       :easing-decision="dailyLoop.easingDecision.value"
       :accepted-easing-target-minutes="dailyLoop.acceptedEasingTargetMinutes.value"
-      :queued-practice-keys="dailyLoop.queuedPracticeKeys.value"
+      :confirmed-practice-keys="dailyLoop.confirmedPracticeKeys.value"
       :expanding-maps-disabled-by-server="dailyLoop.expandingMapsDisabledByServer.value"
       :progression-proposals="dailyLoop.progressionProposals.value"
       :progression-loading-ids="dailyLoop.progressionLoadingIds.value"
@@ -164,7 +165,8 @@ defineExpose({
       @accept-lighter-week="dailyLoop.acceptLighterWeek"
       @keep-pace="dailyLoop.keepCurrentPace"
       @update-misconception-status="dailyLoop.updateMisconception"
-      @queue-practice="dailyLoop.queueMisconceptionPractice"
+      @confirm-practice="dailyLoop.confirmMisconceptionPractice"
+      @open-subject-practice="emit('open-subject-practice', $event)"
       @export-transcript="format => dailyLoop.exportAcademicTranscript(format)"
     />
   </template>

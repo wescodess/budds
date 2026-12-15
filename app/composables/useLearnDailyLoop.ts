@@ -20,6 +20,7 @@ import type { M2ParentPostAdvanceLifecycle } from '~~/shared/learn-m2-expanding-
 import { LEARN_M2_ICS_MIME_TYPE } from '~~/shared/learn-m2-ics-export'
 import { useLearnV2Access } from '~/composables/useLearnV2Access'
 import {
+  DAILY_LOOP_MAX_CANDIDATE_TITLE_CHARS,
   buildAdvanceIdempotencyKey,
   buildFeasibilityTradeoffOptions,
   buildSevenDayRibbon,
@@ -135,7 +136,7 @@ export interface UseLearnDailyLoopReturn {
   selectedTradeoffId: Ref<string | null>
   easingDecision: Ref<'accepted' | 'kept' | null>
   acceptedEasingTargetMinutes: Ref<number | null>
-  queuedPracticeKeys: Ref<Record<string, boolean>>
+  confirmedPracticeKeys: Ref<Record<string, boolean>>
   progressionProposals: Ref<Record<string, DailyLoopProgressionProposalDto>>
   progressionLoadingIds: Ref<Record<string, boolean>>
   withdrawnLockedSubjectIds: Ref<readonly string[]>
@@ -164,13 +165,14 @@ export interface UseLearnDailyLoopReturn {
   acceptLighterWeek: () => Promise<boolean>
   keepCurrentPace: () => void
   updateMisconception: (input: {
+    resolutionKey?: string
     tag: string
     objectiveId?: string | null
     conceptKey?: string | null
     status: M2MisconceptionStatus
     learnerNote?: string
   }) => Promise<boolean>
-  queueMisconceptionPractice: (item: DailyLoopMisconceptionItemDto) => Promise<boolean>
+  confirmMisconceptionPractice: (item: DailyLoopMisconceptionItemDto) => Promise<boolean>
   loadProgressionProposal: (learningVoidId: string) => Promise<DailyLoopProgressionProposalDto | null>
   moveSubjectToMaintenance: (
     learningVoidId: string,
@@ -299,7 +301,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   const selectedTradeoffId = ref<string | null>(null)
   const easingDecision = ref<'accepted' | 'kept' | null>(null)
   const acceptedEasingTargetMinutes = ref<number | null>(null)
-  const queuedPracticeKeys = ref<Record<string, boolean>>({})
+  const confirmedPracticeKeys = ref<Record<string, boolean>>({})
   const progressionProposals = ref<Record<string, DailyLoopProgressionProposalDto>>({})
   const progressionLoadingIds = ref<Record<string, boolean>>({})
   const withdrawnLockedSubjectIds = ref<string[]>([])
@@ -432,7 +434,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     selectedTradeoffId.value = null
     easingDecision.value = null
     acceptedEasingTargetMinutes.value = null
-    queuedPracticeKeys.value = {}
+    confirmedPracticeKeys.value = {}
     progressionProposals.value = {}
     progressionLoadingIds.value = {}
     withdrawnLockedSubjectIds.value = []
@@ -996,10 +998,14 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     const client = getClient()
     if (!preview || !client) return false
 
+    const requiresAdjustment = preview.feasibility.status !== 'fits_within_budget'
     const selected = tradeoffOptions.value.find(o => o.id === selectedTradeoffId.value) ?? tradeoffOptions.value[0] ?? null
+    if (requiresAdjustment && !selected) return false
+
     const token = wipeEpoch
     busyAction.value = 'tradeoff:confirm'
     actionFeedback.value = null
+    let appliedAdjustment = false
 
     try {
       if (selected?.kind === 'rebalance') {
@@ -1017,25 +1023,29 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
             wipeAllHydratedState({ serverDisabled: true })
             return false
           }
+          appliedAdjustment = true
         }
       }
       else if (selected?.kind === 'lifecycle') {
-        const subject = portfolio.value?.subjects.find(s => s.learningVoidId === selected.change.learningVoidId)
-        const payload = validatePortfolioSettingsPayload({
-          learningVoidId: selected.change.learningVoidId,
-          lifecycle: selected.change.suggestedLifecycle,
-          priority: subject?.priority ?? 'low',
-          ...(selected.change.suggestedLifecycle === 'maintenance'
-            ? { targetWeeklyMinutes: M2_DEFAULT_MAINTENANCE_WEEKLY_MINUTES }
-            : (subject?.targetWeeklyMinutes !== undefined && subject.targetWeeklyMinutes !== null
-                ? { targetWeeklyMinutes: subject.targetWeeklyMinutes }
-                : {})),
-        })
-        const res = await client.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, payload)
-        if (token !== wipeEpoch) return false
-        if (isDisabledEnvelope(res)) {
-          wipeAllHydratedState({ serverDisabled: true })
-          return false
+        for (const change of selected.changes) {
+          const subject = portfolio.value?.subjects.find(s => s.learningVoidId === change.learningVoidId)
+          const payload = validatePortfolioSettingsPayload({
+            learningVoidId: change.learningVoidId,
+            lifecycle: change.suggestedLifecycle,
+            priority: subject?.priority ?? 'low',
+            ...(change.suggestedLifecycle === 'maintenance'
+              ? { targetWeeklyMinutes: M2_DEFAULT_MAINTENANCE_WEEKLY_MINUTES }
+              : (subject?.targetWeeklyMinutes !== undefined && subject.targetWeeklyMinutes !== null
+                  ? { targetWeeklyMinutes: subject.targetWeeklyMinutes }
+                  : {})),
+          })
+          const res = await client.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, payload)
+          if (token !== wipeEpoch) return false
+          if (isDisabledEnvelope(res)) {
+            wipeAllHydratedState({ serverDisabled: true })
+            return false
+          }
+          appliedAdjustment = true
         }
       }
       else if (selected?.kind === 'raise_cap') {
@@ -1066,16 +1076,47 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
           wipeAllHydratedState({ serverDisabled: true })
           return false
         }
+        appliedAdjustment = true
+      }
+
+      // Mandatory server-side pre-activation feasibility re-verification:
+      // NEVER activate the candidate unless live server feasibility confirms fits_within_budget.
+      const validatedCandidate = validatePortfolioSettingsPayload({
+        learningVoidId: preview.candidateVoidId ?? 'candidate',
+        lifecycle: preview.lifecycle,
+        priority: preview.priority,
+        targetWeeklyMinutes: preview.requestedWeeklyMinutes,
+      })
+      const recheckRaw = await client.query(api.learnM2DailyLoop.previewSubjectFeasibility, {
+        ...(preview.candidateVoidId ? { learningVoidId: validatedCandidate.learningVoidId } : {}),
+        candidateTitle: preview.candidateTitle.slice(0, DAILY_LOOP_MAX_CANDIDATE_TITLE_CHARS),
+        lifecycle: validatedCandidate.lifecycle,
+        priority: validatedCandidate.priority,
+        requestedWeeklyMinutes: validatedCandidate.targetWeeklyMinutes!,
+      })
+      if (token !== wipeEpoch) return false
+      if (isDisabledEnvelope(recheckRaw)) {
+        wipeAllHydratedState({ serverDisabled: true })
+        return false
+      }
+      const rechecked = sanitizeFeasibilityResponse(recheckRaw)
+      if (!rechecked || rechecked.status !== 'fits_within_budget') {
+        if (rechecked) {
+          feasibilityPreview.value = {
+            ...preview,
+            feasibility: rechecked,
+          }
+        }
+        await refreshAll()
+        if (token !== wipeEpoch) return false
+        const message = 'Adjustment did not free enough weekly capacity; candidate remains paused.'
+        actionFeedback.value = { tone: 'error', message }
+        announce(message)
+        return false
       }
 
       if (preview.candidateVoidId) {
-        const candidatePayload = validatePortfolioSettingsPayload({
-          learningVoidId: preview.candidateVoidId,
-          lifecycle: preview.lifecycle,
-          priority: preview.priority,
-          targetWeeklyMinutes: preview.requestedWeeklyMinutes,
-        })
-        const res = await client.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, candidatePayload)
+        const res = await client.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, validatedCandidate)
         if (token !== wipeEpoch) return false
         if (isDisabledEnvelope(res)) {
           wipeAllHydratedState({ serverDisabled: true })
@@ -1083,9 +1124,12 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
         }
       }
 
+      const selectedClause = selected
+        ? `${selected.label.charAt(0).toLowerCase()}${selected.label.slice(1)}`
+        : 'balanced schedule'
       const confirmation = selected?.kind === 'raise_cap'
         ? `Confirmed: ${preview.candidateTitle} activated and weekly budget expanded to ${formatBudgetMinutes(selected.nextWeeklyMinutesCap)} with 0 overlaps.`
-        : `Confirmed: ${preview.candidateTitle} activated with ${selected ? selected.label.toLowerCase() : 'balanced schedule'} and 0 overlaps.`
+        : `Confirmed: ${preview.candidateTitle} activated with ${selectedClause} and 0 overlaps.`
 
       feasibilityPreview.value = null
       selectedTradeoffId.value = null
@@ -1097,6 +1141,9 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     catch (error) {
       if (token !== wipeEpoch) return false
       handleEndpointError(error, 'Could not apply this feasibility tradeoff right now.', preview.candidateVoidId ?? undefined)
+      if (appliedAdjustment && token === wipeEpoch && !isWithdrawnSourceError(error) && !isAccessRefusalError(error)) {
+        void refreshAll()
+      }
       return false
     }
     finally {
@@ -1134,6 +1181,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
   }
 
   async function updateMisconception(input: {
+    resolutionKey?: string
     tag: string
     objectiveId?: string | null
     conceptKey?: string | null
@@ -1145,7 +1193,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     if (!client) return false
 
     const token = wipeEpoch
-    busyAction.value = `misconception:${input.tag}`
+    busyAction.value = `misconception:${input.resolutionKey ?? input.tag}`
     actionFeedback.value = null
 
     try {
@@ -1161,6 +1209,19 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
       if (isDisabledEnvelope(raw)) {
         wipeAllHydratedState({ serverDisabled: true })
         return false
+      }
+      if (validated.status !== 'improving') {
+        const rawRecord = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null
+        const rawResolution = rawRecord?.resolution && typeof rawRecord.resolution === 'object'
+          ? rawRecord.resolution as Record<string, unknown>
+          : null
+        const resolvedKey = input.resolutionKey
+          ?? (typeof rawResolution?.resolutionKey === 'string' ? rawResolution.resolutionKey : null)
+        if (resolvedKey && confirmedPracticeKeys.value[resolvedKey]) {
+          confirmedPracticeKeys.value = Object.fromEntries(
+            Object.entries(confirmedPracticeKeys.value).filter(([key]) => key !== resolvedKey),
+          )
+        }
       }
       actionFeedback.value = {
         tone: 'success',
@@ -1182,26 +1243,32 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     }
   }
 
-  async function queueMisconceptionPractice(item: DailyLoopMisconceptionItemDto): Promise<boolean> {
+  async function confirmMisconceptionPractice(item: DailyLoopMisconceptionItemDto): Promise<boolean> {
     const token = wipeEpoch
-    const nextStatus: M2MisconceptionStatus = item.status === 'resolved' ? 'improving' : item.status
+    const learnerNote = item.learningVoidId
+      ? 'Marked improving to practise unseen cases in subject workspace.'
+      : 'Marked improving in misconception register for unseen case practice.'
     const ok = await updateMisconception({
+      resolutionKey: item.resolutionKey,
       tag: item.tag,
       objectiveId: item.objectiveId,
       conceptKey: item.conceptKey,
-      status: nextStatus,
-      learnerNote: 'Queued unseen transfer practice for next study session.',
+      status: 'improving',
+      learnerNote,
     })
     if (ok && token === wipeEpoch) {
-      queuedPracticeKeys.value = {
-        ...queuedPracticeKeys.value,
+      confirmedPracticeKeys.value = {
+        ...confirmedPracticeKeys.value,
         [item.resolutionKey]: true,
       }
+      const message = item.learningVoidId
+        ? `Marked "${item.tag}" improving in your register. Open ${item.subjectTitle ?? 'this subject'} to practise an unseen case.`
+        : `Marked "${item.tag}" improving and saved in your misconception register.`
       actionFeedback.value = {
         tone: 'success',
-        message: `Queued one unseen transfer case for ${item.subjectTitle ?? 'your next session'}.`,
+        message,
       }
-      announce(`Queued unseen transfer practice for ${item.tag}.`)
+      announce(message)
     }
     return ok
   }
@@ -1580,7 +1647,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     selectedTradeoffId,
     easingDecision,
     acceptedEasingTargetMinutes,
-    queuedPracticeKeys,
+    confirmedPracticeKeys,
     progressionProposals,
     progressionLoadingIds,
     withdrawnLockedSubjectIds,
@@ -1601,7 +1668,7 @@ export function useLearnDailyLoop(options: UseLearnDailyLoopOptions = {}): UseLe
     acceptLighterWeek,
     keepCurrentPace,
     updateMisconception,
-    queueMisconceptionPractice,
+    confirmMisconceptionPractice,
     loadProgressionProposal,
     moveSubjectToMaintenance,
     advanceSubjectToNextLevel,

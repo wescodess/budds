@@ -3,6 +3,7 @@ import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 import { getFunctionName } from 'convex/server'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION, LEARN_M2_EXPANDING_MAPS_POLICY_VERSION } from '~~/shared/learn-m2-capabilities'
+import { evaluateSubjectFeasibility, type M2DailyWindow, type M2SubjectLifecycle, type M2SubjectPriority } from '~~/shared/learn-m2-timetable'
 import { LEARN_M2_ICS_EXPORT_VERSION, LEARN_M2_ICS_MIME_TYPE, buildStudyScheduleIcs } from '~~/shared/learn-m2-ics-export'
 import { buildVerifiedAcademicTranscript } from '~~/shared/learn-m2-transcript-export'
 import DailyLoopEntry from '~/components/learn/daily-loop/DailyLoopEntry.vue'
@@ -11,6 +12,7 @@ import type { LearnDailyLoopClient } from '~/composables/useLearnDailyLoop'
 const todayRouteHarness = vi.hoisted(() => ({
   stubProps: null as Record<string, unknown> | null,
   triggerStartSession: null as ((payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }) => void) | null,
+  triggerOpenSubjectPractice: null as ((learningVoidId: string) => void) | null,
 }))
 
 vi.mock('~/lib/learn-m2-daily-loop-entry', async () => {
@@ -25,11 +27,14 @@ vi.mock('~/lib/learn-m2-daily-loop-entry', async () => {
       todaySessionLearningVoidId: { type: String, default: null },
       todaySessionId: { type: String, default: null },
     },
-    emits: ['start-session'],
+    emits: ['start-session', 'open-subject-practice'],
     setup(props, { emit }) {
       todayRouteHarness.stubProps = props as unknown as Record<string, unknown>
       todayRouteHarness.triggerStartSession = (payload) => {
         emit('start-session', payload)
+      }
+      todayRouteHarness.triggerOpenSubjectPractice = (learningVoidId) => {
+        emit('open-subject-practice', learningVoidId)
       }
       return () => createVNode('div', { 'data-testid': 'daily-loop-route-stub' }, props.todaySessionTitle ?? '')
     },
@@ -481,6 +486,20 @@ function createMockClient(
   const base = makeBaseResponses()
   const queryCalls: Array<{ name: string, args: Record<string, unknown> }> = []
   const mutationCalls: Array<{ name: string, args: Record<string, unknown> }> = []
+  let portfolioStateMutated = false
+  let trackedBudget = {
+    timezone: base.getLearnerWeeklyBudget.profile.timezone,
+    weeklyMinutesCap: base.getLearnerWeeklyBudget.profile.weeklyMinutesCap,
+    minRestMinutes: base.getLearnerWeeklyBudget.profile.minRestMinutes,
+    dailyWindows: structuredClone(base.getLearnerWeeklyBudget.profile.dailyWindows) as M2DailyWindow[],
+  }
+  const trackedSubjects = base.listSubjectPortfolio.subjects.map(s => ({
+    learningVoidId: s.learningVoidId,
+    title: s.title,
+    lifecycle: s.lifecycle as M2SubjectLifecycle,
+    priority: s.priority as M2SubjectPriority,
+    targetWeeklyMinutes: s.targetWeeklyMinutes ?? undefined,
+  }))
 
   const query = vi.fn(async (ref: unknown, args: Record<string, unknown>) => {
     const fnName = getFunctionName(ref as never)
@@ -491,6 +510,22 @@ function createMockClient(
     }
     if (overrides.queryHandlers?.[shortName]) {
       return await overrides.queryHandlers[shortName]!(args)
+    }
+    if (shortName === 'previewSubjectFeasibility' && portfolioStateMutated) {
+      return {
+        enabled: true,
+        feasibility: evaluateSubjectFeasibility({
+          budget: trackedBudget,
+          existingSubjects: trackedSubjects,
+          candidate: {
+            learningVoidId: typeof args.learningVoidId === 'string' ? args.learningVoidId : undefined,
+            title: typeof args.candidateTitle === 'string' ? args.candidateTitle : 'Candidate',
+            lifecycle: (args.lifecycle as M2SubjectLifecycle) ?? 'active',
+            priority: (args.priority as M2SubjectPriority) ?? 'medium',
+            requestedWeeklyMinutes: Number(args.requestedWeeklyMinutes ?? 60),
+          },
+        }),
+      }
     }
     if (shortName in base) {
       return structuredClone(base[shortName as keyof typeof base])
@@ -577,6 +612,15 @@ function createMockClient(
       }
     }
     if (shortName === 'upsertSubjectPortfolioSettings') {
+      portfolioStateMutated = true
+      const existing = trackedSubjects.find(s => s.learningVoidId === args.learningVoidId)
+      if (existing) {
+        existing.lifecycle = args.lifecycle as M2SubjectLifecycle
+        existing.priority = args.priority as M2SubjectPriority
+        if (typeof args.targetWeeklyMinutes === 'number') {
+          existing.targetWeeklyMinutes = args.targetWeeklyMinutes
+        }
+      }
       return {
         enabled: true,
         profile: {
@@ -591,6 +635,13 @@ function createMockClient(
       }
     }
     if (shortName === 'upsertLearnerWeeklyBudget') {
+      portfolioStateMutated = true
+      trackedBudget = {
+        timezone: String(args.timezone ?? 'UTC'),
+        weeklyMinutesCap: Number(args.weeklyMinutesCap ?? 300),
+        minRestMinutes: Number(args.minRestMinutes ?? 10),
+        dailyWindows: (args.dailyWindows as M2DailyWindow[]) ?? trackedBudget.dailyWindows,
+      }
       return {
         enabled: true,
         profile: {
@@ -711,6 +762,7 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     navigateToSpy.mockReset()
     todayRouteHarness.stubProps = null
     todayRouteHarness.triggerStartSession = null
+    todayRouteHarness.triggerOpenSubjectPractice = null
   })
 
   it('renders nothing and fires 0 Convex queries/mutations in default off-mode and explicit enabled:false', async () => {
@@ -1170,12 +1222,17 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
       },
     })
 
-    // Inline Practise unseen case consequence confirmation
+    // Inline Practise unseen case consequence confirmation (truthful status + real subject workspace link, never "Queued for next session")
     await wrapper.get('[data-testid="daily-loop-misc-practice-toggle-base_rate_neglect|obj_bayes|"]').trigger('click')
-    expect(wrapper.find('[data-testid="daily-loop-misc-consequence-base_rate_neglect|obj_bayes|"]').exists()).toBe(true)
+    const consequenceEl = wrapper.get('[data-testid="daily-loop-misc-consequence-base_rate_neglect|obj_bayes|"]')
+    expect(consequenceEl.text()).toContain('Marks this misconception Improving in your register')
+    expect(consequenceEl.text()).not.toContain('Queued for next session')
     await wrapper.get('[data-testid="daily-loop-misc-practice-confirm-base_rate_neglect|obj_bayes|"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="daily-loop-misc-practice-confirm-base_rate_neglect|obj_bayes|"]').text()).toBe('Queued for next session')
+    expect(wrapper.get('[data-testid="daily-loop-misc-practice-confirm-base_rate_neglect|obj_bayes|"]').text()).toContain('Marked improving')
+    expect(wrapper.text()).not.toContain('Queued for next session')
+    await wrapper.get('[data-testid="daily-loop-misc-open-subject-base_rate_neglect|obj_bayes|"]').trigger('click')
+    expect(wrapper.emitted('open-subject-practice')?.[0]).toEqual(['void_prob'])
 
     // Filter misconceptions by status
     await wrapper.get('[data-testid="daily-loop-misc-filter-resolved"]').trigger('click')
@@ -1432,7 +1489,7 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     host.remove()
   })
 
-  it('Finding 1: keeps Practise unseen case unqueued on rejected mutation, shows Queuing… while in-flight, and wipes on disable (G-06)', async () => {
+  it('Finding 1: keeps Practise unseen case unconfirmed on rejected mutation, shows Saving… while in-flight, and wipes on disable (G-06)', async () => {
     let rejectFirst!: (reason: Error) => void
     let callCount = 0
     const mock = createMockClient({
@@ -1478,34 +1535,38 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     const key = 'base_rate_neglect|obj_bayes|'
     await wrapper.get(`[data-testid="daily-loop-misc-practice-toggle-${key}"]`).trigger('click')
     const confirmBtn = wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${key}"]`)
-    expect(confirmBtn.text()).toBe('Confirm queue')
+    expect(confirmBtn.text()).toBe('Mark improving')
     expect(confirmBtn.attributes('aria-pressed')).toBe('false')
+    expect(wrapper.find(`[data-testid="daily-loop-misc-open-subject-${key}"]`).exists()).toBe(false)
 
     await confirmBtn.trigger('click')
     await wrapper.vm.$nextTick()
-    expect(confirmBtn.text()).toBe('Queuing…')
+    expect(confirmBtn.text()).toBe('Saving…')
     expect(confirmBtn.attributes('aria-pressed')).toBe('false')
     expect(confirmBtn.attributes('disabled')).toBeDefined()
 
-    // Server rejects: button MUST revert to Confirm queue, never stuck at Queued for next session.
+    // Server rejects: button MUST revert to Mark improving, never showing Marked improving or Open subject to practise.
     rejectFirst(new Error('Database write timed out'))
     await flushPromises()
-    expect(confirmBtn.text()).toBe('Confirm queue')
+    expect(confirmBtn.text()).toBe('Mark improving')
     expect(confirmBtn.attributes('aria-pressed')).toBe('false')
-    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value[key]).toBeUndefined()
+    expect(wrapper.find(`[data-testid="daily-loop-misc-open-subject-${key}"]`).exists()).toBe(false)
+    expect(wrapper.vm.dailyLoop.confirmedPracticeKeys.value[key]).toBeUndefined()
     expect(wrapper.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Database write timed out')
 
-    // Subsequent confirmed retry marks it queued ONLY after server confirmation.
+    // Subsequent confirmed retry marks it improving ONLY after server confirmation and exposes Open subject to practise.
     await confirmBtn.trigger('click')
     await flushPromises()
-    expect(confirmBtn.text()).toBe('Queued for next session')
+    expect(confirmBtn.text()).toContain('Marked improving')
     expect(confirmBtn.attributes('aria-pressed')).toBe('true')
-    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value[key]).toBe(true)
+    expect(wrapper.find(`[data-testid="daily-loop-misc-open-subject-${key}"]`).exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('Queued for next session')
+    expect(wrapper.vm.dailyLoop.confirmedPracticeKeys.value[key]).toBe(true)
 
-    // Disable wipes queuedPracticeKeys immediately.
+    // Disable wipes confirmedPracticeKeys immediately.
     await wrapper.setProps({ enabled: false })
     await flushPromises()
-    expect(wrapper.vm.dailyLoop.queuedPracticeKeys.value).toEqual({})
+    expect(wrapper.vm.dailyLoop.confirmedPracticeKeys.value).toEqual({})
     wrapper.unmount()
   })
 
@@ -2031,5 +2092,436 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     expect(wrapperZero.get('[data-testid="daily-loop-reflow-heading"]').text()).not.toContain('Yesterday')
     expect(wrapperZero.get('[data-testid="daily-loop-reflow-body"]').text()).toContain('already placed')
     wrapperZero.unmount()
+  })
+
+  it('Blocker 1: filters partial single-subject tradeoffs, applies grouped cumulative lifecycle changes, re-verifies server feasibility before activation, reconciles partial failures, and handles 0-option overruns', async () => {
+    const base = makeBaseResponses()
+    const baseBudget = {
+      timezone: 'UTC',
+      weeklyMinutesCap: 300,
+      minRestMinutes: 10,
+      dailyWindows: structuredClone(base.getLearnerWeeklyBudget.profile.dailyWindows),
+    }
+
+    // 1A: Exact Sol 6.1 @ high over-capacity scenario (300m budget, 120/105/45m targets, 400m candidate -> 370m deficit).
+    // Partial single-subject reduction (105m -> 15m, freeing 90m) MUST NOT be offered.
+    const severePortfolio = structuredClone(base.listSubjectPortfolio)
+    severePortfolio.subjects[3]!.targetWeeklyMinutes = 400
+    const severeFeasibility = evaluateSubjectFeasibility({
+      budget: baseBudget,
+      existingSubjects: severePortfolio.subjects.slice(0, 3).map(s => ({
+        learningVoidId: s.learningVoidId,
+        title: s.title,
+        lifecycle: s.lifecycle as M2SubjectLifecycle,
+        priority: s.priority as M2SubjectPriority,
+        targetWeeklyMinutes: s.targetWeeklyMinutes ?? undefined,
+      })),
+      candidate: {
+        learningVoidId: 'void_macro',
+        title: 'Macroeconomics',
+        lifecycle: 'active',
+        priority: 'medium',
+        requestedWeeklyMinutes: 400,
+      },
+    })
+    const mockSevere = createMockClient({
+      queryHandlers: {
+        listSubjectPortfolio: () => structuredClone(severePortfolio),
+        previewSubjectFeasibility: () => ({ enabled: true, feasibility: structuredClone(severeFeasibility) }),
+      },
+    })
+    const wrapperSevere = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockSevere.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperSevere.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await flushPromises()
+    expect(wrapperSevere.find('[data-testid="daily-loop-tradeoff-option-rebalance"]').exists()).toBe(false)
+    expect(wrapperSevere.find('[data-testid="daily-loop-tradeoff-option-lifecycle"]').exists()).toBe(false)
+    expect(wrapperSevere.get('[data-testid="daily-loop-tradeoff-option-raise_cap"]').text()).toContain('11h 10m')
+    wrapperSevere.unmount()
+
+    // 1B: Grouped cumulative lifecycle changes cover full 150m deficit (300m budget, 120/105/45m targets, 180m candidate).
+    // Verifies donor mutations run -> previewSubjectFeasibility re-runs -> ONLY THEN candidate activates.
+    const callOrder: string[] = []
+    const cumulativePortfolio = structuredClone(base.listSubjectPortfolio)
+    cumulativePortfolio.subjects[3]!.targetWeeklyMinutes = 180
+    const cumulativeSubjects = cumulativePortfolio.subjects.slice(0, 3).map(s => ({
+      learningVoidId: s.learningVoidId,
+      title: s.title,
+      lifecycle: s.lifecycle as M2SubjectLifecycle,
+      priority: s.priority as M2SubjectPriority,
+      targetWeeklyMinutes: s.targetWeeklyMinutes ?? undefined,
+    }))
+    const mockCumulative = createMockClient({
+      queryHandlers: {
+        listSubjectPortfolio: () => structuredClone(cumulativePortfolio),
+        previewSubjectFeasibility: (args) => {
+          callOrder.push('query:previewSubjectFeasibility')
+          return {
+            enabled: true,
+            feasibility: evaluateSubjectFeasibility({
+              budget: baseBudget,
+              existingSubjects: cumulativeSubjects,
+              candidate: {
+                learningVoidId: String(args.learningVoidId),
+                title: String(args.candidateTitle),
+                lifecycle: args.lifecycle as M2SubjectLifecycle,
+                priority: args.priority as M2SubjectPriority,
+                requestedWeeklyMinutes: Number(args.requestedWeeklyMinutes),
+              },
+            }),
+          }
+        },
+      },
+      mutationHandlers: {
+        upsertSubjectPortfolioSettings: (args) => {
+          callOrder.push(`mutation:upsert:${String(args.learningVoidId)}:${String(args.lifecycle)}`)
+          const target = cumulativeSubjects.find(s => s.learningVoidId === args.learningVoidId)
+          if (target) {
+            target.lifecycle = args.lifecycle as M2SubjectLifecycle
+          }
+          return {
+            enabled: true,
+            profile: {
+              learningVoidId: args.learningVoidId,
+              lifecycle: args.lifecycle,
+              priority: args.priority,
+              targetWeeklyMinutes: args.targetWeeklyMinutes ?? null,
+              revision: 3,
+              updatedAt: FIXED_NOW_UTC_MS,
+            },
+            feasibilityImpact: severeFeasibility,
+          }
+        },
+      },
+    })
+    const wrapperCumulative = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockCumulative.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperCumulative.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await flushPromises()
+    expect(wrapperCumulative.find('[data-testid="daily-loop-tradeoff-option-rebalance"]').exists()).toBe(false)
+    const groupedBtn = wrapperCumulative.get('[data-testid="daily-loop-tradeoff-option-lifecycle"]')
+    expect(groupedBtn.text()).toContain('Spanish Reading')
+    expect(groupedBtn.text()).toContain('Distributed Systems')
+    await groupedBtn.trigger('click')
+    await wrapperCumulative.get('[data-testid="daily-loop-confirm-tradeoff"]').trigger('click')
+    await flushPromises()
+    expect(callOrder).toEqual([
+      'query:previewSubjectFeasibility',
+      'mutation:upsert:void_es:paused',
+      'mutation:upsert:void_ds:paused',
+      'query:previewSubjectFeasibility',
+      'mutation:upsert:void_macro:active',
+    ])
+    expect(wrapperCumulative.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Confirmed: Macroeconomics activated')
+    wrapperCumulative.unmount()
+
+    // 1C: Server pre-activation recheck STILL reports over_capacity -> refuses to activate candidate,
+    // refreshes state, updates feasibilityPreview with fresh server result, and surfaces truthful error.
+    let recheckCount = 0
+    const mockRecheckFails = createMockClient({
+      queryHandlers: {
+        previewSubjectFeasibility: () => {
+          recheckCount += 1
+          return {
+            enabled: true,
+            feasibility: {
+              ...structuredClone(base.previewSubjectFeasibility.feasibility),
+              deficitMinutes: recheckCount === 1 ? 45 : 30,
+              totalRequestedMinutes: recheckCount === 1 ? 345 : 330,
+            },
+          }
+        },
+      },
+    })
+    const wrapperRecheckFails = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockRecheckFails.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperRecheckFails.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await flushPromises()
+    const listPortfolioBeforeConfirm = mockRecheckFails.queryCalls.filter(c => c.name === 'learnM2DailyLoop:listSubjectPortfolio').length
+    await wrapperRecheckFails.get('[data-testid="daily-loop-tradeoff-option-raise_cap"]').trigger('click')
+    await wrapperRecheckFails.get('[data-testid="daily-loop-confirm-tradeoff"]').trigger('click')
+    await flushPromises()
+
+    expect(recheckCount).toBe(2)
+    expect(mockRecheckFails.mutationCalls.some(c => c.name === 'learnM2DailyLoop:upsertLearnerWeeklyBudget')).toBe(true)
+    expect(mockRecheckFails.mutationCalls.some(c => c.name === 'learnM2DailyLoop:upsertSubjectPortfolioSettings' && c.args.learningVoidId === 'void_macro')).toBe(false)
+    expect(mockRecheckFails.queryCalls.filter(c => c.name === 'learnM2DailyLoop:listSubjectPortfolio').length).toBeGreaterThan(listPortfolioBeforeConfirm)
+    expect(wrapperRecheckFails.vm.dailyLoop.feasibilityPreview.value?.feasibility.deficitMinutes).toBe(30)
+    expect(wrapperRecheckFails.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Adjustment did not free enough weekly capacity; candidate remains paused')
+    wrapperRecheckFails.unmount()
+
+    // 1D: Step-1 donor mutation succeeds then a subsequent step fails -> catch reconciles persisted state via refreshAll().
+    let upsertStep = 0
+    const mockPartialFailure = createMockClient({
+      queryHandlers: {
+        listSubjectPortfolio: () => structuredClone(cumulativePortfolio),
+        previewSubjectFeasibility: () => ({
+          enabled: true,
+          feasibility: evaluateSubjectFeasibility({
+            budget: baseBudget,
+            existingSubjects: cumulativePortfolio.subjects.slice(0, 3).map(s => ({
+              learningVoidId: s.learningVoidId,
+              title: s.title,
+              lifecycle: s.lifecycle as M2SubjectLifecycle,
+              priority: s.priority as M2SubjectPriority,
+              targetWeeklyMinutes: s.targetWeeklyMinutes ?? undefined,
+            })),
+            candidate: {
+              learningVoidId: 'void_macro',
+              title: 'Macroeconomics',
+              lifecycle: 'active',
+              priority: 'medium',
+              requestedWeeklyMinutes: 180,
+            },
+          }),
+        }),
+      },
+      mutationHandlers: {
+        upsertSubjectPortfolioSettings: (args) => {
+          upsertStep += 1
+          if (upsertStep === 2) {
+            throw new Error('Second donor write failed')
+          }
+          return {
+            enabled: true,
+            profile: {
+              learningVoidId: args.learningVoidId,
+              lifecycle: args.lifecycle,
+              priority: args.priority,
+              targetWeeklyMinutes: args.targetWeeklyMinutes ?? null,
+              revision: 3,
+              updatedAt: FIXED_NOW_UTC_MS,
+            },
+            feasibilityImpact: severeFeasibility,
+          }
+        },
+      },
+    })
+    const wrapperPartialFailure = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockPartialFailure.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperPartialFailure.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await flushPromises()
+    const refreshBeforeFail = mockPartialFailure.queryCalls.filter(c => c.name === 'learnM2DailyLoop:listSubjectPortfolio').length
+    await wrapperPartialFailure.get('[data-testid="daily-loop-tradeoff-option-lifecycle"]').trigger('click')
+    await wrapperPartialFailure.get('[data-testid="daily-loop-confirm-tradeoff"]').trigger('click')
+    await flushPromises()
+    expect(mockPartialFailure.queryCalls.filter(c => c.name === 'learnM2DailyLoop:listSubjectPortfolio').length).toBeGreaterThan(refreshBeforeFail)
+    expect(wrapperPartialFailure.get('[data-testid="daily-loop-action-feedback"]').text()).toContain('Second donor write failed')
+    expect(mockPartialFailure.mutationCalls.some(c => c.args.learningVoidId === 'void_macro')).toBe(false)
+    wrapperPartialFailure.unmount()
+
+    // 1E: Unresolvable overrun (options.length === 0) renders calm explanation with zero confirm CTA and fails closed.
+    const mockNoOptions = createMockClient({
+      queryHandlers: {
+        previewSubjectFeasibility: () => ({
+          enabled: true,
+          feasibility: {
+            version: 'learn-v2.m2-timetable.v1',
+            status: 'over_capacity',
+            effectiveWeeklyBudgetMinutes: 300,
+            existingCommittedMinutes: 2100,
+            candidateRequestedMinutes: 400,
+            totalRequestedMinutes: 2500,
+            remainingMinutesAfterCandidate: 0,
+            deficitMinutes: 2200,
+            additionalWeeklyMinutesNeeded: 2110,
+            proposedRebalances: [],
+            suggestedLifecycleChanges: [
+              {
+                learningVoidId: 'void_es',
+                title: 'Spanish Reading',
+                currentLifecycle: 'maintenance',
+                suggestedLifecycle: 'paused',
+                minutesFreed: 45,
+              },
+            ],
+          },
+        }),
+      },
+    })
+    const wrapperNoOptions = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mockNoOptions.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    await wrapperNoOptions.get('[data-testid="daily-loop-index-subject-void_macro"]').trigger('click')
+    await flushPromises()
+    expect(wrapperNoOptions.find('[data-testid="daily-loop-tradeoff-no-options"]').exists()).toBe(true)
+    expect(wrapperNoOptions.get('[data-testid="daily-loop-tradeoff-no-options"]').text()).toContain('Lower Macroeconomics’s weekly target or free additional weekly availability')
+    expect(wrapperNoOptions.find('[data-testid="daily-loop-confirm-tradeoff"]').exists()).toBe(false)
+    expect(await wrapperNoOptions.vm.dailyLoop.confirmFeasibilityTradeoff()).toBe(false)
+    expect(mockNoOptions.mutationCalls.filter(c => c.name === 'learnM2DailyLoop:upsertSubjectPortfolioSettings')).toHaveLength(0)
+    wrapperNoOptions.unmount()
+  })
+
+  it('Blocker 2: persists Improving status on Practise unseen case without unbacked queue claims, wires /app/learn/:voidId navigation, handles subject-less rows, and clears confirmation on status revert', async () => {
+    const base = makeBaseResponses()
+    const customMisconceptions = structuredClone(base.getMisconceptionRegister)
+    customMisconceptions.items.push({
+      resolutionKey: 'cross_subject_units||',
+      tag: 'cross_subject_units',
+      objectiveId: null,
+      objectiveTitle: null,
+      learningVoidId: null,
+      subjectTitle: null,
+      conceptKey: 'units.dimensional',
+      recurrenceCount: 2,
+      firstSeenAt: FIXED_NOW_UTC_MS - 86_400_000 * 3,
+      lastSeenAt: FIXED_NOW_UTC_MS - 86_400_000,
+      status: 'active',
+      resolvedAt: null,
+      learnerNote: null,
+    })
+    customMisconceptions.totalCount = customMisconceptions.items.length
+    customMisconceptions.activeCount += 1
+
+    const mock = createMockClient({
+      queryHandlers: {
+        getMisconceptionRegister: () => structuredClone(customMisconceptions),
+      },
+      mutationHandlers: {
+        updateMisconceptionStatus: (args) => {
+          const item = customMisconceptions.items.find(
+            entry => entry.tag === args.tag && (entry.objectiveId ?? undefined) === args.objectiveId,
+          )
+          if (item) {
+            item.status = args.status as 'active' | 'improving' | 'resolved'
+            if (typeof args.learnerNote === 'string') {
+              item.learnerNote = args.learnerNote
+            }
+          }
+          return {
+            enabled: true,
+            resolution: {
+              resolutionKey: item?.resolutionKey ?? `${String(args.tag).toLowerCase()}|${args.objectiveId ?? ''}|`,
+              tag: args.tag,
+              objectiveId: args.objectiveId ?? null,
+              learningVoidId: item?.learningVoidId ?? null,
+              conceptKey: args.conceptKey ?? null,
+              status: args.status,
+              resolvedAt: args.status === 'resolved' ? FIXED_NOW_UTC_MS : null,
+              learnerNote: args.learnerNote ?? null,
+              revision: 2,
+              updatedAt: FIXED_NOW_UTC_MS,
+            },
+          }
+        },
+      },
+    })
+
+    const wrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: mock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+        initialPane: 'review',
+      },
+    })
+    await flushPromises()
+
+    // 2A: Misconception with learningVoidId -> persists status:'improving', shows Marked improving + Open subject to practise.
+    const subjectKey = 'base_rate_neglect|obj_bayes|'
+    await wrapper.get(`[data-testid="daily-loop-misc-practice-toggle-${subjectKey}"]`).trigger('click')
+    const subjectConsequence = wrapper.get(`[data-testid="daily-loop-misc-consequence-${subjectKey}"]`)
+    expect(subjectConsequence.text()).toContain('Marks this misconception Improving in your register')
+    expect(subjectConsequence.text()).not.toContain('Queued for next session')
+    expect(subjectConsequence.text()).not.toContain('Confirm queue')
+
+    await wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectKey}"]`).trigger('click')
+    await flushPromises()
+    const practiceMutation = mock.mutationCalls.find(
+      c => c.name === 'learnM2DailyLoop:updateMisconceptionStatus' && c.args.tag === 'base_rate_neglect',
+    )
+    expect(practiceMutation?.args.status).toBe('improving')
+    expect(String(practiceMutation?.args.learnerNote ?? '')).not.toMatch(/queued/iu)
+    expect(wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectKey}"]`).text()).toContain('Marked improving')
+    expect(wrapper.text()).not.toContain('Queued for next session')
+
+    const openSubjectBtn = wrapper.get(`[data-testid="daily-loop-misc-open-subject-${subjectKey}"]`)
+    expect(openSubjectBtn.text()).toContain('Open subject to practise')
+    await openSubjectBtn.trigger('click')
+    expect(wrapper.emitted('open-subject-practice')).toEqual([['void_prob']])
+
+    // Changing status back to 'active' via select clears confirmedPracticeKeys so UI stays server-truthful.
+    await wrapper.get(`[data-testid="daily-loop-misc-status-${subjectKey}"]`).setValue('active')
+    await flushPromises()
+    expect(wrapper.vm.dailyLoop.confirmedPracticeKeys.value[subjectKey]).toBeUndefined()
+    expect(wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectKey}"]`).text()).toBe('Mark improving')
+    expect(wrapper.find(`[data-testid="daily-loop-misc-open-subject-${subjectKey}"]`).exists()).toBe(false)
+
+    // 2B: Subject-less misconception (learningVoidId === null) -> shows "Marked improving · Saved in register" and NO Open subject button.
+    const subjectlessKey = 'cross_subject_units||'
+    await wrapper.get(`[data-testid="daily-loop-misc-practice-toggle-${subjectlessKey}"]`).trigger('click')
+    await wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectlessKey}"]`).trigger('click')
+    await flushPromises()
+    expect(wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectlessKey}"]`).text()).toContain('Marked improving · Saved in register')
+    expect(wrapper.find(`[data-testid="daily-loop-misc-open-subject-${subjectlessKey}"]`).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Queued for next session')
+
+    // 2C: Pending checkingAccess keeps practice controls disabled (G-06 / G-08).
+    await wrapper.setProps({ checkingAccess: true })
+    await flushPromises()
+    expect(wrapper.get(`[data-testid="daily-loop-misc-practice-toggle-${subjectlessKey}"]`).attributes('disabled')).toBeDefined()
+    expect(wrapper.get(`[data-testid="daily-loop-misc-practice-confirm-${subjectlessKey}"]`).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+
+    // 2D: today.vue route wiring handles @open-subject-practice -> navigateTo('/app/learn/' + encodeURIComponent(learningVoidId)).
+    const TodayPage = await import('~/pages/app/learn/today.vue')
+    const wrapperPage = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    todayRouteHarness.triggerOpenSubjectPractice!('void_prob')
+    await flushPromises()
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_prob')
+
+    todayRouteHarness.triggerOpenSubjectPractice!('void/special 1')
+    await flushPromises()
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void%2Fspecial%201')
+    wrapperPage.unmount()
   })
 })

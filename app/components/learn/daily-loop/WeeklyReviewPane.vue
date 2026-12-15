@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import {
+  ArrowRight,
+  CheckCircle2,
   Clock,
   Download,
   FileText,
@@ -25,7 +27,7 @@ const props = defineProps<{
   misconceptionFilter: 'all' | M2MisconceptionStatus
   easingDecision: 'accepted' | 'kept' | null
   acceptedEasingTargetMinutes: number | null
-  queuedPracticeKeys: Readonly<Record<string, boolean>>
+  confirmedPracticeKeys: Readonly<Record<string, boolean>>
   busyAction: string | null
   ctaDisabled: boolean
 }>()
@@ -35,12 +37,14 @@ const emit = defineEmits<{
   'accept-lighter-week': []
   'keep-pace': []
   'update-misconception-status': [payload: {
+    resolutionKey?: string
     tag: string
     objectiveId?: string | null
     conceptKey?: string | null
     status: M2MisconceptionStatus
   }]
-  'queue-practice': [item: DailyLoopMisconceptionItemDto]
+  'confirm-practice': [item: DailyLoopMisconceptionItemDto]
+  'open-subject-practice': [learningVoidId: string]
   'export-transcript': [format: 'markdown' | 'json']
 }>()
 
@@ -155,8 +159,26 @@ function togglePracticeStrip(resolutionKey: string) {
   expandedPracticeKey.value = expandedPracticeKey.value === resolutionKey ? null : resolutionKey
 }
 
-function handleConfirmQueue(item: DailyLoopMisconceptionItemDto) {
-  emit('queue-practice', item)
+function practiceConfirmLabel(item: DailyLoopMisconceptionItemDto): string {
+  if (props.busyAction === `misconception:${item.resolutionKey}`) {
+    return 'Saving…'
+  }
+  if (props.confirmedPracticeKeys[item.resolutionKey]) {
+    return item.learningVoidId
+      ? 'Marked improving'
+      : 'Marked improving · Saved in register'
+  }
+  return 'Mark improving'
+}
+
+function handleConfirmPractice(item: DailyLoopMisconceptionItemDto) {
+  if (props.confirmedPracticeKeys[item.resolutionKey]) return
+  emit('confirm-practice', item)
+}
+
+function handleOpenSubjectPractice(item: DailyLoopMisconceptionItemDto) {
+  if (!item.learningVoidId) return
+  emit('open-subject-practice', item.learningVoidId)
 }
 
 function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
@@ -165,6 +187,7 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
   if (nextStatus === item.status) return
   select.value = item.status
   emit('update-misconception-status', {
+    resolutionKey: item.resolutionKey,
     tag: item.tag,
     objectiveId: item.objectiveId,
     conceptKey: item.conceptKey,
@@ -444,23 +467,52 @@ function handleStatusChange(item: DailyLoopMisconceptionItemDto, event: Event) {
             class="flex flex-col gap-2 rounded-r-lg border-l-2 border-l-primary bg-card px-3 py-2.5"
           >
             <p class="text-sm font-medium text-foreground [overflow-wrap:anywhere]">
-              Queue one unseen transfer case for your next {{ item.subjectTitle ?? 'study' }} session?
+              <template v-if="confirmedPracticeKeys[item.resolutionKey]">
+                {{ item.learningVoidId
+                  ? `Marked Improving in your register — ready to practise in ${item.subjectTitle ?? 'this subject'}`
+                  : 'Marked Improving and saved in your misconception register' }}
+              </template>
+              <template v-else>
+                {{ item.learningVoidId
+                  ? `Mark this misconception Improving in your register and open ${item.subjectTitle ?? 'this subject'} to practise?`
+                  : 'Mark this misconception Improving in your register?' }}
+              </template>
             </p>
-            <p class="font-inter text-xs font-medium text-muted-foreground">
-              Grounded in your accepted sources. Never grants mastery or displays keys.
+            <p class="font-inter text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">
+              {{ item.learningVoidId
+                ? `Marks this misconception Improving in your register so you can open ${item.subjectTitle ?? 'this subject'} to practise an unseen case. Never grants mastery or displays keys.`
+                : 'Marks this misconception Improving in your register so you can revisit it in your study workspace. Never grants mastery or displays keys.' }}
             </p>
-            <div>
+            <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 :data-testid="`daily-loop-misc-practice-confirm-${item.resolutionKey}`"
-                :aria-pressed="queuedPracticeKeys[item.resolutionKey] ? 'true' : 'false'"
+                :aria-pressed="confirmedPracticeKeys[item.resolutionKey] ? 'true' : 'false'"
+                :disabled="ctaDisabled"
+                :class="[
+                  DAILY_LOOP_BTN_OUTLINE,
+                  confirmedPracticeKeys[item.resolutionKey] ? 'border-primary bg-[var(--learn-evidence)]' : '',
+                ]"
+                @click="handleConfirmPractice(item)"
+              >
+                <CheckCircle2
+                  v-if="confirmedPracticeKeys[item.resolutionKey]"
+                  class="size-4 shrink-0 text-green-700 dark:text-green-400"
+                  aria-hidden="true"
+                />
+                <span>{{ practiceConfirmLabel(item) }}</span>
+              </button>
+
+              <button
+                v-if="confirmedPracticeKeys[item.resolutionKey] && item.learningVoidId"
+                type="button"
+                :data-testid="`daily-loop-misc-open-subject-${item.resolutionKey}`"
                 :disabled="ctaDisabled"
                 :class="DAILY_LOOP_BTN_OUTLINE"
-                @click="handleConfirmQueue(item)"
+                @click="handleOpenSubjectPractice(item)"
               >
-                {{ busyAction === `misconception:${item.tag}`
-                  ? 'Queuing…'
-                  : (queuedPracticeKeys[item.resolutionKey] ? 'Queued for next session' : 'Confirm queue') }}
+                <span>Open subject to practise</span>
+                <ArrowRight class="size-4 shrink-0" aria-hidden="true" />
               </button>
             </div>
           </div>
