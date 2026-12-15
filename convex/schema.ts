@@ -131,6 +131,7 @@ export default defineSchema({
     hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasPhaseGFolderlessRecords: v.optional(v.boolean()),
     hasM2DailyLoopRecords: v.optional(v.boolean()),
+    hasM3HarnessRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3242,4 +3243,207 @@ export default defineSchema({
     .index('by_userId_and_studySessionId_and_turnSequence', ['userId', 'studySessionId', 'turnSequence'])
     .index('by_userId_and_studySessionId_and_stepKey_and_turnSequence', ['userId', 'studySessionId', 'stepKey', 'turnSequence'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
+
+  // Milestone M3 Remote MCP, BYOK/OpenRouter & Harness Preferences Foundation (strictly additive).
+  learnM3HarnessPreferences: defineTable({
+    userId: v.id('users'),
+    activeLane: v.union(
+      v.literal('web_open_weight'),
+      v.literal('budds_bridge'),
+      v.literal('remote_mcp'),
+      v.literal('byok_openrouter'),
+    ),
+    strictZeroDataRetention: v.boolean(),
+    fallbackToOpenWeight: v.boolean(),
+    generation: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_user', ['userId']),
+
+  learnM3HarnessCredentials: defineTable({
+    userId: v.id('users'),
+    keyId: v.string(),
+    provider: v.union(
+      v.literal('openrouter'),
+      v.literal('openai'),
+      v.literal('anthropic'),
+      v.literal('gemini'),
+    ),
+    connectionSource: v.union(
+      v.literal('openrouter_pkce'),
+      v.literal('direct_api_key'),
+    ),
+    status: v.union(
+      v.literal('active'),
+      v.literal('rotating'),
+      v.literal('revoked'),
+    ),
+    envelopeVersion: v.number(),
+    keyVersion: v.string(),
+    ciphertext: v.string(),
+    nonce: v.string(),
+    aadDigest: v.string(),
+    maskedSuffix: v.string(),
+    generation: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    revokedAt: v.optional(v.number()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_user_provider_status', ['userId', 'provider', 'status'])
+    .index('by_user_key_id', ['userId', 'keyId']),
+
+  learnM3OAuthClients: defineTable({
+    clientId: v.string(),
+    profile: v.union(
+      v.literal('chatgpt'),
+      v.literal('claude'),
+      v.literal('budds_bridge'),
+    ),
+    displayName: v.string(),
+    allowedRedirectUris: v.array(v.string()),
+    allowedScopes: v.array(v.string()),
+    status: v.union(
+      v.literal('active'),
+      v.literal('suspended'),
+    ),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_client_id', ['clientId']),
+
+  learnM3OAuthTransactions: defineTable({
+    userId: v.id('users'),
+    kind: v.union(
+      v.literal('mcp_authorize'),
+      v.literal('openrouter_pkce'),
+    ),
+    stateDigest: v.string(),
+    codeDigest: v.optional(v.string()),
+    clientId: v.optional(v.string()),
+    redirectUri: v.string(),
+    resource: v.optional(v.string()),
+    codeChallenge: v.optional(v.string()),
+    encryptedVerifier: v.optional(v.string()),
+    verifierNonce: v.optional(v.string()),
+    verifierKeyVersion: v.optional(v.string()),
+    sessionBindingDigest: v.string(),
+    requestedScopes: v.array(v.string()),
+    connectionGeneration: v.number(),
+    status: v.union(
+      v.literal('pending'),
+      v.literal('consumed'),
+      v.literal('cancelled'),
+      v.literal('expired'),
+    ),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+    consumedAt: v.optional(v.number()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_state_digest', ['stateDigest'])
+    .index('by_code_digest', ['codeDigest'])
+    .index('by_expires_at', ['expiresAt']),
+
+  learnM3OAuthGrants: defineTable({
+    userId: v.id('users'),
+    grantId: v.string(),
+    clientId: v.string(),
+    lane: v.union(
+      v.literal('remote_mcp'),
+      v.literal('budds_bridge'),
+    ),
+    audience: v.string(),
+    scopes: v.array(v.string()),
+    generation: v.number(),
+    status: v.union(
+      v.literal('active'),
+      v.literal('revoked'),
+    ),
+    deviceLabel: v.optional(v.string()),
+    lastUsedAt: v.optional(v.number()),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+    revokedAt: v.optional(v.number()),
+    revocationReason: v.optional(v.string()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_grant_id', ['grantId'])
+    .index('by_user_status', ['userId', 'status'])
+    .index('by_expires_at', ['expiresAt']),
+
+  learnM3OAuthTokens: defineTable({
+    userId: v.id('users'),
+    grantId: v.string(),
+    tokenKind: v.union(
+      v.literal('access'),
+      v.literal('refresh'),
+    ),
+    tokenDigest: v.string(),
+    familyId: v.string(),
+    parentTokenDigest: v.optional(v.string()),
+    generation: v.number(),
+    status: v.union(
+      v.literal('active'),
+      v.literal('rotated'),
+      v.literal('revoked'),
+    ),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+    consumedAt: v.optional(v.number()),
+    revokedAt: v.optional(v.number()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_token_digest', ['tokenDigest'])
+    .index('by_grant_id', ['grantId'])
+    .index('by_family_id', ['familyId'])
+    .index('by_expires_at', ['expiresAt']),
+
+  learnM3HarnessApprovals: defineTable({
+    userId: v.id('users'),
+    grantId: v.string(),
+    kind: v.union(
+      v.literal('subject_confirmation'),
+      v.literal('reflow_preview'),
+    ),
+    approvalDigest: v.string(),
+    previewRevision: v.optional(v.number()),
+    lane: v.union(
+      v.literal('web_open_weight'),
+      v.literal('budds_bridge'),
+      v.literal('remote_mcp'),
+      v.literal('byok_openrouter'),
+    ),
+    action: v.string(),
+    canonicalPayloadDigest: v.string(),
+    status: v.union(
+      v.literal('pending'),
+      v.literal('learner_approved'),
+      v.literal('consumed'),
+      v.literal('expired'),
+      v.literal('revoked'),
+    ),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+    approvedAt: v.optional(v.number()),
+    consumedAt: v.optional(v.number()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_approval_digest', ['approvalDigest'])
+    .index('by_user_grant_kind', ['userId', 'grantId', 'kind'])
+    .index('by_expires_at', ['expiresAt']),
+
+  learnM3HarnessReceipts: defineTable({
+    userId: v.id('users'),
+    grantId: v.string(),
+    tool: v.string(),
+    idempotencyKey: v.string(),
+    requestDigest: v.string(),
+    responseSummaryJson: v.string(),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index('by_user', ['userId'])
+    .index('by_owner_grant_tool_key', ['userId', 'grantId', 'tool', 'idempotencyKey'])
+    .index('by_expires_at', ['expiresAt']),
 })

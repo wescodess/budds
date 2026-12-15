@@ -1,0 +1,59 @@
+import { describe, expect, test } from 'vitest'
+import {
+  HAS_M3_HARNESS_CAPABILITIES,
+  LEARN_M3_DATA_EXPORT_EXCLUDED_COLLECTIONS,
+  LEARN_M3_HARNESS_CAPABILITIES,
+  LEARN_M3_HARNESS_CLEANUP_BATCH_SIZE,
+  LEARN_M3_HARNESS_COLLECTIONS,
+  LEARN_M3_HARNESS_OWNER_COLLECTIONS,
+  LEARN_M3_HARNESS_POLICY_VERSION,
+  LEARN_M3_HARNESS_STORAGE_VERSION,
+  isLearnM3ByokVaultEnabled,
+  isLearnM3HarnessCollection,
+  isLearnM3HarnessEnabled,
+  isLearnM3HarnessOwnerCollection,
+  isLearnM3RemoteMcpEnabled,
+} from './learn-m3-capabilities'
+import { PERSONAL_EXPORT_COLLECTIONS } from '../convex/lib/learnV2PersonalExportCollections'
+
+describe('shared/learn-m3-capabilities (default-off parity lock)', () => {
+  test('locks all M3 harness capability flags and getters to literal false by default', () => {
+    expect(Object.isFrozen(LEARN_M3_HARNESS_CAPABILITIES)).toBe(true)
+    expect(LEARN_M3_HARNESS_CAPABILITIES).toEqual({
+      harnessPreferences: false,
+      remoteMcp: false,
+      byokVault: false,
+    })
+    expect(HAS_M3_HARNESS_CAPABILITIES).toBe(false)
+    expect(Object.values(LEARN_M3_HARNESS_CAPABILITIES).some(Boolean)).toBe(HAS_M3_HARNESS_CAPABILITIES)
+    expect(isLearnM3HarnessEnabled()).toBe(false)
+    expect(isLearnM3RemoteMcpEnabled()).toBe(false)
+    expect(isLearnM3ByokVaultEnabled()).toBe(false)
+  })
+
+  test('pins storage/policy versions, cleanup batch size, and additive collection inventories', () => {
+    expect(LEARN_M3_HARNESS_STORAGE_VERSION).toBe('learn-v2.m3-harness-storage.v1')
+    expect(LEARN_M3_HARNESS_POLICY_VERSION).toBe('learn-v2.m3-harness.v1')
+    expect(LEARN_M3_HARNESS_CLEANUP_BATCH_SIZE).toBe(8)
+
+    expect(Object.isFrozen(LEARN_M3_HARNESS_OWNER_COLLECTIONS)).toBe(true)
+    expect(LEARN_M3_HARNESS_OWNER_COLLECTIONS).toHaveLength(7)
+    expect(LEARN_M3_HARNESS_COLLECTIONS).toHaveLength(8)
+
+    for (const table of LEARN_M3_HARNESS_OWNER_COLLECTIONS) {
+      expect(isLearnM3HarnessOwnerCollection(table)).toBe(true)
+      expect(isLearnM3HarnessCollection(table)).toBe(true)
+    }
+    expect(isLearnM3HarnessOwnerCollection('learnM3OAuthClients')).toBe(false)
+    expect(isLearnM3HarnessCollection('learnM3OAuthClients')).toBe(true)
+    expect(isLearnM3HarnessCollection('users')).toBe(false)
+  })
+
+  test('keeps every M3 collection strictly excluded from PERSONAL_EXPORT_COLLECTIONS', () => {
+    const exportSet = new Set<string>(PERSONAL_EXPORT_COLLECTIONS)
+    expect(LEARN_M3_DATA_EXPORT_EXCLUDED_COLLECTIONS).toEqual(LEARN_M3_HARNESS_COLLECTIONS)
+    for (const table of LEARN_M3_DATA_EXPORT_EXCLUDED_COLLECTIONS) {
+      expect(exportSet.has(table), `${table} must never be included in PERSONAL_EXPORT_COLLECTIONS`).toBe(false)
+    }
+  })
+})

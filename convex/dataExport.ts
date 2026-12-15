@@ -4,6 +4,7 @@ import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import { isLearnM3HarnessCollection } from '../shared/learn-m3-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
@@ -38,9 +39,13 @@ import type { QueryCtx } from './_generated/server'
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
 const MAX_EXPORT_PAGE_SIZE = 8
 
+// M3 credential, OAuth token, PKCE verifier/transaction, approval, receipt,
+// OAuth client, and harness preference tables are strictly excluded from learner
+// data exports (zero secret/ciphertext/token/digest material may ever be exported).
 const exportCollectionValidator = v.union(
   ...PERSONAL_EXPORT_COLLECTIONS
-    .filter(table => HAS_PHASE_G_CAPABILITIES || !Object.hasOwn(PHASE_G_EXPORT_FLAGS, table))
+    .filter(table => !isLearnM3HarnessCollection(table)
+      && (HAS_PHASE_G_CAPABILITIES || !Object.hasOwn(PHASE_G_EXPORT_FLAGS, table)))
     .map(table => v.literal(table)),
 )
 

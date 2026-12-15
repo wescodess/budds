@@ -377,6 +377,18 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM3HarnessFoundation.getHarnessCredentialMetadata",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM3HarnessFoundation.getHarnessPreferences",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM3HarnessFoundation.listHarnessCredentialMetadata",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnPhaseGEmptyKb.getFolderlessVoidWorkspace",
     "handling": "summary_or_own_work"
   },
