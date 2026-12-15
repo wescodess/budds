@@ -523,6 +523,18 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
         entitlement: { ...freeEntitlement, audioOverviewsAllowed: true },
         requestedDurationMinutes: 5,
       },
+      {
+        entitlement: { ...proEntitlement, isPaidActive: false },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, isPaidActive: false },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, audioOverviewsAllowed: false },
+        requestedDurationMinutes: 5,
+      },
     ]) {
       const res = evaluateAudioMilestoneQuota(badInput as never)
       expect(res.allowed).toBe(false)
@@ -621,6 +633,11 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
       masteryRung: 'retained',
       sourceDependencies: [sampleSourceDep('https://algorithms-oer.example.org/graphs/BFS?a=1&b=2')],
     }, ['https://algorithms-oer.example.org:443/graphs/bfs/'])).toBe(false)
+    // Malformed source dependency URLs fail closed even on unvalidated direct calls.
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'retained',
+      sourceDependencies: [{ canonicalUrl: 'not-a-valid-url', license: 'CC-BY-4.0', attribution: 'Bad' }],
+    })).toBe(false)
   })
 
   test('selects deterministic 5-minute queue ordered overdue -> lower stability/ease -> conceptId with zero unmastered leakage', () => {
@@ -734,6 +751,33 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
     expect(suppressedCard.availability).toBe('source_withdrawn_suppressed')
     expect(suppressedCard.prompt).toBeNull()
     expect(suppressedCard.sourceDependencies).toEqual([])
+
+    // evidenceAvailability: 'source_withdrawn_suppressed' fails closed in single-card projection and classifies accurately in queue selection.
+    const suppressedByEvidence = projectPublicMaintenanceDrillCard(
+      buildValidDrillCard({ evidenceAvailability: 'source_withdrawn_suppressed' }),
+      { nowMs: NOW_MS },
+    )
+    expect(suppressedByEvidence.availability).toBe('source_withdrawn_suppressed')
+    expect(suppressedByEvidence.prompt).toBeNull()
+    expect(suppressedByEvidence.sourceDependencies).toEqual([])
+    expect(suppressedByEvidence.withdrawnSourceCount).toBe(1)
+
+    for (const unavailableState of ['stale', 'evidence_unavailable', 'inventory_unavailable', 'reconciliation_pending'] as const) {
+      expect(() => projectPublicMaintenanceDrillCard(
+        buildValidDrillCard({ evidenceAvailability: unavailableState }),
+        { nowMs: NOW_MS },
+      )).toThrow(LearnInputValidationError)
+    }
+
+    const evidenceQueue = selectMaintenanceDrillQueue([
+      buildValidDrillCard({ cardId: 'c-ev-withdrawn', conceptId: 'concept-w', evidenceAvailability: 'source_withdrawn_suppressed' }),
+      buildValidDrillCard({ cardId: 'c-ev-stale', conceptId: 'concept-s', evidenceAvailability: 'stale' }),
+    ], { nowMs: NOW_MS })
+    expect(evidenceQueue.selectedCards).toEqual([])
+    expect(evidenceQueue.excludedReasons).toEqual([
+      { cardId: 'c-ev-withdrawn', conceptId: 'concept-w', reason: 'source_withdrawn_suppressed' },
+      { cardId: 'c-ev-stale', conceptId: 'concept-s', reason: 'evidence_unavailable' },
+    ])
 
     // Rejects maxDurationSeconds > 300s (hard 5-minute ceiling).
     expect(() => selectMaintenanceDrillQueue([], { nowMs: NOW_MS, maxDurationSeconds: 301 })).toThrow(LearnInputValidationError)
@@ -982,10 +1026,24 @@ describe('Surface 5 — Concept-Level Tier 2 Micro-Lab Cache Contract (concept_l
       buildValidCacheEntry({ tier: 'T1', license: 'All-Rights-Reserved' }),
     )).toThrow(LearnInputValidationError)
 
-    // Rejects zero sourceDigest on T0/T1
+    // Rejects zero sourceDigest on T0/T1 and on rights-dependent T2 entries
     expect(() => validateConceptMicroLabCacheEntry(
       buildValidCacheEntry({ tier: 'T0', sourceDigest: CONCEPT_MICROLAB_CACHE_T2_UNGROUNDED_DIGEST }),
     )).toThrow(LearnInputValidationError)
+    const rightsDependentT2ZeroDigest = buildValidCacheEntry({
+      tier: 'T2',
+      sourceDigest: CONCEPT_MICROLAB_CACHE_T2_UNGROUNDED_DIGEST,
+      templateOverrides: {
+        rightsDependent: true,
+        sourceDependencies: [sampleSourceDep()],
+      },
+    })
+    expect(() => validateConceptMicroLabCacheEntry(rightsDependentT2ZeroDigest)).toThrow(LearnInputValidationError)
+
+    // Untyped null options in validateActiveViewingTransition degrade cleanly
+    const nullOptsStep = validateActiveViewingTransition('pre_watch_prediction', 'watching_or_reading', null as never)
+    expect(nullOptsStep.valid).toBe(true)
+    expect(nullOptsStep.textFallbackEnabled).toBe(false)
 
     // Rejects unlabeled T2 cache entry
     expect(() => validateConceptMicroLabCacheEntry(

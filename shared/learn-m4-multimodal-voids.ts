@@ -1154,8 +1154,11 @@ export function evaluateAudioMilestoneQuota(
   if (effectiveTier === 'free' && (entitlement.isPaidActive || entitlement.audioOverviewsAllowed)) {
     return invalidResult('free', 'invalid_quota_input')
   }
-  if (effectiveTier === 'harness_pro' && entitlement.audioOverviewsAllowed) {
+  if (effectiveTier === 'harness_pro' && (!entitlement.isPaidActive || entitlement.audioOverviewsAllowed)) {
     return invalidResult('harness_pro', 'invalid_quota_input')
+  }
+  if (effectiveTier === 'studio' && (!entitlement.isPaidActive || !entitlement.audioOverviewsAllowed)) {
+    return invalidResult('studio', 'invalid_quota_input')
   }
 
   const requested = input.requestedDurationMinutes
@@ -1554,11 +1557,15 @@ export function isConceptEligibleForMaintenanceDrill(
   ) {
     return false
   }
-  if (
-    input.sourceDependencies
-    && countWithdrawnSourceDependencies(input.sourceDependencies, withdrawnCanonicalUrls) > 0
-  ) {
-    return false
+  if (input.sourceDependencies) {
+    for (const dep of input.sourceDependencies) {
+      if (!dep || typeof dep.canonicalUrl !== 'string' || !isValidMicroLabHttpsUrl(dep.canonicalUrl)) {
+        return false
+      }
+    }
+    if (countWithdrawnSourceDependencies(input.sourceDependencies, withdrawnCanonicalUrls) > 0) {
+      return false
+    }
   }
   return true
 }
@@ -1699,7 +1706,11 @@ export function projectPublicMaintenanceDrillCard(
     card.sourceDependencies,
     options.withdrawnCanonicalUrls,
   )
-  const isSuppressed = withdrawnSourceCount > 0 || card.isWithdrawn === true || card.isSuppressed === true
+  const isEvidenceWithdrawn = card.evidenceAvailability === 'source_withdrawn_suppressed'
+  const isSuppressed = withdrawnSourceCount > 0
+    || card.isWithdrawn === true
+    || card.isSuppressed === true
+    || isEvidenceWithdrawn
   const provenanceLabel = MULTIMODAL_PROVENANCE_LABELS[card.provenanceTier]
 
   if (isSuppressed) {
@@ -1722,12 +1733,24 @@ export function projectPublicMaintenanceDrillCard(
       rightsDependent: card.rightsDependent,
       awardsMastery: false,
       availability: 'source_withdrawn_suppressed',
-      withdrawnSourceCount: Math.max(withdrawnSourceCount, card.isWithdrawn || card.isSuppressed ? 1 : 0),
+      withdrawnSourceCount: Math.max(
+        withdrawnSourceCount,
+        card.isWithdrawn || card.isSuppressed || isEvidenceWithdrawn ? 1 : 0,
+      ),
       suppressionNotice: MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.maintenance_drill,
       sourceDependencies: [],
     }
     assertMultimodalStandard20Clean(suppressed, 'Suppressed maintenance drill card')
     return suppressed
+  }
+
+  if (
+    card.evidenceAvailability !== undefined
+    && card.evidenceAvailability !== 'available'
+  ) {
+    throw new LearnInputValidationError(
+      `Maintenance drill card "${card.cardId}" cannot be projected while evidenceAvailability is "${card.evidenceAvailability}"`,
+    )
   }
 
   const projected: PublicMaintenanceDrillCard = {
@@ -1840,7 +1863,12 @@ export function selectMaintenanceDrillQueue(
     const hasWithdrawnSource = candidate.sourceDependencies.some(dep =>
       isCanonicalSourceUrlWithdrawn(dep.canonicalUrl, withdrawnIndex),
     )
-    if (candidate.isWithdrawn === true || candidate.isSuppressed === true || hasWithdrawnSource) {
+    if (
+      candidate.isWithdrawn === true
+      || candidate.isSuppressed === true
+      || candidate.evidenceAvailability === 'source_withdrawn_suppressed'
+      || hasWithdrawnSource
+    ) {
       excludedReasons.push({
         cardId: candidate.cardId,
         conceptId: candidate.conceptId,
@@ -2218,7 +2246,7 @@ export function validateActiveViewingTransition(
   toStage: string,
   options: ActiveViewingTransitionOptions = {},
 ): ActiveViewingTransitionResult {
-  const currentFallback = options.textFallbackEnabled === true
+  const currentFallback = options?.textFallbackEnabled === true
   const fromIdx = ACTIVE_VIEWING_STAGE_INDEX.get(fromStage)
 
   if (fromIdx === undefined) {
@@ -2544,6 +2572,13 @@ export const conceptMicroLabCacheEntrySchema = z.object({
       })
     }
     if (entry.template.rightsDependent) {
+      if (ZERO_SHA256_HEX_RE.test(entry.sourceDigest)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['sourceDigest'],
+          message: 'Rights-dependent cached micro-labs require a non-zero SHA-256 sourceDigest',
+        })
+      }
       for (let i = 0; i < entry.template.sourceDependencies.length; i++) {
         const dep = entry.template.sourceDependencies[i]!
         if (!allowedOpenLicenseSet.has(dep.license)) {
