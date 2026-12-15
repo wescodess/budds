@@ -6,6 +6,7 @@ import {
   MULTIMODAL_PROVENANCE_LABELS,
   MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES,
   MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES,
+  ORAL_TEACH_BACK_LIMITS,
   assertMultimodalStandard20Clean,
   computeMaintenanceDrillNextReview,
   countWithdrawnSourceDependencies,
@@ -627,6 +628,38 @@ export function normalizeStudioWithdrawnUrlList(
 // Learn Standard #20 Combined Boundary Scanner (`G-03`)
 // ============================================================================
 
+const COMBINED_SCAN_SKIP_METADATA_KEYS: ReadonlySet<string> = new Set([
+  'contractVersion',
+  'mode',
+  'protocolCode',
+  'hostFormat',
+  'speaker',
+  'provenanceTier',
+  'provenanceLabel',
+  'availability',
+  'emphasis',
+  'language',
+  'lectureId',
+  'subjectId',
+  'milestoneId',
+  'guideId',
+  'slideId',
+  'lessonId',
+  'promptId',
+  'feedbackId',
+  'cardId',
+  'id',
+  'audioUrl',
+  'videoUrl',
+  'canonicalUrl',
+  'citedSourceUrls',
+  'license',
+  'masteryRung',
+  'evidenceAvailability',
+  'intelligibilityBand',
+  'organizationBand',
+])
+
 function collectVisibleTextSegments(
   value: unknown,
   bucket: string[],
@@ -649,33 +682,127 @@ function collectVisibleTextSegments(
     return
   }
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (
-      key === 'contractVersion'
-      || key === 'mode'
-      || key === 'protocolCode'
-      || key === 'hostFormat'
-      || key === 'speaker'
-      || key === 'provenanceTier'
-      || key === 'availability'
-      || key === 'emphasis'
-      || key === 'language'
-    ) {
+    if (COMBINED_SCAN_SKIP_METADATA_KEYS.has(key)) {
       continue
     }
     collectVisibleTextSegments(entry, bucket, seen, depth + 1)
   }
 }
 
+const COMBINED_SCAN_BATCH_SEPARATOR = '§§'
+const COMBINED_SCAN_BATCH_CHAR_LIMIT = 12_000
+const COMBINED_SCAN_BOUNDARY_SLICE = 68
+const COMBINED_SCAN_TRIPLE_MIDDLE_MAX = 64
+const COMBINED_SCAN_FULL_STRING_LIMIT = 16
+const COMBINED_SCAN_EXHAUSTIVE_TRIPLE_LIMIT = 48
+const COMBINED_SCAN_LARGE_WINDOW = 20
+
+function hasEmbeddedContainerChars(text: string): boolean {
+  return text.includes('{') || text.includes('}') || text.includes('[') || text.includes(']')
+}
+
+function pushCombinedCandidate(
+  candidate: string,
+  hasContainer: boolean,
+  batch: string[],
+  batchChars: { count: number },
+  label: string,
+): void {
+  if (hasContainer) {
+    assertMultimodalStandard20Clean(candidate, label)
+    return
+  }
+  batch.push(candidate)
+  batchChars.count += candidate.length + COMBINED_SCAN_BATCH_SEPARATOR.length
+  if (batchChars.count >= COMBINED_SCAN_BATCH_CHAR_LIMIT) {
+    assertMultimodalStandard20Clean(batch.join(COMBINED_SCAN_BATCH_SEPARATOR), label)
+    batch.length = 0
+    batchChars.count = 0
+  }
+}
+
 export function assertCombinedMultimodalStandard20Clean(payload: unknown, label: string): void {
+  // Structural scan covers every individual string, key, embedded JSON, and narrative join.
   assertMultimodalStandard20Clean(payload, label)
-  const visibleStrings: string[] = []
-  collectVisibleTextSegments(payload, visibleStrings)
-  if (visibleStrings.length > 1) {
-    assertMultimodalStandard20Clean(visibleStrings.join(' '), `${label} (combined visible text)`)
-    for (let i = 0; i < visibleStrings.length - 1; i++) {
-      const adjacentPair = `${visibleStrings[i]!} ${visibleStrings[i + 1]!}`
-      assertMultimodalStandard20Clean(adjacentPair, `${label} (adjacent fields)`)
+  const rawVisibleStrings: string[] = []
+  collectVisibleTextSegments(payload, rawVisibleStrings)
+  const visibleStrings = rawVisibleStrings
+    .map(segment => segment.replace(/\p{Cf}/gu, '').trim())
+    .filter(segment => segment.length > 0)
+
+  if (visibleStrings.length <= 1) return
+
+  assertMultimodalStandard20Clean(visibleStrings.join(' '), `${label} (combined visible text)`)
+  assertMultimodalStandard20Clean(visibleStrings.join(''), `${label} (compact visible text)`)
+
+  const count = visibleStrings.length
+  const useFullStrings = count <= COMBINED_SCAN_FULL_STRING_LIMIT
+  const containerFlags = visibleStrings.map(hasEmbeddedContainerChars)
+  const tailSlices = visibleStrings.map((text, idx) =>
+    useFullStrings || containerFlags[idx] || text.length <= COMBINED_SCAN_BOUNDARY_SLICE
+      ? text
+      : text.slice(-COMBINED_SCAN_BOUNDARY_SLICE),
+  )
+  const headSlices = visibleStrings.map((text, idx) =>
+    useFullStrings || containerFlags[idx] || text.length <= COMBINED_SCAN_BOUNDARY_SLICE
+      ? text
+      : text.slice(0, COMBINED_SCAN_BOUNDARY_SLICE),
+  )
+
+  const pairBatch: string[] = []
+  const pairBatchChars = { count: 0 }
+  const pairLabel = `${label} (ordered 2-field boundary)`
+  for (let i = 0; i < count - 1; i++) {
+    const left = tailSlices[i]!
+    const leftHasContainer = containerFlags[i]!
+    for (let j = i + 1; j < count; j++) {
+      const right = headSlices[j]!
+      const hasContainer = leftHasContainer || containerFlags[j]!
+      pushCombinedCandidate(`${left} ${right}`, hasContainer, pairBatch, pairBatchChars, pairLabel)
+      pushCombinedCandidate(`${left}${right}`, hasContainer, pairBatch, pairBatchChars, pairLabel)
     }
+  }
+  if (pairBatch.length > 0) {
+    assertMultimodalStandard20Clean(pairBatch.join(COMBINED_SCAN_BATCH_SEPARATOR), pairLabel)
+  }
+
+  if (count < 3) return
+
+  const tripleBatch: string[] = []
+  const tripleBatchChars = { count: 0 }
+  const tripleLabel = `${label} (ordered 3-field boundary)`
+  const exhaustiveTriples = count <= COMBINED_SCAN_EXHAUSTIVE_TRIPLE_LIMIT
+  for (let i = 0; i < count - 2; i++) {
+    const leftFull = tailSlices[i]!
+    const leftHasContainer = containerFlags[i]!
+    const maxK = exhaustiveTriples || i < COMBINED_SCAN_FULL_STRING_LIMIT
+      ? count
+      : Math.min(count, i + COMBINED_SCAN_LARGE_WINDOW + 1)
+    for (let j = i + 1; j < maxK - 1; j++) {
+      const middle = visibleStrings[j]!
+      const middleHasContainer = containerFlags[j]!
+      // After all 1-field and 2-field boundaries pass, a 3-field regex match must span all of `middle`.
+      if (!useFullStrings && !middleHasContainer && middle.length > COMBINED_SCAN_TRIPLE_MIDDLE_MAX) {
+        continue
+      }
+      const edgeBudget = Math.max(16, COMBINED_SCAN_BOUNDARY_SLICE - middle.length)
+      const left = useFullStrings || leftHasContainer || leftFull.length <= edgeBudget
+        ? leftFull
+        : leftFull.slice(-edgeBudget)
+      for (let k = j + 1; k < maxK; k++) {
+        const rightFull = headSlices[k]!
+        const rightHasContainer = containerFlags[k]!
+        const right = useFullStrings || rightHasContainer || rightFull.length <= edgeBudget
+          ? rightFull
+          : rightFull.slice(0, edgeBudget)
+        const hasContainer = leftHasContainer || middleHasContainer || rightHasContainer
+        pushCombinedCandidate(`${left} ${middle} ${right}`, hasContainer, tripleBatch, tripleBatchChars, tripleLabel)
+        pushCombinedCandidate(`${left}${middle}${right}`, hasContainer, tripleBatch, tripleBatchChars, tripleLabel)
+      }
+    }
+  }
+  if (tripleBatch.length > 0) {
+    assertMultimodalStandard20Clean(tripleBatch.join(COMBINED_SCAN_BATCH_SEPARATOR), tripleLabel)
   }
 }
 
@@ -696,29 +823,123 @@ export function validateSecondaryStudioText(
   return { ok: true, text: trimmed }
 }
 
+function pushTrimmedStringField(bucket: string[], value: unknown): void {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.length > 0) bucket.push(trimmed)
+  }
+}
+
+interface ExtractedArtifactHeadingStructure {
+  readonly anchor: readonly string[]
+  readonly primary: readonly string[]
+  readonly subGroups: readonly (readonly string[])[]
+}
+
+function extractRawArtifactHeadingStructure(rawArtifact: unknown): ExtractedArtifactHeadingStructure {
+  if (!isPlainRecord(rawArtifact)) {
+    return { anchor: [], primary: [], subGroups: [] }
+  }
+  const anchor: string[] = []
+  const primary: string[] = []
+  const subGroups: string[][] = []
+
+  pushTrimmedStringField(anchor, rawArtifact.title)
+  pushTrimmedStringField(anchor, rawArtifact.summary)
+
+  pushTrimmedStringField(primary, rawArtifact.title)
+  pushTrimmedStringField(primary, rawArtifact.summary)
+  pushTrimmedStringField(primary, rawArtifact.textOnlyFallbackSummary)
+  pushTrimmedStringField(primary, rawArtifact.prompt)
+  pushTrimmedStringField(primary, rawArtifact.conceptLabel)
+  if (isPlainRecord(rawArtifact.card)) {
+    pushTrimmedStringField(primary, rawArtifact.card.prompt)
+  }
+  pushTrimmedStringField(primary, rawArtifact.explanation)
+  pushTrimmedStringField(primary, rawArtifact.followUpPrompt)
+  pushTrimmedStringField(primary, rawArtifact.transcriptExcerpt)
+
+  for (const field of [
+    rawArtifact.preWatchPredictionPrompt,
+    rawArtifact.takeawaysPrompt,
+    rawArtifact.uncertaintyPrompt,
+    rawArtifact.freshTransferPrompt,
+    rawArtifact.accessibleTranscript,
+  ]) {
+    if (typeof field === 'string' && field.trim().length > 0) {
+      subGroups.push([field.trim()])
+    }
+  }
+
+  if (Array.isArray(rawArtifact.slides)) {
+    for (const slide of rawArtifact.slides) {
+      if (!isPlainRecord(slide)) continue
+      const slideHeadings: string[] = []
+      pushTrimmedStringField(slideHeadings, slide.shortTitle)
+      pushTrimmedStringField(slideHeadings, slide.title)
+      pushTrimmedStringField(slideHeadings, slide.focalHeading)
+      pushTrimmedStringField(slideHeadings, slide.focalExpression)
+      if (slideHeadings.length > 0) {
+        subGroups.push(slideHeadings)
+      }
+      const slideTitleAnchor = slideHeadings[0]
+      for (const copyField of [slide.speakerNotes, slide.fallbackText]) {
+        if (typeof copyField === 'string' && copyField.trim().length > 0) {
+          subGroups.push(slideTitleAnchor ? [slideTitleAnchor, copyField.trim()] : [copyField.trim()])
+        }
+      }
+      if (Array.isArray(slide.takeaways)) {
+        for (const takeaway of slide.takeaways) {
+          if (typeof takeaway === 'string' && takeaway.trim().length > 0) {
+            subGroups.push(slideTitleAnchor ? [slideTitleAnchor, takeaway.trim()] : [takeaway.trim()])
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(rawArtifact.transcriptSegments)) {
+    for (const seg of rawArtifact.transcriptSegments) {
+      if (isPlainRecord(seg) && typeof seg.text === 'string' && seg.text.trim().length > 0) {
+        subGroups.push([seg.text.trim()])
+      }
+    }
+  }
+
+  if (isPlainRecord(rawArtifact.captionTrack) && Array.isArray(rawArtifact.captionTrack.cues)) {
+    for (const cue of rawArtifact.captionTrack.cues) {
+      if (isPlainRecord(cue) && typeof cue.text === 'string' && cue.text.trim().length > 0) {
+        subGroups.push([cue.text.trim()])
+      }
+    }
+  }
+
+  if (Array.isArray(rawArtifact.conceptCoverageNotes)) {
+    for (const note of rawArtifact.conceptCoverageNotes) {
+      if (typeof note === 'string' && note.trim().length > 0) {
+        subGroups.push([note.trim()])
+      }
+    }
+  }
+
+  return { anchor, primary, subGroups }
+}
+
 /**
- * Extracts raw heading/summary fields from an incoming studio artifact BEFORE
+ * Extracts raw heading/summary/copy fields from an incoming studio artifact BEFORE
  * any rights-withdrawal suppression runs, so the combined Learn Standard `#20`
- * heading boundary (`subjectTitle -> milestoneTitle -> artifact title -> summary`)
+ * heading boundary (`subjectTitle -> milestoneTitle -> artifact title/summary/copy`)
  * ALWAYS fires before suppression can swap in fixed fallback strings.
  */
 export function extractRawArtifactHeadingPairs(rawArtifact: unknown): readonly string[] {
-  if (!isPlainRecord(rawArtifact)) return []
-  const parts: string[] = []
-  if (typeof rawArtifact.title === 'string' && rawArtifact.title.trim().length > 0) {
-    parts.push(rawArtifact.title.trim())
-  }
-  if (typeof rawArtifact.summary === 'string' && rawArtifact.summary.trim().length > 0) {
-    parts.push(rawArtifact.summary.trim())
-  }
-  if (typeof rawArtifact.prompt === 'string' && rawArtifact.prompt.trim().length > 0) {
-    parts.push(rawArtifact.prompt.trim())
-  }
-  if (typeof rawArtifact.conceptLabel === 'string' && rawArtifact.conceptLabel.trim().length > 0) {
-    parts.push(rawArtifact.conceptLabel.trim())
-  }
-  if (isPlainRecord(rawArtifact.card) && typeof rawArtifact.card.prompt === 'string' && rawArtifact.card.prompt.trim().length > 0) {
-    parts.push(rawArtifact.card.prompt.trim())
+  const { primary, subGroups } = extractRawArtifactHeadingStructure(rawArtifact)
+  const parts: string[] = [...primary]
+  for (const group of subGroups) {
+    for (const item of group) {
+      if (!parts.includes(item)) {
+        parts.push(item)
+      }
+    }
   }
   return parts
 }
@@ -736,20 +957,20 @@ export function assertMultimodalHeadingBoundaryClean(
 
   for (const rawArtifact of rawArtifacts) {
     if (rawArtifact === null || rawArtifact === undefined) continue
-    const headingParts = extractRawArtifactHeadingPairs(rawArtifact)
-    if (headingParts.length > 0) {
-      // Check both subjectTitle -> artifact title -> summary AND milestoneTitle -> artifact title -> summary
+    const { anchor, primary, subGroups } = extractRawArtifactHeadingStructure(rawArtifact)
+    if (primary.length > 0) {
+      // Single bounded check covers all 2-field and 3-field combinations across
+      // subjectTitle, milestoneTitle, and primary artifact heading/summary/copy fields.
       assertCombinedMultimodalStandard20Clean(
-        [subjectTitle, ...headingParts],
-        'Multimodal studio subject-to-artifact heading boundary',
-      )
-      assertCombinedMultimodalStandard20Clean(
-        [milestoneTitle, ...headingParts],
-        'Multimodal studio milestone-to-artifact heading boundary',
-      )
-      assertCombinedMultimodalStandard20Clean(
-        [subjectTitle, milestoneTitle, ...headingParts],
+        [subjectTitle, milestoneTitle, ...primary],
         'Multimodal studio full heading boundary',
+      )
+    }
+    const titleOnlyAnchor = anchor.slice(0, 1)
+    for (const group of subGroups) {
+      assertCombinedMultimodalStandard20Clean(
+        [subjectTitle, milestoneTitle, ...titleOnlyAnchor, ...group],
+        'Multimodal studio artifact sub-heading boundary',
       )
     }
   }
@@ -1467,7 +1688,7 @@ export function projectSafeSlideGuide(
     }
 
     const guide = parsed.data
-    assertCombinedMultimodalStandard20Clean(guide, 'Validated visual slide guide')
+    assertMultimodalStandard20Clean(guide, 'Validated visual slide guide')
 
     const withdrawnCount = countWithdrawnSourceDependencies(guide.sourceDependencies, withdrawnList)
     const provenanceLabel = MULTIMODAL_PROVENANCE_LABELS[guide.provenanceTier]
@@ -1536,7 +1757,7 @@ export function projectSafeSlideGuide(
       })),
     }
 
-    assertCombinedMultimodalStandard20Clean(projected, 'Projected visual slide guide')
+    assertMultimodalStandard20Clean(projected, 'Projected visual slide guide')
     return {
       status: 'ready',
       data: projected,
@@ -1621,12 +1842,18 @@ export function projectSafeOralTeachBackPrompt(
           || input.mode !== 'oral_teach_back'
           || input.protocolCode !== 'SPEAK'
           || input.awardsMastery !== false
+          || (input.supportsTranscriptFallback !== undefined && input.supportsTranscriptFallback !== true)
           || typeof input.promptId !== 'string'
+          || !STABLE_ID_RE.test(input.promptId)
           || typeof input.conceptId !== 'string'
+          || !STABLE_ID_RE.test(input.conceptId)
           || typeof input.provenanceTier !== 'string'
           || !PROVENANCE_TIER_SET.has(input.provenanceTier)
           || typeof input.rightsDependent !== 'boolean'
           || typeof input.targetDurationSeconds !== 'number'
+          || !Number.isInteger(input.targetDurationSeconds)
+          || input.targetDurationSeconds < ORAL_TEACH_BACK_LIMITS.minDurationSeconds
+          || input.targetDurationSeconds > ORAL_TEACH_BACK_LIMITS.maxDurationSeconds
         ) {
           return {
             status: 'rejected',
@@ -1639,6 +1866,18 @@ export function projectSafeOralTeachBackPrompt(
           }
         }
         const tier = input.provenanceTier as MultimodalProvenanceTier
+        const expectedLabel = MULTIMODAL_PROVENANCE_LABELS[tier]
+        if (input.provenanceLabel !== undefined && input.provenanceLabel !== expectedLabel) {
+          return {
+            status: 'rejected',
+            data: null,
+            withdrawnSourceCount: 0,
+            suppressionTitle: null,
+            suppressionNotice: null,
+            unavailableReason: 'invalid_envelope',
+            message: 'This oral teach-back prompt definition is malformed.',
+          }
+        }
         const count = typeof input.withdrawnSourceCount === 'number' && Number.isInteger(input.withdrawnSourceCount) && input.withdrawnSourceCount > 0
           ? input.withdrawnSourceCount
           : 1
@@ -1654,13 +1893,14 @@ export function projectSafeOralTeachBackPrompt(
           supportsTranscriptFallback: true,
           awardsMastery: false,
           provenanceTier: tier,
-          provenanceLabel: MULTIMODAL_PROVENANCE_LABELS[tier],
+          provenanceLabel: expectedLabel,
           rightsDependent: input.rightsDependent,
           availability: 'source_withdrawn_suppressed',
           withdrawnSourceCount: count,
           suppressionNotice: MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.oral_teach_back,
           sourceDependencies: [],
         }
+        assertCombinedMultimodalStandard20Clean(clean, 'Suppressed oral teach-back prompt projection')
         return {
           status: 'suppressed',
           data: clean,
@@ -1669,6 +1909,17 @@ export function projectSafeOralTeachBackPrompt(
           suppressionNotice: MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.oral_teach_back,
           unavailableReason: null,
           message: null,
+        }
+      }
+      if (input.availability !== 'available') {
+        return {
+          status: 'rejected',
+          data: null,
+          withdrawnSourceCount: 0,
+          suppressionTitle: null,
+          suppressionNotice: null,
+          unavailableReason: 'invalid_envelope',
+          message: 'This oral teach-back prompt has an unsupported availability state.',
         }
       }
       const reconstructed = {
@@ -1807,8 +2058,11 @@ export function projectSafeOralTeachBackFeedback(
           || input.protocolCode !== 'SPEAK'
           || input.awardsMastery !== false
           || typeof input.feedbackId !== 'string'
+          || !STABLE_ID_RE.test(input.feedbackId)
           || typeof input.promptId !== 'string'
+          || !STABLE_ID_RE.test(input.promptId)
           || typeof input.conceptId !== 'string'
+          || !STABLE_ID_RE.test(input.conceptId)
           || typeof input.provenanceTier !== 'string'
           || !PROVENANCE_TIER_SET.has(input.provenanceTier)
           || typeof input.rightsDependent !== 'boolean'
@@ -1824,6 +2078,18 @@ export function projectSafeOralTeachBackFeedback(
           }
         }
         const tier = input.provenanceTier as MultimodalProvenanceTier
+        const expectedLabel = MULTIMODAL_PROVENANCE_LABELS[tier]
+        if (input.provenanceLabel !== undefined && input.provenanceLabel !== expectedLabel) {
+          return {
+            status: 'rejected',
+            data: null,
+            withdrawnSourceCount: 0,
+            suppressionTitle: null,
+            suppressionNotice: null,
+            unavailableReason: 'invalid_envelope',
+            message: 'This oral teach-back feedback definition is malformed.',
+          }
+        }
         const count = typeof input.withdrawnSourceCount === 'number' && Number.isInteger(input.withdrawnSourceCount) && input.withdrawnSourceCount > 0
           ? input.withdrawnSourceCount
           : 1
@@ -1841,13 +2107,14 @@ export function projectSafeOralTeachBackFeedback(
           transcriptExcerpt: null,
           awardsMastery: false,
           provenanceTier: tier,
-          provenanceLabel: MULTIMODAL_PROVENANCE_LABELS[tier],
+          provenanceLabel: expectedLabel,
           rightsDependent: input.rightsDependent,
           availability: 'source_withdrawn_suppressed',
           withdrawnSourceCount: count,
           suppressionNotice: MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.oral_teach_back,
           sourceDependencies: [],
         }
+        assertCombinedMultimodalStandard20Clean(clean, 'Suppressed oral teach-back feedback projection')
         return {
           status: 'suppressed',
           data: clean,
@@ -1856,6 +2123,17 @@ export function projectSafeOralTeachBackFeedback(
           suppressionNotice: MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.oral_teach_back,
           unavailableReason: null,
           message: null,
+        }
+      }
+      if (input.availability !== 'available') {
+        return {
+          status: 'rejected',
+          data: null,
+          withdrawnSourceCount: 0,
+          suppressionTitle: null,
+          suppressionNotice: null,
+          unavailableReason: 'invalid_envelope',
+          message: 'This oral teach-back feedback has an unsupported availability state.',
         }
       }
       const reconstructed = {

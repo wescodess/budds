@@ -32,6 +32,7 @@ import {
   buildSlideGuideFromActiveViewingLesson,
   computeMultimodalStudioFingerprint,
   evaluateSafeAudioQuota,
+  extractRawArtifactHeadingPairs,
   formatSpeakerRole,
   formatStudioSeconds,
   normalizeStudioWithdrawnUrlList,
@@ -169,6 +170,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   }
   let lastEnabled = false
   let lastLifecycle: MultimodalStudioLifecycle = 'disabled'
+  let lastRatedCardId: string | null = null
 
   function stopPlayback(): void {
     if (playbackTimer !== null) {
@@ -198,6 +200,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     cardRevealed.value = false
     ratedCards.value = {}
     lastRatingNote.value = ''
+    lastRatedCardId = null
   }
 
   function wipeAllClientState(): void {
@@ -308,10 +311,34 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       )
       if (rawAudioChapters && rawAudioChapters.length > 0) {
         assertCombinedMultimodalStandard20Clean(rawAudioChapters, 'Audio brief chapters')
-        assertCombinedMultimodalStandard20Clean(
-          [subjectCheck.text, milestoneCheck.text, ...rawAudioChapters.map(ch => ch.title)],
-          'Audio brief chapter headings boundary',
-        )
+        const lectureAnchor = extractRawArtifactHeadingPairs(rawAudioLecture).slice(0, 2)
+        const chapterTitles: string[] = []
+        for (const chapter of rawAudioChapters) {
+          if (chapter && typeof chapter.title === 'string' && chapter.title.trim().length > 0) {
+            const trimmedTitle = chapter.title.trim()
+            chapterTitles.push(trimmedTitle)
+            assertCombinedMultimodalStandard20Clean(
+              [subjectCheck.text, milestoneCheck.text, ...lectureAnchor, trimmedTitle],
+              'Audio brief chapter headings boundary',
+            )
+          }
+        }
+        if (chapterTitles.length > 1) {
+          if (chapterTitles.length <= 10) {
+            assertCombinedMultimodalStandard20Clean(
+              [subjectCheck.text, milestoneCheck.text, ...chapterTitles],
+              'Audio brief chapter headings boundary',
+            )
+          }
+          else {
+            for (let i = 0; i < chapterTitles.length - 1; i++) {
+              assertCombinedMultimodalStandard20Clean(
+                [subjectCheck.text, milestoneCheck.text, chapterTitles[i]!, chapterTitles[i + 1]!],
+                'Audio brief chapter headings boundary',
+              )
+            }
+          }
+        }
       }
     }
     catch {
@@ -434,6 +461,41 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (drillResult.status !== 'ready') {
       resetDrillInteractiveState()
       lastAppliedModeFingerprints.drill = ''
+    }
+    else if (projectedDrillDeck.value) {
+      // Synchronously prune any previously rated card omitted from the live projected drill deck
+      // (e.g., partial mid-session withdrawal while another mode is active or suppressed).
+      const availableCardIds = new Set(projectedDrillDeck.value.cards.map(item => item.card.cardId))
+      const currentRatedEntries = Object.entries(ratedCards.value)
+      if (currentRatedEntries.length > 0) {
+        const retained: Record<string, MultimodalDrillRatedEvent> = {}
+        let prunedAny = false
+        for (const [cardId, event] of currentRatedEntries) {
+          if (availableCardIds.has(cardId)) {
+            retained[cardId] = event
+          }
+          else {
+            prunedAny = true
+          }
+        }
+        if (prunedAny) {
+          ratedCards.value = retained
+          lastRatingNote.value = ''
+          liveAnnouncement.value = ''
+          cardRevealed.value = false
+          if (cardIndex.value >= projectedDrillDeck.value.cards.length) {
+            cardIndex.value = 0
+          }
+          lastRatedCardId = lastRatedCardId !== null && availableCardIds.has(lastRatedCardId)
+            ? lastRatedCardId
+            : null
+        }
+      }
+      if (lastRatedCardId !== null && !availableCardIds.has(lastRatedCardId)) {
+        lastRatingNote.value = ''
+        liveAnnouncement.value = ''
+        lastRatedCardId = null
+      }
     }
 
     // 5. Evaluate Studio audio quota view
@@ -866,6 +928,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       ...ratedCards.value,
       [currentItem.card.cardId]: event,
     }
+    lastRatedCardId = currentItem.card.cardId
     lastRatingNote.value = event.summaryNote
     cardRevealed.value = false
 
@@ -889,6 +952,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     cardRevealed.value = false
     ratedCards.value = {}
     lastRatingNote.value = ''
+    lastRatedCardId = null
     liveAnnouncement.value = 'Maintenance drill restarted at card 1.'
   }
 

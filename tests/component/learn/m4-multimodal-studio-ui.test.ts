@@ -9,6 +9,8 @@ import {
   MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES,
   computeMaintenanceDrillNextReview,
   projectPublicMilestoneLecture,
+  projectPublicOralTeachBackFeedback,
+  projectPublicOralTeachBackPrompt,
   type ActiveViewingVideoLesson,
   type AudioMilestoneLecture,
   type AudioMilestoneQuotaInput,
@@ -26,8 +28,11 @@ import {
 import {
   MULTIMODAL_DRILL_SUPPRESSED_TITLE,
   MULTIMODAL_UNGRADED_LABEL,
+  assertCombinedMultimodalStandard20Clean,
   computeMultimodalStudioFingerprint,
   projectSafeMilestoneLecture,
+  projectSafeOralTeachBackFeedback,
+  projectSafeOralTeachBackPrompt,
   type MultimodalAudioChapterInput,
   type MultimodalDrillCardInputRecord,
   type MultimodalSlideGuideEnvelope,
@@ -871,6 +876,118 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(res.data?.sourceDependencies).toEqual([])
       expect(res.data?.suppressionNotice).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.audio_milestone_lecture)
     })
+
+    it('rejects unknown/non-available availability and malformed suppressed envelopes fail-closed on public oral teach-back DTOs (G-01)', () => {
+      const availablePromptDto = projectPublicOralTeachBackPrompt(buildSampleOralPrompt())
+      const availableFeedbackDto = projectPublicOralTeachBackFeedback(buildSampleOralFeedback())
+
+      for (const bogusAvailability of ['pending', 'revoked', 'draft', '', null, 42]) {
+        const promptRes = projectSafeOralTeachBackPrompt({
+          ...availablePromptDto,
+          availability: bogusAvailability,
+        })
+        expect(promptRes.status, `prompt availability=${String(bogusAvailability)}`).toBe('rejected')
+        expect(promptRes.unavailableReason).toBe('invalid_envelope')
+        expect(promptRes.data).toBeNull()
+
+        const feedbackRes = projectSafeOralTeachBackFeedback({
+          ...availableFeedbackDto,
+          availability: bogusAvailability,
+        })
+        expect(feedbackRes.status, `feedback availability=${String(bogusAvailability)}`).toBe('rejected')
+        expect(feedbackRes.unavailableReason).toBe('invalid_envelope')
+        expect(feedbackRes.data).toBeNull()
+      }
+
+      // Valid suppressed oral DTOs stay suppressed with stripped source fields
+      const suppressedPromptDto = projectPublicOralTeachBackPrompt(buildSampleOralPrompt(), [SOURCE_URL_1])
+      const cleanSuppressedPrompt = projectSafeOralTeachBackPrompt({
+        ...suppressedPromptDto,
+        prompt: 'POLLUTED_PROMPT_MUST_NOT_LEAK',
+      })
+      expect(cleanSuppressedPrompt.status).toBe('suppressed')
+      expect(cleanSuppressedPrompt.data?.prompt).toBeNull()
+      expect(cleanSuppressedPrompt.data?.title).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.oral_teach_back)
+
+      const suppressedFeedbackDto = projectPublicOralTeachBackFeedback(buildSampleOralFeedback(), [SOURCE_URL_1])
+      const cleanSuppressedFeedback = projectSafeOralTeachBackFeedback({
+        ...suppressedFeedbackDto,
+        transcriptExcerpt: 'POLLUTED_EXCERPT_MUST_NOT_LEAK',
+      })
+      expect(cleanSuppressedFeedback.status).toBe('suppressed')
+      expect(cleanSuppressedFeedback.data?.transcriptExcerpt).toBeNull()
+      expect(cleanSuppressedFeedback.data?.conceptCoverageNotes).toEqual([])
+
+      // Malformed suppressed oral DTO fields fail closed (consistent with buildCleanSuppressedLecture)
+      expect(projectSafeOralTeachBackPrompt({ ...suppressedPromptDto, promptId: 'INVALID ID!' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackPrompt({ ...suppressedPromptDto, conceptId: 'BAD CONCEPT' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackPrompt({ ...suppressedPromptDto, provenanceLabel: 'Forged Label' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackPrompt({ ...suppressedPromptDto, targetDurationSeconds: 5 }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackPrompt({ ...suppressedPromptDto, targetDurationSeconds: 60.5 }).unavailableReason).toBe('invalid_envelope')
+
+      expect(projectSafeOralTeachBackFeedback({ ...suppressedFeedbackDto, feedbackId: 'INVALID ID!' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackFeedback({ ...suppressedFeedbackDto, promptId: 'BAD PROMPT' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackFeedback({ ...suppressedFeedbackDto, conceptId: 'BAD CONCEPT' }).unavailableReason).toBe('invalid_envelope')
+      expect(projectSafeOralTeachBackFeedback({ ...suppressedFeedbackDto, provenanceLabel: 'Forged Label' }).unavailableReason).toBe('invalid_envelope')
+    })
+
+    it('synchronously prunes withdrawn drill card rating state and lastRatingNote when another mode is active (G-01)', async () => {
+      // Case A: Active mode stays ready (T2 audio) while Card 1's source is withdrawn and Card 2 stays valid
+      const wrapperReadyAudio = mountFolio({
+        initialMode: 'drill',
+        audioLecture: buildSampleAudioLecture('T2'),
+        slideGuide: buildSampleSlideGuide('T2'),
+        drillItems: buildSampleDrillItems(),
+      })
+
+      const card1 = wrapperReadyAudio.vm.controller.activeDrillItem.value!
+      expect(card1.card.cardId).toBe('card-base-rate')
+      await wrapperReadyAudio.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapperReadyAudio.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+
+      expect(wrapperReadyAudio.vm.controller.ratedCards.value[card1.card.cardId]).toBeDefined()
+      expect(wrapperReadyAudio.vm.controller.lastRatingNote.value).toContain(card1.conceptLabel)
+
+      // Switch to audio mode (T2 stays ready)
+      await wrapperReadyAudio.get('[data-testid="multimodal-mode-audio"]').trigger('click')
+      expect(wrapperReadyAudio.vm.controller.activeMode.value).toBe('audio')
+
+      // Withdraw ONLY Card 1's backing source mid-session (Card 2 uses SOURCE_URL_2 and remains valid)
+      await wrapperReadyAudio.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      await nextTick()
+
+      // BEFORE switching back to drill, Card 1's rated state & lastRatingNote are synchronously wiped
+      expect(wrapperReadyAudio.vm.controller.activeMode.value).toBe('audio')
+      expect(wrapperReadyAudio.vm.controller.lifecycle.value).toBe('ready')
+      expect(wrapperReadyAudio.vm.controller.ratedCards.value[card1.card.cardId]).toBeUndefined()
+      expect(wrapperReadyAudio.vm.controller.lastRatingNote.value).not.toContain(card1.conceptLabel)
+      expect(wrapperReadyAudio.vm.controller.lastRatingNote.value).toBe('')
+      expect(wrapperReadyAudio.vm.controller.liveAnnouncement.value).not.toContain(card1.conceptLabel)
+      expect(wrapperReadyAudio.vm.controller.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['card-odds-form'])
+
+      // Case B: Active mode itself becomes suppressed (T0 slides) while Card 1 is partially withdrawn from drill
+      const wrapperSuppressedSlides = mountFolio({
+        initialMode: 'drill',
+        slideGuide: buildSampleSlideGuide('T0'),
+        drillItems: buildSampleDrillItems(),
+      })
+      const slideCaseCard1 = wrapperSuppressedSlides.vm.controller.activeDrillItem.value!
+      await wrapperSuppressedSlides.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapperSuppressedSlides.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      expect(wrapperSuppressedSlides.vm.controller.ratedCards.value[slideCaseCard1.card.cardId]).toBeDefined()
+
+      await wrapperSuppressedSlides.get('[data-testid="multimodal-mode-slides"]').trigger('click')
+      expect(wrapperSuppressedSlides.vm.controller.activeMode.value).toBe('slides')
+
+      await wrapperSuppressedSlides.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      await nextTick()
+
+      expect(wrapperSuppressedSlides.vm.controller.activeMode.value).toBe('slides')
+      expect(wrapperSuppressedSlides.vm.controller.lifecycle.value).toBe('suppressed')
+      expect(wrapperSuppressedSlides.vm.controller.ratedCards.value[slideCaseCard1.card.cardId]).toBeUndefined()
+      expect(wrapperSuppressedSlides.vm.controller.lastRatingNote.value).toBe('')
+      expect(wrapperSuppressedSlides.vm.controller.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['card-odds-form'])
+    })
   })
 
   describe('Learn Standard #20 Combined Heading Boundary BEFORE Withdrawal Suppression (G-03)', () => {
@@ -924,6 +1041,102 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(w3.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
       expect(w3.text()).not.toContain('model solution')
       expect(w3.vm.controller.templateFingerprint.value).toBe('')
+    })
+
+    it('rejects compact 2-field/3-field splits and non-adjacent splits across benign intervening fields (G-03)', () => {
+      // Direct scanner assertions: compact 2-field, compact 3-field, non-adjacent 2-field & 3-field splits
+      expect(() =>
+        assertCombinedMultimodalStandard20Clean(['ans', 'wer_key: B'], 'compact 2-field'),
+      ).toThrow(/Learn Standard #20/u)
+      expect(() =>
+        assertCombinedMultimodalStandard20Clean(['an', 'swer', '_key: B'], 'compact 3-field'),
+      ).toThrow(/Learn Standard #20/u)
+      expect(() =>
+        assertCombinedMultimodalStandard20Clean(['ans', 'Benign Intervening Heading', 'wer_key: B'], 'non-adjacent compact 2-field'),
+      ).toThrow(/Learn Standard #20/u)
+      expect(() =>
+        assertCombinedMultimodalStandard20Clean(['The', 'correct', 'Benign Intervening Title', 'answer is B'], 'non-adjacent spaced 3-field'),
+      ).toThrow(/Learn Standard #20/u)
+      expect(() =>
+        assertCombinedMultimodalStandard20Clean(['an', 'Benign One', 'swer', 'Benign Two', '_key: B'], 'non-adjacent compact 3-field'),
+      ).toThrow(/Learn Standard #20/u)
+
+      // Mounted folio: non-adjacent 3-field split across subjectTitle + milestoneTitle + benign lecture title -> lecture summary
+      const nonAdjLecture = buildSampleAudioLecture('T0')
+      nonAdjLecture.title = 'Benign Probability Overview'
+      nonAdjLecture.summary = 'answer is B when prevalence drops below one percent.'
+      const wNonAdj = mountFolio({
+        subjectTitle: 'The',
+        milestoneTitle: 'correct',
+        audioLecture: nonAdjLecture,
+      })
+      expect(wNonAdj.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wNonAdj.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+    })
+
+    it('rejects split #20 disclosure across drill explanation, slide focalHeading, textOnlyFallbackSummary, and chapters BEFORE withdrawal suppression', async () => {
+      // 1. Compact 2-field split: subjectTitle ("ans") -> drill explanation ("wer_key: B ...")
+      const drillItems = buildSampleDrillItems()
+      drillItems[0]!.explanation = 'wer_key: B explains why prevalence outweighs sensitivity.'
+      const wDrill = mountFolio({
+        initialMode: 'drill',
+        subjectTitle: 'ans',
+        milestoneTitle: 'Probability Maintenance',
+        drillItems,
+      })
+      expect(wDrill.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wDrill.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      await wDrill.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
+      expect(wDrill.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wDrill.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+
+      // 2. Non-adjacent 3-field split: subjectTitle ("The") + milestoneTitle ("correct") + benign guide title -> slide focalHeading ("answer is B")
+      const slides = buildSampleSlideGuide('T0')
+      slides.slides[1]!.focalHeading = 'answer is B under rare prevalence'
+      const wSlide = mountFolio({
+        initialMode: 'slides',
+        subjectTitle: 'The',
+        milestoneTitle: 'correct',
+        slideGuide: slides,
+      })
+      expect(wSlide.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wSlide.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      await wSlide.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
+      expect(wSlide.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wSlide.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+
+      // 3. Compact split: subjectTitle ("ans") -> activeViewingLesson textOnlyFallbackSummary ("wer_key: B ...")
+      const avLesson = buildSampleActiveViewingLesson()
+      avLesson.textOnlyFallbackSummary = 'wer_key: B summarizes the 1,000-case frequency tree.'
+      const wAv = mountFolio({
+        initialMode: 'slides',
+        subjectTitle: 'ans',
+        milestoneTitle: 'Visual Frequency Trees',
+        slideGuide: null,
+        activeViewingLesson: avLesson,
+      })
+      expect(wAv.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wAv.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      await wAv.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      expect(wAv.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wAv.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+
+      // 4. Split across subjectTitle ("The") + lecture title ("correct") + chapter title ("answer is B")
+      const chapLecture = buildSampleAudioLecture('T0')
+      chapLecture.title = 'correct'
+      const chapters = buildSampleChapters()
+      chapters[1]!.title = 'answer is B in odds form'
+      const wChap = mountFolio({
+        subjectTitle: 'The',
+        milestoneTitle: 'Odds Form Walkthrough',
+        audioLecture: chapLecture,
+        audioChapters: chapters,
+      })
+      expect(wChap.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wChap.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      await wChap.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1, SOURCE_URL_2] })
+      expect(wChap.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wChap.get('[data-testid="multimodal-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
     })
 
     it('produces strictly opaque 128-bit msfp_* fingerprints containing zero raw substrings', () => {
