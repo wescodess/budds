@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { flushPromises } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { getFunctionName, type FunctionReference } from 'convex/server'
-import { nextTick, ref } from 'vue'
+import { defineComponent, h, nextTick, ref } from 'vue'
+import { createRouter, createWebHistory, RouterView, useRoute as useVueRouterRoute, useRouter as useVueRouter } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import { api } from '#convex/api'
@@ -16,9 +18,13 @@ import {
   BUDDS_HARNESS_MCP_TOOLS,
   BUDDS_REMOTE_MCP_ENDPOINT_URL,
 } from '~~/shared/learn-m3-harness-mcp'
+import HarnessByokPane from '~/components/learn/harness/HarnessByokPane.vue'
+import { useLearnM3HarnessSettings } from '~/composables/useLearnM3HarnessSettings'
 import HarnessSettingsPage from '~/pages/app/settings/harness.vue'
 import {
+  computeOpenRouterReturnDedupeKey,
   findForbiddenHarnessCopyMatches,
+  isFallbackEligibleNetworkOrBridgeError,
   isValidOpenRouterAuthorizationUrl,
   validateDirectApiKeyInput,
   type HarnessCredentialMetadataDto,
@@ -77,6 +83,29 @@ const mutationHandlers = {
 }
 
 const convexClientQuerySpy = vi.fn(async () => null)
+const convexClientMutationSpy = vi.fn(async (mutationRef: unknown, args: unknown) => {
+  const name = safeFunctionName(mutationRef)
+  if (name === getFunctionName(api.learnM3Byok.updateByokPreferences)) {
+    return await mutationHandlers.updateByokPreferences(args)
+  }
+  if (name === getFunctionName(api.learnM3HarnessFoundation.updateHarnessPreferences)) {
+    return await mutationHandlers.updateHarnessPreferences(args)
+  }
+  if (name === getFunctionName(api.learnM3Byok.revokeByokCredential)) {
+    return await mutationHandlers.revokeByokCredential(args)
+  }
+  if (name === getFunctionName(api.learnM3OAuth.revokeHarnessOAuthGrant)) {
+    return await mutationHandlers.revokeHarnessOAuthGrant(args)
+  }
+  return undefined
+})
+const convexMutationTransportMode = {
+  // 'direct_client': mirrors production `useConvex().mutation(...)` throwing client
+  // 'convex_vue_swallow_wrapper': mirrors real `@convex-vue/core` `useConvexMutation().mutate()`
+  //   which catches errors, populates `error.value`, calls `onError`, and resolves `undefined`
+  // 'convex_vue_error_ref_only': catches errors, populates `error.value` without calling `onError`, resolves `undefined`
+  mode: 'direct_client' as 'direct_client' | 'convex_vue_swallow_wrapper' | 'convex_vue_error_ref_only',
+}
 const byokFetchSpy = vi.fn(async (_url: string, _init?: Record<string, unknown>) => ({ enabled: true }) as unknown)
 
 function safeFunctionName(refObj: unknown): string {
@@ -117,26 +146,64 @@ mockNuxtImport('useConvexQuery', () => (queryRef: unknown, args: unknown) => {
   return { data: ref(null), pending: ref(false), error: ref(null) }
 })
 
-mockNuxtImport('useConvexMutation', () => (mutationRef: unknown) => {
+mockNuxtImport('useConvexMutation', () => (
+  mutationRef: unknown,
+  options?: { onSuccess?: (data: unknown) => void, onError?: (err: unknown) => void },
+) => {
   const name = safeFunctionName(mutationRef)
-  if (name === getFunctionName(api.learnM3Byok.updateByokPreferences)) {
-    return { mutate: mutationHandlers.updateByokPreferences }
+  const isLoading = ref(false)
+  const error = ref<unknown>(undefined)
+
+  const dispatch = async (args: unknown) => {
+    if (name === getFunctionName(api.learnM3Byok.updateByokPreferences)) {
+      return await mutationHandlers.updateByokPreferences(args)
+    }
+    if (name === getFunctionName(api.learnM3HarnessFoundation.updateHarnessPreferences)) {
+      return await mutationHandlers.updateHarnessPreferences(args)
+    }
+    if (name === getFunctionName(api.learnM3Byok.revokeByokCredential)) {
+      return await mutationHandlers.revokeByokCredential(args)
+    }
+    if (name === getFunctionName(api.learnM3OAuth.revokeHarnessOAuthGrant)) {
+      return await mutationHandlers.revokeHarnessOAuthGrant(args)
+    }
+    return undefined
   }
-  if (name === getFunctionName(api.learnM3HarnessFoundation.updateHarnessPreferences)) {
-    return { mutate: mutationHandlers.updateHarnessPreferences }
+
+  return {
+    isLoading,
+    error,
+    // Mirrors `node_modules/@convex-vue/core/dist/convex-vue.js` (~line 124) when swallow mode is active:
+    // catches rejections internally, sets `error.value`, optionally triggers `onError`, and resolves `undefined`.
+    mutate: async (args: unknown) => {
+      if (convexMutationTransportMode.mode === 'direct_client') {
+        return await dispatch(args)
+      }
+      try {
+        isLoading.value = true
+        const result = await dispatch(args)
+        options?.onSuccess?.(result)
+        return result
+      }
+      catch (err) {
+        error.value = err
+        if (convexMutationTransportMode.mode === 'convex_vue_swallow_wrapper') {
+          options?.onError?.(err)
+        }
+        return undefined
+      }
+      finally {
+        isLoading.value = false
+      }
+    },
   }
-  if (name === getFunctionName(api.learnM3Byok.revokeByokCredential)) {
-    return { mutate: mutationHandlers.revokeByokCredential }
-  }
-  if (name === getFunctionName(api.learnM3OAuth.revokeHarnessOAuthGrant)) {
-    return { mutate: mutationHandlers.revokeHarnessOAuthGrant }
-  }
-  return { mutate: vi.fn() }
 })
 
 mockNuxtImport('useConvex', () => () => ({
   query: convexClientQuerySpy,
-  mutation: vi.fn(),
+  ...(convexMutationTransportMode.mode === 'direct_client'
+    ? { mutation: convexClientMutationSpy }
+    : {}),
   onUpdate: () => () => {},
 }))
 
@@ -171,6 +238,7 @@ function makeCredential(overrides: Partial<HarnessCredentialMetadataDto> = {}): 
 }
 
 function makeGrant(overrides: Partial<HarnessOAuthGrantDto> = {}): HarnessOAuthGrantDto {
+  const nowMs = Date.now()
   return {
     grantId: 'm3g_claude_desktop_00000001',
     clientId: 'm3cl_claude_desktop_00000001',
@@ -180,9 +248,9 @@ function makeGrant(overrides: Partial<HarnessOAuthGrantDto> = {}): HarnessOAuthG
     generation: 1,
     status: 'active',
     deviceLabel: 'Claude Desktop · macOS',
-    lastUsedAt: 1_800_000_000_000,
-    expiresAt: 1_802_592_000_000,
-    createdAt: 1_799_900_000_000,
+    lastUsedAt: nowMs - 60_000,
+    expiresAt: nowMs + 30 * 86_400_000,
+    createdAt: nowMs - 86_400_000,
     revokedAt: null,
     revocationReason: null,
     ...overrides,
@@ -217,8 +285,10 @@ describe('M3-B AI Harness & Connections Settings Workbench (/app/settings/harnes
     learnAccessState.checkingAccess.value = false
 
     convexQueryCalls.length = 0
+    convexMutationTransportMode.mode = 'direct_client'
     convexClientQuerySpy.mockReset()
     convexClientQuerySpy.mockResolvedValue(null)
+    convexClientMutationSpy.mockClear()
 
     mutationHandlers.updateByokPreferences.mockReset()
     mutationHandlers.updateHarnessPreferences.mockReset()
@@ -1041,6 +1111,490 @@ describe('M3-B AI Harness & Connections Settings Workbench (/app/settings/harnes
     wrapper.unmount()
   })
 
+  it('synchronizes OAuth parameter stripping with a real Vue Router instance across router.push and router.back, and never retains raw code/state in deduplication memory', async () => {
+    const pkceCode = 'or_pkce_router_sync_code_918273'
+    const pkceState = 'pkce_router_sync_state_0123456789abcdef01'
+    const handledKeys = new Set<string>()
+
+    // 1. Verify computeOpenRouterReturnDedupeKey produces exact one-way SHA-256 without raw secrets
+    const expectedCbHash = createHash('sha256')
+      .update(`budds:m3-openrouter-cb:v1\0${pkceCode}\0${pkceState}`)
+      .digest('hex')
+    const cbKey = computeOpenRouterReturnDedupeKey({
+      kind: 'callback',
+      code: pkceCode,
+      state: pkceState,
+      valid: true,
+    })
+    expect(cbKey).toBe(`cb:sha256:${expectedCbHash}`)
+    expect(cbKey).not.toContain(pkceCode)
+    expect(cbKey).not.toContain(pkceState)
+
+    const errKey = computeOpenRouterReturnDedupeKey({
+      kind: 'provider_error',
+      errorCode: 'access_denied',
+      errorDescription: 'User cancelled authorization',
+    })
+    expect(errKey).toMatch(/^err:sha256:[0-9a-f]{64}$/u)
+    expect(errKey).not.toContain('access_denied')
+
+    // 2. Mount with a REAL Vue Router (createWebHistory) on callback URL with unrelated query + hash
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+    const localFetchPost = vi.fn(async () => ({
+      enabled: true,
+      credential: {
+        keyId: 'byok_or_router_00000001',
+        provider: 'openrouter' as const,
+        maskedSuffix: '****8R1T',
+        keyVersion: 1,
+        credentialGeneration: 1,
+        status: 'active' as const,
+        connectionSource: 'openrouter_pkce' as const,
+      },
+      rotatedCount: 0,
+      preferences: makePreferences({ activeLane: 'byok_openrouter', generation: 1 }),
+    }))
+
+    const HarnessStub = defineComponent({
+      name: 'HarnessRouterSyncTestView',
+      setup() {
+        const activeRoute = useVueRouterRoute()
+        const activeRouter = useVueRouter()
+        const harness = useLearnM3HarnessSettings({
+          route: activeRoute as unknown as {
+            path: string
+            fullPath: string
+            hash: string
+            query: Record<string, unknown>
+          },
+          router: activeRouter,
+          fetchPost: localFetchPost as <TResponse>(url: string, body: Record<string, unknown>) => Promise<TResponse>,
+          handledCallbackKeys: handledKeys,
+        })
+        return () => h('div', { 'data-testid': 'router-sync-banner' }, harness.actionBanner.value?.headline ?? '')
+      },
+    })
+    const OtherStub = defineComponent({
+      name: 'OtherView',
+      setup() {
+        return () => h('div', { 'data-testid': 'other-view' }, 'Other page')
+      },
+    })
+
+    window.history.replaceState(null, '', '/app/settings/harness')
+    const router = createRouter({
+      history: createWebHistory(),
+      routes: [
+        { path: '/app/settings/harness', component: HarnessStub },
+        { path: '/app/other', component: OtherStub },
+      ],
+    })
+    await router.push(`/app/settings/harness?tab=audit&code=${pkceCode}&state=${pkceState}#vault`)
+    await router.isReady()
+
+    const AppRoot = defineComponent({
+      setup() {
+        return () => h(RouterView)
+      },
+    })
+
+    const wrapper = mount(AppRoot, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+    await nextTick()
+
+    // Callback fired once, unrelated query param & hash preserved, code/state stripped from URL + Vue Router + history.state
+    expect(localFetchPost).toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.fullPath).toBe('/app/settings/harness?tab=audit#vault')
+    expect(router.currentRoute.value.query).toEqual({ tab: 'audit' })
+    expect(window.location.search).toBe('?tab=audit')
+    expect(window.location.hash).toBe('#vault')
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceCode)
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceState)
+    expect(JSON.stringify(window.history.state)).not.toContain('code=')
+    expect(JSON.stringify(window.history.state)).not.toContain('state=')
+
+    // Deduplication Set contains ONLY the non-secret SHA-256 key, never raw code or state
+    expect(handledKeys.size).toBe(1)
+    expect(handledKeys.has(cbKey)).toBe(true)
+    const serializedKeys = [...handledKeys].join('\n')
+    expect(serializedKeys).not.toContain(pkceCode)
+    expect(serializedKeys).not.toContain(pkceState)
+    expect(serializedKeys).not.toContain(pkceCode.slice(0, 12))
+    expect(serializedKeys).not.toContain(pkceState.slice(0, 12))
+
+    // Subsequent router.push('/app/other') MUST NOT restore ?code=&state= into history.state.back or preceding entry
+    await router.push('/app/other')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/app/other')
+    expect(window.history.state?.back).toBe('/app/settings/harness?tab=audit#vault')
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceCode)
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceState)
+    expect(JSON.stringify(window.history.state)).not.toContain('code=')
+    expect(JSON.stringify(window.history.state)).not.toContain('state=')
+
+    // Navigating Back MUST land on clean URL without ?code= or ?state= reappearing
+    const backDone = new Promise<void>((resolveAfterBack) => {
+      const removeGuard = router.afterEach(() => {
+        removeGuard()
+        resolveAfterBack()
+      })
+    })
+    router.back()
+    await backDone
+    await flushPromises()
+
+    expect(router.currentRoute.value.fullPath).toBe('/app/settings/harness?tab=audit#vault')
+    expect(window.location.search).toBe('?tab=audit')
+    expect(window.location.href).not.toContain(pkceCode)
+    expect(window.location.href).not.toContain(pkceState)
+    expect(window.location.href).not.toContain('code=')
+    expect(window.location.href).not.toContain('state=')
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceCode)
+    expect(JSON.stringify(window.history.state)).not.toContain(pkceState)
+    expect(localFetchPost).toHaveBeenCalledTimes(1)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses an uncontrolled BYOK password input that immediately clears plaintext on 503 failure and on allowed -> checking access transitions', async () => {
+    const failedSecret = 'sk-ant-fail-503-must-clear-secret-4242'
+    const checkingSecret = 'sk-ant-checking-transition-secret-7788'
+
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+
+    let rejectPendingSave!: (error: Error) => void
+    fetchSpy.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        rejectPendingSave = reject
+      }),
+    )
+
+    const wrapper = await mountSuspended(HarnessSettingsPage, {
+      route: '/app/settings/harness',
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="harness-rail-lane-byok_openrouter"]').trigger('click')
+    await nextTick()
+
+    const keyInput = wrapper.get('[data-testid="harness-byok-key-input"]')
+    const saveBtn = wrapper.get('[data-testid="harness-save-direct-key-btn"]')
+    const byokPane = wrapper.findComponent(HarnessByokPane)
+    expect(byokPane.exists()).toBe(true)
+
+    // Initially disabled while input is empty
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+    // (a) Simulated 503 failure clears DOM input IMMEDIATELY before awaiting request and keeps zero plaintext in DOM/Vue state
+    await keyInput.setValue(failedSecret)
+    await nextTick()
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // Confirm plaintext is NOT stored in any reactive Vue setup state of HarnessByokPane
+    // (Vue auto-unwraps `ref<string>` to strings in `setupState`; only the uncontrolled DOM element holds `.value` while typing)
+    const setupState = (byokPane.vm as { $?: { setupState?: Record<string, unknown> } }).$?.setupState ?? {}
+    const reactiveStringSetupValues = Object.entries(setupState)
+      .filter(([, value]) => typeof value === 'string')
+    expect(JSON.stringify(reactiveStringSetupValues)).not.toContain(failedSecret)
+    expect('apiKeyDraft' in setupState).toBe(false)
+
+    await wrapper.get('[data-testid="harness-direct-key-form"]').trigger('submit')
+    await nextTick()
+
+    // Cleared IMMEDIATELY BEFORE the async 503 rejection settles!
+    expect((keyInput.element as HTMLInputElement).value).toBe('')
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+    rejectPendingSave(Object.assign(new Error('BYOK vault temporarily unavailable'), { statusCode: 503 }))
+    await flushPromises()
+
+    expect((keyInput.element as HTMLInputElement).value).toBe('')
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="harness-byok-key-error"]').text()).toContain('BYOK vault temporarily unavailable')
+    expect(wrapper.text()).not.toContain(failedSecret)
+    expect(wrapper.html()).not.toContain(failedSecret)
+
+    // (b) allowed -> checking access transition immediately wipes any typed draft
+    await keyInput.setValue(checkingSecret)
+    await nextTick()
+    expect((keyInput.element as HTMLInputElement).value).toBe(checkingSecret)
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    learnAccessState.checkingAccess.value = true
+    await nextTick()
+    expect((keyInput.element as HTMLInputElement).value).toBe('')
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.html()).not.toContain(checkingSecret)
+
+    // (c) Recover to allowed, type another draft, then server disables BYOK vault -> clears immediately too
+    learnAccessState.checkingAccess.value = false
+    await nextTick()
+    const vaultDisabledSecret = 'sk-ant-vault-disabled-secret-3399'
+    await keyInput.setValue(vaultDisabledSecret)
+    await nextTick()
+    expect((keyInput.element as HTMLInputElement).value).toBe(vaultDisabledSecret)
+
+    byokVaultQueryData.value = {
+      enabled: false,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      reason: 'm3_byok_vault_disabled',
+    }
+    await nextTick()
+    expect((keyInput.element as HTMLInputElement).value).toBe('')
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.html()).not.toContain(vaultDisabledSecret)
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('surfaces Convex mutation rejections for generation_conflict and revocations under real @convex-vue/core resolve-undefined-plus-error.value semantics AND throwing client mode', async () => {
+    for (const mode of ['convex_vue_swallow_wrapper', 'convex_vue_error_ref_only', 'direct_client'] as const) {
+      convexMutationTransportMode.mode = mode
+      convexClientQuerySpy.mockReset()
+      convexClientQuerySpy.mockResolvedValue(null)
+      mutationHandlers.updateByokPreferences.mockReset()
+      mutationHandlers.revokeByokCredential.mockReset()
+      mutationHandlers.revokeHarnessOAuthGrant.mockReset()
+      fetchSpy.mockReset()
+
+      byokVaultQueryData.value = {
+        enabled: true,
+        policyVersion: 'learn-v2.m3-harness.v1',
+        preferences: makePreferences({ strictZeroDataRetention: false, generation: 2 }),
+        credentials: [makeCredential()],
+        hasActiveByokCredential: true,
+        activeProviders: ['anthropic'],
+      }
+
+      const wrapper = await mountSuspended(HarnessSettingsPage, {
+        route: '/app/settings/harness',
+      })
+      await flushPromises()
+
+      // 1. generation_conflict MUST reload server state and show "Preferences updated elsewhere" recovery banner
+      mutationHandlers.updateByokPreferences.mockRejectedValueOnce(
+        new Error('generation_conflict: BYOK preferences generation mismatch'),
+      )
+      convexClientQuerySpy.mockResolvedValueOnce({
+        enabled: true,
+        policyVersion: 'learn-v2.m3-harness.v1',
+        preferences: makePreferences({ strictZeroDataRetention: false, generation: 5 }),
+        credentials: [makeCredential()],
+        hasActiveByokCredential: true,
+        activeProviders: ['anthropic'],
+      })
+
+      await wrapper.get('[data-testid="harness-zdr-switch"]').trigger('click')
+      await flushPromises()
+
+      expect(convexClientQuerySpy, `mode=${mode} must reload server state on generation_conflict`).toHaveBeenCalledWith(
+        api.learnM3Byok.getByokVaultSummary,
+        {},
+      )
+      expect(wrapper.get('[data-testid="harness-action-banner-headline"]').text()).toContain('Preferences updated elsewhere')
+
+      // 2. Subsequent retry succeeds cleanly (stale error.value from previous failure must not leak)
+      mutationHandlers.updateByokPreferences.mockResolvedValueOnce({
+        enabled: true,
+        policyVersion: 'learn-v2.m3-harness.v1',
+        preferences: makePreferences({ strictZeroDataRetention: true, generation: 6 }),
+      })
+      await wrapper.get('[data-testid="harness-zdr-switch"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="harness-zdr-switch"]').attributes('aria-checked')).toBe('true')
+      expect(wrapper.get('[data-testid="harness-action-banner-headline"]').text()).toContain('Strict Zero Data Retention enabled')
+
+      // 3. BYOK revocation Convex fallback failure MUST surface error banner instead of silent false
+      fetchSpy.mockRejectedValueOnce(Object.assign(new Error('Gateway unavailable'), { statusCode: 503 }))
+      mutationHandlers.revokeByokCredential.mockRejectedValueOnce(new Error('BYOK revocation mutation failed'))
+
+      await wrapper.get('[data-testid="harness-revoke-credential-byok_dk_anthropic_key_0001"]').trigger('click')
+      await nextTick()
+      await wrapper.get('[data-testid="harness-revoke-confirm-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="harness-action-banner"]').attributes('role')).toBe('alert')
+      expect(wrapper.get('[data-testid="harness-action-banner-headline"]').text()).toBe('Could not revoke credential')
+      expect(wrapper.get('[data-testid="harness-action-banner-detail"]').text()).toContain('BYOK revocation mutation failed')
+      await wrapper.get('[data-testid="harness-revoke-cancel-btn"]').trigger('click')
+      await nextTick()
+
+      // 4. Remote MCP OAuth grant revocation failure MUST surface error banner instead of silent false
+      mutationHandlers.revokeHarnessOAuthGrant.mockRejectedValueOnce(new Error('OAuth revocation rejected'))
+      await wrapper.get('[data-testid="harness-rail-lane-remote_mcp"]').trigger('click')
+      await nextTick()
+      await wrapper.get('[data-testid="harness-revoke-mcp-grant-m3g_claude_desktop_00000001"]').trigger('click')
+      await nextTick()
+      await wrapper.get('[data-testid="harness-revoke-confirm-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="harness-action-banner"]').attributes('role')).toBe('alert')
+      expect(wrapper.get('[data-testid="harness-action-banner-headline"]').text()).toBe('Could not revoke OAuth connection')
+      expect(wrapper.get('[data-testid="harness-action-banner-detail"]').text()).toContain('OAuth revocation rejected')
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled()
+      wrapper.unmount()
+    }
+  })
+
+  it('supersedes cached local credential patches when a newer revoked server generation arrives, excludes expired OAuth grants, blocks 500 revoke fallback, and avoids fake Copied states on clipboard failure', async () => {
+    // 1. Restrict BYOK revoke fallback strictly to network errors and 502/503/504 (NEVER 500)
+    expect(isFallbackEligibleNetworkOrBridgeError(Object.assign(new Error('Bad gateway'), { statusCode: 502 }))).toBe(true)
+    expect(isFallbackEligibleNetworkOrBridgeError(Object.assign(new Error('Service unavailable'), { statusCode: 503 }))).toBe(true)
+    expect(isFallbackEligibleNetworkOrBridgeError(Object.assign(new Error('Gateway timeout'), { statusCode: 504 }))).toBe(true)
+    expect(isFallbackEligibleNetworkOrBridgeError(new TypeError('Failed to fetch'))).toBe(true)
+    expect(isFallbackEligibleNetworkOrBridgeError(Object.assign(new Error('Internal server error'), { statusCode: 500 }))).toBe(false)
+    expect(isFallbackEligibleNetworkOrBridgeError({ response: { status: 500 } })).toBe(false)
+    expect(isFallbackEligibleNetworkOrBridgeError(Object.assign(new Error('Unauthorized'), { statusCode: 401 }))).toBe(false)
+
+    // 2. Expired OAuth grants (expiresAt <= now) excluded from active Remote MCP and Local Bridge counts
+    const nowMs = Date.now()
+    oauthGrantsQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-oauth.v1',
+      grants: [
+        makeGrant({
+          grantId: 'm3g_expired_mcp_00000001',
+          lane: 'remote_mcp',
+          deviceLabel: 'Expired Claude Session',
+          expiresAt: nowMs - 60_000,
+        }),
+        makeGrant({
+          grantId: 'm3g_active_mcp_00000002',
+          lane: 'remote_mcp',
+          deviceLabel: 'Active Claude Session',
+          expiresAt: nowMs + 600_000,
+        }),
+        makeGrant({
+          grantId: 'm3g_expired_bridge_00000003',
+          lane: 'budds_bridge',
+          deviceLabel: 'Expired Bridge Laptop',
+          expiresAt: nowMs - 1_000,
+        }),
+      ],
+    }
+
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+
+    const wrapper = await mountSuspended(HarnessSettingsPage, {
+      route: '/app/settings/harness',
+    })
+    await flushPromises()
+
+    // Expired bridge grant excluded -> rail shows "Not paired"
+    expect(wrapper.get('[data-testid="harness-rail-sub-budds_bridge"]').text()).toContain('Not paired')
+    // Expired MCP grant excluded -> rail shows "1 active session" (not 2)
+    expect(wrapper.get('[data-testid="harness-rail-sub-remote_mcp"]').text()).toContain('1 active session')
+
+    // 3. Clipboard failure in Bridge & Remote MCP panes never displays "Copied" and shows calm fallback feedback
+    const writeTextReject = vi.fn().mockRejectedValue(new Error('Clipboard permission denied'))
+    vi.stubGlobal('navigator', {
+      ...window.navigator,
+      clipboard: { writeText: writeTextReject },
+    })
+
+    await wrapper.get('[data-testid="harness-rail-lane-budds_bridge"]').trigger('click')
+    await nextTick()
+    const bridgeCopyBtn = wrapper.get('[data-testid="harness-bridge-copy-command"]')
+    await bridgeCopyBtn.trigger('click')
+    await flushPromises()
+    expect(bridgeCopyBtn.text()).not.toContain('Copied')
+    expect(wrapper.get('[data-testid="harness-bridge-copy-feedback"]').text()).toContain('Clipboard unavailable')
+
+    await wrapper.get('[data-testid="harness-rail-lane-remote_mcp"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="harness-mcp-grant-m3g_active_mcp_00000002"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="harness-mcp-grant-m3g_expired_mcp_00000001"]').exists()).toBe(false)
+    const mcpCopyBtn = wrapper.get('[data-testid="harness-remote-mcp-copy-url"]')
+    await mcpCopyBtn.trigger('click')
+    await flushPromises()
+    expect(mcpCopyBtn.text()).not.toContain('Copied')
+    expect(wrapper.get('[data-testid="harness-remote-mcp-copy-feedback"]').text()).toContain('Clipboard unavailable')
+
+    // 4. Local credential patch superseded when newer server generation arrives revoked from another tab
+    await wrapper.get('[data-testid="harness-rail-lane-byok_openrouter"]').trigger('click')
+    await nextTick()
+    fetchSpy.mockResolvedValueOnce({
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      credential: {
+        keyId: 'byok_dk_cross_tab_00000001',
+        provider: 'anthropic',
+        maskedSuffix: '****7Z3Q',
+        keyVersion: 1,
+        credentialGeneration: 1,
+        status: 'active',
+        connectionSource: 'direct_api_key',
+      },
+      rotatedCount: 0,
+      preferences: makePreferences({ activeLane: 'byok_openrouter', generation: 1 }),
+    })
+
+    await wrapper.get('[data-testid="harness-byok-key-input"]').setValue('sk-ant-cross-tab-supersede-key-7733')
+    await wrapper.get('[data-testid="harness-direct-key-form"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="harness-byok-credential-byok_dk_cross_tab_00000001"]').exists()).toBe(true)
+
+    // Simulate HTTP 500 on revoke: MUST NOT trigger Convex fallback mutation
+    fetchSpy.mockRejectedValueOnce(Object.assign(new Error('Internal vault error'), { statusCode: 500 }))
+    await wrapper.get('[data-testid="harness-revoke-credential-byok_dk_cross_tab_00000001"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="harness-revoke-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(mutationHandlers.revokeByokCredential).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="harness-action-banner-headline"]').text()).toBe('Could not revoke credential')
+
+    // Another tab revokes the credential -> reactive query delivers gen 2 status='revoked'
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 2 }),
+      credentials: [
+        makeCredential({
+          keyId: 'byok_dk_cross_tab_00000001',
+          maskedSuffix: '****7Z3Q',
+          status: 'revoked',
+          generation: 2,
+          revokedAt: nowMs,
+        }),
+      ],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+    await nextTick()
+    await flushPromises()
+
+    // Cached active patch superseded immediately: active list is empty, revoked summary shows scrubbed credential
+    expect(wrapper.find('[data-testid="harness-byok-credential-byok_dk_cross_tab_00000001"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="harness-byok-credentials-empty"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="harness-revoked-credentials-summary"]').text()).toContain('••••7Z3Q')
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('passes static source audit: zero raw hex, zero 100vh/100dvh, zero style blocks, zero Void Lab, zero localStorage/sessionStorage persistence', () => {
     const files = listHarnessUiSourceFiles()
     expect(files.length).toBeGreaterThanOrEqual(8)
@@ -1058,6 +1612,13 @@ describe('M3-B AI Harness & Connections Settings Workbench (/app/settings/harnes
       expect(source, `${filePath} must not use raw amber/orange/violet/indigo Tailwind utilities`).not.toMatch(/(?:bg|text|border|ring)-(?:amber|orange|violet|indigo)-\d/u)
       expect(source, `${filePath} must not use Sparkles icons`).not.toMatch(/\b(?:Lucide)?(?:Wand)?Sparkles?(?:Icon)?\b/u)
       expect(source, `${filePath} must not persist credentials in localStorage/sessionStorage`).not.toMatch(/\b(?:localStorage|sessionStorage)\b/u)
+
+      if (filePath.endsWith('HarnessByokPane.vue')) {
+        expect(source, 'HarnessByokPane must not store plaintext BYOK key in reactive Vue ref').not.toMatch(/\bapiKeyDraft\b/u)
+      }
+      if (filePath.endsWith('useLearnM3HarnessSettings.ts')) {
+        expect(source, 'useLearnM3HarnessSettings must not retain raw code:state strings as callback dedupe keys').not.toMatch(/cb:\$\{[^}]*\.code\}/u)
+      }
 
       // Only the guard regex definition file itself mentions forbidden Void Lab patterns; no UI/copy may contain them
       if (!filePath.endsWith('learn-m3-harness-settings.ts')) {

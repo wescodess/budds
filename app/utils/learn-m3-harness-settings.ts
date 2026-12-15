@@ -403,6 +403,17 @@ export function parseOpenRouterReturnParams(
   return { kind: 'none' }
 }
 
+export const OPENROUTER_OAUTH_RETURN_QUERY_KEYS = Object.freeze([
+  'code',
+  'state',
+  'error',
+  'error_description',
+] as const)
+
+const OPENROUTER_OAUTH_RETURN_QUERY_KEY_SET: ReadonlySet<string> = new Set<string>(
+  OPENROUTER_OAUTH_RETURN_QUERY_KEYS,
+)
+
 /**
  * Builds a clean relative URL (`pathname + remaining query + hash`) with
  * `code`, `state`, `error`, and `error_description` stripped so sensitive
@@ -411,9 +422,8 @@ export function parseOpenRouterReturnParams(
 export function stripOpenRouterOAuthParamsFromUrl(currentHref: string): string | null {
   try {
     const parsed = new URL(currentHref, 'https://budds.app')
-    const keysToStrip = ['code', 'state', 'error', 'error_description']
     let modified = false
-    for (const key of keysToStrip) {
+    for (const key of OPENROUTER_OAUTH_RETURN_QUERY_KEYS) {
       if (parsed.searchParams.has(key)) {
         parsed.searchParams.delete(key)
         modified = true
@@ -426,6 +436,161 @@ export function stripOpenRouterOAuthParamsFromUrl(currentHref: string): string |
   catch {
     return null
   }
+}
+
+/**
+ * Strips `code`, `state`, `error`, and `error_description` from a Vue Router
+ * query object while preserving any unrelated query parameters.
+ */
+export function stripOpenRouterOAuthParamsFromRouteQuery(
+  routeQuery: Record<string, unknown>,
+): {
+  readonly modified: boolean
+  readonly query: Record<string, string | null | readonly (string | null)[]>
+} {
+  let modified = false
+  const cleaned: Record<string, string | null | readonly (string | null)[]> = {}
+  for (const [key, value] of Object.entries(routeQuery)) {
+    if (OPENROUTER_OAUTH_RETURN_QUERY_KEY_SET.has(key)) {
+      modified = true
+      continue
+    }
+    if (value !== undefined) {
+      cleaned[key] = value as string | null | readonly (string | null)[]
+    }
+  }
+  return { modified, query: cleaned }
+}
+
+/**
+ * Scrubs sensitive OAuth callback query parameters from Vue Router's
+ * `window.history.state` (`current`, `back`, `forward`) so subsequent
+ * navigations or Back transitions never restore `?code=...&state=...`.
+ */
+export function scrubOpenRouterOAuthParamsFromHistoryState(state: unknown): unknown {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    return state
+  }
+  const record = state as Record<string, unknown>
+  let modified = false
+  const next: Record<string, unknown> = { ...record }
+  for (const key of ['current', 'back', 'forward'] as const) {
+    const value = record[key]
+    if (typeof value === 'string') {
+      const stripped = stripOpenRouterOAuthParamsFromUrl(value)
+      if (stripped !== null) {
+        next[key] = stripped
+        modified = true
+      }
+    }
+  }
+  return modified ? next : state
+}
+
+// Standard FIPS 180-4 SHA-256 round constants for synchronous, environment-independent
+// one-way callback deduplication digests (never stores raw OAuth code/state in memory).
+const SHA256_K = new Uint32Array([
+  0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+  0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+  0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+  0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+  0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+  0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+  0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+  0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+])
+
+function sha256HexSync(input: string): string {
+  const bytes = new TextEncoder().encode(input)
+  const bitLength = bytes.length * 8
+  const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64
+  const padded = new Uint8Array(paddedLength)
+  padded.set(bytes)
+  padded[bytes.length] = 0x80
+
+  const view = new DataView(padded.buffer)
+  view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x100000000), false)
+  view.setUint32(paddedLength - 4, bitLength >>> 0, false)
+
+  let h0 = 0x6A09E667
+  let h1 = 0xBB67AE85
+  let h2 = 0x3C6EF372
+  let h3 = 0xA54FF53A
+  let h4 = 0x510E527F
+  let h5 = 0x9B05688C
+  let h6 = 0x1F83D9AB
+  let h7 = 0x5BE0CD19
+
+  const w = new Uint32Array(64)
+
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false)
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15]!
+      const w2 = w[i - 2]!
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3)
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10)
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0
+    }
+
+    let a = h0
+    let b = h1
+    let c = h2
+    let d = h3
+    let e = h4
+    let f = h5
+    let g = h6
+    let h = h7
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))
+      const ch = (e & f) ^ (~e & g)
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const temp2 = (S0 + maj) >>> 0
+
+      h = g
+      g = f
+      f = e
+      e = (d + temp1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) >>> 0
+    }
+
+    h0 = (h0 + a) >>> 0
+    h1 = (h1 + b) >>> 0
+    h2 = (h2 + c) >>> 0
+    h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0
+    h5 = (h5 + f) >>> 0
+    h6 = (h6 + g) >>> 0
+    h7 = (h7 + h) >>> 0
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map(part => (part >>> 0).toString(16).padStart(8, '0'))
+    .join('')
+}
+
+/**
+ * Computes a deterministic, non-reversible SHA-256 deduplication key for an
+ * OpenRouter OAuth return payload so raw `code` and `state` secrets are never
+ * retained in memory after settlement.
+ */
+export function computeOpenRouterReturnDedupeKey(
+  parsed: Exclude<OpenRouterReturnQuery, { readonly kind: 'none' }>,
+): string {
+  if (parsed.kind === 'provider_error') {
+    const digest = sha256HexSync(`budds:m3-openrouter-err:v1\0${parsed.errorCode}\0${parsed.errorDescription ?? ''}`)
+    return `err:sha256:${digest}`
+  }
+  const digest = sha256HexSync(`budds:m3-openrouter-cb:v1\0${parsed.code}\0${parsed.state}`)
+  return `cb:sha256:${digest}`
 }
 
 // ============================================================================
@@ -521,34 +686,50 @@ export function isGenerationConflictError(error: unknown): boolean {
   return /generation_conflict|generation mismatch/iu.test(raw)
 }
 
-export function isCapabilityDisabledError(error: unknown): boolean {
-  if (error && typeof error === 'object') {
-    const status = (error as { statusCode?: number, status?: number }).statusCode
-      ?? (error as { status?: number }).status
-    if (status === 404) return true
+function extractHttpStatusCode(error: unknown): number | null {
+  if (!error || typeof error !== 'object') return null
+  const record = error as {
+    statusCode?: unknown
+    status?: unknown
+    response?: { status?: unknown }
+    data?: { statusCode?: unknown }
   }
+  const candidates = [
+    record.statusCode,
+    record.status,
+    record.response?.status,
+    record.data?.statusCode,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+export function isCapabilityDisabledError(error: unknown): boolean {
+  if (extractHttpStatusCode(error) === 404) return true
   const raw = getErrorMessage(error, '')
   return /m3_byok_vault_disabled|m3_harness_disabled|m3_remote_mcp_disabled/iu.test(raw)
 }
 
 export function isAccessDeniedError(error: unknown): boolean {
-  if (error && typeof error === 'object') {
-    const status = (error as { statusCode?: number, status?: number }).statusCode
-      ?? (error as { status?: number }).status
-    if (status === 401 || status === 403) return true
-  }
+  const status = extractHttpStatusCode(error)
+  if (status === 401 || status === 403) return true
   const raw = getErrorMessage(error, '')
   return /Learn V2 access denied|BYOK vault access denied|Authentication required|Account deletion|anonymous_caller/iu.test(raw)
 }
 
 export function isFallbackEligibleNetworkOrBridgeError(error: unknown): boolean {
-  if (error && typeof error === 'object') {
-    const status = (error as { statusCode?: number, status?: number }).statusCode
-      ?? (error as { status?: number }).status
-    if (status === 502 || status === 503 || status === 504) return true
-    if (typeof status === 'number' && status >= 400 && status < 500) return false
+  const status = extractHttpStatusCode(error)
+  if (status !== null) {
+    return status === 502 || status === 503 || status === 504
   }
-  return true
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return false
+  }
+  return error instanceof Error || (typeof error === 'object' && error !== null)
 }
 
 const SECRET_TOKEN_PATTERNS = [

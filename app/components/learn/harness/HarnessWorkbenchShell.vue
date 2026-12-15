@@ -674,6 +674,7 @@ watch(
       <HarnessByokPane
         v-else
         ref="byokPaneRef"
+        :access-state="accessState"
         :preferences="preferences"
         :active-credentials="activeCredentials"
         :revoked-credentials="revokedCredentials"

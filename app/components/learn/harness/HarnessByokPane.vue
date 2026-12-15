@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { CheckCircle2, Circle, CircleDot, Clock, KeyRound, Lock } from '@lucide/vue'
 import type { ByokProvider } from '~~/shared/learn-m3-byok-crypto'
 import {
@@ -16,6 +16,7 @@ import {
   HARNESS_SELECT,
   statusToneIconClass,
   validateDirectApiKeyInput,
+  type HarnessAccessState,
   type HarnessCredentialMetadataDto,
   type HarnessPreferencesDto,
   type HarnessRevokeConfirmationTarget,
@@ -23,6 +24,7 @@ import {
 } from '~/utils/learn-m3-harness-settings'
 
 const props = defineProps<{
+  accessState: HarnessAccessState
   preferences: HarnessPreferencesDto
   activeCredentials: readonly HarnessCredentialMetadataDto[]
   revokedCredentials: readonly HarnessCredentialMetadataDto[]
@@ -51,11 +53,54 @@ const emit = defineEmits<{
 }>()
 
 const headingRef = ref<HTMLElement | null>(null)
-const keyInputRef = ref<HTMLInputElement | null>(null)
+const apiKeyInputRef = ref<HTMLInputElement | null>(null)
 const selectedProvider = ref<ByokProvider>('anthropic')
-const apiKeyDraft = ref('')
+const hasApiKeyInput = ref(false)
 const keyFormError = ref<string | null>(null)
 const keyFormNotice = ref<string | null>(null)
+
+function clearApiKeyInput() {
+  if (apiKeyInputRef.value) {
+    apiKeyInputRef.value.value = ''
+  }
+  hasApiKeyInput.value = false
+}
+
+function handleApiKeyInput(event: Event) {
+  keyFormError.value = null
+  const target = event.target as HTMLInputElement | null
+  hasApiKeyInput.value = (target?.value.trim().length ?? 0) > 0
+}
+
+watch(
+  () => [
+    props.accessState,
+    props.byokVaultAvailable,
+    props.isCapabilityOffPreview,
+    props.actionsDisabled,
+  ] as const,
+  ([nextAccess, nextVaultAvailable, nextOffPreview, nextActionsDisabled], prev) => {
+    if (
+      nextAccess !== 'allowed'
+      || !nextVaultAvailable
+      || nextOffPreview
+      || nextActionsDisabled
+      || (prev !== undefined && (
+        nextAccess !== prev[0]
+        || nextVaultAvailable !== prev[1]
+        || nextOffPreview !== prev[2]
+        || nextActionsDisabled !== prev[3]
+      ))
+    ) {
+      clearApiKeyInput()
+    }
+  },
+  { flush: 'sync' },
+)
+
+onBeforeUnmount(() => {
+  clearApiKeyInput()
+})
 
 const isDefault = computed(() => props.preferences.activeLane === 'byok_openrouter')
 const isStartingOpenRouter = computed(() => props.busyAction === 'openrouter-start')
@@ -80,11 +125,20 @@ const pillState = computed<{ label: string, tone: HarnessStatusTone, kind: 'prim
 })
 
 async function handleSaveDirectKey() {
-  if (props.actionsDisabled || !props.byokVaultAvailable) return
+  if (props.actionsDisabled || !props.byokVaultAvailable) {
+    clearApiKeyInput()
+    return
+  }
   keyFormError.value = null
   keyFormNotice.value = null
 
-  const validated = validateDirectApiKeyInput(apiKeyDraft.value)
+  // Read uncontrolled input once and clear DOM immediately BEFORE validation
+  // failure or awaiting the async vault call so plaintext never lingers in DOM
+  // or reactive Vue state across failures or access-state transitions.
+  const rawApiKey = apiKeyInputRef.value?.value ?? ''
+  clearApiKeyInput()
+
+  const validated = validateDirectApiKeyInput(rawApiKey)
   if (!validated.ok) {
     keyFormError.value = validated.message
     return
@@ -97,8 +151,6 @@ async function handleSaveDirectKey() {
   })
 
   if (outcome.ok) {
-    // Immediately clear write-only plaintext secret from component state on confirmation.
-    apiKeyDraft.value = ''
     keyFormError.value = null
     keyFormNotice.value = `Encrypted & saved (${outcome.maskedDisplay}). Plaintext input cleared.`
   }
@@ -112,7 +164,7 @@ async function beginRotateForProvider(provider: ByokProvider) {
   keyFormError.value = null
   keyFormNotice.value = `Paste a new ${formatProviderLabel(provider)} key below to rotate and replace the current credential atomically.`
   await nextTick()
-  keyInputRef.value?.focus()
+  apiKeyInputRef.value?.focus()
 }
 
 function triggerRevokeCredential(credential: HarnessCredentialMetadataDto) {
@@ -133,7 +185,7 @@ defineExpose({
     headingRef.value?.focus()
   },
   focusKeyInput() {
-    keyInputRef.value?.focus()
+    apiKeyInputRef.value?.focus()
   },
 })
 </script>
@@ -382,8 +434,7 @@ defineExpose({
             </label>
             <input
               id="harness-byok-key-input"
-              ref="keyInputRef"
-              v-model="apiKeyDraft"
+              ref="apiKeyInputRef"
               data-testid="harness-byok-key-input"
               type="password"
               autocomplete="off"
@@ -395,7 +446,7 @@ defineExpose({
               :aria-invalid="keyFormError ? 'true' : 'false'"
               :aria-describedby="keyFormError ? 'harness-byok-key-error' : undefined"
               :class="['font-mono text-[13px]', HARNESS_INPUT]"
-              @input="keyFormError = null"
+              @input="handleApiKeyInput"
             >
           </div>
         </div>
@@ -414,7 +465,7 @@ defineExpose({
           <button
             type="submit"
             data-testid="harness-save-direct-key-btn"
-            :disabled="actionsDisabled || !byokVaultAvailable"
+            :disabled="actionsDisabled || !byokVaultAvailable || !hasApiKeyInput"
             :class="['w-full sm:w-auto', HARNESS_BTN_OUTLINE]"
           >
             <KeyRound class="size-4 shrink-0" aria-hidden="true" />

@@ -34,7 +34,7 @@ const emit = defineEmits<{
 
 const headingRef = ref<HTMLElement | null>(null)
 const showPairPanel = ref(false)
-const copiedCommand = ref(false)
+const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 onScopeDispose(() => {
@@ -63,19 +63,23 @@ const pillState = computed<{ label: string, tone: HarnessStatusTone, kind: 'prim
 })
 
 async function copyPairCommand() {
+  if (copyTimer) clearTimeout(copyTimer)
   try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+      copyState.value = 'failed'
+    }
+    else {
       await navigator.clipboard.writeText(HARNESS_BRIDGE_PAIR_COMMAND)
+      copyState.value = 'copied'
     }
   }
   catch {
     // Clipboard access may be restricted in headless or non-HTTPS contexts.
+    copyState.value = 'failed'
   }
-  copiedCommand.value = true
-  if (copyTimer) clearTimeout(copyTimer)
   copyTimer = setTimeout(() => {
-    copiedCommand.value = false
-  }, 1500)
+    copyState.value = 'idle'
+  }, copyState.value === 'failed' ? 3500 : 1500)
 }
 
 function triggerRevokeGrant(grant: HarnessOAuthGrantDto) {
@@ -242,11 +246,20 @@ defineExpose({
             :class="HARNESS_BTN_OUTLINE"
             @click="copyPairCommand"
           >
-            <Check v-if="copiedCommand" class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+            <Check v-if="copyState === 'copied'" class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
             <Copy v-else class="size-4 shrink-0" aria-hidden="true" />
-            <span>{{ copiedCommand ? 'Copied' : 'Copy command' }}</span>
+            <span>{{ copyState === 'copied' ? 'Copied' : 'Copy command' }}</span>
           </button>
         </div>
+
+        <p
+          v-if="copyState === 'failed'"
+          role="status"
+          data-testid="harness-bridge-copy-feedback"
+          class="font-inter text-xs font-medium text-muted-foreground"
+        >
+          Clipboard unavailable — select and copy the command manually.
+        </p>
 
         <div
           role="status"

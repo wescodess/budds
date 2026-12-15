@@ -1,4 +1,5 @@
-import { computed, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue'
+import { computed, isReadonly, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue'
+import type { FunctionReference } from 'convex/server'
 import { api } from '#convex/api'
 import {
   isLearnM3ByokVaultEnabled,
@@ -15,6 +16,7 @@ import type { BuddsHarnessLane } from '~~/shared/learn-m3-harness-mcp'
 import { useLearnV2Access } from '~/composables/useLearnV2Access'
 import { useSkippableConvexQuery } from '~/composables/useSkippableConvexQuery'
 import {
+  computeOpenRouterReturnDedupeKey,
   formatMaskedSuffixDisplay,
   formatProviderLabel,
   HARNESS_DEFAULT_PREFERENCES,
@@ -29,6 +31,8 @@ import {
   normalizeServerCredentialDto,
   parseOpenRouterReturnParams,
   sanitizeHarnessUiError,
+  scrubOpenRouterOAuthParamsFromHistoryState,
+  stripOpenRouterOAuthParamsFromRouteQuery,
   stripOpenRouterOAuthParamsFromUrl,
   validateDirectApiKeyInput,
   type HarnessAccessState,
@@ -129,17 +133,47 @@ interface PendingOpenRouterReturn {
   readonly parsed: CapturedOpenRouterReturn
 }
 
-function getOpenRouterReturnKey(parsed: CapturedOpenRouterReturn): string {
-  if (parsed.kind === 'provider_error') {
-    return `err:${parsed.errorCode}:${parsed.errorDescription ?? ''}`
-  }
-  return `cb:${parsed.code}:${parsed.state}`
+interface HarnessRouteLike {
+  readonly path: string
+  readonly fullPath: string
+  readonly hash: string
+  readonly query: Record<string, unknown>
+}
+
+interface HarnessRouterLike {
+  readonly replace: (to: {
+    readonly path: string
+    readonly query: Record<string, string | null | readonly (string | null)[]>
+    readonly hash: string
+  }) => Promise<unknown>
+}
+
+interface ConvexMutationWrapperLike<TArgs, TResult> {
+  readonly mutate: (args: TArgs) => Promise<TResult | undefined>
+  readonly error?: Ref<unknown>
+}
+
+interface ConvexClientLike {
+  readonly query?: <TResult = unknown>(queryRef: FunctionReference<'query'>, args: Record<string, unknown>) => Promise<TResult>
+  readonly mutation?: <TResult = unknown>(mutationRef: FunctionReference<'mutation'>, args: Record<string, unknown>) => Promise<TResult>
+}
+
+function isOAuthGrantCurrentlyActive(grant: HarnessOAuthGrantDto, nowMs: number): boolean {
+  return (
+    grant.status === 'active'
+    && typeof grant.expiresAt === 'number'
+    && Number.isFinite(grant.expiresAt)
+    && grant.expiresAt > nowMs
+  )
 }
 
 export interface UseLearnM3HarnessSettingsOptions {
   readonly initialLane?: BuddsHarnessLane
   readonly navigateExternal?: (url: string) => void
   readonly fetchPost?: <TResponse>(url: string, body: Record<string, unknown>) => Promise<TResponse>
+  readonly route?: HarnessRouteLike
+  readonly router?: HarnessRouterLike | null
+  readonly handledCallbackKeys?: Set<string>
 }
 
 export interface UseLearnM3HarnessSettingsReturn {
@@ -213,7 +247,10 @@ function defaultNavigateExternal(url: string): void {
 export function useLearnM3HarnessSettings(
   options: UseLearnM3HarnessSettingsOptions = {},
 ): UseLearnM3HarnessSettingsReturn {
-  const route = useRoute()
+  const route = options.route ?? (useRoute() as unknown as HarnessRouteLike)
+  const router = options.router !== undefined
+    ? options.router
+    : (typeof useRouter === 'function' ? (useRouter() as unknown as HarnessRouterLike) : null)
   const { allowed, checkingAccess } = useLearnV2Access()
   const fetchPost = options.fetchPost ?? defaultFetchPost
   const navigateExternal = options.navigateExternal ?? defaultNavigateExternal
@@ -279,24 +316,65 @@ export function useLearnM3HarnessSettings(
     ? useSkippableConvexQuery(api.learnM3OAuth.listHarnessOAuthGrants, oauthGrantsArgs)
     : { data: computed(() => null) }
 
-  const updateByokPreferencesMutation = import.meta.client
-    ? useConvexMutation(api.learnM3Byok.updateByokPreferences)
-    : { mutate: async () => ({ enabled: false }) }
-  const updateHarnessPreferencesMutation = import.meta.client
-    ? useConvexMutation(api.learnM3HarnessFoundation.updateHarnessPreferences)
-    : { mutate: async () => ({ enabled: false }) }
-  const revokeByokCredentialMutation = import.meta.client
-    ? useConvexMutation(api.learnM3Byok.revokeByokCredential)
-    : { mutate: async () => ({ enabled: false }) }
-  const revokeOAuthGrantMutation = import.meta.client
-    ? useConvexMutation(api.learnM3OAuth.revokeHarnessOAuthGrant)
-    : { mutate: async () => ({ enabled: false }) }
+  const convexClient = (import.meta.client ? useConvex() : null) as ConvexClientLike | null
 
-  const convexClient = import.meta.client ? useConvex() : null
+  function createThrowingConvexMutation<TArgs extends Record<string, unknown>, TResult>(
+    mutationRef: FunctionReference<'mutation'>,
+  ): (args: TArgs) => Promise<TResult | null> {
+    if (!import.meta.client) {
+      return async () => ({ enabled: false } as unknown as TResult)
+    }
+
+    let callbackError: unknown = null
+    const wrappedMutation = useConvexMutation(mutationRef, {
+      onError(err: unknown) {
+        callbackError = err
+      },
+    }) as unknown as ConvexMutationWrapperLike<TArgs, TResult>
+
+    return async (args: TArgs): Promise<TResult | null> => {
+      // Prefer the throwing Convex client interface (`useConvex().mutation(...)`) when present
+      // so production Convex rejections never get swallowed by `@convex-vue/core`.
+      if (convexClient && typeof convexClient.mutation === 'function') {
+        const directResult = await convexClient.mutation<TResult | null>(mutationRef, args)
+        return directResult ?? null
+      }
+
+      // Fallback for wrapped/injected `useConvexMutation` adapters: clear stale error refs,
+      // capture `onError`, and explicitly rethrow `error.value` when `mutate()` catches an error
+      // internally and resolves `undefined`.
+      callbackError = null
+      if (wrappedMutation.error && 'value' in wrappedMutation.error && !isReadonly(wrappedMutation.error)) {
+        wrappedMutation.error.value = undefined
+      }
+
+      const result = await wrappedMutation.mutate(args)
+      if (callbackError !== null) {
+        throw callbackError
+      }
+      if (result === undefined && wrappedMutation.error?.value !== undefined && wrappedMutation.error?.value !== null) {
+        throw wrappedMutation.error.value
+      }
+      return result ?? null
+    }
+  }
+
+  const runUpdateByokPreferences = createThrowingConvexMutation<Record<string, unknown>, HarnessPreferencesResponse>(
+    api.learnM3Byok.updateByokPreferences,
+  )
+  const runUpdateHarnessPreferences = createThrowingConvexMutation<Record<string, unknown>, HarnessPreferencesResponse>(
+    api.learnM3HarnessFoundation.updateHarnessPreferences,
+  )
+  const runRevokeByokCredential = createThrowingConvexMutation<Record<string, unknown>, ByokRevokeApiResponse>(
+    api.learnM3Byok.revokeByokCredential,
+  )
+  const runRevokeOAuthGrant = createThrowingConvexMutation<Record<string, unknown>, RevokeOAuthGrantMutationResponse>(
+    api.learnM3OAuth.revokeHarnessOAuthGrant,
+  )
 
   // Monotonic generation token guarding all async completions (G-08).
   let controllerEpoch = 0
-  const handledOpenRouterCallbackKeys = new Set<string>()
+  const handledOpenRouterCallbackKeys = options.handledCallbackKeys ?? new Set<string>()
   const pendingOpenRouterReturn = shallowRef<PendingOpenRouterReturn | null>(null)
 
   const selectedLane = ref<BuddsHarnessLane>(options.initialLane ?? 'web_open_weight')
@@ -342,13 +420,15 @@ export function useLearnM3HarnessSettings(
     }
     if (next.credentials && serverConfirmedCredentials.value) {
       // Clear local credential patch once reactive Convex query has synced
-      // all confirmed generations/revocations.
+      // or superseded all confirmed rows (e.g., revoked/rotated in another tab).
       const patchByKey = new Map(serverConfirmedCredentials.value.map(item => [item.keyId, item]))
-      const allSynced = [...patchByKey.entries()].every(([keyId, patched]) => {
+      const allSyncedOrSuperseded = [...patchByKey.entries()].every(([keyId, patched]) => {
         const live = next.credentials!.find(row => row.keyId === keyId)
-        return Boolean(live && live.generation >= patched.generation && live.status === patched.status)
+        if (!live) return false
+        if (live.generation > patched.generation) return true
+        return live.generation === patched.generation && (live.status === patched.status || live.status === 'revoked')
       })
-      if (allSynced) {
+      if (allSyncedOrSuperseded) {
         serverConfirmedCredentials.value = null
       }
     }
@@ -388,6 +468,10 @@ export function useLearnM3HarnessSettings(
 
   watch(accessState, (next) => {
     if (next !== 'allowed') {
+      if (next === 'denied' && pendingOpenRouterReturn.value) {
+        handledOpenRouterCallbackKeys.add(pendingOpenRouterReturn.value.key)
+        pendingOpenRouterReturn.value = null
+      }
       wipeHydratedClientState()
       actionBanner.value = null
     }
@@ -497,13 +581,19 @@ export function useLearnM3HarnessSettings(
     )
   })
 
-  const activeBridgeGrants = computed(() =>
-    oauthGrants.value.filter(grant => grant.lane === 'budds_bridge' && grant.status === 'active'),
-  )
+  const activeBridgeGrants = computed(() => {
+    const nowMs = Date.now()
+    return oauthGrants.value.filter(
+      grant => grant.lane === 'budds_bridge' && isOAuthGrantCurrentlyActive(grant, nowMs),
+    )
+  })
 
-  const activeRemoteMcpGrants = computed(() =>
-    oauthGrants.value.filter(grant => grant.lane === 'remote_mcp' && grant.status === 'active'),
-  )
+  const activeRemoteMcpGrants = computed(() => {
+    const nowMs = Date.now()
+    return oauthGrants.value.filter(
+      grant => grant.lane === 'remote_mcp' && isOAuthGrantCurrentlyActive(grant, nowMs),
+    )
+  })
 
   const actionsDisabled = computed(() =>
     accessState.value !== 'allowed'
@@ -660,20 +750,20 @@ export function useLearnM3HarnessSettings(
     try {
       let response: HarnessPreferencesResponse | null = null
       if (byokVaultAvailable.value) {
-        response = await updateByokPreferencesMutation.mutate({
+        response = await runUpdateByokPreferences({
           ...(patch.activeLane !== undefined ? { activeLane: patch.activeLane } : {}),
           ...(patch.strictZeroDataRetention !== undefined ? { strictZeroDataRetention: patch.strictZeroDataRetention } : {}),
           ...(patch.fallbackToOpenWeight !== undefined ? { fallbackToOpenWeight: patch.fallbackToOpenWeight } : {}),
           expectedGeneration: current.generation,
-        }) as HarnessPreferencesResponse | null
+        })
       }
       else {
-        response = await updateHarnessPreferencesMutation.mutate({
+        response = await runUpdateHarnessPreferences({
           activeLane: patch.activeLane ?? current.activeLane,
           strictZeroDataRetention: patch.strictZeroDataRetention ?? current.strictZeroDataRetention,
           fallbackToOpenWeight: patch.fallbackToOpenWeight ?? current.fallbackToOpenWeight,
           expectedGeneration: current.generation,
-        }) as HarnessPreferencesResponse | null
+        })
       }
 
       if (epoch !== controllerEpoch || accessState.value !== 'allowed') return false
@@ -689,8 +779,9 @@ export function useLearnM3HarnessSettings(
             headline: 'Harness settings unavailable',
             detail: 'This workspace disabled harness preference updates. Open-Weight Default remains active.',
           }
+          return false
         }
-        return false
+        throw new Error('Could not save harness preference.')
       }
 
       serverConfirmedPreferences.value = response.preferences
@@ -945,10 +1036,10 @@ export function useLearnM3HarnessSettings(
           throw routeError
         }
         // Fallback to direct authenticated Convex mutation when Nitro bridge is unreachable.
-        response = await revokeByokCredentialMutation.mutate({
+        response = await runRevokeByokCredential({
           ...(input.keyId !== undefined ? { keyId: input.keyId } : {}),
           ...(input.provider !== undefined ? { provider: input.provider } : {}),
-        }) as ByokRevokeApiResponse | null
+        })
       }
 
       if (epoch !== controllerEpoch || accessState.value !== 'allowed') return false
@@ -957,8 +1048,9 @@ export function useLearnM3HarnessSettings(
         if (response && response.enabled === false) {
           serverDisabledByok.value = true
           wipeHydratedClientState()
+          return false
         }
-        return false
+        throw new Error('Could not revoke credential.')
       }
 
       const normalizedRevoked = (response.revokedCredentials ?? []).map(normalizeServerCredentialDto)
@@ -1014,15 +1106,26 @@ export function useLearnM3HarnessSettings(
     const epoch = controllerEpoch
     busyAction.value = `revoke-grant:${grantId}`
     try {
-      const response = await revokeOAuthGrantMutation.mutate({
+      const response = await runRevokeOAuthGrant({
         grantId,
         reason,
-      }) as RevokeOAuthGrantMutationResponse | null
+      })
 
       if (epoch !== controllerEpoch || accessState.value !== 'allowed') return false
 
       if (!response || response.enabled !== true) {
-        return false
+        if (response && response.enabled === false) {
+          serverDisabledRemoteMcp.value = true
+          pendingRevokeTarget.value = null
+          actionBanner.value = {
+            tone: 'attention',
+            kind: 'action_error',
+            headline: 'Remote MCP revocation unavailable',
+            detail: 'This workspace disabled Remote MCP OAuth controls.',
+          }
+          return false
+        }
+        throw new Error('Could not revoke OAuth connection.')
       }
 
       serverConfirmedRevokedGrantIds.value = {
@@ -1072,11 +1175,39 @@ export function useLearnM3HarnessSettings(
   // Complete OpenRouter OAuth PKCE Browser Return Handoff
   // ============================================================================
 
-  function stripOAuthParamsNow() {
+  function scrubBrowserLocationAndHistoryState(): void {
     if (typeof window === 'undefined') return
     const cleanUrl = stripOpenRouterOAuthParamsFromUrl(window.location.href)
-    if (cleanUrl !== null && typeof window.history?.replaceState === 'function') {
-      window.history.replaceState(window.history.state, '', cleanUrl)
+    const scrubbedState = scrubOpenRouterOAuthParamsFromHistoryState(window.history?.state)
+    const stateChanged = scrubbedState !== window.history?.state
+    if ((cleanUrl !== null || stateChanged) && typeof window.history?.replaceState === 'function') {
+      const nextUrl = cleanUrl ?? `${window.location.pathname}${window.location.search}${window.location.hash}`
+      window.history.replaceState(scrubbedState, '', nextUrl)
+    }
+  }
+
+  function stripOAuthParamsNow(): void {
+    // 1. Scrub browser URL and window.history.state synchronously right away so
+    // code/state never linger in history or outbound Referer headers before
+    // access checks or router navigation settle.
+    scrubBrowserLocationAndHistoryState()
+
+    // 2. Synchronize Vue Router's route, internal currentLocation, and historyState
+    // so subsequent router.push() / router.back() transitions never restore ?code/&state.
+    const { modified: routeQueryHasOAuthParams, query: cleanedQuery } = stripOpenRouterOAuthParamsFromRouteQuery(
+      route.query as Record<string, unknown>,
+    )
+    const routeFullPathHasOAuthParams = stripOpenRouterOAuthParamsFromUrl(route.fullPath) !== null
+    if ((routeQueryHasOAuthParams || routeFullPathHasOAuthParams) && router && typeof router.replace === 'function') {
+      void router.replace({
+        path: route.path,
+        query: cleanedQuery,
+        hash: route.hash,
+      }).then(() => {
+        scrubBrowserLocationAndHistoryState()
+      }).catch(() => {
+        scrubBrowserLocationAndHistoryState()
+      })
     }
   }
 
@@ -1087,12 +1218,12 @@ export function useLearnM3HarnessSettings(
     )
     if (incoming.kind === 'none') return
 
-    // Always strip sensitive OAuth parameters from browser history immediately
-    // on arrival — even while accessState is 'checking' — so code/state never
-    // remain in browser history or outbound Referer headers during access checks.
+    // Always strip sensitive OAuth parameters from browser history and Vue Router
+    // state immediately on arrival — even while accessState is 'checking' — so
+    // code/state never remain in browser history, history.state, or Referer headers.
     stripOAuthParamsNow()
 
-    const incomingKey = getOpenRouterReturnKey(incoming)
+    const incomingKey = computeOpenRouterReturnDedupeKey(incoming)
     if (handledOpenRouterCallbackKeys.has(incomingKey)) {
       return
     }
