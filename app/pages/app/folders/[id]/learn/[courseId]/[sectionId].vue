@@ -7,7 +7,11 @@ import type { Doc, Id } from '~~/convex/_generated/dataModel'
 import { api } from '#convex/api'
 import { toast } from 'vue-sonner'
 import { injectFolderContext } from '~/composables/useFolderPageContext'
-import type { CachedSection } from '~/composables/useOfflineCache'
+import {
+  hasNoStoreCacheControl,
+  isRightsDependentSectionScope,
+  type CachedSection,
+} from '~/composables/useOfflineCache'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 
 const route = useRoute()
@@ -19,7 +23,7 @@ const courseId = computed(() => route.params.courseId as Id<'courses'>)
 const sectionId = computed(() => route.params.sectionId as Id<'courseSections'>)
 
 const { isOnline } = useOnlineStatus()
-const { cacheSectionContent, getCachedSection, forgetCachedCourse } = useOfflineCache()
+const { cacheSectionContent, getCachedSection, removeCachedSection, forgetCachedCourse } = useOfflineCache()
 const { isSyncing, pendingCount } = useOfflineSync()
 
 const offlineData = ref<CachedSection | null>(null)
@@ -151,11 +155,29 @@ async function cacheForOffline() {
   const superseded = () => generation !== contentGeneration || !!revokedFailure.value
     || requestedFolderId !== folderId.value || requestedCourseId !== courseId.value || requestedSectionId !== sectionId.value
   try {
-    const payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
-      query: { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId },
-    })
+    const fetchQuery = { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId }
+    let payload: Omit<CachedSection, 'cachedAt'> | null = null
+    let cacheControl: string | null = null
+    if (typeof $fetch.raw === 'function') {
+      const response = await $fetch.raw<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+        query: fetchQuery,
+      })
+      payload = response._data ?? null
+      cacheControl = response.headers?.get?.('cache-control') ?? null
+    } else {
+      payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+        query: fetchQuery,
+      })
+    }
     if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId) return
-    if (payload.scope ? payload.scope.folderId !== requestedFolderId || payload.scope.kind !== 'ordinary' : enforceTeachingAuthority) return
+    const isOrdinaryScoped = payload.scope?.folderId === requestedFolderId && payload.scope.kind === 'ordinary'
+    const isRightsDependent = isRightsDependentSectionScope(payload.scope, payload.rightsDependent)
+    const refusedByNoStore = hasNoStoreCacheControl(cacheControl) && (!isOrdinaryScoped || isRightsDependent)
+    if (isRightsDependent || refusedByNoStore) {
+      await removeCachedSection?.(requestedSectionId)
+      return
+    }
+    if (payload.scope ? !isOrdinaryScoped : enforceTeachingAuthority) return
 
     const audioUrls: string[] = []
     for (const block of payload.contentBlocks) {

@@ -16,6 +16,7 @@ vi.stubGlobal('getRequestHeader', () => undefined)
 vi.stubGlobal('useRuntimeConfig', () => ({ public: { convex: { url: 'https://test.convex.cloud' } } }))
 vi.stubGlobal('getRouterParam', vi.fn())
 vi.stubGlobal('getQuery', vi.fn())
+vi.stubGlobal('setResponseHeader', vi.fn())
 const ownerMedia = (await import('./audio-overview/media/[artifactId].get')).default
 const sharedMedia = (await import('./audio-overview/public/[token]/media.get')).default
 const interjectionMedia = (await import('./audio-overview/interjections/[interjectionId]/media.get')).default
@@ -98,7 +99,9 @@ test.each(paths)('%s partial storage failure retains one delivered exposure', as
 
 test('section cache JSON is returned only by its accounted delivery mutation', async () => {
   vi.mocked(globalThis.getQuery).mockReturnValue({ sectionId: r.sectionId })
+  vi.mocked(globalThis.setResponseHeader).mockClear()
   expect(await sectionCache(event)).toHaveProperty('contentBlocks')
+  expect(globalThis.setResponseHeader).toHaveBeenCalledWith(event, 'Cache-Control', 'private, no-store')
   expect(await granted()).toHaveLength(1)
   await openCheck()
   await expect(sectionCache(event)).rejects.toMatchObject({ data: { admission: { reasonCode: 'test_open' } } })
