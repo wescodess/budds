@@ -19,6 +19,7 @@ import {
 const props = defineProps<{
   preferences: HarnessPreferencesDto
   activeGrants: readonly HarnessOAuthGrantDto[]
+  harnessPreferencesAvailable: boolean
   remoteMcpAvailable: boolean
   isCapabilityOffPreview: boolean
   actionsDisabled: boolean
@@ -263,8 +264,8 @@ defineExpose({
         <button
           type="button"
           data-testid="harness-set-default-budds_bridge"
-          :disabled="actionsDisabled || isDefault"
-          :class="['w-full sm:w-auto', (isDefault || demotePrimaryCta || isCapabilityOffPreview) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
+          :disabled="actionsDisabled || !harnessPreferencesAvailable || isDefault"
+          :class="['w-full sm:w-auto', (isDefault || demotePrimaryCta || isCapabilityOffPreview || !harnessPreferencesAvailable || actionsDisabled) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
           @click="emit('set-default-lane')"
         >
           {{

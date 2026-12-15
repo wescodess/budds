@@ -28,6 +28,7 @@ const props = defineProps<{
   revokedCredentials: readonly HarnessCredentialMetadataDto[]
   openRouterCredential: HarnessCredentialMetadataDto | null
   hasActiveByokCredential: boolean
+  harnessPreferencesAvailable: boolean
   byokVaultAvailable: boolean
   isCapabilityOffPreview: boolean
   actionsDisabled: boolean
@@ -203,7 +204,7 @@ defineExpose({
             type="button"
             data-testid="harness-connect-openrouter-btn"
             :disabled="actionsDisabled || !byokVaultAvailable"
-            :class="['w-full sm:w-auto', (openRouterCredential || demotePrimaryCta || isCapabilityOffPreview) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
+            :class="['w-full sm:w-auto', (openRouterCredential || demotePrimaryCta || isCapabilityOffPreview || !byokVaultAvailable || actionsDisabled) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
             @click="emit('start-openrouter')"
           >
             {{
@@ -270,8 +271,8 @@ defineExpose({
         <button
           type="button"
           data-testid="harness-set-default-byok_openrouter"
-          :disabled="actionsDisabled"
-          :class="['w-full sm:w-auto', demotePrimaryCta ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
+          :disabled="actionsDisabled || !harnessPreferencesAvailable"
+          :class="['w-full sm:w-auto', (demotePrimaryCta || !harnessPreferencesAvailable || actionsDisabled) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
           @click="emit('set-default-lane')"
         >
           {{ busyAction === 'set-lane:byok_openrouter' ? 'Saving default…' : 'Set BYOK as default lane' }}

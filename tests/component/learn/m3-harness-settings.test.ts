@@ -339,10 +339,31 @@ describe('M3-B AI Harness & Connections Settings Workbench (/app/settings/harnes
     expect((wrapper.get('[data-testid="harness-default-lane-select"]').element as HTMLSelectElement).disabled).toBe(true)
     expect((wrapper.get('[data-testid="harness-open-weight-fallback-switch"]').element as HTMLButtonElement).disabled).toBe(true)
 
+    // Open-Weight primary CTA must also be disabled & demoted to outline while checking (G-06 / G-08)
+    const openExternalCta = wrapper.get('[data-testid="harness-open-external-lane-cta"]')
+    expect((openExternalCta.element as HTMLButtonElement).disabled).toBe(true)
+    expect(openExternalCta.classes()).not.toContain('bg-primary')
+    expect(openExternalCta.classes()).toContain('border-input')
+
+    // Switch to Local Bridge & Remote MCP lanes while checking — Set-as-default CTAs disabled & demoted
+    await wrapper.get('[data-testid="harness-rail-lane-budds_bridge"]').trigger('click')
+    await nextTick()
+    const bridgeDefaultBtn = wrapper.get('[data-testid="harness-set-default-budds_bridge"]')
+    expect((bridgeDefaultBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(bridgeDefaultBtn.classes()).not.toContain('bg-primary')
+
+    await wrapper.get('[data-testid="harness-rail-lane-remote_mcp"]').trigger('click')
+    await nextTick()
+    const mcpDefaultBtn = wrapper.get('[data-testid="harness-set-default-remote_mcp"]')
+    expect((mcpDefaultBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(mcpDefaultBtn.classes()).not.toContain('bg-primary')
+
     // Switch to BYOK lane while checking — connect, save, ZDR, and fallback controls must ALL be disabled
     await wrapper.get('[data-testid="harness-rail-lane-byok_openrouter"]').trigger('click')
     await nextTick()
-    expect((wrapper.get('[data-testid="harness-connect-openrouter-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    const connectOpenRouterBtn = wrapper.get('[data-testid="harness-connect-openrouter-btn"]')
+    expect((connectOpenRouterBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(connectOpenRouterBtn.classes()).not.toContain('bg-primary')
     expect((wrapper.get('[data-testid="harness-save-direct-key-btn"]').element as HTMLButtonElement).disabled).toBe(true)
     expect((wrapper.get('[data-testid="harness-zdr-switch"]').element as HTMLButtonElement).disabled).toBe(true)
     expect((wrapper.get('[data-testid="harness-byok-fallback-switch"]').element as HTMLButtonElement).disabled).toBe(true)
@@ -771,6 +792,252 @@ describe('M3-B AI Harness & Connections Settings Workbench (/app/settings/harnes
     })
     await flushPromises()
     expect((zdrSwitch.element as HTMLButtonElement).disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('strips OpenRouter OAuth params immediately during checking, completes once on checking -> allowed, and never replays after denied -> allowed', async () => {
+    // 1. checking -> allowed: strips URL IMMEDIATELY while checking (0 POSTs), then executes single POST on allowed
+    const pkceCode = 'or_pkce_checking_code_4411'
+    const pkceState = 'pkce_checking_state_0123456789abcdef012'
+    learnAccessState.checkingAccess.value = true
+    learnAccessState.allowed.value = false
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+
+    fetchSpy.mockResolvedValueOnce({
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      credential: {
+        keyId: 'byok_or_checking_00000001',
+        provider: 'openrouter',
+        providerLabel: 'OpenRouter',
+        maskedSuffix: '****7K3P',
+        keyVersion: 1,
+        credentialGeneration: 1,
+        status: 'active',
+        connectionSource: 'openrouter_pkce',
+        createdAt: 1_800_000_000_000,
+        updatedAt: 1_800_000_000_000,
+      },
+      rotatedCount: 0,
+      preferences: makePreferences({ activeLane: 'byok_openrouter', generation: 1 }),
+    })
+
+    window.history.replaceState({}, '', `/app/settings/harness?code=${pkceCode}&state=${pkceState}`)
+    replaceStateSpy.mockClear()
+
+    const wrapperCheckingToAllowed = await mountSuspended(HarnessSettingsPage, {
+      route: `/app/settings/harness?code=${pkceCode}&state=${pkceState}`,
+    })
+    await flushPromises()
+
+    // URL stripped IMMEDIATELY while checking, with ZERO callback POSTs yet
+    expect(replaceStateSpy).toHaveBeenCalled()
+    expect(window.location.search).toBe('')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // Resolve access -> allowed: completes the single callback POST cleanly
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = true
+    await nextTick()
+    await flushPromises()
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('/api/learn/m3/byok/openrouter/callback')
+    expect(wrapperCheckingToAllowed.get('[data-testid="harness-action-banner-headline"]').text()).toContain('OpenRouter connected · ••••7K3P')
+    wrapperCheckingToAllowed.unmount()
+
+    // 2. checking -> denied -> allowed: strips immediately during checking, 0 POSTs on denied, 0 replayed POSTs if later allowed
+    fetchSpy.mockReset()
+    const deniedFlowCode = 'or_pkce_check_denied_5522'
+    const deniedFlowState = 'pkce_check_denied_state_0123456789abcdef'
+    learnAccessState.checkingAccess.value = true
+    learnAccessState.allowed.value = false
+    window.history.replaceState({}, '', `/app/settings/harness?code=${deniedFlowCode}&state=${deniedFlowState}`)
+    replaceStateSpy.mockClear()
+
+    const wrapperCheckingToDenied = await mountSuspended(HarnessSettingsPage, {
+      route: `/app/settings/harness?code=${deniedFlowCode}&state=${deniedFlowState}`,
+    })
+    await flushPromises()
+
+    expect(window.location.search).toBe('')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = false
+    await nextTick()
+    await flushPromises()
+    expect(wrapperCheckingToDenied.find('[data-testid="harness-access-denied"]').exists()).toBe(true)
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // Flipping access later from denied -> allowed must NEVER replay the discarded OAuth callback
+    learnAccessState.allowed.value = true
+    await nextTick()
+    await flushPromises()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    wrapperCheckingToDenied.unmount()
+
+    // 3. Initial denied -> allowed: strips immediately on mount, 0 POSTs on denied, 0 replayed POSTs if later allowed
+    fetchSpy.mockReset()
+    const initialDeniedCode = 'or_pkce_init_denied_6633'
+    const initialDeniedState = 'pkce_init_denied_state_0123456789abcdef0'
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = false
+    window.history.replaceState({}, '', `/app/settings/harness?code=${initialDeniedCode}&state=${initialDeniedState}`)
+    replaceStateSpy.mockClear()
+
+    const wrapperInitialDenied = await mountSuspended(HarnessSettingsPage, {
+      route: `/app/settings/harness?code=${initialDeniedCode}&state=${initialDeniedState}`,
+    })
+    await flushPromises()
+
+    expect(window.location.search).toBe('')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    learnAccessState.allowed.value = true
+    await nextTick()
+    await flushPromises()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    wrapperInitialDenied.unmount()
+  })
+
+  it('prevents stale route.query lane yank or banner overwrite when byokVaultAvailable flips false after callback completion or 404', async () => {
+    // 1. Post-completion byokVaultAvailable: true -> false does NOT yank selectedLane back to byok_openrouter or overwrite banner
+    const pkceCode = 'or_pkce_post_flip_1122'
+    const pkceState = 'pkce_post_flip_state_0123456789abcdef012'
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+    fetchSpy.mockResolvedValueOnce({
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      credential: {
+        keyId: 'byok_or_postflip_00000001',
+        provider: 'openrouter',
+        providerLabel: 'OpenRouter',
+        maskedSuffix: '****5N8R',
+        keyVersion: 1,
+        credentialGeneration: 1,
+        status: 'active',
+        connectionSource: 'openrouter_pkce',
+        createdAt: 1_800_000_000_000,
+        updatedAt: 1_800_000_000_000,
+      },
+      rotatedCount: 0,
+      preferences: makePreferences({ activeLane: 'byok_openrouter', generation: 1 }),
+    })
+
+    window.history.replaceState({}, '', `/app/settings/harness?code=${pkceCode}&state=${pkceState}`)
+    const wrapperPostFlip = await mountSuspended(HarnessSettingsPage, {
+      route: `/app/settings/harness?code=${pkceCode}&state=${pkceState}`,
+    })
+    await flushPromises()
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(wrapperPostFlip.get('[data-testid="harness-action-banner-headline"]').text()).toContain('OpenRouter connected · ••••5N8R')
+
+    // User switches away to Lane 1 (Open-Weight Default)
+    await wrapperPostFlip.get('[data-testid="harness-rail-lane-web_open_weight"]').trigger('click')
+    await nextTick()
+    expect(wrapperPostFlip.find('[data-testid="harness-pane-web_open_weight"]').exists()).toBe(true)
+
+    // Server flips BYOK vault to disabled (byokVaultAvailable: true -> false)
+    byokVaultQueryData.value = {
+      enabled: false,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      reason: 'm3_byok_vault_disabled',
+    }
+    await nextTick()
+    await flushPromises()
+
+    // Must stay on Lane 1, keep original banner (not overwritten with "BYOK vault is currently disabled"), and never re-POST
+    expect(wrapperPostFlip.find('[data-testid="harness-pane-web_open_weight"]').exists()).toBe(true)
+    expect(wrapperPostFlip.find('[data-testid="harness-pane-byok_openrouter"]').exists()).toBe(false)
+    expect(wrapperPostFlip.get('[data-testid="harness-action-banner-headline"]').text()).toContain('OpenRouter connected · ••••5N8R')
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    wrapperPostFlip.unmount()
+
+    // 2. Callback 404 (server disables BYOK mid-callback) must NOT overwrite error banner or yank lane on subsequent navigation
+    fetchSpy.mockReset()
+    byokVaultQueryData.value = {
+      enabled: true,
+      policyVersion: 'learn-v2.m3-harness.v1',
+      preferences: makePreferences({ activeLane: 'web_open_weight', generation: 0 }),
+      credentials: [],
+      hasActiveByokCredential: false,
+      activeProviders: [],
+    }
+    fetchSpy.mockRejectedValueOnce(Object.assign(new Error('m3_byok_vault_disabled'), { statusCode: 404 }))
+
+    const code404 = 'or_pkce_404_code_3344'
+    const state404 = 'pkce_404_state_token_0123456789abcdef012'
+    window.history.replaceState({}, '', `/app/settings/harness?code=${code404}&state=${state404}`)
+
+    const wrapper404 = await mountSuspended(HarnessSettingsPage, {
+      route: `/app/settings/harness?code=${code404}&state=${state404}`,
+    })
+    await flushPromises()
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper404.get('[data-testid="harness-action-banner-headline"]').text()).toBe('Could not complete OpenRouter connection')
+
+    await wrapper404.get('[data-testid="harness-rail-lane-remote_mcp"]').trigger('click')
+    await nextTick()
+    expect(wrapper404.find('[data-testid="harness-pane-remote_mcp"]').exists()).toBe(true)
+    expect(wrapper404.get('[data-testid="harness-action-banner-headline"]').text()).toBe('Could not complete OpenRouter connection')
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
+    wrapper404.unmount()
+  })
+
+  it('disables preference-mutating controls when remoteMcp is enabled standalone (harnessPreferencesAvailable === false) while keeping OAuth grant revocation enabled', async () => {
+    capabilityState.harnessPreferences = false
+    capabilityState.byokVault = false
+    capabilityState.remoteMcp = true
+
+    const wrapper = await mountSuspended(HarnessSettingsPage, {
+      route: '/app/settings/harness',
+    })
+    await flushPromises()
+
+    // Standalone remoteMcp is active (not full capability-off preview)
+    expect(wrapper.find('[data-testid="harness-capability-off-banner"]').exists()).toBe(false)
+
+    // Rail default-lane select and Open-Weight fallback switch must be disabled
+    expect((wrapper.get('[data-testid="harness-default-lane-select"]').element as HTMLSelectElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="harness-open-weight-fallback-switch"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Local Bridge "Make Local Bridge default" must be disabled & demoted while unpair remains enabled
+    await wrapper.get('[data-testid="harness-rail-lane-budds_bridge"]').trigger('click')
+    await nextTick()
+    const bridgeDefaultBtn = wrapper.get('[data-testid="harness-set-default-budds_bridge"]')
+    expect((bridgeDefaultBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(bridgeDefaultBtn.classes()).not.toContain('bg-primary')
+    expect((wrapper.get('[data-testid="harness-revoke-bridge-grant-m3g_bridge_macbook_00000002"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Remote MCP "Make Remote MCP default" must be disabled & demoted while OAuth grant revoke remains enabled
+    await wrapper.get('[data-testid="harness-rail-lane-remote_mcp"]').trigger('click')
+    await nextTick()
+    const mcpDefaultBtn = wrapper.get('[data-testid="harness-set-default-remote_mcp"]')
+    expect((mcpDefaultBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(mcpDefaultBtn.classes()).not.toContain('bg-primary')
+    expect((wrapper.get('[data-testid="harness-revoke-mcp-grant-m3g_claude_desktop_00000001"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    expect(mutationHandlers.updateByokPreferences).not.toHaveBeenCalled()
+    expect(mutationHandlers.updateHarnessPreferences).not.toHaveBeenCalled()
+    expect(consoleErrorSpy).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

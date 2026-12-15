@@ -46,6 +46,7 @@ import HarnessRemoteMcpPane from './HarnessRemoteMcpPane.vue'
 const props = defineProps<{
   accessState: HarnessAccessState
   isCapabilityOffPreview: boolean
+  harnessPreferencesAvailable: boolean
   byokVaultAvailable: boolean
   remoteMcpAvailable: boolean
   loading: boolean
@@ -375,7 +376,7 @@ watch(
             id="harness-default-lane-select"
             data-testid="harness-default-lane-select"
             :value="effectiveDefaultLane"
-            :disabled="actionsDisabled"
+            :disabled="actionsDisabled || !harnessPreferencesAvailable"
             :class="HARNESS_SELECT"
             @change="handleDefaultLaneSelectChange"
           >
@@ -557,7 +558,7 @@ watch(
           <button
             type="button"
             data-testid="harness-action-banner-retry"
-            :disabled="actionsDisabled"
+            :disabled="actionsDisabled || (actionBanner.retryAction === 'fallback-open-weight' && !harnessPreferencesAvailable)"
             :class="actionBanner.tone === 'error' ? HARNESS_BTN_PRIMARY : HARNESS_BTN_OUTLINE"
             @click="handleBannerRetry"
           >
@@ -630,6 +631,7 @@ watch(
         v-if="selectedLane === 'web_open_weight'"
         ref="openWeightPaneRef"
         :preferences="preferences"
+        :harness-preferences-available="harnessPreferencesAvailable"
         :is-capability-off-preview="isCapabilityOffPreview"
         :actions-disabled="actionsDisabled"
         :busy-action="busyAction"
@@ -644,6 +646,7 @@ watch(
         ref="bridgePaneRef"
         :preferences="preferences"
         :active-grants="activeBridgeGrants"
+        :harness-preferences-available="harnessPreferencesAvailable"
         :remote-mcp-available="remoteMcpAvailable"
         :is-capability-off-preview="isCapabilityOffPreview"
         :actions-disabled="actionsDisabled"
@@ -658,6 +661,7 @@ watch(
         ref="remoteMcpPaneRef"
         :preferences="preferences"
         :active-grants="activeRemoteMcpGrants"
+        :harness-preferences-available="harnessPreferencesAvailable"
         :remote-mcp-available="remoteMcpAvailable"
         :is-capability-off-preview="isCapabilityOffPreview"
         :actions-disabled="actionsDisabled"
@@ -675,6 +679,7 @@ watch(
         :revoked-credentials="revokedCredentials"
         :open-router-credential="openRouterCredential"
         :has-active-byok-credential="hasActiveByokCredential"
+        :harness-preferences-available="harnessPreferencesAvailable"
         :byok-vault-available="byokVaultAvailable"
         :is-capability-off-preview="isCapabilityOffPreview"
         :actions-disabled="actionsDisabled"

@@ -37,6 +37,7 @@ import {
   type HarnessOAuthGrantDto,
   type HarnessPreferencesDto,
   type HarnessRevokeConfirmationTarget,
+  type OpenRouterReturnQuery,
 } from '~/utils/learn-m3-harness-settings'
 
 interface ByokVaultSummaryResponse {
@@ -119,6 +120,20 @@ interface RevokeOAuthGrantMutationResponse {
   readonly alreadyRevoked?: boolean
   readonly grantId?: string
   readonly revokedTokenCount?: number
+}
+
+type CapturedOpenRouterReturn = Exclude<OpenRouterReturnQuery, { readonly kind: 'none' }>
+
+interface PendingOpenRouterReturn {
+  readonly key: string
+  readonly parsed: CapturedOpenRouterReturn
+}
+
+function getOpenRouterReturnKey(parsed: CapturedOpenRouterReturn): string {
+  if (parsed.kind === 'provider_error') {
+    return `err:${parsed.errorCode}:${parsed.errorDescription ?? ''}`
+  }
+  return `cb:${parsed.code}:${parsed.state}`
 }
 
 export interface UseLearnM3HarnessSettingsOptions {
@@ -282,6 +297,7 @@ export function useLearnM3HarnessSettings(
   // Monotonic generation token guarding all async completions (G-08).
   let controllerEpoch = 0
   const handledOpenRouterCallbackKeys = new Set<string>()
+  const pendingOpenRouterReturn = shallowRef<PendingOpenRouterReturn | null>(null)
 
   const selectedLane = ref<BuddsHarnessLane>(options.initialLane ?? 'web_open_weight')
   const userHasSelectedLane = ref(options.initialLane !== undefined)
@@ -1064,35 +1080,71 @@ export function useLearnM3HarnessSettings(
     }
   }
 
-  async function processOpenRouterBrowserReturn(): Promise<void> {
-    if (!import.meta.client) return
-    const parsed = parseOpenRouterReturnParams(
+  function captureIncomingOpenRouterReturn(): void {
+    const incoming = parseOpenRouterReturnParams(
       route.query as Record<string, unknown>,
       typeof window !== 'undefined' ? window.location.search : '',
     )
-    if (parsed.kind === 'none') return
-
-    // Wait while Learn V2 access is still resolving before making any callback decision.
-    if (accessState.value === 'checking') return
+    if (incoming.kind === 'none') return
 
     // Always strip sensitive OAuth parameters from browser history immediately
-    // once access state has resolved (even when denied or disabled).
+    // on arrival — even while accessState is 'checking' — so code/state never
+    // remain in browser history or outbound Referer headers during access checks.
     stripOAuthParamsNow()
 
-    if (accessState.value === 'denied') {
+    const incomingKey = getOpenRouterReturnKey(incoming)
+    if (handledOpenRouterCallbackKeys.has(incomingKey)) {
       return
     }
+    if (pendingOpenRouterReturn.value?.key !== incomingKey) {
+      pendingOpenRouterReturn.value = {
+        key: incomingKey,
+        parsed: incoming,
+      }
+    }
+  }
+
+  async function processOpenRouterBrowserReturn(): Promise<void> {
+    if (!import.meta.client) return
+
+    captureIncomingOpenRouterReturn()
+
+    const pending = pendingOpenRouterReturn.value
+    if (!pending) return
+
+    // Wait while Learn V2 access is still resolving before making any callback decision.
+    // Sensitive URL params have already been stripped into in-memory pendingOpenRouterReturn.
+    if (accessState.value === 'checking') {
+      return
+    }
+
+    // Mark every handled or discarded callback key BEFORE switching selectedLane,
+    // writing actionBanner, or posting so stale route.query values never replay or yank lanes.
+    if (accessState.value === 'denied') {
+      handledOpenRouterCallbackKeys.add(pending.key)
+      pendingOpenRouterReturn.value = null
+      return
+    }
+
+    if (handledOpenRouterCallbackKeys.has(pending.key)) {
+      pendingOpenRouterReturn.value = null
+      return
+    }
+
+    if (pending.parsed.kind === 'callback' && openRouterExchanging.value) {
+      return
+    }
+
+    handledOpenRouterCallbackKeys.add(pending.key)
+    pendingOpenRouterReturn.value = null
+
+    const parsed = pending.parsed
 
     // Focus the BYOK lane so confirmation or recovery feedback is immediately visible.
     userHasSelectedLane.value = true
     selectedLane.value = 'byok_openrouter'
 
     if (parsed.kind === 'provider_error') {
-      const errorDedupeKey = `err:${parsed.errorCode}:${parsed.errorDescription ?? ''}`
-      if (handledOpenRouterCallbackKeys.has(errorDedupeKey)) {
-        return
-      }
-      handledOpenRouterCallbackKeys.add(errorDedupeKey)
       const isCancelled = /access_denied|cancel/iu.test(parsed.errorCode)
       actionBanner.value = {
         tone: isCancelled ? 'attention' : 'error',
@@ -1120,12 +1172,6 @@ export function useLearnM3HarnessSettings(
       }
       return
     }
-
-    const dedupeKey = `${parsed.code}:${parsed.state}`
-    if (handledOpenRouterCallbackKeys.has(dedupeKey) || openRouterExchanging.value) {
-      return
-    }
-    handledOpenRouterCallbackKeys.add(dedupeKey)
 
     if (!parsed.valid) {
       actionBanner.value = {
@@ -1159,7 +1205,7 @@ export function useLearnM3HarnessSettings(
           kind: 'openrouter_error',
           headline: 'OpenRouter authorization did not complete',
           detail: 'Budds did not receive a confirmed credential from the vault. Try connecting again.',
-          retryAction: 'openrouter-start',
+          retryAction: byokVaultAvailable.value ? 'openrouter-start' : undefined,
         }
         return
       }
@@ -1196,7 +1242,7 @@ export function useLearnM3HarnessSettings(
           'Your OpenRouter authorization expired or could not be verified. Try connecting again.',
           [parsed.code, parsed.state],
         ),
-        retryAction: 'openrouter-start',
+        retryAction: byokVaultAvailable.value ? 'openrouter-start' : undefined,
       }
       announce('OpenRouter authorization failed')
     }

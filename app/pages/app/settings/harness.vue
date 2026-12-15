@@ -15,6 +15,7 @@ useHead({
 const {
   accessState,
   isCapabilityOffPreview,
+  harnessPreferencesAvailable,
   byokVaultAvailable,
   remoteMcpAvailable,
   loading,
@@ -88,6 +89,7 @@ const {
       v-else
       :access-state="accessState"
       :is-capability-off-preview="isCapabilityOffPreview"
+      :harness-preferences-available="harnessPreferencesAvailable"
       :byok-vault-available="byokVaultAvailable"
       :remote-mcp-available="remoteMcpAvailable"
       :loading="loading"

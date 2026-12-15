@@ -11,6 +11,7 @@ import {
 
 const props = defineProps<{
   preferences: HarnessPreferencesDto
+  harnessPreferencesAvailable: boolean
   isCapabilityOffPreview: boolean
   actionsDisabled: boolean
   busyAction: string | null
@@ -118,7 +119,7 @@ defineExpose({
           data-testid="harness-open-weight-fallback-switch"
           :aria-checked="preferences.fallbackToOpenWeight ? 'true' : 'false'"
           aria-label="Auto-fallback when external lanes fail"
-          :disabled="actionsDisabled"
+          :disabled="actionsDisabled || !harnessPreferencesAvailable"
           :class="['inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl px-1.5 py-1 disabled:cursor-not-allowed disabled:opacity-50', HARNESS_FOCUS_RING]"
           @click="emit('toggle-fallback', !preferences.fallbackToOpenWeight)"
         >
@@ -150,8 +151,8 @@ defineExpose({
           v-if="!isActiveDefault"
           type="button"
           data-testid="harness-set-default-web_open_weight"
-          :disabled="actionsDisabled"
-          :class="['w-full sm:w-auto', demotePrimaryCta ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
+          :disabled="actionsDisabled || !harnessPreferencesAvailable"
+          :class="['w-full sm:w-auto', (demotePrimaryCta || !harnessPreferencesAvailable || actionsDisabled) ? HARNESS_BTN_OUTLINE : HARNESS_BTN_PRIMARY]"
           @click="emit('set-default-lane')"
         >
           {{ busyAction === 'set-lane:web_open_weight' ? 'Saving default…' : 'Set as default lane' }}
@@ -159,7 +160,8 @@ defineExpose({
         <button
           type="button"
           data-testid="harness-open-external-lane-cta"
-          :class="['w-full sm:w-auto', (isActiveDefault && !isCapabilityOffPreview && !demotePrimaryCta) ? HARNESS_BTN_PRIMARY : HARNESS_BTN_OUTLINE]"
+          :disabled="actionsDisabled"
+          :class="['w-full sm:w-auto', (isActiveDefault && !isCapabilityOffPreview && !demotePrimaryCta && !actionsDisabled) ? HARNESS_BTN_PRIMARY : HARNESS_BTN_OUTLINE]"
           @click="emit('open-byok')"
         >
           {{ isCapabilityOffPreview ? 'Inspect BYOK & OpenRouter' : 'Configure BYOK & OpenRouter' }}
