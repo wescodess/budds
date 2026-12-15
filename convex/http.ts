@@ -2,8 +2,10 @@ import { httpRouter } from 'convex/server'
 import { httpAction } from './_generated/server'
 import { internal } from './_generated/api'
 import { authComponent, createAuth } from './auth'
+import { handleM3BillingBridgeHttpRequest } from './lib/learnM3BillingBridge'
 import { handleM3ByokBridgeHttpRequest } from './lib/learnM3ByokBridge'
 import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
+import { M3_BILLING_BRIDGE_PATH } from '../shared/learn-m3-billing-vault'
 import { M3_BYOK_BRIDGE_PATH } from '../shared/learn-m3-byok-vault'
 import { M3_OAUTH_BRIDGE_PATH } from '../shared/learn-m3-oauth-mcp'
 
@@ -52,6 +54,17 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
     return await handleM3ByokBridgeHttpRequest(ctx, request)
+  }),
+})
+
+// Dedicated, HMAC-authenticated internal Nitro -> Convex HTTP bridge for M3
+// Billing customer bindings, Stripe checkout/portal lookup, and verified webhooks.
+// Fails closed with 404 (+0 DB reads/writes) while `billingVault` is off.
+http.route({
+  path: M3_BILLING_BRIDGE_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    return await handleM3BillingBridgeHttpRequest(ctx, request)
   }),
 })
 

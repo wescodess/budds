@@ -15,6 +15,7 @@ import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION, LEARN_M2_EXPANDING_MAPS_POLICY_VERSION, LEARN_M2_TUTOR_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
 import { LEARN_M3_HARNESS_POLICY_VERSION } from '../../shared/learn-m3-capabilities'
+import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -155,6 +156,15 @@ const m3ByokVaultDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m3BillingDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: M3_BILLING_POLICY_VERSION,
+    reason: 'm3_billing_disabled',
+  },
+}
+
 const m3RemoteMcpDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -167,6 +177,18 @@ const m3RemoteMcpDisabledOutcome: Sample['outcome'] = {
 const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
   status: 404,
   headers: { 'content-type': 'application/json' },
+  body: { statusCode: 404, stack: [] },
+}
+
+const m3BillingHttp404Outcome: Sample['outcome'] = {
+  status: 404,
+  headers: {
+    'cache-control': 'no-store',
+    'content-type': 'application/json',
+    'pragma': 'no-cache',
+    'vary': 'Origin, Cookie, Authorization',
+    'x-content-type-options': 'nosniff',
+  },
   body: { statusCode: 404, stack: [] },
 }
 
@@ -230,6 +252,16 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
 }
 
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'Convex POST /learn-m3/billing/bridge': {
+    status: 404,
+    headers: {
+      'cache-control': 'no-store',
+      'content-type': 'application/json; charset=utf-8',
+      'pragma': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    },
+    body: { error: 'not_found', error_description: 'Not found' },
+  },
   'Convex POST /learn-m3/byok/bridge': {
     status: 404,
     headers: {
@@ -252,6 +284,9 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   },
   'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
   'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/billing/checkout': m3BillingHttp404Outcome,
+  'POST /api/learn/m3/billing/portal': m3BillingHttp404Outcome,
+  'POST /api/learn/m3/billing/webhooks/stripe': m3BillingHttp404Outcome,
   'POST /api/learn/m3/byok/credentials': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/m3/byok/credentials/revoke': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/m3/byok/openrouter/callback': m3RemoteMcpHttp404Outcome,
@@ -296,6 +331,8 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM2Tutor:getSessionTutorContext': m2TutorDisabledOutcome,
   'learnM2Tutor:recordTutorInteraction': m2TutorDisabledOutcome,
   'learnM2Tutor:requestFreshIndependentProblem': m2TutorDisabledOutcome,
+  'learnM3Billing:getEffectiveBillingEntitlement': m3BillingDisabledOutcome,
+  'learnM3Billing:resolveAuthenticatedBillingActor': m3BillingDisabledOutcome,
   'learnM3Byok:getByokVaultSummary': m3ByokVaultDisabledOutcome,
   'learnM3Byok:resolveAuthenticatedByokActor': m3ByokVaultDisabledOutcome,
   'learnM3Byok:revokeByokCredential': m3ByokVaultDisabledOutcome,

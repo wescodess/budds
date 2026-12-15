@@ -65,6 +65,9 @@ const authProxy = (await import('../middleware/auth-proxy')).default
 const e2eSession = (await import('./e2e/session.post')).default
 const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Promise<unknown> }>([
   './learn/tutor.post.ts',
+  './learn/m3/billing/checkout.post.ts',
+  './learn/m3/billing/portal.post.ts',
+  './learn/m3/billing/webhooks/stripe.post.ts',
   './learn/m3/byok/credentials.post.ts',
   './learn/m3/byok/credentials/revoke.post.ts',
   './learn/m3/byok/openrouter/callback.post.ts',
@@ -361,6 +364,58 @@ test(`${ORDINARY_PARITY_TEST} mounted M3 Convex BYOK bridge fails closed with ze
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ operation: 'read_active_envelope' }),
+    })
+    expect(reply.status).toBe(404)
+    return { status: reply.status, body: await reply.json() }
+  })
+})
+
+test.each([
+  ['m3.billingCheckout', './learn/m3/billing/checkout.post.ts'],
+  ['m3.billingPortal', './learn/m3/billing/portal.post.ts'],
+  ['m3.billingStripeWebhook', './learn/m3/billing/webhooks/stripe.post.ts'],
+] as const)(`${ORDINARY_PARITY_TEST} mounted %s fails closed with zero reads and writes while M3 billing is off`, async (caseId, routeKey) => {
+  const loader = optionalMountedRoutes[routeKey]
+  if (recordingOrdinaryParity && !loader) {
+    recordOrdinaryParityCase(`mounted:${caseId}`, null)
+    recordOrdinaryParityCase(`effects:mounted:${caseId}`, null)
+    return
+  }
+  if (!loader) {
+    throw new Error(`Missing mounted route ${routeKey}`)
+  }
+  const handler = (await loader()).default
+  const fixture = setup()
+  await compare(caseId, fixture, async () => {
+    try {
+      await handler({ context: { convexToken: 'fixture' } } as H3Event)
+      throw new Error(`Expected disabled M3 Billing route ${caseId} to fail closed with 404`)
+    }
+    catch (error) {
+      const err = error as { statusCode?: number, message?: string }
+      const outcome = { statusCode: err.statusCode, message: err.message }
+      expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
+      return outcome
+    }
+  })
+})
+
+test(`${ORDINARY_PARITY_TEST} mounted M3 Convex Billing bridge fails closed with zero reads and writes while billingVault is off`, async () => {
+  const hasM3BillingBridge = '../../convex/lib/learnM3BillingBridge.ts' in modules
+  if (recordingOrdinaryParity && !hasM3BillingBridge) {
+    recordOrdinaryParityCase('mounted:m3.billingConvexBridge', null)
+    recordOrdinaryParityCase('effects:mounted:m3.billingConvexBridge', null)
+    return
+  }
+  if (!hasM3BillingBridge) {
+    throw new Error('Missing Convex HTTP bridge module ../../convex/lib/learnM3BillingBridge.ts')
+  }
+  const fixture = setup()
+  await compare('m3.billingConvexBridge', fixture, async () => {
+    const reply = await fixture.t.fetch('/learn-m3/billing/bridge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'get_customer_for_checkout' }),
     })
     expect(reply.status).toBe(404)
     return { status: reply.status, body: await reply.json() }

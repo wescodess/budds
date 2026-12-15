@@ -5,6 +5,7 @@ import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '..
 import { isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { isLearnM3HarnessCollection } from '../shared/learn-m3-capabilities'
+import { isLearnM3BillingCollection } from '../shared/learn-m3-billing-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
@@ -40,11 +41,13 @@ import type { QueryCtx } from './_generated/server'
 const MAX_EXPORT_PAGE_SIZE = 8
 
 // M3 credential, OAuth token, PKCE verifier/transaction, approval, receipt,
-// OAuth client, and harness preference tables are strictly excluded from learner
-// data exports (zero secret/ciphertext/token/digest material may ever be exported).
+// OAuth client, harness preference, and billing tables are strictly excluded
+// from learner data exports (zero secret/ciphertext/token/digest/provider-ID
+// material may ever be exported).
 const exportCollectionValidator = v.union(
   ...PERSONAL_EXPORT_COLLECTIONS
     .filter(table => !isLearnM3HarnessCollection(table)
+      && !isLearnM3BillingCollection(table)
       && (HAS_PHASE_G_CAPABILITIES || !Object.hasOwn(PHASE_G_EXPORT_FLAGS, table)))
     .map(table => v.literal(table)),
 )

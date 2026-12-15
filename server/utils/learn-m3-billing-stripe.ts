@@ -43,6 +43,10 @@ import {
 export const STRIPE_API_HOST = 'api.stripe.com' as const
 export const STRIPE_CHECKOUT_SESSIONS_URL = 'https://api.stripe.com/v1/checkout/sessions' as const
 export const STRIPE_BILLING_PORTAL_SESSIONS_URL = 'https://api.stripe.com/v1/billing_portal/sessions' as const
+export const STRIPE_CHARGES_URL_PREFIX = 'https://api.stripe.com/v1/charges/' as const
+export const STRIPE_INVOICES_URL_PREFIX = 'https://api.stripe.com/v1/invoices/' as const
+export const STRIPE_PAYMENT_INTENTS_URL_PREFIX = 'https://api.stripe.com/v1/payment_intents/' as const
+export const STRIPE_INVOICE_PAYMENTS_URL = 'https://api.stripe.com/v1/invoice_payments' as const
 export const STRIPE_CHECKOUT_HOST = 'checkout.stripe.com' as const
 export const STRIPE_BILLING_PORTAL_HOST = 'billing.stripe.com' as const
 
@@ -74,6 +78,7 @@ const STRIPE_CHECKOUT_SESSION_ID_REGEX = /^cs_(?:live_|test_)?[A-Za-z0-9_]{6,200
 const STRIPE_PORTAL_SESSION_ID_REGEX = /^bps_[A-Za-z0-9_]{4,128}$/
 const STRIPE_CHARGE_ID_REGEX = /^(?:ch|py)_[A-Za-z0-9_]{4,128}$/
 const STRIPE_PAYMENT_INTENT_ID_REGEX = /^pi_[A-Za-z0-9_]{4,128}$/
+const STRIPE_INVOICE_ID_REGEX = /^in_[A-Za-z0-9_]{4,128}$/
 const STRIPE_EVENT_ID_REGEX = /^evt_[A-Za-z0-9_]{4,128}$/
 const POSITIVE_UNIX_SECONDS_REGEX = /^[1-9]\d{0,12}$/
 const HEX_64_REGEX = /^[0-9a-fA-F]{64}$/
@@ -151,6 +156,36 @@ export type VerifyStripeWebhookSignatureResult =
     readonly code: M3BillingErrorCode
     readonly message: string
   }
+
+export interface StripeChargeAssociationInput {
+  readonly chargeRef?: string | null
+  readonly paymentIntentRef?: string | null
+  readonly invoiceRef?: string | null
+  readonly metadataSubscriptionHint?: string | null
+}
+
+export type StripeChargeAssociationResult =
+  | {
+    readonly ok: true
+    readonly customerRef: string | null
+    readonly subscriptionRef: string | null
+  }
+  | {
+    readonly ok: false
+    readonly retryable: true
+    readonly code: 'provider_unavailable'
+    readonly message: string
+  }
+  | {
+    readonly ok: false
+    readonly retryable: false
+    readonly code: 'not_found' | 'invalid_request' | 'conflict'
+    readonly message: string
+  }
+
+export interface StripeBillingProviderAdapter extends BillingProviderAdapter {
+  resolveChargeAssociation(input: StripeChargeAssociationInput): Promise<StripeChargeAssociationResult>
+}
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -1156,6 +1191,273 @@ function extractFirstItemPeriodEndMs(container: unknown): number | null {
   return extractUnixSecondsToMs((first as Record<string, unknown>).current_period_end)
 }
 
+function extractFirstItemPeriodStartMs(container: unknown): number | null {
+  if (!container || typeof container !== 'object' || Array.isArray(container)) return null
+  const data = (container as Record<string, unknown>).data
+  if (!Array.isArray(data) || data.length === 0) return null
+  const first = data[0]
+  if (!first || typeof first !== 'object' || Array.isArray(first)) return null
+  return extractUnixSecondsToMs((first as Record<string, unknown>).current_period_start)
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
+
+function extractMetadataSubscriptionRef(obj: Record<string, unknown>): string | null {
+  const metadata = asPlainRecord(obj.metadata)
+  if (!metadata) return null
+  return extractStripeId(metadata.subscriptionId, STRIPE_SUBSCRIPTION_ID_REGEX)
+    ?? extractStripeId(metadata.subscription_id, STRIPE_SUBSCRIPTION_ID_REGEX)
+}
+
+function mergeConsistentRefs(
+  ...refs: readonly (string | null | undefined)[]
+): { readonly ok: true, readonly value: string | null } | { readonly ok: false } {
+  let resolved: string | null = null
+  for (const ref of refs) {
+    if (ref === null || ref === undefined) continue
+    if (resolved !== null && resolved !== ref) {
+      return { ok: false }
+    }
+    resolved = ref
+  }
+  return { ok: true, value: resolved }
+}
+
+/**
+ * Extracts metadata subscription hints from an already signature-verified Stripe
+ * `charge.refunded` or `charge.dispute.created` webhook payload strictly as a
+ * consistency hint (never authoritative subscription identity).
+ */
+export function extractStripeChargeMetadataSubscriptionHint(
+  rawBytes: Uint8Array,
+): { readonly ok: true, readonly hint: string | null } | { readonly ok: false } {
+  try {
+    const parsed = JSON.parse(utf8DecoderStrict.decode(rawBytes)) as unknown
+    const envelope = asPlainRecord(parsed)
+    const data = envelope ? asPlainRecord(envelope.data) : null
+    const obj = data ? asPlainRecord(data.object) : null
+    if (!obj) return { ok: true, hint: null }
+    const chargeObj = asPlainRecord(obj.charge)
+    const piObj = asPlainRecord(obj.payment_intent)
+    const invoiceObj = asPlainRecord(obj.invoice)
+    const chargeInvoiceObj = chargeObj ? asPlainRecord(chargeObj.invoice) : null
+    const merged = mergeConsistentRefs(
+      extractMetadataSubscriptionRef(obj),
+      chargeObj ? extractMetadataSubscriptionRef(chargeObj) : null,
+      piObj ? extractMetadataSubscriptionRef(piObj) : null,
+      invoiceObj ? extractMetadataSubscriptionRef(invoiceObj) : null,
+      chargeInvoiceObj ? extractMetadataSubscriptionRef(chargeInvoiceObj) : null,
+    )
+    if (!merged.ok) return { ok: false }
+    return { ok: true, hint: merged.value }
+  }
+  catch {
+    return { ok: true, hint: null }
+  }
+}
+
+function extractInvoiceSubscriptionRef(invoiceObj: Record<string, unknown>): string | null {
+  const direct = extractStripeId(invoiceObj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
+  if (direct) return direct
+  const parent = asPlainRecord(invoiceObj.parent)
+  const parentSubDetails = parent ? asPlainRecord(parent.subscription_details) : null
+  if (parentSubDetails) {
+    const fromParent = extractStripeId(parentSubDetails.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
+    if (fromParent) return fromParent
+  }
+  return null
+}
+
+function extractAssociationFromInvoiceObject(invoiceObj: Record<string, unknown>): {
+  readonly customerRef: string | null
+  readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
+} {
+  const subscriptionRef = extractInvoiceSubscriptionRef(invoiceObj)
+  const metadataSubscriptionHint = extractMetadataSubscriptionRef(invoiceObj)
+  return {
+    customerRef: extractStripeId(invoiceObj.customer, STRIPE_CUSTOMER_ID_REGEX),
+    subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict: subscriptionRef !== null
+      && metadataSubscriptionHint !== null
+      && subscriptionRef !== metadataSubscriptionHint,
+  }
+}
+
+function mergeCustomerRefs(
+  ...refs: readonly (string | null | undefined)[]
+): { readonly ok: true, readonly customerRef: string | null } | { readonly ok: false } {
+  let resolved: string | null = null
+  for (const ref of refs) {
+    if (ref === null || ref === undefined) continue
+    if (resolved !== null && resolved !== ref) {
+      return { ok: false }
+    }
+    resolved = ref
+  }
+  return { ok: true, customerRef: resolved }
+}
+
+function buildStripeInvoicePaymentsUrl(paymentIntentRef: string): string | null {
+  if (!STRIPE_PAYMENT_INTENT_ID_REGEX.test(paymentIntentRef)) {
+    return null
+  }
+  return `${STRIPE_INVOICE_PAYMENTS_URL}?payment[type]=payment_intent&payment[payment_intent]=${encodeURIComponent(paymentIntentRef)}&expand[]=data.invoice&limit=2`
+}
+
+function extractAssociationFromChargeObject(chargeObj: Record<string, unknown>): {
+  readonly customerRef: string | null
+  readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
+  readonly followUpInvoiceRef: string | null
+  readonly resolvedInvoiceId: string | null
+  readonly hasExpandedInvoice: boolean
+  readonly paymentIntentRef: string | null
+  readonly customerConflict: boolean
+  readonly invoiceConflict: boolean
+} {
+  const chargeCustomerRef = extractStripeId(chargeObj.customer, STRIPE_CUSTOMER_ID_REGEX)
+  const invoiceObj = asPlainRecord(chargeObj.invoice)
+  const piObj = asPlainRecord(chargeObj.payment_intent)
+  const invoiceAssoc = invoiceObj ? extractAssociationFromInvoiceObject(invoiceObj) : null
+  const piCustomerRef = piObj
+    ? extractStripeId(piObj.customer, STRIPE_CUSTOMER_ID_REGEX)
+    : null
+  const piInvoiceObj = piObj ? asPlainRecord(piObj.invoice) : null
+  const piInvoiceAssoc = piInvoiceObj ? extractAssociationFromInvoiceObject(piInvoiceObj) : null
+
+  const mergedCustomer = mergeCustomerRefs(
+    chargeCustomerRef,
+    invoiceAssoc?.customerRef,
+    piCustomerRef,
+    piInvoiceAssoc?.customerRef,
+  )
+
+  const paymentIntentRef = extractStripeId(chargeObj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX)
+  const chargeInvoiceId = extractStripeId(chargeObj.invoice, STRIPE_INVOICE_ID_REGEX)
+  const piInvoiceId = piObj ? extractStripeId(piObj.invoice, STRIPE_INVOICE_ID_REGEX) : null
+  const invoiceConflict = chargeInvoiceId !== null && piInvoiceId !== null && chargeInvoiceId !== piInvoiceId
+  const resolvedInvoiceId = chargeInvoiceId ?? piInvoiceId
+  const hasExpandedInvoice = invoiceObj !== null || piInvoiceObj !== null
+
+  const mergedSubscription = mergeConsistentRefs(
+    invoiceAssoc?.subscriptionRef,
+    piInvoiceAssoc?.subscriptionRef,
+    extractStripeId(chargeObj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX),
+  )
+  const subscriptionRef = mergedSubscription.ok ? mergedSubscription.value : null
+  const mergedMetaHint = mergeConsistentRefs(
+    extractMetadataSubscriptionRef(chargeObj),
+    piObj ? extractMetadataSubscriptionRef(piObj) : null,
+    invoiceAssoc?.metadataSubscriptionHint,
+    piInvoiceAssoc?.metadataSubscriptionHint,
+  )
+  const metadataSubscriptionHint = mergedMetaHint.ok ? mergedMetaHint.value : null
+  const metadataSubscriptionConflict = !mergedSubscription.ok
+    || !mergedMetaHint.ok
+    || (invoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (piInvoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (subscriptionRef !== null && metadataSubscriptionHint !== null && subscriptionRef !== metadataSubscriptionHint)
+
+  // If `charge.invoice` (or `payment_intent.invoice`) is an unexpanded string ID `in_...`, return it for Path A GET.
+  const followUpInvoiceRef = subscriptionRef === null && !hasExpandedInvoice
+    ? resolvedInvoiceId
+    : null
+
+  return {
+    customerRef: mergedCustomer.ok ? mergedCustomer.customerRef : null,
+    subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict,
+    followUpInvoiceRef,
+    resolvedInvoiceId,
+    hasExpandedInvoice,
+    paymentIntentRef,
+    customerConflict: !mergedCustomer.ok,
+    invoiceConflict,
+  }
+}
+
+function extractAssociationFromPaymentIntentObject(piObj: Record<string, unknown>): {
+  readonly customerRef: string | null
+  readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
+  readonly followUpInvoiceRef: string | null
+  readonly resolvedInvoiceId: string | null
+  readonly hasExpandedInvoice: boolean
+  readonly customerConflict: boolean
+  readonly invoiceConflict: boolean
+} {
+  const piCustomerRef = extractStripeId(piObj.customer, STRIPE_CUSTOMER_ID_REGEX)
+  const latestChargeObj = asPlainRecord(piObj.latest_charge)
+  const piInvoiceObj = asPlainRecord(piObj.invoice)
+  const piInvoiceAssoc = piInvoiceObj ? extractAssociationFromInvoiceObject(piInvoiceObj) : null
+  const piInvoiceId = extractStripeId(piObj.invoice, STRIPE_INVOICE_ID_REGEX)
+
+  const fromCharge = latestChargeObj
+    ? extractAssociationFromChargeObject(latestChargeObj)
+    : null
+
+  const mergedCustomer = mergeCustomerRefs(
+    piCustomerRef,
+    fromCharge?.customerRef,
+    piInvoiceAssoc?.customerRef,
+  )
+
+  const invoiceConflict = (fromCharge?.invoiceConflict ?? false)
+    || (
+      fromCharge?.resolvedInvoiceId !== null
+      && fromCharge?.resolvedInvoiceId !== undefined
+      && piInvoiceId !== null
+      && fromCharge.resolvedInvoiceId !== piInvoiceId
+    )
+
+  const customerConflict = (fromCharge?.customerConflict ?? false) || !mergedCustomer.ok
+  const resolvedInvoiceId = fromCharge?.resolvedInvoiceId ?? piInvoiceId
+  const hasExpandedInvoice = (fromCharge?.hasExpandedInvoice ?? false) || piInvoiceObj !== null
+
+  const mergedSubscription = mergeConsistentRefs(
+    fromCharge?.subscriptionRef,
+    piInvoiceAssoc?.subscriptionRef,
+  )
+  const subscriptionRef = mergedSubscription.ok ? mergedSubscription.value : null
+  const mergedMetaHint = mergeConsistentRefs(
+    fromCharge?.metadataSubscriptionHint,
+    extractMetadataSubscriptionRef(piObj),
+    piInvoiceAssoc?.metadataSubscriptionHint,
+  )
+  const metadataSubscriptionHint = mergedMetaHint.ok ? mergedMetaHint.value : null
+  const metadataSubscriptionConflict = !mergedSubscription.ok
+    || !mergedMetaHint.ok
+    || (fromCharge?.metadataSubscriptionConflict ?? false)
+    || (piInvoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (subscriptionRef !== null && metadataSubscriptionHint !== null && subscriptionRef !== metadataSubscriptionHint)
+
+  const followUpInvoiceRef = subscriptionRef === null && !hasExpandedInvoice
+    ? (fromCharge?.followUpInvoiceRef ?? piInvoiceId)
+    : null
+
+  return {
+    customerRef: mergedCustomer.ok ? mergedCustomer.customerRef : null,
+    subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict,
+    followUpInvoiceRef,
+    resolvedInvoiceId,
+    hasExpandedInvoice,
+    customerConflict,
+    invoiceConflict,
+  }
+}
+
 function makeWebhookFailure(params: {
   readonly code: M3BillingErrorCode
   readonly message: string
@@ -1372,6 +1674,10 @@ export function normalizeStripeWebhookEvent(
       const currentPeriodEndAt = hasRawTopPeriodEnd
         ? extractUnixSecondsToMs(obj.current_period_end)
         : extractFirstItemPeriodEndMs(obj.items)
+      const hasRawTopPeriodStart = obj.current_period_start !== undefined && obj.current_period_start !== null
+      const currentPeriodStartAt = hasRawTopPeriodStart
+        ? extractUnixSecondsToMs(obj.current_period_start)
+        : extractFirstItemPeriodStartMs(obj.items)
 
       let subscriptionStatus: M3BillingSubscriptionStatus
       let cancelAtPeriodEnd = false
@@ -1435,6 +1741,7 @@ export function normalizeStripeWebhookEvent(
         planTier: mappedPlan.planTier,
         billingInterval: mappedPlan.billingInterval,
         subscriptionStatus,
+        ...(currentPeriodStartAt !== null ? { currentPeriodStartAt } : {}),
         currentPeriodEndAt,
         cancelAtPeriodEnd,
         revokedImmediately,
@@ -1482,6 +1789,8 @@ export function normalizeStripeWebhookEvent(
         billingInterval = mappedPlan.billingInterval
       }
 
+      const currentPeriodStartAt = extractUnixSecondsToMs(obj.current_period_start)
+        ?? extractFirstItemPeriodStartMs(obj.items)
       const currentPeriodEndAt = extractUnixSecondsToMs(obj.current_period_end)
         ?? extractFirstItemPeriodEndMs(obj.items)
 
@@ -1499,6 +1808,7 @@ export function normalizeStripeWebhookEvent(
         planTier,
         billingInterval,
         subscriptionStatus: 'canceled_immediately',
+        ...(currentPeriodStartAt !== null ? { currentPeriodStartAt } : {}),
         currentPeriodEndAt,
         cancelAtPeriodEnd: false,
         revokedImmediately: true,
@@ -1535,11 +1845,14 @@ export function normalizeStripeWebhookEvent(
         })
       }
 
-      const paymentIntentObject = obj.payment_intent && typeof obj.payment_intent === 'object' && !Array.isArray(obj.payment_intent)
-        ? obj.payment_intent as Record<string, unknown>
-        : null
+      const paymentIntentObject = asPlainRecord(obj.payment_intent)
+      const invoiceObject = asPlainRecord(obj.invoice)
+      const invoiceRef = extractStripeId(obj.invoice, STRIPE_INVOICE_ID_REGEX)
       const customerRef = extractStripeId(obj.customer, STRIPE_CUSTOMER_ID_REGEX)
         ?? (paymentIntentObject ? extractStripeId(paymentIntentObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
+        ?? (invoiceObject ? extractStripeId(invoiceObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
+      const subscriptionRef = extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
+        ?? (invoiceObject ? extractInvoiceSubscriptionRef(invoiceObject) : null)
 
       // Full refunds revoke immediately to `refunded`.
       // Partial refunds are explicitly distinguished (`refundScope: 'partial'`)
@@ -1551,10 +1864,11 @@ export function normalizeStripeWebhookEvent(
         eventType: 'charge.refunded',
         occurredAt,
         customerRef,
-        subscriptionRef: extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX),
+        subscriptionRef,
         checkoutSessionRef: null,
         chargeRef: extractStripeId(obj.id, STRIPE_CHARGE_ID_REGEX),
         paymentIntentRef: extractStripeId(obj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX),
+        ...(invoiceRef !== null ? { invoiceRef } : {}),
         ownerUserRef: ownerUserRef ?? (paymentIntentObject ? extractSafeOwnerUserRef(paymentIntentObject) : null),
         planTier: null,
         billingInterval: null,
@@ -1571,20 +1885,21 @@ export function normalizeStripeWebhookEvent(
 
     case 'charge.dispute.created': {
       const amountCents = extractNonNegativeInt(obj.amount)
-      const chargeObject = obj.charge && typeof obj.charge === 'object' && !Array.isArray(obj.charge)
-        ? obj.charge as Record<string, unknown>
-        : null
-      const paymentIntentObject = obj.payment_intent && typeof obj.payment_intent === 'object' && !Array.isArray(obj.payment_intent)
-        ? obj.payment_intent as Record<string, unknown>
-        : null
+      const chargeObject = asPlainRecord(obj.charge)
+      const paymentIntentObject = asPlainRecord(obj.payment_intent)
+      const chargeInvoiceObject = chargeObject ? asPlainRecord(chargeObject.invoice) : null
       const chargeRef = extractStripeId(obj.charge, STRIPE_CHARGE_ID_REGEX)
       const paymentIntentRef = extractStripeId(obj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX)
         ?? (chargeObject ? extractStripeId(chargeObject.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX) : null)
+      const invoiceRef = extractStripeId(obj.invoice, STRIPE_INVOICE_ID_REGEX)
+        ?? (chargeObject ? extractStripeId(chargeObject.invoice, STRIPE_INVOICE_ID_REGEX) : null)
       const customerRef = extractStripeId(obj.customer, STRIPE_CUSTOMER_ID_REGEX)
         ?? (chargeObject ? extractStripeId(chargeObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
         ?? (paymentIntentObject ? extractStripeId(paymentIntentObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
+        ?? (chargeInvoiceObject ? extractStripeId(chargeInvoiceObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
       const subscriptionRef = extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
         ?? (chargeObject ? extractStripeId(chargeObject.subscription, STRIPE_SUBSCRIPTION_ID_REGEX) : null)
+        ?? (chargeInvoiceObject ? extractInvoiceSubscriptionRef(chargeInvoiceObject) : null)
       const resolvedOwnerUserRef = ownerUserRef
         ?? (chargeObject ? extractSafeOwnerUserRef(chargeObject) : null)
         ?? (paymentIntentObject ? extractSafeOwnerUserRef(paymentIntentObject) : null)
@@ -1599,6 +1914,7 @@ export function normalizeStripeWebhookEvent(
         checkoutSessionRef: null,
         chargeRef,
         paymentIntentRef,
+        ...(invoiceRef !== null ? { invoiceRef } : {}),
         ownerUserRef: resolvedOwnerUserRef,
         planTier: null,
         billingInterval: null,
@@ -1659,6 +1975,8 @@ export function normalizeStripeWebhookEvent(
         : null
       const parentSub = parentSubDetails ? parentSubDetails.subscription : null
 
+      const invoiceRef = extractStripeId(obj.id, STRIPE_INVOICE_ID_REGEX)
+
       return finalizeNormalizedEvent({
         provider: 'stripe',
         eventId,
@@ -1670,6 +1988,7 @@ export function normalizeStripeWebhookEvent(
         checkoutSessionRef: null,
         chargeRef: extractStripeId(obj.charge, STRIPE_CHARGE_ID_REGEX),
         paymentIntentRef: extractStripeId(obj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX),
+        ...(invoiceRef !== null ? { invoiceRef } : {}),
         ownerUserRef,
         planTier,
         billingInterval,
@@ -1998,6 +2317,221 @@ async function postStripeFormEndpoint(options: {
   }
 }
 
+async function getStripeJsonEndpoint(options: {
+  readonly url: string
+  readonly secretKey: string
+  readonly webhookSecret: string
+  readonly timeoutMs: number
+  readonly maxResponseBytes: number
+  readonly fetchImpl: StripeBillingFetchLike
+}): Promise<
+  | { readonly ok: true, readonly payload: unknown }
+  | {
+    readonly ok: false
+    readonly code: M3BillingErrorCode
+    readonly message: string
+    readonly retryable: boolean
+    readonly httpStatus?: number
+  }
+> {
+  // Defense-in-depth: confirm URL is pinned strictly to https://api.stripe.com/v1/...
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(options.url)
+  }
+  catch {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'Stripe API endpoint URL is malformed',
+      retryable: false,
+    }
+  }
+
+  if (
+    parsedUrl.protocol !== 'https:'
+    || parsedUrl.hostname !== STRIPE_API_HOST
+    || parsedUrl.port !== ''
+    || parsedUrl.username !== ''
+    || parsedUrl.password !== ''
+    || parsedUrl.hash !== ''
+    || !parsedUrl.pathname.startsWith('/v1/')
+    || parsedUrl.pathname.includes('..')
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'Stripe API endpoint failed canonical host verification',
+      retryable: false,
+    }
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${options.secretKey}`,
+    Accept: 'application/json',
+  }
+
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    // Construct explicit 2-arg DOMException so error.name === 'AbortError' (G-08).
+    controller.abort(new DOMException('Aborted', 'AbortError'))
+  }, options.timeoutMs)
+
+  const secrets = [options.secretKey, options.webhookSecret]
+
+  let response: Response
+  try {
+    response = await options.fetchImpl(options.url, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: controller.signal,
+    })
+  }
+  catch (error) {
+    clearTimeout(timer)
+    if (timedOut) {
+      return {
+        ok: false,
+        code: 'upstream_timeout',
+        message: 'Stripe API lookup timed out',
+        retryable: true,
+      }
+    }
+    if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      return {
+        ok: false,
+        code: 'upstream_aborted',
+        message: 'Stripe API lookup was aborted',
+        retryable: true,
+      }
+    }
+    const rawMessage = error instanceof Error ? error.message : ''
+    const causeMessage = error instanceof Error && error.cause instanceof Error ? error.cause.message : ''
+    if (/redirect/i.test(rawMessage) || /redirect/i.test(causeMessage)) {
+      return {
+        ok: false,
+        code: 'upstream_redirect_rejected',
+        message: 'Stripe API transport rejected an unexpected HTTP redirect',
+        retryable: true,
+      }
+    }
+    return {
+      ok: false,
+      code: 'upstream_network_error',
+      message: sanitizeStripeDiagnosticText(
+        rawMessage ? `Stripe API network failure: ${rawMessage}` : 'Stripe API network request failed',
+        secrets,
+      ) || 'Stripe API network request failed',
+      retryable: true,
+    }
+  }
+
+  try {
+    if (
+      response.redirected
+      || response.type === 'opaqueredirect'
+      || (response.status >= 300 && response.status < 400)
+    ) {
+      cancelResponseBody(response.body)
+      return {
+        ok: false,
+        code: 'upstream_redirect_rejected',
+        message: `Stripe API rejected HTTP ${response.status} redirect`,
+        retryable: true,
+        httpStatus: response.status,
+      }
+    }
+
+    if (!response.ok) {
+      cancelResponseBody(response.body)
+      return {
+        ok: false,
+        code: 'upstream_http_error',
+        message: `Stripe API returned HTTP ${response.status}`,
+        retryable: response.status !== 404,
+        httpStatus: response.status,
+      }
+    }
+
+    const bodyResult = await readBoundedResponseText(response, options.maxResponseBytes)
+    if (!bodyResult.ok) {
+      return {
+        ok: false,
+        code: bodyResult.code,
+        message: bodyResult.message,
+        retryable: true,
+      }
+    }
+
+    if (hasReflectedStripeSecret(bodyResult.text, secrets)) {
+      return {
+        ok: false,
+        code: 'upstream_invalid_response',
+        message: 'Stripe API response reflected sensitive credential material',
+        retryable: true,
+      }
+    }
+
+    let parsedJson: unknown
+    try {
+      parsedJson = JSON.parse(bodyResult.text) as unknown
+    }
+    catch {
+      return {
+        ok: false,
+        code: 'upstream_invalid_response',
+        message: 'Stripe API returned invalid JSON',
+        retryable: true,
+      }
+    }
+
+    if (hasReflectedStripeSecretInJson(parsedJson, secrets)) {
+      return {
+        ok: false,
+        code: 'upstream_invalid_response',
+        message: 'Stripe API response reflected sensitive credential material',
+        retryable: true,
+      }
+    }
+
+    return { ok: true, payload: parsedJson }
+  }
+  catch (error) {
+    if (timedOut) {
+      return {
+        ok: false,
+        code: 'upstream_timeout',
+        message: 'Stripe API response timed out',
+        retryable: true,
+      }
+    }
+    if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      return {
+        ok: false,
+        code: 'upstream_aborted',
+        message: 'Stripe API response was aborted',
+        retryable: true,
+      }
+    }
+    const rawMessage = error instanceof Error ? error.message : ''
+    return {
+      ok: false,
+      code: 'upstream_invalid_response',
+      message: sanitizeStripeDiagnosticText(
+        rawMessage ? `Stripe API response failure: ${rawMessage}` : 'Stripe API response stream failed',
+        secrets,
+      ) || 'Stripe API response stream failed',
+      retryable: true,
+    }
+  }
+  finally {
+    clearTimeout(timer)
+  }
+}
+
 function validateSafeOwnerRef(value: unknown): string | null {
   if (
     typeof value !== 'string'
@@ -2046,7 +2580,7 @@ function resolvePriceIdForPlan(
  */
 export function createStripeBillingAdapter(
   config?: StripeBillingConfigInput | null,
-): BillingProviderAdapter {
+): StripeBillingProviderAdapter {
   const validatedConfig = validateStripeBillingConfig(config)
   const fetchImpl: StripeBillingFetchLike = config?.fetchImpl ?? fetch
 
@@ -2394,6 +2928,428 @@ export function createStripeBillingAdapter(
       }
 
       return normalizeStripeWebhookEvent(parsedJson, validatedConfig)
+    },
+
+    async resolveChargeAssociation(input: StripeChargeAssociationInput): Promise<StripeChargeAssociationResult> {
+      if (!validatedConfig) {
+        return Object.freeze({
+          ok: false as const,
+          retryable: true as const,
+          code: 'provider_unavailable' as const,
+          message: 'Stripe billing provider is not configured',
+        })
+      }
+
+      if (!input || typeof input !== 'object') {
+        return Object.freeze({
+          ok: false as const,
+          retryable: false as const,
+          code: 'invalid_request' as const,
+          message: 'Stripe charge association input must be an object',
+        })
+      }
+
+      let chargeRef: string | null = null
+      if (input.chargeRef !== undefined && input.chargeRef !== null) {
+        if (typeof input.chargeRef !== 'string' || !STRIPE_CHARGE_ID_REGEX.test(input.chargeRef)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe chargeRef format',
+          })
+        }
+        chargeRef = input.chargeRef
+      }
+
+      let paymentIntentRef: string | null = null
+      if (input.paymentIntentRef !== undefined && input.paymentIntentRef !== null) {
+        if (typeof input.paymentIntentRef !== 'string' || !STRIPE_PAYMENT_INTENT_ID_REGEX.test(input.paymentIntentRef)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe paymentIntentRef format',
+          })
+        }
+        paymentIntentRef = input.paymentIntentRef
+      }
+
+      let invoiceRef: string | null = null
+      if (input.invoiceRef !== undefined && input.invoiceRef !== null) {
+        if (typeof input.invoiceRef !== 'string' || !STRIPE_INVOICE_ID_REGEX.test(input.invoiceRef)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe invoiceRef format',
+          })
+        }
+        invoiceRef = input.invoiceRef
+      }
+
+      let metadataSubscriptionHint: string | null = null
+      if (input.metadataSubscriptionHint !== undefined && input.metadataSubscriptionHint !== null) {
+        if (
+          typeof input.metadataSubscriptionHint !== 'string'
+          || !STRIPE_SUBSCRIPTION_ID_REGEX.test(input.metadataSubscriptionHint)
+        ) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe metadataSubscriptionHint format',
+          })
+        }
+        metadataSubscriptionHint = input.metadataSubscriptionHint
+      }
+
+      if (chargeRef === null && paymentIntentRef === null && invoiceRef === null) {
+        return Object.freeze({
+          ok: false as const,
+          retryable: false as const,
+          code: 'invalid_request' as const,
+          message: 'At least one Stripe chargeRef, paymentIntentRef, or invoiceRef is required',
+        })
+      }
+
+      const secrets = [validatedConfig.secretKey, validatedConfig.webhookSecret]
+      const MAX_CHARGE_ASSOCIATION_GETS = 3
+      let remainingGets = MAX_CHARGE_ASSOCIATION_GETS
+
+      const makeConflict = (message: string): StripeChargeAssociationResult => Object.freeze({
+        ok: false as const,
+        retryable: false as const,
+        code: 'conflict' as const,
+        message,
+      })
+
+      const finalizeAssociation = (
+        customerRef: string | null,
+        subscriptionRef: string | null,
+        ...extraMetadataHints: readonly (string | null | undefined)[]
+      ): StripeChargeAssociationResult => {
+        const mergedHint = mergeConsistentRefs(metadataSubscriptionHint, ...extraMetadataHints)
+        if (!mergedHint.ok) {
+          return makeConflict('Stripe metadata subscription hints conflicted across charge association objects')
+        }
+        if (
+          subscriptionRef !== null
+          && mergedHint.value !== null
+          && subscriptionRef !== mergedHint.value
+        ) {
+          return makeConflict('Stripe metadata subscription hint conflicted with authoritative invoice subscription')
+        }
+        return Object.freeze({
+          ok: true as const,
+          customerRef,
+          subscriptionRef,
+        })
+      }
+
+      const mapGetError = (
+        res: Extract<Awaited<ReturnType<typeof getStripeJsonEndpoint>>, { ok: false }>,
+      ): StripeChargeAssociationResult => {
+        if (res.httpStatus === 404) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'not_found' as const,
+            message: 'Stripe charge association object was not found',
+          })
+        }
+        return Object.freeze({
+          ok: false as const,
+          retryable: true as const,
+          code: 'provider_unavailable' as const,
+          message: sanitizeStripeDiagnosticText(res.message, secrets) || 'Stripe charge association lookup unavailable',
+        })
+      }
+
+      const fetchStripeObject = async (
+        url: string,
+      ): Promise<Awaited<ReturnType<typeof getStripeJsonEndpoint>>> => {
+        if (remainingGets <= 0) {
+          return {
+            ok: false as const,
+            code: 'upstream_network_error' as const,
+            message: 'Stripe charge association lookup exceeded bounded request limit',
+            retryable: true,
+          }
+        }
+        remainingGets -= 1
+        return await getStripeJsonEndpoint({
+          url,
+          secretKey: validatedConfig.secretKey,
+          webhookSecret: validatedConfig.webhookSecret,
+          timeoutMs: validatedConfig.timeoutMs,
+          maxResponseBytes: validatedConfig.maxResponseBytes,
+          fetchImpl,
+        })
+      }
+
+      const resolveFromInvoice = async (
+        targetInvoiceRef: string,
+        knownCustomerRef: string | null,
+        ...priorMetadataHints: readonly (string | null | undefined)[]
+      ): Promise<StripeChargeAssociationResult> => {
+        if (!STRIPE_INVOICE_ID_REGEX.test(targetInvoiceRef)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe invoiceRef format',
+          })
+        }
+        const invRes = await fetchStripeObject(`${STRIPE_INVOICES_URL_PREFIX}${targetInvoiceRef}`)
+        if (!invRes.ok) {
+          return mapGetError(invRes)
+        }
+        const invObj = asPlainRecord(invRes.payload)
+        if (!invObj) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: true as const,
+            code: 'provider_unavailable' as const,
+            message: 'Stripe invoice lookup returned a malformed payload',
+          })
+        }
+        const extracted = extractAssociationFromInvoiceObject(invObj)
+        if (extracted.metadataSubscriptionConflict) {
+          return makeConflict('Stripe invoice metadata subscription conflicted with authoritative invoice subscription')
+        }
+        const merged = mergeCustomerRefs(knownCustomerRef, extracted.customerRef)
+        if (!merged.ok) {
+          return makeConflict('Stripe invoice customer conflicted with charge or payment intent customer')
+        }
+        return finalizeAssociation(
+          merged.customerRef,
+          extracted.subscriptionRef,
+          ...priorMetadataHints,
+          extracted.metadataSubscriptionHint,
+        )
+      }
+
+      const resolveFromInvoicePayments = async (
+        targetPaymentIntentRef: string,
+        knownCustomerRef: string | null,
+        ...priorMetadataHints: readonly (string | null | undefined)[]
+      ): Promise<StripeChargeAssociationResult> => {
+        const invoicePaymentsUrl = buildStripeInvoicePaymentsUrl(targetPaymentIntentRef)
+        if (invoicePaymentsUrl === null) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe paymentIntentRef format',
+          })
+        }
+
+        const listRes = await fetchStripeObject(invoicePaymentsUrl)
+        if (!listRes.ok) {
+          return mapGetError(listRes)
+        }
+
+        const listObj = asPlainRecord(listRes.payload)
+        if (!listObj || !Array.isArray(listObj.data)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: true as const,
+            code: 'provider_unavailable' as const,
+            message: 'Stripe invoice payments lookup returned a malformed payload',
+          })
+        }
+
+        if (listObj.data.length > 1 || listObj.has_more === true) {
+          return makeConflict('Stripe invoice payments lookup returned ambiguous multiple invoices for payment intent')
+        }
+
+        if (listObj.data.length === 0) {
+          return finalizeAssociation(knownCustomerRef, null, ...priorMetadataHints)
+        }
+
+        const entryObj = asPlainRecord(listObj.data[0])
+        if (!entryObj) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: true as const,
+            code: 'provider_unavailable' as const,
+            message: 'Stripe invoice payment entry was malformed',
+          })
+        }
+
+        const paymentObj = asPlainRecord(entryObj.payment)
+        const entryPiRef = paymentObj
+          ? extractStripeId(paymentObj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX)
+          : null
+        if (entryPiRef !== null && entryPiRef !== targetPaymentIntentRef) {
+          return makeConflict('Stripe invoice payment belonged to a different payment intent')
+        }
+        const entryPiObj = paymentObj ? asPlainRecord(paymentObj.payment_intent) : null
+        const entryPiCustomerRef = entryPiObj
+          ? extractStripeId(entryPiObj.customer, STRIPE_CUSTOMER_ID_REGEX)
+          : null
+        const entryPiMetaHint = entryPiObj ? extractMetadataSubscriptionRef(entryPiObj) : null
+
+        const expandedInvoiceObj = asPlainRecord(entryObj.invoice)
+        if (expandedInvoiceObj) {
+          const extracted = extractAssociationFromInvoiceObject(expandedInvoiceObj)
+          if (extracted.metadataSubscriptionConflict) {
+            return makeConflict('Stripe invoice payment metadata subscription conflicted with authoritative invoice subscription')
+          }
+          const merged = mergeCustomerRefs(knownCustomerRef, entryPiCustomerRef, extracted.customerRef)
+          if (!merged.ok) {
+            return makeConflict('Stripe invoice payment customer conflicted with charge or payment intent customer')
+          }
+          return finalizeAssociation(
+            merged.customerRef,
+            extracted.subscriptionRef,
+            ...priorMetadataHints,
+            entryPiMetaHint,
+            extracted.metadataSubscriptionHint,
+          )
+        }
+
+        const unexpandedInvoiceId = extractStripeId(entryObj.invoice, STRIPE_INVOICE_ID_REGEX)
+        if (unexpandedInvoiceId !== null) {
+          const mergedSoFar = mergeCustomerRefs(knownCustomerRef, entryPiCustomerRef)
+          if (!mergedSoFar.ok) {
+            return makeConflict('Stripe invoice payment customer conflicted with charge or payment intent customer')
+          }
+          return await resolveFromInvoice(unexpandedInvoiceId, mergedSoFar.customerRef, ...priorMetadataHints, entryPiMetaHint)
+        }
+
+        return Object.freeze({
+          ok: false as const,
+          retryable: true as const,
+          code: 'provider_unavailable' as const,
+          message: 'Stripe invoice payment entry did not contain a valid invoice reference',
+        })
+      }
+
+      const resolveFromPaymentIntent = async (
+        targetPaymentIntentRef: string,
+      ): Promise<StripeChargeAssociationResult> => {
+        if (!STRIPE_PAYMENT_INTENT_ID_REGEX.test(targetPaymentIntentRef)) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe paymentIntentRef format',
+          })
+        }
+        const piRes = await fetchStripeObject(
+          `${STRIPE_PAYMENT_INTENTS_URL_PREFIX}${targetPaymentIntentRef}`,
+        )
+        if (!piRes.ok) {
+          return mapGetError(piRes)
+        }
+        const piObj = asPlainRecord(piRes.payload)
+        if (!piObj) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: true as const,
+            code: 'provider_unavailable' as const,
+            message: 'Stripe payment intent lookup returned a malformed payload',
+          })
+        }
+        const extracted = extractAssociationFromPaymentIntentObject(piObj)
+        if (extracted.customerConflict || extracted.invoiceConflict || extracted.metadataSubscriptionConflict) {
+          return makeConflict('Stripe payment intent association contained conflicting identifiers')
+        }
+        if (extracted.subscriptionRef !== null || extracted.hasExpandedInvoice) {
+          return finalizeAssociation(extracted.customerRef, extracted.subscriptionRef, extracted.metadataSubscriptionHint)
+        }
+        if (extracted.followUpInvoiceRef !== null) {
+          return await resolveFromInvoice(
+            extracted.followUpInvoiceRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
+        }
+        return await resolveFromInvoicePayments(
+          targetPaymentIntentRef,
+          extracted.customerRef,
+          extracted.metadataSubscriptionHint,
+        )
+      }
+
+      if (chargeRef !== null) {
+        const chargeRes = await fetchStripeObject(`${STRIPE_CHARGES_URL_PREFIX}${chargeRef}`)
+        if (!chargeRes.ok) {
+          if (chargeRes.httpStatus === 404) {
+            if (invoiceRef !== null) {
+              return await resolveFromInvoice(invoiceRef, null)
+            }
+            if (paymentIntentRef !== null) {
+              return await resolveFromPaymentIntent(paymentIntentRef)
+            }
+          }
+          return mapGetError(chargeRes)
+        }
+        const chargeObj = asPlainRecord(chargeRes.payload)
+        if (!chargeObj) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: true as const,
+            code: 'provider_unavailable' as const,
+            message: 'Stripe charge lookup returned a malformed payload',
+          })
+        }
+        const extracted = extractAssociationFromChargeObject(chargeObj)
+        if (extracted.customerConflict || extracted.invoiceConflict || extracted.metadataSubscriptionConflict) {
+          return makeConflict('Stripe charge association contained conflicting identifiers')
+        }
+        if (
+          invoiceRef !== null
+          && extracted.resolvedInvoiceId !== null
+          && invoiceRef !== extracted.resolvedInvoiceId
+        ) {
+          return makeConflict('Stripe charge invoice conflicted with event invoice reference')
+        }
+        if (
+          paymentIntentRef !== null
+          && extracted.paymentIntentRef !== null
+          && paymentIntentRef !== extracted.paymentIntentRef
+        ) {
+          return makeConflict('Stripe charge payment intent conflicted with event payment intent reference')
+        }
+        if (extracted.subscriptionRef !== null || extracted.hasExpandedInvoice) {
+          return finalizeAssociation(extracted.customerRef, extracted.subscriptionRef, extracted.metadataSubscriptionHint)
+        }
+
+        // Path A: explicit invoiceRef from event OR pre-Basil charge.invoice / payment_intent.invoice.
+        const nextInvoiceRef = extracted.followUpInvoiceRef ?? invoiceRef
+        if (nextInvoiceRef !== null) {
+          return await resolveFromInvoice(
+            nextInvoiceRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
+        }
+
+        // Path B: Stripe 2025-03-31.basil+ Invoice Payments API via payment_intent.
+        const resolvedPiRef = extracted.paymentIntentRef ?? paymentIntentRef
+        if (resolvedPiRef !== null) {
+          return await resolveFromInvoicePayments(
+            resolvedPiRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
+        }
+
+        return finalizeAssociation(extracted.customerRef, null, extracted.metadataSubscriptionHint)
+      }
+
+      if (invoiceRef !== null) {
+        const invResult = await resolveFromInvoice(invoiceRef, null)
+        if (!invResult.ok && invResult.code === 'not_found' && paymentIntentRef !== null) {
+          return await resolveFromPaymentIntent(paymentIntentRef)
+        }
+        return invResult
+      }
+
+      return await resolveFromPaymentIntent(paymentIntentRef!)
     },
   })
 }
