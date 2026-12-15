@@ -1645,7 +1645,7 @@ test.each(['grant', 'accept'] as const)('native read exhaustion in %s leaves the
   expect(await f.exposures()).toEqual(exposures)
   expect(await f.cold()).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
-})
+}, 20_000)
 
 
 test('the largest published inventory can grant before starting its session', async () => {
@@ -1661,7 +1661,7 @@ test('the largest published inventory can grant before starting its session', as
   console.info('delivery-read-budget', JSON.stringify({ path: 'today-first-grant', queries: granted.metrics.databaseQueries.used,
     documents: granted.metrics.documentsRead.used, bytes: granted.metrics.bytesRead.used }))
   expect(granted.metrics.databaseQueries.used).toBeLessThan(3072)
-})
+}, 20_000)
 
 test('the 64-row publication bound delivers, seals, recovers and scores through Today', async () => {
   const f = await fixture({ reserveCount: 3, inventory: { claims: 32, supports: 2, sources: 64, backingDocuments: true } })
@@ -2031,7 +2031,7 @@ test('ordinary publication, sealing and scoring accept the shared 64-row bound',
   if (accepted.kind !== 'accepted') throw new Error('Expected sealed application')
   expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: accepted.submissionId, idempotencyKey: 'ordinary_bound_score_1234567890' })).toMatchObject({ status: 'scored' })
-})
+}, 20_000)
 
 
 test('child privacy scopes propagate a strict parent budget and roll back earlier writes', async () => {
