@@ -30,6 +30,7 @@ import {
 import PhaseFGradedActivityEntry from '~/components/learn-v2/graded-activities/PhaseFGradedActivityEntry.vue'
 import type { LearnPhaseFGradedActivityClient } from '~/composables/useLearnPhaseFGradedActivity'
 import {
+  LEARN_PHASE_F_LOCAL_DRAFT_PREFIX,
   LEARN_PHASE_F_PUBLIC_API_VERSION,
   buildAcceptResponseRequest,
   buildAssessmentReferenceRequest,
@@ -917,6 +918,258 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
 
       expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
       expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Passed')
+      wrapper.unmount()
+    })
+
+    it('fetches getPostSealTeaching immediately and leaves zero stray poll timer when scoreSubmission returns scored while getResponseState still lags', async () => {
+      vi.useFakeTimers()
+      let getAssessmentStateCalls = 0
+      const getResponseState = vi.fn(async () => makeResponseState({
+        work: {
+          ...makeResponseState().work,
+          result: null,
+        },
+      }))
+      const getPostSealTeaching = vi.fn(async () => makePostSealTeaching())
+      const client = createMockClient({
+        getAssessmentState: vi.fn(async () => {
+          getAssessmentStateCalls += 1
+          if (getAssessmentStateCalls === 1) {
+            return makeAvailableState({ revision: 2, phase: 'test_open' })
+          }
+          return makeAvailableState({ revision: 3, phase: 'scoring_pending', submissionId: SUBMISSION_ID })
+        }),
+        getResponseState,
+        getPostSealTeaching,
+        scoreSubmission: vi.fn(async () => ({
+          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+          status: 'scored',
+          submissionId: SUBMISSION_ID,
+          result: {
+            attemptId: 'attempt_001',
+            scorePercent: 100,
+            thresholdPercent: 80,
+            scoreCommittedAt: COMMITTED_AT,
+            feedbackCodes: ['pass'],
+          },
+        })),
+      })
+
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          pollIntervalMs: 100,
+          client,
+        },
+      })
+      await flushAsync()
+
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+      await flushAsync()
+
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
+      expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Passed')
+      expect(getPostSealTeaching).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[data-testid="phase-f-feedback-pane"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="phase-f-feedback-prose"]').exists()).toBe(true)
+
+      const responseCallsAfterSettle = getResponseState.mock.calls.length
+      const stateCallsAfterSettle = getAssessmentStateCalls
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushAsync()
+
+      expect(getResponseState).toHaveBeenCalledTimes(responseCallsAfterSettle)
+      expect(getAssessmentStateCalls).toBe(stateCallsAfterSettle)
+      wrapper.unmount()
+    })
+
+    it('clears pre-existing sessionStorage drafts on disabled/access-denied before delivery hydration and on opportunity reset (G-01)', async () => {
+      const targetKey = buildLocalDraftStorageKey(OPP_ID, GRANT_ID, PROMPT_DIGEST)
+      const siblingKey = buildLocalDraftStorageKey('opp_phase_f_other', 'exp_grant_other', PROMPT_DIGEST)
+      const unrelatedKey = 'budds:unrelated-session-key'
+      window.sessionStorage.setItem(unrelatedKey, 'keep')
+
+      const seedDrafts = () => {
+        writePhaseFLocalDraft(targetKey, {
+          format: 'keyed',
+          selectedOptionId: 'opt_srv_alpha_01',
+          numericText: '',
+          savedAt: Date.now(),
+        })
+        writePhaseFLocalDraft(siblingKey, {
+          format: 'numeric',
+          selectedOptionId: null,
+          numericText: '4.0',
+          savedAt: Date.now(),
+        })
+      }
+
+      const listPhaseFDraftKeys = () => {
+        const keys: string[] = []
+        for (let i = 0; i < window.sessionStorage.length; i += 1) {
+          const key = window.sessionStorage.key(i)
+          if (key && key.startsWith(LEARN_PHASE_F_LOCAL_DRAFT_PREFIX)) keys.push(key)
+        }
+        return keys
+      }
+
+      // Case 1: getAssessmentState returns { status: 'disabled' } BEFORE delivery hydration (currentDraftStorageKey === null)
+      seedDrafts()
+      const disabledClient = createMockClient({
+        getAssessmentState: vi.fn(async () => ({
+          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+          status: 'disabled',
+          reasonCodes: ['disabled'],
+        })),
+      })
+      const disabledWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client: disabledClient,
+        },
+      })
+      await flushAsync()
+
+      expect(disabledWrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('access_denied')
+      expect(listPhaseFDraftKeys()).toEqual([])
+      expect(window.sessionStorage.getItem(unrelatedKey)).toBe('keep')
+      disabledWrapper.unmount()
+
+      // Case 2: getAssessmentState throws access-denied error BEFORE delivery hydration
+      seedDrafts()
+      const deniedClient = createMockClient({
+        getAssessmentState: vi.fn(async () => {
+          throw new Error('Unauthorized: learner access revoked')
+        }),
+      })
+      const deniedWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client: deniedClient,
+        },
+      })
+      await flushAsync()
+
+      expect(deniedWrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('access_denied')
+      expect(listPhaseFDraftKeys()).toEqual([])
+      expect(window.sessionStorage.getItem(unrelatedKey)).toBe('keep')
+      deniedWrapper.unmount()
+
+      // Case 3: Opportunity reset before delivery hydration sweeps only that opportunity's drafts
+      seedDrafts()
+      const pendingClient = createMockClient({
+        getAssessmentState: vi.fn(() => new Promise(() => {})),
+      })
+      const resetWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client: pendingClient,
+        },
+      })
+      await flushAsync(2)
+      resetWrapper.vm.controller.wipeHydratedState('reset')
+      expect(window.sessionStorage.getItem(targetKey)).toBeNull()
+      expect(window.sessionStorage.getItem(siblingKey)).not.toBeNull()
+      expect(window.sessionStorage.getItem(unrelatedKey)).toBe('keep')
+      resetWrapper.unmount()
+    })
+
+    it('invalidates controllerEpoch when checkingAccess flips false -> true mid-flight so stale reads and mutations are discarded (G-08)', async () => {
+      let resolveInFlightState!: (value: unknown) => void
+      let resolveInFlightSubmit!: (value: unknown) => void
+      let stateCallCount = 0
+
+      const client = createMockClient({
+        getAssessmentState: vi.fn(async () => {
+          stateCallCount += 1
+          if (stateCallCount === 1) {
+            return await new Promise((resolveFn) => {
+              resolveInFlightState = resolveFn
+            })
+          }
+          return makeAvailableState({ revision: 2, phase: 'test_open' })
+        }),
+        acceptResponse: vi.fn(async () => await new Promise((resolveFn) => {
+          resolveInFlightSubmit = resolveFn
+        })),
+      })
+
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client,
+        },
+      })
+      await flushAsync(2)
+      expect(stateCallCount).toBe(1)
+
+      // Flip checkingAccess false -> true while initial read is in-flight
+      await wrapper.setProps({ checkingAccess: true })
+      await flushAsync(2)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('checking_access')
+
+      // Stale read settles after checkingAccess flipped true -> MUST be discarded (no getAssessment call, no hydration)
+      resolveInFlightState(makeAvailableState({ revision: 2, phase: 'test_open' }))
+      await flushAsync()
+      expect(client.getAssessment).not.toHaveBeenCalled()
+      expect(wrapper.vm.controller.deliveredActivity.value).toBeNull()
+
+      // Release checkingAccess -> hydrates cleanly
+      await wrapper.setProps({ checkingAccess: false })
+      await flushAsync()
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('entry_fresh')
+      expect(wrapper.get('[data-testid="phase-f-keyed-fieldset"]').element.firstElementChild?.tagName).toBe('LEGEND')
+
+      // Start an in-flight submit mutation, then flip checkingAccess false -> true mid-flight
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      const submitPromise = wrapper.vm.controller.submitAnswer()
+      await flushAsync(2)
+      expect(client.acceptResponse).toHaveBeenCalledTimes(1)
+
+      await wrapper.setProps({ checkingAccess: true })
+      await flushAsync(2)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('checking_access')
+      expect(wrapper.vm.controller.submitting.value).toBe(false)
+      expect(wrapper.vm.controller.busy.value).toBe(false)
+
+      // Stale mutation settles -> MUST be rejected as stale_epoch and NOT trigger scoreSubmission or seal state
+      resolveInFlightSubmit({
+        kind: 'accepted',
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { assessmentOpportunityId: OPP_ID },
+        submissionId: SUBMISSION_ID,
+        acceptedAt: ACCEPTED_AT,
+        revision: 3,
+        phase: 'submitted_sealed',
+        bodyAvailability: 'available',
+      })
+      const submitResult = await submitPromise
+      await flushAsync()
+
+      expect(submitResult).toEqual({ ok: false, reason: 'stale_epoch' })
+      expect(client.scoreSubmission).not.toHaveBeenCalled()
+      expect(wrapper.vm.controller.isSealed.value).toBe(false)
       wrapper.unmount()
     })
 

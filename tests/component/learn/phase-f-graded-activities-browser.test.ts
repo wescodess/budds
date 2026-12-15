@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { execFileSync } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { chromium, type Browser, type BrowserContext, type Page } from '@playwright/test'
@@ -575,7 +575,16 @@ async function auditRenderedPage(page: Page, label: string, captureName?: string
 describe('M4-06 Phase F Two-Column Study Bench real-browser visual & WCAG AA verification', () => {
   beforeAll(async () => {
     bundle = buildBundle()
-    browser = await chromium.launch()
+    const executablePath = [
+      chromium.executablePath(),
+      '/usr/bin/google-chrome',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    ].find(candidate => existsSync(candidate))
+    if (!executablePath) {
+      throw new Error('Chromium or Chrome is required for real browser verification')
+    }
+    browser = await chromium.launch({ headless: true, executablePath })
   }, 120_000)
 
   afterAll(async () => {
@@ -601,9 +610,12 @@ describe('M4-06 Phase F Two-Column Study Bench real-browser visual & WCAG AA ver
           const geom = await page.evaluate(() => {
             const left = document.querySelector('[data-testid="phase-f-reading-sheet"]')?.getBoundingClientRect()
             const right = document.querySelector('[data-testid="phase-f-entry-bench"]')?.getBoundingClientRect()
-            return left && right ? { left, right } : null
+            const fieldset = document.querySelector('[data-testid="phase-f-keyed-fieldset"]')
+            const firstChildTag = fieldset?.firstElementChild?.tagName ?? null
+            return left && right ? { left, right, firstChildTag } : null
           })
           expect(geom).not.toBeNull()
+          expect(geom!.firstChildTag).toBe('LEGEND')
           if (vp.expectSideBySide) {
             expect(geom!.left.right).toBeLessThanOrEqual(geom!.right.left + 1)
             const ratio = geom!.left.width / (geom!.left.width + geom!.right.width)

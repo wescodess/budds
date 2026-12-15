@@ -1461,6 +1461,45 @@ export function clearPhaseFLocalDraft(storageKey: string | null): void {
   }
 }
 
+export function clearPhaseFLocalDraftsForOpportunity(assessmentOpportunityId: string | null | undefined): void {
+  if (!assessmentOpportunityId || typeof window === 'undefined' || !window.sessionStorage) return
+  const prefix = `${LEARN_PHASE_F_LOCAL_DRAFT_PREFIX}${assessmentOpportunityId}:`
+  try {
+    const keysToRemove: string[] = []
+    for (let index = 0; index < window.sessionStorage.length; index += 1) {
+      const key = window.sessionStorage.key(index)
+      if (key && key.startsWith(prefix)) {
+        keysToRemove.push(key)
+      }
+    }
+    for (const key of keysToRemove) {
+      window.sessionStorage.removeItem(key)
+    }
+  }
+  catch {
+    // Ignore storage exceptions.
+  }
+}
+
+export function clearAllPhaseFLocalDrafts(): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return
+  try {
+    const keysToRemove: string[] = []
+    for (let index = 0; index < window.sessionStorage.length; index += 1) {
+      const key = window.sessionStorage.key(index)
+      if (key && key.startsWith(LEARN_PHASE_F_LOCAL_DRAFT_PREFIX)) {
+        keysToRemove.push(key)
+      }
+    }
+    for (const key of keysToRemove) {
+      window.sessionStorage.removeItem(key)
+    }
+  }
+  catch {
+    // Ignore storage exceptions.
+  }
+}
+
 export function splitTrailingCitationAnchor(text: string): { readonly lead: string, readonly tail: string } {
   const trimmed = text.trimEnd()
   const at = trimmed.search(/\S+$/u)

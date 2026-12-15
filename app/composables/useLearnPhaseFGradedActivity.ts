@@ -23,7 +23,9 @@ import {
   buildResponseStateRequest,
   buildScoreSubmissionRequest,
   classifyPhaseFSubmitRejection,
+  clearAllPhaseFLocalDrafts,
   clearPhaseFLocalDraft,
+  clearPhaseFLocalDraftsForOpportunity,
   createPhaseFAbortError,
   createPhaseFIdempotencyKey,
   formatSealedAnswerDisplay,
@@ -315,9 +317,19 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     liveAnnouncement.value = message
   }
 
-  function wipeHydratedState(mode: 'access_denied' | 'disabled' | 'reset', reason: string | null = null): void {
+  function wipeHydratedState(
+    mode: 'access_denied' | 'disabled' | 'reset',
+    reason: string | null = null,
+    targetOpportunityId: string | null = opportunityId.value,
+  ): void {
     nextEpoch()
     clearPhaseFLocalDraft(currentDraftStorageKey)
+    if (mode === 'access_denied' || mode === 'disabled') {
+      clearAllPhaseFLocalDrafts()
+    }
+    else {
+      clearPhaseFLocalDraftsForOpportunity(targetOpportunityId)
+    }
     currentDraftStorageKey = null
     pollAttempts = 0
     grantKeyRecord = null
@@ -659,15 +671,17 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         if (status === 'scored' && 'result' in rawScore) {
           const safe = projectSafeOutcomeDto((rawScore as { result?: unknown }).result)
           if (safe) {
-            await reconcileSealedState(epoch)
-            if (!isCurrentEpoch(epoch)) return
             scoredOutcomeOverride.value = safe
             retryableScoring.value = null
+            clearPollTimer()
+            await reconcileSealedState(epoch)
+            if (!isCurrentEpoch(epoch)) return
             announce(safe.outcome === 'pass' ? 'Result received: Passed.' : 'Result received.')
             return
           }
         }
         if (status === 'retryable_failure') {
+          clearPollTimer()
           retryableScoring.value = {
             kind: 'retryable_failure',
             title: 'Scoring didn’t finish',
@@ -677,6 +691,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           return
         }
         if (status === 'reconciliation_required') {
+          clearPollTimer()
           retryableScoring.value = {
             kind: 'reconciliation_required',
             title: 'We couldn’t confirm your result yet',
@@ -686,14 +701,15 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           return
         }
         if (status === 'invalid') {
-          await reconcileSealedState(epoch)
-          if (!isCurrentEpoch(epoch)) return
           scoredOutcomeOverride.value = Object.freeze({
             outcome: 'excluded_result' as const,
             feedbackCodes: Object.freeze(['excluded_result'] as const),
             scoreCommittedAt: Date.now(),
           })
           retryableScoring.value = null
+          clearPollTimer()
+          await reconcileSealedState(epoch)
+          if (!isCurrentEpoch(epoch)) return
           return
         }
       }
@@ -753,6 +769,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         return
       }
       if (stateDto.status === 'unavailable') {
+        clearPhaseFLocalDraftsForOpportunity(id)
         unavailableReason.value = stateDto.reasonCodes[0] ?? 'unavailable'
         return
       }
@@ -805,6 +822,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           return
         }
         if (refreshedState.status === 'unavailable') {
+          clearPhaseFLocalDraftsForOpportunity(id)
           unavailableReason.value = refreshedState.reasonCodes[0] ?? 'unavailable'
           return
         }
@@ -812,6 +830,9 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
       }
 
       if (['preparing', 'cancelled', 'abandoned'].includes(stateDto.phase)) {
+        if (stateDto.phase !== 'preparing') {
+          clearPhaseFLocalDraftsForOpportunity(id)
+        }
         unavailableReason.value = stateDto.phase
         return
       }
@@ -830,6 +851,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         return
       }
       if (deliveryDto.status === 'unavailable') {
+        clearPhaseFLocalDraftsForOpportunity(id)
         unavailableReason.value = deliveryDto.reasonCode
         return
       }
@@ -842,6 +864,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           deliveryDto.activity.deliveryGrantId,
           deliveryDto.activity.identity.promptDigest,
         ))
+        clearPhaseFLocalDraftsForOpportunity(deliveryDto.activity.assessmentOpportunityId)
         await reconcileSealedState(epoch)
         if (!isCurrentEpoch(epoch)) return
         deliveredActivity.value = deliveryDto.activity
@@ -1234,17 +1257,25 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
   watch(
     [opportunityId, responseSlotId, checkingAccess],
-    ([nextId, nextSlotId, isChecking], [prevId, prevSlotId]) => {
-      if (nextId !== prevId || nextSlotId !== prevSlotId) {
-        wipeHydratedState('reset')
+    ([nextId, nextSlotId, isChecking], prev) => {
+      const prevId = prev?.[0]
+      const prevSlotId = prev?.[1]
+      if (prev !== undefined && (nextId !== prevId || nextSlotId !== prevSlotId)) {
+        wipeHydratedState('reset', null, prevId ?? null)
       }
       if (isChecking) {
-        clearPollTimer()
+        nextEpoch()
+        loading.value = false
+        busy.value = false
+        submitting.value = false
+        retryingScore.value = false
         return
       }
-      if (isEnabled.value) {
-        void hydrate()
+      if (!isEnabled.value) {
+        wipeHydratedState('disabled', 'disabled')
+        return
       }
+      void hydrate()
     },
     { immediate: true, flush: 'sync' },
   )

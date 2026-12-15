@@ -140,12 +140,15 @@ defineExpose({ focusPrimaryInput })
       :aria-describedby="props.validationError ? choiceErrorId : undefined"
       class="m-0 flex min-w-0 flex-col gap-2 border-0 p-0"
     >
-      <div class="flex items-center justify-between gap-2">
-        <legend class="text-[13px] font-semibold text-foreground">
-          Select one option
-        </legend>
+      <legend class="mb-2 block w-full p-0 text-[13px] font-semibold text-foreground">
+        Select one option
+      </legend>
+
+      <div
+        v-if="props.selectedOptionId"
+        class="flex items-center justify-end"
+      >
         <button
-          v-if="props.selectedOptionId"
           type="button"
           data-testid="phase-f-clear-choice"
           :disabled="props.controlsDisabled"
