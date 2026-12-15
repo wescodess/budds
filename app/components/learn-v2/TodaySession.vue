@@ -12,6 +12,10 @@ import {
   LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
 } from '~/lib/learn-m2-in-session-tutor-entry'
 import {
+  LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED,
+  PhaseFGradedActivityEntry,
+} from '~/lib/learn-phase-f-graded-activity-entry'
+import {
   buildFinalApplicationSubmission,
   buildOpenIndependentApplicationRequest,
   createSessionCommandKey,
@@ -131,6 +135,7 @@ const {
   replacementRecovery = null,
   inSessionTutorEnabled = null,
   inSessionTutorComponent = null,
+  phaseFGradedActivity = null,
 } = defineProps<{
   candidate: Candidate
   checkPointers?: TodayCheckEnvelope | null
@@ -148,6 +153,20 @@ const {
   replacementRecovery?: LearnSessionReplacementRecoverySeam | null
   inSessionTutorEnabled?: boolean | null
   inSessionTutorComponent?: Component | null
+  phaseFGradedActivity?: {
+    readonly enabled: boolean
+    readonly assessmentOpportunityId: string
+    readonly opportunityMode: 'standard' | 'test_only'
+    readonly subjectTitle?: string
+    readonly sessionTitle?: string
+    readonly activityTitle?: string
+    readonly stimulusTitle?: string
+    readonly nextTeachingTitle?: string | null
+    readonly nextTeachingDescription?: string | null
+    readonly deliveredOptions?: ReadonlyArray<{ optionId: string, text: string }> | null
+    readonly client?: Record<string, unknown>
+    readonly component?: Component | null
+  } | null
 }>()
 const emit = defineEmits<{
   leave: []
@@ -564,6 +583,21 @@ function isPrerequisiteRecoveryActive() {
 function isReplacementRecoveryActive() {
   return Boolean(replacementRecovery?.active && (slots['replacement-recovery'] || replacementRecovery.component))
 }
+const resolvedPhaseFGradedActivityEnabled = computed(() =>
+  phaseFGradedActivity ? phaseFGradedActivity.enabled : LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED,
+)
+const resolvedPhaseFGradedActivityComponent = computed<Component | null>(() =>
+  phaseFGradedActivity?.component ?? PhaseFGradedActivityEntry,
+)
+const showPhaseFGradedActivity = computed(() => Boolean(
+  resolvedPhaseFGradedActivityEnabled.value
+  && resolvedPhaseFGradedActivityComponent.value
+  && (phaseFGradedActivity?.assessmentOpportunityId ?? assessmentOpportunityId.value)
+  && !hasActiveCanvasCheck.value
+  && !isPrerequisiteRecoveryActive()
+  && !isReplacementRecoveryActive()
+  && !candidateNonPlayable.value,
+))
 const resolvedInSessionTutorEnabled = computed(() =>
   inSessionTutorEnabled !== null ? inSessionTutorEnabled : LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
 )
@@ -2201,8 +2235,27 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
 
 <template>
   <component
+    :is="resolvedPhaseFGradedActivityComponent"
+    v-if="showPhaseFGradedActivity"
+    :assessment-opportunity-id="phaseFGradedActivity?.assessmentOpportunityId ?? assessmentOpportunityId ?? ''"
+    :opportunity-mode="phaseFGradedActivity?.opportunityMode ?? (isLockedAssessmentPurpose ? 'test_only' : 'standard')"
+    :enabled="resolvedPhaseFGradedActivityEnabled"
+    :checking-access="checkingAccess"
+    :subject-title="phaseFGradedActivity?.subjectTitle ?? (candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session')"
+    :session-title="phaseFGradedActivity?.sessionTitle ?? candidate.objectiveTitle"
+    :activity-title="phaseFGradedActivity?.activityTitle ?? candidate.objectiveTitle"
+    :stimulus-title="phaseFGradedActivity?.stimulusTitle"
+    :next-teaching-title="phaseFGradedActivity?.nextTeachingTitle ?? null"
+    :next-teaching-description="phaseFGradedActivity?.nextTeachingDescription ?? null"
+    :delivered-options="phaseFGradedActivity?.deliveredOptions ?? null"
+    :client="phaseFGradedActivity?.client"
+    @leave="emit('leave')"
+    @continue-teaching="emit('completed')"
+    @open-review="emit('completed')"
+  />
+  <component
     :is="resolvedInSessionTutorComponent"
-    v-if="showInSessionTutor"
+    v-else-if="showInSessionTutor"
     :study-session-id="candidate.studySessionId"
     :fallback-subject-title="candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session'"
     :fallback-objective-title="candidate.objectiveTitle"
