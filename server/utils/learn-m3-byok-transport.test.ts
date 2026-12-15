@@ -381,6 +381,207 @@ describe('server/utils/learn-m3-byok-transport', () => {
       expect(sanitized).not.toContain('/app/server.ts')
     })
 
+    test('fails closed when a 200 OK completion response reflects apiKey or gatewayApiKey across text, id, finish_reason, case-folded, URL-encoded, NFKC, JSON \\uXXXX, or split parts', async () => {
+      const keyWithSlash = 'fixture/canary+provider=4321'
+      const gatewayKeyWithSlash = 'fixture/canary+gateway=8765'
+      const jsonUnicodeEscapedKey = `\\u0066${keyWithSlash.slice(1)}`
+      const nfkcFullwidthKey = `ｆｉｘｔｕｒｅ${keyWithSlash.slice(7)}`
+
+      const reflectedBodies: string[] = [
+        // Exact apiKey in completion text
+        JSON.stringify({
+          id: 'gen_ok_1',
+          choices: [{ message: { content: `Echo ${keyWithSlash}` }, finish_reason: 'stop' }],
+        }),
+        // Uppercase apiKey in completion text
+        JSON.stringify({
+          id: 'gen_ok_2',
+          choices: [{ message: { content: `Echo ${keyWithSlash.toUpperCase()}` }, finish_reason: 'stop' }],
+        }),
+        // Lowercase %xx URL-encoded apiKey in completion text
+        JSON.stringify({
+          id: 'gen_ok_3',
+          choices: [{ message: { content: `Echo ${encodeURIComponent(keyWithSlash).toLowerCase()}` }, finish_reason: 'stop' }],
+        }),
+        // NFKC fullwidth apiKey in completion text
+        JSON.stringify({
+          id: 'gen_ok_4',
+          choices: [{ message: { content: `Echo ${nfkcFullwidthKey}` }, finish_reason: 'stop' }],
+        }),
+        // JSON \uXXXX unicode-escaped apiKey in completion text (bypasses raw-text literal match)
+        `{"id":"gen_ok_5","choices":[{"message":{"content":"Echo ${jsonUnicodeEscapedKey}"},"finish_reason":"stop"}]}`,
+        // Reflected apiKey in generation id
+        JSON.stringify({
+          id: `gen_${keyWithSlash}`,
+          choices: [{ message: { content: 'Clean text' }, finish_reason: 'stop' }],
+        }),
+        // Reflected apiKey in finish_reason
+        JSON.stringify({
+          id: 'gen_ok_7',
+          choices: [{ message: { content: 'Clean text' }, finish_reason: `stop_${keyWithSlash}` }],
+        }),
+        // Reflected gatewayApiKey (mixed case & lowercase %xx)
+        JSON.stringify({
+          id: 'gen_ok_8',
+          choices: [{ message: { content: `Gateway=${encodeURIComponent(gatewayKeyWithSlash).toLowerCase()}` }, finish_reason: 'stop' }],
+        }),
+        // Reflected gatewayApiKey via JSON \uXXXX escape in id
+        `{"id":"gw_\\u0066${gatewayKeyWithSlash.slice(1)}","choices":[{"message":{"content":"Clean"},"finish_reason":"stop"}]}`,
+      ]
+
+      for (const rawBody of reflectedBodies) {
+        const fetchImpl = vi.fn<ByokFetchLike>(async () =>
+          new Response(rawBody, { status: 200, headers: { 'content-type': 'application/json' } }),
+        )
+
+        const err = await executeByokCompletion({
+          provider: 'openrouter',
+          model: 'openai/gpt-4o-mini',
+          apiKey: keyWithSlash,
+          cloudflareAiGateway: {
+            accountId: 'acct_1234567890',
+            gatewayId: 'budds-byok-gw',
+            gatewayApiKey: gatewayKeyWithSlash,
+          },
+          messages: [{ role: 'user', content: 'Hello' }],
+          fetchImpl,
+        }).catch(error => error as ByokTransportError)
+
+        expect(err).toBeInstanceOf(ByokTransportError)
+        expect(err.code).toBe('INVALID_RESPONSE')
+        expect(err.statusCode).toBe(502)
+        expect(err.failureKind).toBe('invalid_response')
+        expect(err.message).toBe('BYOK upstream provider response reflected sensitive credential material')
+        expect(err.message).not.toContain(keyWithSlash)
+        expect(err.message).not.toContain(gatewayKeyWithSlash)
+      }
+
+      // Split-across-parts reflection in Anthropic content blocks
+      const splitAnthropicFetch = vi.fn<ByokFetchLike>(async () =>
+        jsonResponse({
+          id: 'msg_split_01',
+          content: [
+            { type: 'text', text: CANARY_KEY.slice(0, 14) },
+            { type: 'text', text: CANARY_KEY.slice(14) },
+          ],
+          stop_reason: 'end_turn',
+        }),
+      )
+
+      const splitErr = await executeByokCompletion({
+        provider: 'anthropic',
+        model: 'claude-3-5-sonnet-latest',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: splitAnthropicFetch,
+      }).catch(error => error as ByokTransportError)
+
+      expect(splitErr).toBeInstanceOf(ByokTransportError)
+      expect(splitErr.code).toBe('INVALID_RESPONSE')
+      expect(splitErr.statusCode).toBe(502)
+      expect(splitErr.failureKind).toBe('invalid_response')
+      expect(splitErr.message).not.toContain(CANARY_KEY)
+    })
+
+    test('rejects non-printable-ASCII or oversized apiKey and gatewayApiKey pre-dispatch and enforces 256-char metadata schema caps', async () => {
+      const fetchSpy = vi.fn<ByokFetchLike>()
+
+      for (const badApiKey of [
+        'fixture-key-é-1234',
+        'fixture-key-🚀-1234',
+        'fixture key with space',
+        'fixture-key\r\nX-Injected: 1',
+        'a'.repeat(4097),
+      ]) {
+        await expect(executeByokCompletion({
+          provider: 'openrouter',
+          model: 'openai/gpt-4o-mini',
+          apiKey: badApiKey,
+          messages: [{ role: 'user', content: 'Hello' }],
+          fetchImpl: fetchSpy,
+        })).rejects.toMatchObject({
+          code: 'INVALID_REQUEST',
+          statusCode: 400,
+          failureKind: 'not_dispatched',
+        })
+      }
+
+      for (const badGatewayKey of [
+        'gateway-key-é-1234',
+        'gateway-key-🚀-1234',
+        'gateway key space',
+        'g'.repeat(4097),
+      ]) {
+        await expect(executeByokCompletion({
+          provider: 'openrouter',
+          model: 'openai/gpt-4o-mini',
+          apiKey: CANARY_KEY,
+          cloudflareAiGateway: {
+            accountId: 'acct_1234567890',
+            gatewayId: 'budds-byok-gw',
+            gatewayApiKey: badGatewayKey,
+          },
+          messages: [{ role: 'user', content: 'Hello' }],
+          fetchImpl: fetchSpy,
+        })).rejects.toMatchObject({
+          code: 'INVALID_REQUEST',
+          statusCode: 400,
+          failureKind: 'not_dispatched',
+        })
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // Metadata fields > 256 chars rejected across OpenAI/OpenRouter, Anthropic, and Gemini schemas
+      const oversizedField = 'x'.repeat(257)
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o-mini',
+        apiKey: CANARY_KEY,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: async () => jsonResponse({
+          id: oversizedField,
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+        }),
+      })).rejects.toMatchObject({ code: 'INVALID_RESPONSE', statusCode: 502, failureKind: 'invalid_response' })
+
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o-mini',
+        apiKey: CANARY_KEY,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: async () => jsonResponse({
+          id: 'gen_ok',
+          choices: [{ message: { content: 'ok' }, finish_reason: oversizedField }],
+        }),
+      })).rejects.toMatchObject({ code: 'INVALID_RESPONSE', statusCode: 502, failureKind: 'invalid_response' })
+
+      await expect(executeByokCompletion({
+        provider: 'anthropic',
+        model: 'claude-3-5-sonnet-latest',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: async () => jsonResponse({
+          id: 'msg_ok',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: oversizedField,
+        }),
+      })).rejects.toMatchObject({ code: 'INVALID_RESPONSE', statusCode: 502, failureKind: 'invalid_response' })
+
+      await expect(executeByokCompletion({
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: async () => jsonResponse({
+          candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: oversizedField }],
+        }),
+      })).rejects.toMatchObject({ code: 'INVALID_RESPONSE', statusCode: 502, failureKind: 'invalid_response' })
+    })
+
     test('enforces single-attempt execution (zero duplicate retries on 5xx or timeout) with AbortError timeout', async () => {
       // Reject maxAttempts > 1
       await expect(executeByokCompletion({
@@ -606,6 +807,33 @@ describe('server/utils/learn-m3-byok-transport', () => {
         codeVerifier: CANARY_PKCE_VERIFIER,
         fetchImpl: badSchemaFetch,
       })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+
+      // 200 OK response reflecting PKCE code or codeVerifier (exact, case-folded, or JSON \uXXXX escaped) fails closed
+      const reflectedPkceBodies: string[] = [
+        JSON.stringify({ key: CANARY_KEY, echoed_code: CANARY_PKCE_CODE }),
+        JSON.stringify({ key: CANARY_KEY, echoed_verifier: CANARY_PKCE_VERIFIER.toUpperCase() }),
+        `{"key":"${CANARY_KEY}","escaped":"\\u0066${CANARY_PKCE_CODE.slice(1)}"}`,
+        `{"key":"\\u0066${CANARY_PKCE_VERIFIER.slice(1)}"}`,
+      ]
+
+      for (const rawBody of reflectedPkceBodies) {
+        const reflectedFetch = vi.fn<ByokFetchLike>(async () =>
+          new Response(rawBody, { status: 200, headers: { 'content-type': 'application/json' } }),
+        )
+        const reflectErr = await exchangeOpenRouterPkceCode({
+          code: CANARY_PKCE_CODE,
+          codeVerifier: CANARY_PKCE_VERIFIER,
+          fetchImpl: reflectedFetch,
+        }).catch(error => error as ByokTransportError)
+
+        expect(reflectErr).toBeInstanceOf(ByokTransportError)
+        expect(reflectErr.code).toBe('INVALID_RESPONSE')
+        expect(reflectErr.statusCode).toBe(502)
+        expect(reflectErr.failureKind).toBe('invalid_response')
+        expect(reflectErr.message).toBe('BYOK upstream provider response reflected sensitive credential material')
+        expect(reflectErr.message).not.toContain(CANARY_PKCE_CODE)
+        expect(reflectErr.message).not.toContain(CANARY_PKCE_VERIFIER)
+      }
     })
   })
 })

@@ -76,6 +76,9 @@ const BASE64_STD_43_REGEX = /^[A-Za-z0-9+/]{43}$/
 const BASE64URL_43_REGEX = /^[A-Za-z0-9_-]{43}$/
 const BASE64URL_STRICT_REGEX = /^[A-Za-z0-9_-]+$/
 const MASKED_SUFFIX_REGEX = /^\*{4}[!-~]{0,4}$/
+const BYOK_NONCE_BASE64URL_LENGTH = 16
+const BYOK_MIN_CIPHERTEXT_BASE64URL_LENGTH = 23
+const BYOK_MAX_CIPHERTEXT_BASE64URL_LENGTH = 21_867
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -661,8 +664,22 @@ function validateEnvelopeShape(envelope: unknown): ByokEncryptedEnvelope {
 
   const keyVersion = assertValidByokKeyVersion(candidate.keyVersion)
 
-  if (typeof candidate.nonce !== 'string' || typeof candidate.ciphertext !== 'string') {
-    throw new ByokCryptoError('INVALID_ENVELOPE', 'BYOK envelope nonce and ciphertext must be strings')
+  if (
+    typeof candidate.nonce !== 'string'
+    || candidate.nonce.length !== BYOK_NONCE_BASE64URL_LENGTH
+    || !BASE64URL_STRICT_REGEX.test(candidate.nonce)
+  ) {
+    throw new ByokCryptoError('INVALID_ENVELOPE', 'BYOK envelope nonce must be a 16-char Base64url string')
+  }
+
+  if (
+    typeof candidate.ciphertext !== 'string'
+    || candidate.ciphertext.length < BYOK_MIN_CIPHERTEXT_BASE64URL_LENGTH
+    || candidate.ciphertext.length > BYOK_MAX_CIPHERTEXT_BASE64URL_LENGTH
+    || candidate.ciphertext.length % 4 === 1
+    || !BASE64URL_STRICT_REGEX.test(candidate.ciphertext)
+  ) {
+    throw new ByokCryptoError('INVALID_ENVELOPE', 'BYOK envelope ciphertext must be a bounded Base64url string')
   }
 
   if (typeof candidate.aadDigest !== 'string' || !LOWER_HEX_64_REGEX.test(candidate.aadDigest)) {
@@ -778,8 +795,8 @@ export async function rotateByokEnvelope(
 }
 
 /**
- * Serializes a validated `ByokEncryptedEnvelope` into a canonical dot-delimited
- * string (`byok1.<keyVersion>.<purpose>.<nonce>.<ciphertext>.<aadDigest>`).
+ * Serializes a validated `ByokEncryptedEnvelope` into a canonical pipe-delimited
+ * string (`byok1|<keyVersion>|<purpose>|<nonce>|<ciphertext>|<aadDigest>`).
  */
 export function serializeByokEnvelope(envelope: ByokEncryptedEnvelope): string {
   const validated = validateEnvelopeShape(envelope)
@@ -896,9 +913,51 @@ export function projectSafeByokCredentialSummary(
   return Object.freeze(summary)
 }
 
+function toAsciiLower(value: string): string {
+  let out = ''
+  let lastCopied = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code >= 0x41 && code <= 0x5a) {
+      if (i > lastCopied) {
+        out += value.slice(lastCopied, i)
+      }
+      out += String.fromCharCode(code + 0x20)
+      lastCopied = i + 1
+    }
+  }
+  if (lastCopied === 0) return value
+  if (lastCopied < value.length) {
+    out += value.slice(lastCopied)
+  }
+  return out
+}
+
+function replaceAllAsciiCaseInsensitive(
+  input: string,
+  foldedNeedle: string,
+  replacement: string,
+): string {
+  if (foldedNeedle.length === 0 || input.length < foldedNeedle.length) return input
+  const foldedInput = toAsciiLower(input)
+  let matchIndex = foldedInput.indexOf(foldedNeedle, 0)
+  if (matchIndex === -1) return input
+
+  let out = ''
+  let cursor = 0
+  while (matchIndex !== -1) {
+    out += input.slice(cursor, matchIndex) + replacement
+    cursor = matchIndex + foldedNeedle.length
+    matchIndex = foldedInput.indexOf(foldedNeedle, cursor)
+  }
+  out += input.slice(cursor)
+  return out
+}
+
 /**
- * Scrubs exact, trimmed, NFKC-normalized, and URI-encoded variants of all supplied
- * secret values before any error or diagnostic text leaves the transport boundary.
+ * Scrubs exact, trimmed, NFKC-normalized, URI-encoded (both `%XX` and `%xx`),
+ * and case-folded variants of all supplied secret values before any error,
+ * diagnostic, or upstream response text leaves the transport boundary.
  */
 export function redactByokSecretsFromText(
   text: string,
@@ -908,7 +967,10 @@ export function redactByokSecretsFromText(
     return typeof text === 'string' ? text : ''
   }
 
-  const candidateSet = new Set<string>()
+  const asciiCandidateSet = new Set<string>()
+  const unicodeLowerCandidateSet = new Set<string>()
+  let hasNonAsciiFoldedCandidate = false
+
   for (const secret of secrets) {
     if (typeof secret !== 'string' || secret.length === 0) continue
     const variants = [
@@ -919,33 +981,77 @@ export function redactByokSecretsFromText(
     ]
     for (const variant of variants) {
       if (variant.length >= 4) {
-        candidateSet.add(variant)
+        const asciiFolded = toAsciiLower(variant)
+        asciiCandidateSet.add(asciiFolded)
+        const unicodeLower = variant.toLowerCase()
+        if (unicodeLower.length >= 4) {
+          unicodeLowerCandidateSet.add(unicodeLower)
+          if (unicodeLower !== asciiFolded) {
+            hasNonAsciiFoldedCandidate = true
+          }
+        }
         const encoded = encodeURIComponent(variant)
         if (encoded.length >= 4) {
-          candidateSet.add(encoded)
+          const encodedAsciiFolded = toAsciiLower(encoded)
+          asciiCandidateSet.add(encodedAsciiFolded)
+          unicodeLowerCandidateSet.add(encoded.toLowerCase())
         }
       }
     }
   }
 
-  if (candidateSet.size === 0) return text
+  if (asciiCandidateSet.size === 0) return text
 
-  const candidates = [...candidateSet].sort((left, right) => right.length - left.length)
+  const asciiCandidates = [...asciiCandidateSet].sort((left, right) => right.length - left.length)
+  const unicodeLowerCandidates = [...unicodeLowerCandidateSet]
+    .filter(candidate => !'[redacted]'.includes(candidate))
+    .sort((left, right) => right.length - left.length)
 
-  const replaceAllLiteral = (input: string): string => {
+  const replaceAllAscii = (input: string): string => {
     let current = input
-    for (const candidate of candidates) {
-      if (current.includes(candidate)) {
-        current = current.split(candidate).join('[REDACTED]')
+    for (const foldedCandidate of asciiCandidates) {
+      current = replaceAllAsciiCaseInsensitive(current, foldedCandidate, '[REDACTED]')
+    }
+    return current
+  }
+
+  const replaceAllUnicodeLower = (lowerInput: string): string => {
+    let current = lowerInput
+    for (const lowerCandidate of unicodeLowerCandidates) {
+      if (current.includes(lowerCandidate)) {
+        current = current.split(lowerCandidate).join('[REDACTED]')
       }
     }
     return current
   }
 
-  let redacted = replaceAllLiteral(text)
+  let redacted = replaceAllAscii(text)
+
   const nfkcCheck = redacted.normalize('NFKC')
-  if (nfkcCheck !== redacted && candidates.some(candidate => nfkcCheck.includes(candidate))) {
-    redacted = replaceAllLiteral(nfkcCheck)
+  if (nfkcCheck !== redacted) {
+    const nfkcAsciiRedacted = replaceAllAscii(nfkcCheck)
+    if (nfkcAsciiRedacted !== nfkcCheck) {
+      redacted = nfkcAsciiRedacted
+    }
+    else if (
+      unicodeLowerCandidates.length > 0
+      && (hasNonAsciiFoldedCandidate || nfkcCheck.toLowerCase() !== toAsciiLower(nfkcCheck))
+    ) {
+      const nfkcLower = nfkcCheck.toLowerCase()
+      if (unicodeLowerCandidates.some(candidate => nfkcLower.includes(candidate))) {
+        redacted = replaceAllUnicodeLower(nfkcLower)
+      }
+    }
+  }
+
+  if (
+    unicodeLowerCandidates.length > 0
+    && (hasNonAsciiFoldedCandidate || redacted.toLowerCase() !== toAsciiLower(redacted))
+  ) {
+    const lowerRedacted = redacted.toLowerCase()
+    if (unicodeLowerCandidates.some(candidate => lowerRedacted.includes(candidate))) {
+      redacted = replaceAllUnicodeLower(lowerRedacted)
+    }
   }
 
   return redacted

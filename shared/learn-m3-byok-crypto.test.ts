@@ -77,6 +77,56 @@ describe('shared/learn-m3-byok-crypto', () => {
       expect(() => decodeByokKeyMaterial(btoa('short-key'))).toThrow(ByokCryptoError)
     })
 
+    test('rejects non-canonical Base64 and Base64url trailing bits on 32-byte keys and encrypted ciphertexts', async () => {
+      const stdAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+      const urlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+      const flipUnusedTrailingBit = (encoded: string, alphabet: string, charIndex: number): string => {
+        const currentChar = encoded[charIndex]!
+        const value = alphabet.indexOf(currentChar)
+        expect(value).toBeGreaterThanOrEqual(0)
+        // Canonical 32-byte (43-char) and 17-byte (23-char) encodings leave 2 trailing zero bits.
+        expect(value & 0x03).toBe(0)
+        const nonCanonicalChar = alphabet[value | 0x01]!
+        return `${encoded.slice(0, charIndex)}${nonCanonicalChar}${encoded.slice(charIndex + 1)}`
+      }
+
+      const rawBytes = makeSyntheticKeyBytes(7)
+      const paddedB64 = makeSyntheticKeyBase64(7)
+      const unpaddedB64 = paddedB64.slice(0, -1)
+      const b64Url = bytesToBase64Url(rawBytes)
+
+      const nonCanonicalPaddedB64 = flipUnusedTrailingBit(paddedB64, stdAlphabet, 42)
+      const nonCanonicalUnpaddedB64 = flipUnusedTrailingBit(unpaddedB64, stdAlphabet, 42)
+      const nonCanonicalB64Url = flipUnusedTrailingBit(b64Url, urlAlphabet, 42)
+
+      // Prove atob() would otherwise decode them to the exact same bytes.
+      expect(atob(nonCanonicalPaddedB64)).toBe(atob(paddedB64))
+      expect(atob(`${nonCanonicalUnpaddedB64}=`)).toBe(atob(paddedB64))
+
+      expect(() => decodeByokKeyMaterial(nonCanonicalPaddedB64)).toThrow(ByokCryptoError)
+      expect(() => decodeByokKeyMaterial(nonCanonicalUnpaddedB64)).toThrow(ByokCryptoError)
+      expect(() => decodeByokKeyMaterial(nonCanonicalB64Url)).toThrow(ByokCryptoError)
+
+      // 1-byte plaintext -> 17-byte AES-GCM ciphertext+tag -> 23 Base64url chars (2 unused trailing bits).
+      const keyring = createByokKeyring({
+        currentKeyVersion: 1,
+        keys: { 1: rawBytes },
+      })
+      const oneByteEnvelope = await encryptByokSecret('x', DEFAULT_CONTEXT, keyring)
+      expect(oneByteEnvelope.ciphertext.length).toBe(23)
+
+      const nonCanonicalCiphertext = flipUnusedTrailingBit(oneByteEnvelope.ciphertext, urlAlphabet, 22)
+      expect(nonCanonicalCiphertext).not.toBe(oneByteEnvelope.ciphertext)
+
+      await expect(
+        decryptByokSecret({ ...oneByteEnvelope, ciphertext: nonCanonicalCiphertext }, DEFAULT_CONTEXT, keyring),
+      ).rejects.toMatchObject({
+        name: 'ByokCryptoError',
+        code: 'INVALID_ENVELOPE',
+      })
+    })
+
     test('fails closed on invalid keyVersion values and missing currentKeyVersion in keyring', () => {
       expect(() => createByokKeyring({
         currentKeyVersion: 0,
@@ -299,6 +349,26 @@ describe('shared/learn-m3-byok-crypto', () => {
       expect(() => parseByokEnvelope(SYNTHETIC_CANARY)).toThrow(ByokCryptoError)
       expect(() => parseByokEnvelope(btoa(SYNTHETIC_CANARY))).toThrow(ByokCryptoError)
       expect(() => parseByokEnvelope('v1.abc.def')).toThrow(ByokCryptoError)
+
+      // Pre-decode length & Base64url character bounds enforced inside validateEnvelopeShape / parseByokEnvelope
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${'A'.repeat(15)}|${envelope.ciphertext}|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${'A'.repeat(17)}|${envelope.ciphertext}|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${'A'.repeat(15)}+|${envelope.ciphertext}|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${envelope.nonce}|${'A'.repeat(22)}|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${envelope.nonce}|${'A'.repeat(21_868)}|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
+      expect(() => parseByokEnvelope(
+        `byok1|1|${BYOK_CREDENTIAL_ENVELOPE_PURPOSE}|${envelope.nonce}|${'A'.repeat(23)}/|${envelope.aadDigest}`,
+      )).toThrow(ByokCryptoError)
     })
 
     test('supports zero-downtime multi-version key rotation and rejects retired key versions', async () => {
@@ -424,6 +494,42 @@ describe('shared/learn-m3-byok-crypto', () => {
       expect(scrubbed).not.toContain(asciiSecret)
       expect(scrubbed).not.toContain(nfkcSecret)
       expect(scrubbed).toContain('[REDACTED]')
+    })
+
+    test('redactByokSecretsFromText scrubs uppercase, lowercase, mixed-case, lowercase %xx URL-encoded, and non-ASCII case-folded secrets while preserving surrounding casing', () => {
+      const slashSecret = 'Fixture/Canary+Cred=9876'
+      const upperEncoded = encodeURIComponent(slashSecret) // Fixture%2FCanary%2BCred%3D9876
+      const lowerEncoded = upperEncoded.toLowerCase() // fixture%2fcanary%2bcred%3d9876
+      const mixedEncoded = 'FiXtUrE%2fCaNaRy%2BCrEd%3d9876'
+
+      const asciiSample = [
+        `Error: Upper=${slashSecret.toUpperCase()}`,
+        `Lower=${slashSecret.toLowerCase()}`,
+        'Mixed=FiXtUrE/CaNaRy+CrEd=9876',
+        `PctUpper=${upperEncoded}`,
+        `PctLower=${lowerEncoded}`,
+        `PctMixed=${mixedEncoded}`,
+        'Done',
+      ].join(' ')
+
+      const asciiScrubbed = redactByokSecretsFromText(asciiSample, [slashSecret])
+      expect(asciiScrubbed).toBe(
+        'Error: Upper=[REDACTED] Lower=[REDACTED] Mixed=[REDACTED] PctUpper=[REDACTED] PctLower=[REDACTED] PctMixed=[REDACTED] Done',
+      )
+
+      // Non-ASCII Unicode case folding fallback (e.g. Ü <-> ü)
+      const nonAsciiSecret = 'Ümlaut-Canary-9876'
+      const nonAsciiScrubbed = redactByokSecretsFromText(
+        'Leaked: ümlaut-canary-9876 and ÜMLAUT-CANARY-9876',
+        [nonAsciiSecret],
+      )
+      expect(nonAsciiScrubbed).not.toContain('ümlaut-canary-9876')
+      expect(nonAsciiScrubbed).not.toContain('ÜMLAUT-CANARY-9876')
+      expect(nonAsciiScrubbed).toContain('[REDACTED]')
+
+      // Benign text with ligatures and accents remains untouched (no false-positive change)
+      const benign = 'Benign ﬁligree CAFÉ output'
+      expect(redactByokSecretsFromText(benign, [slashSecret, nonAsciiSecret])).toBe(benign)
     })
   })
 

@@ -105,6 +105,8 @@ const PKCE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/
 const CLOUDFLARE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/
 const CLOUDFLARE_GATEWAY_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/
 const CONTENT_LENGTH_REGEX = /^\d+$/
+const PRINTABLE_ASCII_REGEX = /^[!-~]+$/
+const MAX_BYOK_API_KEY_LENGTH = 4096
 
 const FORBIDDEN_ENDPOINT_OVERRIDE_KEYS = Object.freeze([
   'baseUrl',
@@ -237,13 +239,13 @@ export interface OpenRouterPkceExchangeResult {
 }
 
 const openAiStyleResponseSchema = z.object({
-  id: z.string().optional(),
+  id: z.string().max(256).optional(),
   model: z.string().optional(),
   choices: z.array(z.object({
     message: z.object({
       content: z.string(),
     }),
-    finish_reason: z.string().nullable().optional(),
+    finish_reason: z.string().max(256).nullable().optional(),
   })).min(1),
   usage: z.object({
     prompt_tokens: z.number().finite().nonnegative().optional(),
@@ -253,13 +255,13 @@ const openAiStyleResponseSchema = z.object({
 })
 
 const anthropicResponseSchema = z.object({
-  id: z.string().optional(),
+  id: z.string().max(256).optional(),
   model: z.string().optional(),
   content: z.array(z.object({
     type: z.string(),
     text: z.string().optional(),
   })).min(1),
-  stop_reason: z.string().nullable().optional(),
+  stop_reason: z.string().max(256).nullable().optional(),
   usage: z.object({
     input_tokens: z.number().finite().nonnegative().optional(),
     output_tokens: z.number().finite().nonnegative().optional(),
@@ -273,7 +275,7 @@ const geminiResponseSchema = z.object({
         text: z.string().optional(),
       })).min(1),
     }),
-    finishReason: z.string().nullable().optional(),
+    finishReason: z.string().max(256).nullable().optional(),
   })).min(1),
   usageMetadata: z.object({
     promptTokenCount: z.number().finite().nonnegative().optional(),
@@ -462,10 +464,11 @@ function validateCloudflareAiGatewayConfig(
     if (
       typeof config.gatewayApiKey !== 'string'
       || config.gatewayApiKey.length === 0
-      || hasWhitespaceOrControlChar(config.gatewayApiKey)
+      || config.gatewayApiKey.length > MAX_BYOK_API_KEY_LENGTH
+      || !PRINTABLE_ASCII_REGEX.test(config.gatewayApiKey)
     ) {
       throw new ByokTransportError(
-        'INVALID_GATEWAY_CONFIG',
+        'INVALID_REQUEST',
         'Cloudflare AI Gateway API key is invalid',
         { statusCode: 400, failureKind: 'not_dispatched' },
       )
@@ -690,6 +693,42 @@ async function readBoundedResponseText(
   )
 }
 
+function hasReflectedByokSecretInText(
+  text: string,
+  secrets: readonly (string | null | undefined)[],
+): boolean {
+  if (text.length === 0 || secrets.length === 0) return false
+  return redactByokSecretsFromText(text, secrets) !== text
+}
+
+function hasReflectedByokSecretInParsedJson(
+  value: unknown,
+  secrets: readonly (string | null | undefined)[],
+): boolean {
+  if (secrets.length === 0) return false
+  const stack: unknown[] = [value]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (typeof current === 'string') {
+      if (hasReflectedByokSecretInText(current, secrets)) return true
+      continue
+    }
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i++) {
+        stack.push(current[i])
+      }
+      continue
+    }
+    if (current && typeof current === 'object') {
+      for (const [key, entryValue] of Object.entries(current as Record<string, unknown>)) {
+        if (hasReflectedByokSecretInText(key, secrets)) return true
+        stack.push(entryValue)
+      }
+    }
+  }
+  return false
+}
+
 async function executeSingleAttemptJsonPost(options: {
   readonly url: string
   readonly headers: Readonly<Record<string, string>>
@@ -817,8 +856,17 @@ async function executeSingleAttemptJsonPost(options: {
     }
 
     const responseText = await readBoundedResponseText(response, options.maxResponseBytes)
+    if (hasReflectedByokSecretInText(responseText, options.secrets)) {
+      throw new ByokTransportError(
+        'INVALID_RESPONSE',
+        'BYOK upstream provider response reflected sensitive credential material',
+        { statusCode: 502, failureKind: 'invalid_response' },
+      )
+    }
+
+    let parsedJson: unknown
     try {
-      return JSON.parse(responseText) as unknown
+      parsedJson = JSON.parse(responseText) as unknown
     }
     catch {
       throw new ByokTransportError(
@@ -827,6 +875,16 @@ async function executeSingleAttemptJsonPost(options: {
         { statusCode: 502, failureKind: 'invalid_response' },
       )
     }
+
+    if (hasReflectedByokSecretInParsedJson(parsedJson, options.secrets)) {
+      throw new ByokTransportError(
+        'INVALID_RESPONSE',
+        'BYOK upstream provider response reflected sensitive credential material',
+        { statusCode: 502, failureKind: 'invalid_response' },
+      )
+    }
+
+    return parsedJson
   }
   catch (error) {
     if (error instanceof ByokTransportError) {
@@ -1150,7 +1208,8 @@ export async function executeByokCompletion(
   if (
     typeof request.apiKey !== 'string'
     || request.apiKey.length < 8
-    || hasWhitespaceOrControlChar(request.apiKey)
+    || request.apiKey.length > MAX_BYOK_API_KEY_LENGTH
+    || !PRINTABLE_ASCII_REGEX.test(request.apiKey)
   ) {
     throw new ByokTransportError(
       'INVALID_REQUEST',
@@ -1225,6 +1284,7 @@ export async function executeByokCompletion(
     maxTokens,
   )
 
+  const secrets = [request.apiKey, validatedGateway?.gatewayApiKey]
   const parsedPayload = await executeSingleAttemptJsonPost({
     url,
     headers,
@@ -1234,16 +1294,30 @@ export async function executeByokCompletion(
     maxResponseBytes,
     signal: request.signal,
     fetchImpl: request.fetchImpl,
-    secrets: [request.apiKey, validatedGateway?.gatewayApiKey],
+    secrets,
   })
 
-  return parseProviderCompletionResponse(
+  const result = parseProviderCompletionResponse(
     request.provider,
     policy.model,
     parsedPayload,
     strictZeroDataRetention,
     validatedGateway !== undefined,
   )
+
+  if (
+    hasReflectedByokSecretInText(result.text, secrets)
+    || (result.finishReason !== null && hasReflectedByokSecretInText(result.finishReason, secrets))
+    || (result.generationId !== null && hasReflectedByokSecretInText(result.generationId, secrets))
+  ) {
+    throw new ByokTransportError(
+      'INVALID_RESPONSE',
+      'BYOK upstream provider response reflected sensitive credential material',
+      { statusCode: 502, failureKind: 'invalid_response' },
+    )
+  }
+
+  return result
 }
 
 /**
@@ -1333,7 +1407,7 @@ export async function exchangeOpenRouterPkceCode(
   })
 
   const parsed = openRouterPkceResponseSchema.safeParse(rawPayload)
-  if (!parsed.success || hasWhitespaceOrControlChar(parsed.data.key)) {
+  if (!parsed.success || !PRINTABLE_ASCII_REGEX.test(parsed.data.key)) {
     throw new ByokTransportError(
       'INVALID_RESPONSE',
       'OpenRouter PKCE exchange returned an invalid credential payload',
