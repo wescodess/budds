@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import {
   useLearnInSessionTutor,
@@ -11,6 +11,7 @@ import {
   type M2TutorCheckErrorDto,
   type M2TutorCheckReasoningRequest,
   type M2TutorCheckResultDto,
+  type M2TutorIndependentPromptActivation,
 } from '~/utils/learn-in-session-tutor'
 import MarginCompanionWorkspace from './MarginCompanionWorkspace.vue'
 
@@ -23,6 +24,7 @@ const props = withDefaults(defineProps<{
   fallbackCapability?: string
   fallbackPromptText?: string
   freshPromptText?: string
+  independentPromptActivation?: M2TutorIndependentPromptActivation | null
   resolveFreshProblemPrompt?: (handoff: { handoffToken: string, attemptCycle: number }) => Promise<string | null | undefined>
   checkPending?: boolean
   checkResult?: M2TutorCheckResultDto | null
@@ -40,6 +42,7 @@ const props = withDefaults(defineProps<{
   fallbackCapability: '',
   fallbackPromptText: '',
   freshPromptText: '',
+  independentPromptActivation: null,
   resolveFreshProblemPrompt: undefined,
   checkPending: false,
   checkResult: null,
@@ -77,6 +80,19 @@ const tutor = useLearnInSessionTutor({
   isOnline,
   client: props.client,
 })
+
+let lastIndependentActivationToken = 0
+watch(
+  () => props.independentPromptActivation,
+  (activation) => {
+    if (!activation || activation.token === lastIndependentActivationToken) return
+    lastIndependentActivationToken = activation.token
+    tutor.activateIndependentPrompt(activation.promptText, {
+      preserveDraft: activation.preserveDraft,
+    })
+  },
+  { immediate: true, flush: 'sync' },
+)
 
 const resolvedSubjectTitle = computed(() =>
   tutor.tutorContext.value?.subjectTitle || props.fallbackSubjectTitle,
@@ -116,6 +132,7 @@ async function handleCheckReasoning() {
       draftText: tutor.draftText.value,
       freshModeActive: tutor.freshModeActive.value,
       handoffToken: tutor.freshHandoffToken.value,
+      workingPhase: tutor.phase.value,
     })
   }
   finally {

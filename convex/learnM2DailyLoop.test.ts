@@ -1117,7 +1117,7 @@ describe('4 & 5. Misconception register (#20 isolation) & weekly review summary'
         userId: USER_A.tokenIdentifier,
         blueprintRevisionId: subj.blueprintRevisionId,
         objectiveId: subj.objectiveId,
-        kind: 'calibration',
+        kind: 'independent_application',
         attemptedAt: day1Start + 180_000,
         idempotencyKey: 'att-malformed',
         misconceptionTagsJson: '{not-valid-json',
@@ -2084,5 +2084,456 @@ describe('Stage B security, lineage & per-week cap regressions', () => {
     expect(completedItem.nextScheduledSession).toBeNull()
     expect(completedItem.weeklyAllocatedMinutes).toBe(30)
     expect(completedItem.weeklyUnallocatedMinutes).toBe(0)
+  })
+
+  test('M2 Exit Blocker 5: aggregates explicitly released ordinary post-seal opportunity-linked misconceptions while strictly excluding measurement, held-out, calibration, pilot, and unreleased/purged attempts', async () => {
+    const t = convexTest(schema, modules)
+    const subj = await seedSubjectGraph(t, USER_A, {
+      title: 'Thermodynamics',
+      objectiveTitle: 'Apply the First Law of Thermodynamics',
+    })
+    const DAY_MS = 24 * 60 * 60 * 1000
+    const dayStart = BASE_TIME - 2 * DAY_MS
+
+    await t.run(async (ctx) => {
+      const meas = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const baseOpp = (await ctx.db.get(meas.rows.learnAssessmentOpportunities))!
+      const baseResp = (await ctx.db.get(meas.rows.learnResponses))!
+      if (!('assessmentPins' in baseResp) || baseResp.assessmentPins.kind !== 'measurement' || !('scoringBinding' in baseResp)) {
+        throw new Error('Expected measurement fixture rows')
+      }
+
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: USER_A.tokenIdentifier,
+        studySessionId: subj.studySessionId,
+        studyPlanRevisionId: subj.studyPlanRevisionId,
+        blueprintRevisionId: subj.blueprintRevisionId,
+        objectiveId: subj.objectiveId,
+        revision: 1,
+        status: 'published',
+        inputDigest: 'sha256:thermo-input',
+        generatorVersion: 'learn-v2.session-content.v2',
+        createdAt: dayStart,
+        publishedAt: dayStart,
+      })
+
+      const sessionContextPins = {
+        kind: 'session' as const,
+        studyPlanId: subj.studyPlanId,
+        studyPlanRevisionId: subj.studyPlanRevisionId,
+        planRevision: 1,
+        planRecordRevision: 1,
+        studySessionId: subj.studySessionId,
+        sessionRevision: 1,
+        sessionContentId,
+        contentRevision: 1,
+        contentInputDigest: 'sha256:thermo-input',
+        generatorVersion: 'learn-v2.session-content.v2',
+      }
+      const sessionAppPins = {
+        kind: 'session_application' as const,
+        caseId: baseResp.assessmentPins.itemPins.caseId,
+        promptDigest: 'sha256:thermo-prompt',
+        rubricVersion: 'learn-v2.assessment.v2',
+        rubricDigest: 'sha256:thermo-rubric',
+        supportManifestDigest: 'sha256:thermo-support',
+      }
+
+      const seedSessionOpportunityAttempt = async (opts: {
+        tag: string
+        key: string
+        purposeKind: 'independent_application' | 'retained_transfer' | 'calibration'
+        phase: 'scored_fail' | 'scored_pass' | 'submitted_sealed'
+        postSealState: 'available' | 'pending' | 'purged' | 'missing'
+        pilotScoped?: true
+      }) => {
+        const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+          userId: USER_A.tokenIdentifier,
+          storageVersion: baseOpp.storageVersion,
+          createdAt: dayStart,
+          evidenceStatus: 'available',
+          scopeKind: 'v2',
+          learningVoidId: subj.learningVoidId,
+          blueprintRevisionId: subj.blueprintRevisionId,
+          objectiveId: subj.objectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: baseOpp.assessmentContractVersion,
+          assessmentContractDigest: baseOpp.assessmentContractDigest,
+          depth: 'working',
+          delayedCheckId: `delayed-check-${opts.key}`,
+          contextPins: sessionContextPins,
+          purpose: opts.purposeKind === 'independent_application'
+            ? { kind: 'independent_application' }
+            : opts.purposeKind === 'calibration'
+              ? { kind: 'calibration' }
+              : {
+                  kind: 'retained_transfer',
+                  basisAttemptId: await ctx.db.insert('masteryAttempts', {
+                    userId: USER_A.tokenIdentifier,
+                    blueprintRevisionId: subj.blueprintRevisionId,
+                    objectiveId: subj.objectiveId,
+                    kind: 'independent_application',
+                    attemptedAt: dayStart - DAY_MS,
+                    idempotencyKey: `basis-${opts.key}`,
+                  }),
+                  clock: {
+                    protocolVersion: 'learn-v2.delayed-check.v1',
+                    schedulingPolicyVersion: 'learn-v2.delayed-check.v1',
+                    anchorKind: 'independent_pass',
+                    anchorEventId: `anchor-${opts.key}`,
+                    anchorAt: dayStart - DAY_MS,
+                    timezone: 'UTC',
+                    dueLocalDate: '2026-12-12',
+                    horizonDays: 7 as const,
+                    dueAt: dayStart,
+                    openAt: dayStart,
+                    closeAt: dayStart + DAY_MS,
+                  },
+                },
+          assessmentPins: opts.purposeKind === 'independent_application'
+            ? sessionAppPins
+            : opts.purposeKind === 'calibration'
+              ? {
+                  kind: 'calibration' as const,
+                  caseId: sessionAppPins.caseId,
+                  promptDigest: sessionAppPins.promptDigest,
+                  assessmentContractVersion: baseOpp.assessmentContractVersion,
+                  assessmentContractDigest: baseOpp.assessmentContractDigest,
+                  supportManifestDigest: sessionAppPins.supportManifestDigest,
+                }
+              : baseResp.assessmentPins,
+          scoringBinding: baseOpp.scoringBinding,
+          phase: opts.phase,
+          revision: 2,
+          eligibilityPolicyVersion: baseOpp.eligibilityPolicyVersion,
+          operationalEligibility: 'eligible',
+          openAt: dayStart,
+          closeAt: dayStart + DAY_MS,
+          checkSequence: 0,
+          originalSlot: true,
+          ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+        })
+
+        const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+          userId: USER_A.tokenIdentifier,
+          storageVersion: baseOpp.storageVersion,
+          createdAt: dayStart,
+          learningVoidId: subj.learningVoidId,
+          idempotencyKeyHash: `sha256:receipt-${opts.key}`,
+          requestDigest: `sha256:req-${opts.key}`,
+          commandVersion: baseResp.responseContractVersion,
+          target: { assessmentOpportunityId: oppId },
+          result: { kind: 'rejected', reasonCode: 'unavailable' },
+          expiresAt: dayStart + DAY_MS,
+          ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+        })
+
+        const submissionId = await ctx.db.insert('learnResponses', {
+          userId: USER_A.tokenIdentifier,
+          storageVersion: baseResp.storageVersion,
+          createdAt: dayStart + 10_000,
+          evidenceStatus: 'available',
+          acceptedAt: dayStart + 10_000,
+          payloadDigest: `sha256:payload-${opts.key}`,
+          assistanceSnapshot: baseResp.assistanceSnapshot,
+          validitySnapshot: {
+            ...baseResp.validitySnapshot,
+            status: 'valid',
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          bodyAvailability: 'available',
+          currentEligibility: 'eligible',
+          responseContractVersion: baseResp.responseContractVersion,
+          disclosurePolicyVersion: baseResp.disclosurePolicyVersion,
+          receiptId,
+          scopeKind: 'v2',
+          learningVoidId: subj.learningVoidId,
+          blueprintRevisionId: subj.blueprintRevisionId,
+          objectiveId: subj.objectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: baseOpp.assessmentContractVersion,
+          assessmentContractDigest: baseOpp.assessmentContractDigest,
+          depth: 'working',
+          contextPins: sessionContextPins,
+          assessmentOpportunityId: oppId,
+          deliveryGrantId: meas.rows.learnAssessmentExposures,
+          assessmentPins: opts.purposeKind === 'independent_application'
+            ? sessionAppPins
+            : opts.purposeKind === 'calibration'
+              ? {
+                  kind: 'calibration' as const,
+                  caseId: sessionAppPins.caseId,
+                  promptDigest: sessionAppPins.promptDigest,
+                  assessmentContractVersion: baseOpp.assessmentContractVersion,
+                  assessmentContractDigest: baseOpp.assessmentContractDigest,
+                  supportManifestDigest: sessionAppPins.supportManifestDigest,
+                }
+              : baseResp.assessmentPins,
+          scoringBinding: baseResp.scoringBinding,
+          baselineEpoch: 'test-epoch.v1',
+          flow: 'v2_today',
+          ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+        })
+
+        const attemptId = await ctx.db.insert('masteryAttempts', {
+          userId: USER_A.tokenIdentifier,
+          blueprintRevisionId: subj.blueprintRevisionId,
+          objectiveId: subj.objectiveId,
+          kind: opts.purposeKind,
+          attemptedAt: dayStart + 15_000,
+          idempotencyKey: `attempt-${opts.key}`,
+          serverScorePercent: 60,
+          submissionId,
+          assessmentOpportunityId: oppId,
+          misconceptionTagsJson: JSON.stringify([opts.tag]),
+          criterionResultsJson: JSON.stringify([{ key: 'SECRET_CRIT', awarded: false }]),
+          ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+        })
+
+        await ctx.db.patch(oppId, {
+          submissionId,
+          authoritativeAttemptId: attemptId,
+        })
+
+        if (opts.postSealState === 'available') {
+          await ctx.db.insert('learnPostSealTeachingSources', {
+            userId: USER_A.tokenIdentifier,
+            storageVersion: baseOpp.storageVersion,
+            createdAt: dayStart + 16_000,
+            postSealStorageVersion: 'learn-v2.post-seal.v1',
+            learningVoidId: subj.learningVoidId,
+            assessmentOpportunityId: oppId,
+            submissionId,
+            attemptId,
+            sourceDependencyCount: 1,
+            evidenceStatus: 'available',
+            content: {
+              status: 'available',
+              payload: {
+                feedback: { tier: 'T0', text: 'Check the sign convention for work done by the gas.', citations: [] },
+                lesson: null,
+              },
+              publication: {
+                policyVersion: 'learn-v2.post-seal.v1',
+                payloadDigest: `sha256:ps-${opts.key}`,
+                sourceManifestDigest: 'sha256:thermo-support',
+                validationDigest: `sha256:val-${opts.key}`,
+                publishedAt: dayStart + 16_000,
+              },
+            },
+            ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+          })
+        }
+        else if (opts.postSealState === 'pending') {
+          await ctx.db.insert('learnPostSealTeachingSources', {
+            userId: USER_A.tokenIdentifier,
+            storageVersion: baseOpp.storageVersion,
+            createdAt: dayStart + 16_000,
+            postSealStorageVersion: 'learn-v2.post-seal.v1',
+            learningVoidId: subj.learningVoidId,
+            assessmentOpportunityId: oppId,
+            submissionId,
+            attemptId,
+            sourceDependencyCount: 0,
+            evidenceStatus: 'available',
+            content: { status: 'pending' },
+            ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+          })
+        }
+        else if (opts.postSealState === 'purged') {
+          await ctx.db.insert('learnPostSealTeachingSources', {
+            userId: USER_A.tokenIdentifier,
+            storageVersion: baseOpp.storageVersion,
+            createdAt: dayStart + 16_000,
+            postSealStorageVersion: 'learn-v2.post-seal.v1',
+            learningVoidId: subj.learningVoidId,
+            assessmentOpportunityId: oppId,
+            submissionId,
+            attemptId,
+            sourceDependencyCount: 1,
+            evidenceStatus: 'evidence_unavailable',
+            invalidatedAt: dayStart + 17_000,
+            content: {
+              status: 'purged',
+              reasonCode: 'evidence_unavailable',
+              purgedAt: dayStart + 17_000,
+            },
+            ...(opts.pilotScoped ? { pilotScoped: true } : {}),
+          })
+        }
+      }
+
+      // (a) Explicitly released ordinary post-seal independent_application attempt -> MUST BE AGGREGATED!
+      await seedSessionOpportunityAttempt({
+        tag: 'work_sign_convention_flip',
+        key: 'released-ordinary',
+        purposeKind: 'independent_application',
+        phase: 'scored_fail',
+        postSealState: 'available',
+      })
+
+      // (b) Unreleased / pending post-seal -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'UNRELEASED_PENDING_TAG',
+        key: 'pending-post-seal',
+        purposeKind: 'independent_application',
+        phase: 'scored_fail',
+        postSealState: 'pending',
+      })
+
+      // (c) Still sealed / unscored phase -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'STILL_SEALED_TAG',
+        key: 'sealed-unscored',
+        purposeKind: 'independent_application',
+        phase: 'submitted_sealed',
+        postSealState: 'available',
+      })
+
+      // (d) Purged post-seal -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'PURGED_POST_SEAL_TAG',
+        key: 'purged-post-seal',
+        purposeKind: 'independent_application',
+        phase: 'scored_fail',
+        postSealState: 'purged',
+      })
+
+      // (e) Missing post-seal release row -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'MISSING_POST_SEAL_TAG',
+        key: 'missing-post-seal',
+        purposeKind: 'independent_application',
+        phase: 'scored_fail',
+        postSealState: 'missing',
+      })
+
+      // (f) Held-out retained_transfer -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'HELD_OUT_RETAINED_TRANSFER_TAG',
+        key: 'held-out-retained',
+        purposeKind: 'retained_transfer',
+        phase: 'scored_fail',
+        postSealState: 'available',
+      })
+
+      // (g) Calibration opportunity -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'CALIBRATION_OPP_TAG',
+        key: 'calibration-opp',
+        purposeKind: 'calibration',
+        phase: 'scored_fail',
+        postSealState: 'available',
+      })
+
+      // (h) Pilot-scoped opportunity -> MUST STAY EXCLUDED!
+      await seedSessionOpportunityAttempt({
+        tag: 'PILOT_OPP_TAG',
+        key: 'pilot-opp',
+        purposeKind: 'independent_application',
+        phase: 'scored_fail',
+        postSealState: 'available',
+        pilotScoped: true,
+      })
+
+      // (i) Measurement cold & delayed attempts -> MUST STAY EXCLUDED!
+      const measurementBase = {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: meas.scope.blueprintRevisionId,
+        objectiveId: meas.scope.objectiveId,
+        attemptedAt: dayStart + 20_000,
+        serverScorePercent: 50,
+        submissionId: meas.rows.learnResponses,
+        assessmentOpportunityId: meas.rows.learnAssessmentOpportunities,
+        measurementStorage: {
+          version: 'learn-v2.measurement-storage.v1' as const,
+          scope: meas.scope,
+          assessmentOpportunityId: meas.rows.learnAssessmentOpportunities,
+          submissionId: meas.rows.learnResponses,
+          executionId: meas.rows.learnScoringExecutions,
+          itemPins: baseResp.assessmentPins.itemPins,
+          scoringBinding: baseResp.scoringBinding,
+          assistanceSnapshot: baseResp.assistanceSnapshot,
+          validitySnapshot: baseResp.validitySnapshot,
+          acceptedAt: dayStart + 19_000,
+          scoreCommittedAt: dayStart + 20_000,
+          requestedScorerModel: 'fixture-scorer',
+          returnedScorerModel: 'fixture-scorer',
+        },
+      }
+      await ctx.db.insert('masteryAttempts', {
+        ...measurementBase,
+        kind: 'measurement_cold',
+        idempotencyKey: 'attempt-measurement_cold',
+        misconceptionTagsJson: JSON.stringify(['MEASUREMENT_COLD_CANARY_TAG']),
+      })
+      await ctx.db.insert('masteryAttempts', {
+        ...measurementBase,
+        kind: 'measurement_delayed',
+        horizonDays: 7,
+        idempotencyKey: 'attempt-measurement_delayed',
+        misconceptionTagsJson: JSON.stringify(['MEASUREMENT_DELAYED_CANARY_TAG']),
+      })
+
+      // (j) Unlinked (no assessmentOpportunityId / submissionId) legacy retained_transfer and calibration attempts
+      //     carrying misconception tags MUST be excluded BEFORE branching on assessmentOpportunityId!
+      await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: subj.blueprintRevisionId,
+        objectiveId: subj.objectiveId,
+        kind: 'retained_transfer',
+        attemptedAt: dayStart + 25_000,
+        idempotencyKey: 'attempt-unlinked-retained-transfer',
+        serverScorePercent: 55,
+        misconceptionTagsJson: JSON.stringify(['UNLINKED_RETAINED_TRANSFER_CANARY_TAG']),
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: subj.blueprintRevisionId,
+        objectiveId: subj.objectiveId,
+        kind: 'calibration',
+        attemptedAt: dayStart + 30_000,
+        idempotencyKey: 'attempt-unlinked-calibration',
+        serverScorePercent: 45,
+        misconceptionTagsJson: JSON.stringify(['UNLINKED_CALIBRATION_CANARY_TAG']),
+      })
+    })
+
+    const asA = t.withIdentity(USER_A)
+    const reg = await asA.query(api.learnM2DailyLoop.getMisconceptionRegister, {})
+    expect(reg.enabled).toBe(true)
+    if (!reg.enabled) return
+    expect(reg.items.map(i => i.tag)).toEqual(['work_sign_convention_flip'])
+    expect(reg.items[0]).toMatchObject({
+      tag: 'work_sign_convention_flip',
+      recurrenceCount: 1,
+      objectiveId: subj.objectiveId,
+      learningVoidId: subj.learningVoidId,
+      status: 'active',
+    })
+
+    const review = await asA.query(api.learnM2DailyLoop.getWeeklyReviewSummary, { nowUtcMs: BASE_TIME })
+    expect(review.enabled).toBe(true)
+    if (!review.enabled) return
+    expect(review.summary.topRecurringMisconceptions.map(m => m.tag)).toEqual(['work_sign_convention_flip'])
+
+    const combined = JSON.stringify({ reg, review })
+    for (const forbidden of [
+      'UNRELEASED_PENDING_TAG',
+      'STILL_SEALED_TAG',
+      'PURGED_POST_SEAL_TAG',
+      'MISSING_POST_SEAL_TAG',
+      'HELD_OUT_RETAINED_TRANSFER_TAG',
+      'CALIBRATION_OPP_TAG',
+      'PILOT_OPP_TAG',
+      'MEASUREMENT_COLD_CANARY_TAG',
+      'MEASUREMENT_DELAYED_CANARY_TAG',
+      'UNLINKED_RETAINED_TRANSFER_CANARY_TAG',
+      'UNLINKED_CALIBRATION_CANARY_TAG',
+      'SECRET_CRIT',
+    ]) {
+      expect(combined).not.toContain(forbidden)
+    }
   })
 })

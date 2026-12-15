@@ -3,7 +3,9 @@ import type { Doc, Id } from './_generated/dataModel'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
-import { LEARN_DELAYED_DELIVERY_VERSION, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
+import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
+import { verifyPreApplicationFormativeTasks } from './lib/learnV2ApplicationAuthority'
+import { privacyDigest } from './lib/learnPrivacyDigest'
 import { getLiveFolder } from './lib/folderAncestry'
 import {
   isDownstreamPublicSourceWithdrawn,
@@ -14,6 +16,8 @@ import {
   LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
   LEARN_M2_TUTOR_POLICY_VERSION,
 } from '../shared/learn-m2-capabilities'
+import { LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION } from '../shared/learn-v2-assistance'
+import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import {
   PROVENANCE_TIER_LABELS,
   T2_REQUIRED_LABEL,
@@ -456,6 +460,75 @@ async function isSessionSealedAssessmentLocked(
     }
   }
   return false
+}
+
+async function loadSessionOpportunitiesBounded(
+  ctx: ReadCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+): Promise<{
+  overflow: boolean
+  opportunities: Doc<'learnAssessmentOpportunities'>[]
+  openIndependentOpportunities: Doc<'learnAssessmentOpportunities'>[]
+  sealedIndependentOpportunities: Doc<'learnAssessmentOpportunities'>[]
+}> {
+  const opportunities = new Map<Id<'learnAssessmentOpportunities'>, Doc<'learnAssessmentOpportunities'>>()
+  if (session.assessmentOpportunityId !== undefined) {
+    const direct = await ctx.db.get(session.assessmentOpportunityId)
+    if (!direct || direct.userId !== userId || hasStoredPilotScope(direct)) {
+      return {
+        overflow: true,
+        opportunities: [],
+        openIndependentOpportunities: [],
+        sealedIndependentOpportunities: [],
+      }
+    }
+    opportunities.set(direct._id, direct)
+  }
+
+  const bySession = await ctx.db
+    .query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
+    .take(MAX_ASSESSMENT_OPPORTUNITIES_SCAN + 1)
+  if (bySession.length > MAX_ASSESSMENT_OPPORTUNITIES_SCAN) {
+    return {
+      overflow: true,
+      opportunities: [],
+      openIndependentOpportunities: [],
+      sealedIndependentOpportunities: [],
+    }
+  }
+  for (const row of bySession) {
+    if (row.userId !== userId || hasStoredPilotScope(row)) {
+      return {
+        overflow: true,
+        opportunities: [],
+        openIndependentOpportunities: [],
+        sealedIndependentOpportunities: [],
+      }
+    }
+    opportunities.set(row._id, row)
+  }
+
+  const list = [...opportunities.values()]
+  const openIndependentOpportunities = list.filter(opp =>
+    opp.purpose.kind === 'independent_application'
+    && opp.submissionId === undefined
+    && opp.invalidatedAt === undefined
+    && opp.pilotLearnerCancelledAt === undefined
+    && (opp.phase === 'preparing' || opp.phase === 'ready' || opp.phase === 'test_open'),
+  )
+  const sealedIndependentOpportunities = list.filter(opp =>
+    opp.purpose.kind === 'independent_application'
+    && (opp.submissionId !== undefined || opp.phase === 'scored_pass' || opp.phase === 'scored_fail'),
+  )
+  return {
+    overflow: false,
+    opportunities: list,
+    openIndependentOpportunities,
+    sealedIndependentOpportunities,
+  }
 }
 
 async function loadActiveSafeBrief(
@@ -1447,6 +1520,80 @@ export const recordTutorInteraction = mutation({
 
     const now = Date.now()
     const nextTurnSequence = (latestSessionTurn?.turnSequence ?? 0) + 1
+
+    // Bind progressive-hint disclosure (H1–H4) atomically to assessment authority so no active
+    // independent application or legacy attempt can be classified as unassisted after tutor help.
+    if (args.action === 'progressive_hint' && hintTierDisclosed !== undefined) {
+      const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
+      if (oppState.overflow) {
+        throw new LearnAccessError('Session assessment opportunity scan exceeded bounded limit')
+      }
+      const nextAssistanceRevision = (session.assistanceRevision ?? 0) + 1
+      const supportKind = hintTierDisclosed === 4 ? 'answer_reveal' as const : 'progressive_hint' as const
+
+      if (oppState.openIndependentOpportunities.length > 0) {
+        for (const opp of oppState.openIndependentOpportunities) {
+          const opportunityCaseId = opp.assessmentPins.kind === 'measurement'
+            ? opp.assessmentPins.itemPins.caseId
+            : opp.assessmentPins.caseId
+          const canvasPins = opp.contextPins.kind === 'session' ? opp.contextPins.canvas : undefined
+          const projectionDigest = await privacyDigest({
+            kind: 'm2_tutor_progressive_hint',
+            studySessionId: session._id,
+            assessmentOpportunityId: opp._id,
+            stepKey,
+            attemptCycle: currentCycle,
+            turnSequence: nextTurnSequence,
+            hintTierDisclosed,
+          })
+          const receiptHash = await privacyDigest({
+            kind: 'm2_tutor_opportunity_assistance_receipt',
+            userId,
+            studySessionId: session._id,
+            assessmentOpportunityId: opp._id,
+            turnSequence: nextTurnSequence,
+            hintTierDisclosed,
+          })
+          await ctx.db.insert('learnAssessmentExposures', {
+            userId,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            serverTime: now,
+            learningVoidId: opp.learningVoidId,
+            blueprintRevisionId: opp.blueprintRevisionId,
+            objectiveId: opp.objectiveId,
+            studySessionId: session._id,
+            assessmentOpportunityId: opp._id,
+            ...(canvasPins ? { threadId: canvasPins.threadId, activityId: canvasPins.activityId } : {}),
+            caseId: opportunityCaseId,
+            purpose: 'teaching',
+            status: 'granted',
+            projectionDigest,
+            deliveryReceiptHash: receiptHash,
+            policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+            provenanceVersion: `learn-v2.opportunity-assistance.${supportKind}.r${nextAssistanceRevision}.v1`,
+            ...(opp.teachingExecutionRef ? { teachingExecutionRef: opp.teachingExecutionRef } : {}),
+          })
+        }
+        await patchLearnSession(ctx, session, {
+          assistanceRevision: nextAssistanceRevision,
+        })
+      }
+      else if (session.formativeStageState === undefined) {
+        await patchLearnSession(ctx, session, {
+          assistanceRevision: nextAssistanceRevision,
+          ...(hintTierDisclosed === 4
+            ? { answerRevealedAt: session.answerRevealedAt ?? now }
+            : { substantiveHintUsedAt: session.substantiveHintUsedAt ?? now }),
+        })
+      }
+      else {
+        await patchLearnSession(ctx, session, {
+          assistanceRevision: nextAssistanceRevision,
+        })
+      }
+    }
+
     const insertedId = await ctx.db.insert('learnSessionTutorTurns', {
       storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
       userId,
@@ -1555,6 +1702,39 @@ export const requestFreshIndependentProblem = mutation({
         throw new LearnAccessError(eligibility.message)
       }
       throw new Error(eligibility.message)
+    }
+
+    // Never advance tutor attemptCycle or clear contamination while a contaminated independent
+    // application remains open/unreplaced, already sealed, or blocked on unfinished formative work.
+    const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
+    if (oppState.overflow) {
+      throw new LearnAccessError('Session assessment opportunity scan exceeded bounded limit')
+    }
+    if (oppState.openIndependentOpportunities.length > 0) {
+      throw new Error('Active independent application must be replaced or closed before starting a fresh independent problem cycle (application_already_open)')
+    }
+    if (oppState.sealedIndependentOpportunities.length > 0 || session.formativeStageState?.sealed) {
+      throw new LearnAccessError('Independent application is already sealed for this session (application_already_sealed)')
+    }
+    if (session.formativeStageState !== undefined) {
+      if (!content) {
+        throw new Error('Complete required formative practice before opening a fresh independent problem (teaching_not_closed)')
+      }
+      const blocks = await ctx.db
+        .query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', userId).eq('sessionContentId', content._id))
+        .take(MAX_CONTENT_BLOCKS_SCAN + 1)
+      if (!blocks.length || blocks.length > MAX_CONTENT_BLOCKS_SCAN) {
+        throw new Error('Complete required formative practice before opening a fresh independent problem (teaching_not_closed)')
+      }
+      const formativeCheck = await verifyPreApplicationFormativeTasks(ctx, userId, session, content, blocks)
+      if (!formativeCheck.ok) {
+        if (formativeCheck.reasonCodes.includes('application_already_sealed')) {
+          throw new LearnAccessError('Independent application is already sealed for this session (application_already_sealed)')
+        }
+        throw new Error('Complete required formative practice before opening a fresh independent problem (teaching_not_closed)')
+      }
     }
 
     // Live canonical withdrawal verification on pinned sources and submission evidence links (G-01).

@@ -57,6 +57,7 @@ import {
   type MasteryRemedialCauseKind,
 } from '../../shared/learn-v2-mastery-v2'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isLearnM2TutorEnabled } from '../../shared/learn-m2-tutor'
 import { LEARN_V2_PREREQUISITE_LIMITS } from '../../shared/learn-v2-prerequisites'
 import {
   LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION,
@@ -755,7 +756,7 @@ export async function advanceOpenSessionResponseSlotPins(
   }
 }
 
-async function verifyPreApplicationFormativeTasks(
+export async function verifyPreApplicationFormativeTasks(
   ctx: ReadCtx,
   userId: string,
   session: Doc<'studySessions'>,
@@ -2178,6 +2179,21 @@ export async function readIndependentApplicationPromptForOwner(
       assistanceState = 'unknown'
     }
   }
+  if (assistanceState !== 'assisted' && opportunity.purpose.kind === 'independent_application') {
+    const tutorHints = await inspectActiveTutorHintsForOpportunity(
+      ctx,
+      userId,
+      session._id,
+      opportunity.openAt,
+      Date.now(),
+    )
+    if (tutorHints.hints.length > 0) {
+      assistanceState = 'assisted'
+    }
+    else if (tutorHints.overflow) {
+      assistanceState = 'unknown'
+    }
+  }
 
   return {
     status: 'available',
@@ -2747,6 +2763,48 @@ function parseAssistanceRevisionFromProvenance(provenanceVersion: string): numbe
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
 }
 
+const MAX_TUTOR_ASSISTANCE_TURNS_SCAN = 64
+
+async function inspectActiveTutorHintsForOpportunity(
+  ctx: ReadCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+  openAt: number,
+  acceptedAt: number,
+): Promise<{
+  overflow: boolean
+  hints: Array<{ occurredAt: number, supportKind: 'progressive_hint' | 'answer_reveal', turnId: Id<'learnSessionTutorTurns'> }>
+}> {
+  if (!isLearnM2TutorEnabled()) {
+    return { overflow: false, hints: [] }
+  }
+  const turns = await ctx.db
+    .query('learnSessionTutorTurns')
+    .withIndex('by_userId_and_studySessionId_and_turnSequence', q =>
+      q.eq('userId', userId).eq('studySessionId', studySessionId))
+    .order('desc')
+    .take(MAX_TUTOR_ASSISTANCE_TURNS_SCAN + 1)
+  if (turns.length > MAX_TUTOR_ASSISTANCE_TURNS_SCAN) {
+    return { overflow: true, hints: [] }
+  }
+  const hints: Array<{ occurredAt: number, supportKind: 'progressive_hint' | 'answer_reveal', turnId: Id<'learnSessionTutorTurns'> }> = []
+  for (const turn of turns) {
+    if (turn.createdAt > acceptedAt) continue
+    if (turn.action === 'fresh_independent_problem' && turn.createdAt <= openAt) {
+      break
+    }
+    if (turn.createdAt < openAt) continue
+    if (turn.action === 'progressive_hint') {
+      hints.push({
+        occurredAt: turn.createdAt,
+        supportKind: turn.hintTierDisclosed === 4 ? 'answer_reveal' : 'progressive_hint',
+        turnId: turn._id,
+      })
+    }
+  }
+  return { overflow: false, hints }
+}
+
 function mapOpportunityPhaseForDerivation(
   phase: Doc<'learnAssessmentOpportunities'>['phase'],
 ): 'teaching' | 'ready' | 'test_open' | 'submitted_sealed' | 'scoring_pending' | 'scored_pass' | 'scored_fail' | 'abandoned' | 'cancelled' | 'invalid' {
@@ -2843,6 +2901,36 @@ export async function sealPhaseDSubmissionAuthority(
         else {
           earliestHintAt = earliestHintAt === null ? exposure.serverTime : Math.min(earliestHintAt, exposure.serverTime)
         }
+      }
+    }
+  }
+
+  // Defense-in-depth: bind active M2 tutor progressive hints disclosed while this independent application
+  // was open so assisted attempts can NEVER be misclassified as unassisted even across reloads or resets.
+  if (opportunity.purpose.kind === 'independent_application' && opportunity.contextPins.kind === 'session') {
+    const tutorHints = await inspectActiveTutorHintsForOpportunity(
+      ctx,
+      userId,
+      opportunity.contextPins.studySessionId,
+      opportunity.openAt,
+      response.acceptedAt,
+    )
+    if (tutorHints.overflow) {
+      historyComplete = false
+    }
+    for (const hint of tutorHints.hints) {
+      events.push({
+        kind: 'substantive_support',
+        supportKind: hint.supportKind,
+        occurredAt: hint.occurredAt,
+        targetScope: 'this_opportunity',
+        deliveryRef: `m2-tutor-turn:${String(hint.turnId)}`,
+      })
+      if (hint.supportKind === 'answer_reveal') {
+        earliestRevealAt = earliestRevealAt === null ? hint.occurredAt : Math.min(earliestRevealAt, hint.occurredAt)
+      }
+      else {
+        earliestHintAt = earliestHintAt === null ? hint.occurredAt : Math.min(earliestHintAt, hint.occurredAt)
       }
     }
   }

@@ -866,6 +866,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       retryLastTutorAction: async () => false,
       requestFreshIndependentProblem: async () => false,
       retryFreshProblemPrompt: async () => false,
+      activateIndependentPrompt: () => false,
       returnToGuidedCase: () => {},
       openExitPanel: () => {},
       closeExitPanel: () => {},
@@ -1909,6 +1910,60 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     }
   }
 
+  function activateIndependentPrompt(
+    promptText: string,
+    opts: { preserveDraft?: boolean } = {},
+  ): boolean {
+    if (
+      disposed
+      || !enabled.value
+      || accessWithdrawn.value
+      || sealedAssessmentLocked.value
+      || tutorContext.value?.submissionEvidenceWithdrawn
+    ) {
+      return false
+    }
+    const cleanPrompt = promptText.trim()
+    if (!cleanPrompt) return false
+    const alreadySamePrompt = (loadedFreshPromptText.value?.trim() ?? '') === cleanPrompt
+    loadedFreshPromptText.value = cleanPrompt
+    lastDeliveredFreshPromptText.value = cleanPrompt
+    loadedFreshPromptBinding.value = {
+      sessionId: studySessionId.value,
+      stepKey: stepKey.value,
+      handoffToken: freshHandoffToken.value ?? '',
+      attemptCycle: stepState.value.attemptCycle,
+    }
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
+    const wasInFreshMode = freshModeActive.value
+    freshModeActive.value = true
+    activeTurnId.value = null
+    activeExplanationMode.value = null
+    revisionCheckpoints.value = []
+    phase.value = 'independent_check'
+    resumePhase.value = 'independent_check'
+    pendingTutorCommand = null
+
+    if (!opts.preserveDraft && !wasInFreshMode) {
+      if (draftText.value.trim().length > 0) {
+        preservedGuidedDraft.value = draftText.value
+      }
+      draftText.value = alreadySamePrompt && preservedFreshDraft.value !== null
+        ? preservedFreshDraft.value
+        : ''
+      if (!alreadySamePrompt) {
+        preservedFreshDraft.value = null
+      }
+      draftDirty.value = true
+      void flushWorkingState({ force: true })
+    }
+    liveAnnouncement.value = stepState.value.assistedAttemptContaminated
+      ? 'Independent application prompt open. Write a distinct response before checking.'
+      : 'Independent application prompt open. Solve this on your own before checking.'
+    return true
+  }
+
   function returnToGuidedCase() {
     if (!enabled.value || accessWithdrawn.value) return
     if (freshModeActive.value && draftText.value.trim().length > 0) {
@@ -2158,6 +2213,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     retryLastTutorAction,
     requestFreshIndependentProblem,
     retryFreshProblemPrompt,
+    activateIndependentPrompt,
     returnToGuidedCase,
     openExitPanel,
     closeExitPanel,

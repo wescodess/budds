@@ -4,6 +4,7 @@ import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpa
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { hasLearnSessionReflowAuthority } from './lib/learnV2FixedChecks'
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { sameStoredTeachingRef } from './lib/learnV2TeachingErrors'
 import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, projectLearnSessionState, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import {
   HAS_M2_DAILY_LOOP_CAPABILITIES,
@@ -59,12 +60,11 @@ const MAX_SESSION_DURATION_PADDING_MS = 24 * 60 * 60 * 1000
 const MAX_ATTEMPTS_SCAN = 256
 const MAX_RESOLUTIONS_SCAN = 256
 const MAX_MASTERY_RECORDS_SCAN = 256
+const MAX_POST_SEAL_SOURCE_LOOKUP = 1
 const SAFE_MISCONCEPTION_TAG_RE = /^[A-Za-z0-9._:/ -]{1,100}$/u
 const ALLOWED_MISCONCEPTION_ATTEMPT_KINDS = new Set<string | undefined>([
   undefined,
-  'calibration',
   'independent_application',
-  'retained_transfer',
 ])
 const MINUTE_MS = 60_000
 
@@ -854,13 +854,97 @@ async function aggregateOwnedMisconceptions(
     lastSeenAt: number
   }>()
 
+  const opportunityCache = new Map<Id<'learnAssessmentOpportunities'>, Doc<'learnAssessmentOpportunities'> | null>()
+  const isReleasedOrdinaryPostSealAttempt = async (attempt: Doc<'masteryAttempts'>): Promise<boolean> => {
+    // Strict fail-closed Standard #20 gate for opportunity-linked attempts:
+    // ONLY explicitly released ordinary post-seal independent_application attempts may surface tags.
+    // Measurement, held-out (retained_transfer), calibration, pilot, and unreleased/sealed/purged attempts stay excluded.
+    if (
+      attempt.kind !== 'independent_application'
+      || attempt.assessmentOpportunityId === undefined
+      || attempt.submissionId === undefined
+      || hasStoredPilotScope(attempt)
+      || ('measurementStorage' in attempt && attempt.measurementStorage !== undefined)
+    ) {
+      return false
+    }
+    let opportunity = opportunityCache.get(attempt.assessmentOpportunityId)
+    if (opportunity === undefined) {
+      opportunity = await ctx.db.get(attempt.assessmentOpportunityId)
+      opportunityCache.set(attempt.assessmentOpportunityId, opportunity)
+    }
+    if (
+      !opportunity
+      || opportunity.userId !== userId
+      || hasStoredPilotScope(opportunity)
+      || opportunity.purpose.kind !== 'independent_application'
+      || opportunity.assessmentPins.kind !== 'session_application'
+      || opportunity.contextPins.kind !== 'session'
+      || opportunity.assignmentId !== undefined
+      || opportunity.evidenceStatus !== 'available'
+      || opportunity.invalidatedAt !== undefined
+      || opportunity.pilotLearnerCancelledAt !== undefined
+      || (opportunity.phase !== 'scored_pass' && opportunity.phase !== 'scored_fail')
+      || opportunity.submissionId !== attempt.submissionId
+      || opportunity.authoritativeAttemptId !== attempt._id
+      || opportunity.objectiveId !== attempt.objectiveId
+      || !sameStoredTeachingRef(opportunity.teachingExecutionRef, attempt.teachingExecutionRef)
+    ) {
+      return false
+    }
+    const submission = await ctx.db.get(attempt.submissionId)
+    if (
+      !submission
+      || submission.userId !== userId
+      || hasStoredPilotScope(submission)
+      || submission.scopeKind !== 'v2'
+      || !('assessmentOpportunityId' in submission)
+      || submission.assessmentOpportunityId !== opportunity._id
+      || submission.assessmentPins.kind !== 'session_application'
+      || submission.evidenceStatus !== 'available'
+      || submission.invalidatedAt !== undefined
+      || submission.validitySnapshot.status !== 'valid'
+      || submission.currentEligibility !== 'eligible'
+      || !sameStoredTeachingRef(opportunity.teachingExecutionRef, submission.teachingExecutionRef)
+    ) {
+      return false
+    }
+    const postSealRows = await ctx.db
+      .query('learnPostSealTeachingSources')
+      .withIndex('by_userId_and_submissionId', q =>
+        q.eq('userId', userId).eq('submissionId', attempt.submissionId!))
+      .take(MAX_POST_SEAL_SOURCE_LOOKUP + 1)
+    if (postSealRows.length !== 1) return false
+    const postSeal = postSealRows[0]!
+    if (
+      postSeal.userId !== userId
+      || hasStoredPilotScope(postSeal)
+      || postSeal.assessmentOpportunityId !== opportunity._id
+      || postSeal.submissionId !== attempt.submissionId
+      || postSeal.attemptId !== attempt._id
+      || postSeal.evidenceStatus !== 'available'
+      || ('invalidatedAt' in postSeal && postSeal.invalidatedAt !== undefined)
+      || postSeal.content.status !== 'available'
+      || !sameStoredTeachingRef(opportunity.teachingExecutionRef, postSeal.teachingExecutionRef)
+    ) {
+      return false
+    }
+    return true
+  }
+
   for (const attempt of attemptsRaw) {
     if (hasStoredPilotScope(attempt)) continue
-    // Learn Standard #20 / G-03: Fail-closed allowlist — only ordinary formative/application attempts may surface tags.
+    // Learn Standard #20 / G-03: Fail-closed allowlist — exclude held-out retained_transfer,
+    // calibration, and measurement kinds BEFORE branching on assessmentOpportunityId.
+    // Only ordinary formative/application attempts (or explicitly released ordinary post-seal
+    // independent_application opportunity attempts) may surface tags.
     if (!ALLOWED_MISCONCEPTION_ATTEMPT_KINDS.has(attempt.kind)) continue
-    if (attempt.assessmentOpportunityId !== undefined || ('measurementStorage' in attempt && attempt.measurementStorage !== undefined)) continue
+    if ('measurementStorage' in attempt && attempt.measurementStorage !== undefined) continue
     const tags = parseSafeMisconceptionTagsJson(attempt.misconceptionTagsJson)
     if (tags.length === 0) continue
+    if (attempt.assessmentOpportunityId !== undefined || attempt.submissionId !== undefined) {
+      if (!(await isReleasedOrdinaryPostSealAttempt(attempt))) continue
+    }
     const objMeta = await resolveObjectiveMeta(attempt.objectiveId)
     if (!objMeta) continue
     if (options.learningVoidId && objMeta.learningVoidId !== options.learningVoidId) continue

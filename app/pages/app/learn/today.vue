@@ -93,8 +93,17 @@ useTodayCheckPresentation({
   firstPage: () => ordinaryAllowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
   nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
+const hasBlockingTodayGate = computed(() =>
+  Boolean(planPage.value || result.value?.status === 'blocked' || checkLock.value),
+)
 const showDailyLoopDesk = computed(() =>
-  Boolean(LEARN_M2_DAILY_LOOP_ENTRY_ENABLED && LearnM2DailyLoopEntry && !sessionActive.value),
+  Boolean(
+    LEARN_M2_DAILY_LOOP_ENTRY_ENABLED
+    && LearnM2DailyLoopEntry
+    && result.value
+    && !sessionActive.value
+    && !hasBlockingTodayGate.value,
+  ),
 )
 function handleDailyLoopStartSession(payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }) {
   if (!LEARN_M2_DAILY_LOOP_ENTRY_ENABLED) return
@@ -137,18 +146,25 @@ function leaveSession() {
   <main ref="todayRoot" class="min-h-full">
     <section v-if="checkingAccess" data-testid="learn-v2-today-access-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">Checking access…</p></section>
     <section v-else-if="!allowed" data-testid="learn-v2-today-denied" class="mx-auto max-w-2xl p-6"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">This learning experience is not available for this account.</p></section>
-    <component
-      :is="LearnM2DailyLoopEntry"
-      v-else-if="showDailyLoopDesk"
-      :enabled="LEARN_M2_DAILY_LOOP_ENTRY_ENABLED"
-      :allowed="allowed"
-      :checking-access="checkingAccess"
-      :today-session-title="candidate?.objectiveTitle ?? null"
-      :today-session-learning-void-id="candidate?.learningVoidId ?? null"
-      :today-session-id="candidate?.studySessionId ?? null"
-      @start-session="handleDailyLoopStartSession"
-      @open-subject-practice="handleDailyLoopOpenSubjectPractice"
-    />
+    <template v-else-if="showDailyLoopDesk">
+      <div v-if="listedPointers.length > 0" class="mx-auto max-w-4xl px-4 pt-4 sm:px-6">
+        <LearnV2MeasurementTodayChecks v-for="(envelope, index) in listedPointers" :key="index" :envelope />
+      </div>
+      <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-4xl px-4 pt-4 sm:px-6">
+        <LearnV2TodayPlanNotice :notice="plan" context="alongside" />
+      </div>
+      <component
+        :is="LearnM2DailyLoopEntry"
+        :enabled="LEARN_M2_DAILY_LOOP_ENTRY_ENABLED"
+        :allowed="allowed"
+        :checking-access="checkingAccess"
+        :today-session-title="candidate?.objectiveTitle ?? null"
+        :today-session-learning-void-id="candidate?.learningVoidId ?? null"
+        :today-session-id="candidate?.studySessionId ?? null"
+        @start-session="handleDailyLoopStartSession"
+        @open-subject-practice="handleDailyLoopOpenSubjectPractice"
+      />
+    </template>
     <template v-else-if="!result || result.status === 'pending'">
       <section data-testid="learn-v2-today-pending" class="mx-auto max-w-2xl p-6" aria-live="polite"><h1 class="text-2xl font-semibold">Today</h1><p class="mt-2 text-muted-foreground">{{ result?.reason ?? 'Preparing your study session…' }}</p><LearnV2MeasurementTodayChecks v-for="(envelope, index) in listedPointers" :key="index" class="mt-5" :envelope /></section>
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>

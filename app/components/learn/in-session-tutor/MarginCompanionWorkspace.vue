@@ -220,7 +220,9 @@ const promptStageLabel = computed(() => {
     return 'Source evidence withdrawn · Grounded tutor paused'
   }
   if (effectiveFreshModeActive.value) {
-    return `Independent check · Unassisted proof · ${pinnedCountPhrase.value}`
+    return props.stepState.assistedAttemptContaminated
+      ? `Independent application · Assisted step · ${pinnedCountPhrase.value}`
+      : `Independent check · Unassisted proof · ${pinnedCountPhrase.value}`
   }
   return `Guided practice · Grounded in ${pinnedCountPhrase.value}`
 })
@@ -243,8 +245,7 @@ const briefSummaryText = computed(() =>
 )
 
 const showAssistedPill = computed(() =>
-  !effectiveFreshModeActive.value
-  && !props.stepState.sealedAssessmentLocked
+  !props.stepState.sealedAssessmentLocked
   && !props.accessWithdrawn
   && props.stepState.assistedAttemptContaminated
   && props.stepState.currentHintTier > 0,
@@ -623,10 +624,12 @@ watch(
                 data-testid="mc-fresh-heading"
                 :class="`rounded font-inter text-xs font-medium text-foreground ${MC_FOCUS_RING}`"
               >
-                Fresh independent problem active
+                {{ stepState.assistedAttemptContaminated ? 'Independent application open' : 'Fresh independent problem active' }}
               </p>
               <p class="font-inter text-xs font-medium leading-[1.45] text-muted-foreground">
-                Hints are reset and unseen. Solving this on your own counts toward independent proof.
+                {{ stepState.assistedAttemptContaminated
+                  ? 'Review this authorized independent prompt and write a distinct response before checking. Earlier guided help remains recorded on this step.'
+                  : 'Hints are reset and unseen. Solving this on your own counts toward independent proof.' }}
               </p>
             </div>
           </div>
