@@ -1,0 +1,238 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { AlertTriangle, Check } from '@lucide/vue'
+import type { M3BillingInterval, M3BillingPlanTier } from '~~/shared/learn-m3-billing'
+import {
+  MAX_PORTFOLIO_SUBJECTS,
+  PROSPECTUS_BTN_GHOST,
+  PROSPECTUS_BTN_OUTLINE,
+  PROSPECTUS_BTN_PRIMARY,
+  PROSPECTUS_CITE_PILL,
+  PROSPECTUS_FOCUS_RING,
+  buildProspectusPricingTiers,
+  getMaxAnnualSavingsDollars,
+} from '~/utils/learn-m3-prospectus'
+
+const props = defineProps<{
+  billingInterval: M3BillingInterval
+  isSignedIn: boolean
+  checkingAccess: boolean
+  checkoutNotice: string | null
+}>()
+
+const emit = defineEmits<{
+  'update:billingInterval': [interval: M3BillingInterval]
+  'select-plan': [tier: M3BillingPlanTier]
+  'dismiss-checkout-notice': []
+}>()
+
+const tiers = computed(() => buildProspectusPricingTiers(props.billingInterval, props.isSignedIn))
+const maxAnnualSavings = getMaxAnnualSavingsDollars()
+
+function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean) {
+  if (props.checkingAccess || isCurrentFreeDefault) return
+  emit('select-plan', tier)
+}
+</script>
+
+<template>
+  <section
+    id="pricing-section"
+    aria-labelledby="pricing-heading"
+    data-testid="prospectus-pricing-section"
+    class="border-b border-border py-9 sm:py-13"
+  >
+    <div class="mx-auto w-full max-w-[1120px] px-3.5 sm:px-6">
+      <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
+        <div class="min-w-0">
+          <p class="font-inter text-xs font-medium text-muted-foreground">
+            Transparent pricing
+          </p>
+          <h2
+            id="pricing-heading"
+            class="mt-1 break-words text-2xl font-bold leading-tight tracking-tight text-foreground"
+          >
+            Monetize the harness, not token markup.
+          </h2>
+          <p class="mt-1.5 max-w-[60ch] break-words text-sm text-muted-foreground">
+            Pay for durable learning infrastructure—multi-subject scheduling, retention verification, calendar sync, MCP connectors, and transcripts. Keep your existing AI subscription or use open defaults.
+          </p>
+        </div>
+
+        <div
+          role="group"
+          aria-label="Billing interval"
+          data-testid="pricing-billing-switch"
+          class="inline-flex max-w-full flex-wrap items-center rounded-2xl border border-input bg-card p-1"
+        >
+          <button
+            type="button"
+            data-testid="billing-toggle-monthly"
+            :aria-pressed="billingInterval === 'monthly'"
+            class="inline-flex min-h-11 items-center justify-center rounded-xl px-3.5 py-2 font-inter text-xs font-medium transition-colors motion-reduce:transition-none"
+            :class="[
+              PROSPECTUS_FOCUS_RING,
+              billingInterval === 'monthly'
+                ? 'bg-primary font-semibold text-primary-foreground'
+                : 'text-muted-foreground hover:text-foreground',
+            ]"
+            @click="emit('update:billingInterval', 'monthly')"
+          >
+            Monthly
+          </button>
+          <button
+            type="button"
+            data-testid="billing-toggle-annual"
+            :aria-pressed="billingInterval === 'annual'"
+            class="inline-flex min-h-11 items-center justify-center rounded-xl px-3.5 py-2 font-inter text-xs font-medium transition-colors motion-reduce:transition-none"
+            :class="[
+              PROSPECTUS_FOCUS_RING,
+              billingInterval === 'annual'
+                ? 'bg-primary font-semibold text-primary-foreground'
+                : 'text-muted-foreground hover:text-foreground',
+            ]"
+            @click="emit('update:billingInterval', 'annual')"
+          >
+            Annual (Save up to ${{ maxAnnualSavings }})
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="checkoutNotice"
+        role="alert"
+        data-testid="pricing-checkout-notice"
+        class="mb-5 flex flex-wrap items-start justify-between gap-4 rounded-xl border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-card p-4 text-foreground"
+      >
+        <div class="flex min-w-0 flex-1 basis-56 items-start gap-2.5">
+          <AlertTriangle class="mt-0.5 size-5 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <div class="min-w-0 space-y-0.5">
+            <p class="font-semibold text-foreground">
+              Paid checkout is rolling out for beta accounts
+            </p>
+            <p class="break-words text-sm text-foreground">
+              {{ checkoutNotice }}
+            </p>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <NuxtLink
+            to="/app/learn"
+            data-testid="checkout-notice-desk-link"
+            :class="PROSPECTUS_BTN_OUTLINE"
+          >
+            Open Personal University desk
+          </NuxtLink>
+          <button
+            type="button"
+            data-testid="checkout-notice-dismiss"
+            :class="PROSPECTUS_BTN_GHOST"
+            @click="emit('dismiss-checkout-notice')"
+          >
+            Continue on Explorer ($0)
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 items-stretch gap-4.5 lg:grid-cols-3">
+        <article
+          v-for="tier in tiers"
+          :key="tier.plan.tier"
+          :data-testid="`pricing-tier-${tier.plan.tier}`"
+          class="flex min-w-0 flex-col gap-4 rounded-xl border bg-card p-5"
+          :class="tier.recommended ? 'border-input border-t-[3px] border-t-primary' : 'border-border'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-lg font-semibold text-foreground">
+              {{ tier.plan.fullTitle }}
+            </h3>
+            <span v-if="tier.recommended" :class="PROSPECTUS_CITE_PILL">
+              Recommended
+            </span>
+          </div>
+
+          <p class="break-words text-sm text-muted-foreground">
+            {{ tier.plan.tagline }}
+          </p>
+
+          <div>
+            <div class="flex flex-wrap items-baseline gap-1">
+              <span
+                class="text-[32px] font-bold leading-none tracking-tight tabular-nums text-foreground"
+                :data-testid="`pricing-price-${tier.plan.tier}`"
+              >
+                {{ tier.priceDisplay }}
+              </span>
+              <span
+                v-if="tier.periodDisplay"
+                class="text-sm text-muted-foreground"
+                :data-testid="`pricing-period-${tier.plan.tier}`"
+              >
+                {{ tier.periodDisplay }}
+              </span>
+            </div>
+            <p
+              class="mt-1 font-inter text-xs font-medium text-muted-foreground"
+              :data-testid="`pricing-note-${tier.plan.tier}`"
+            >
+              {{ tier.billingNote }}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            :data-testid="`pricing-cta-${tier.plan.tier}`"
+            :disabled="checkingAccess || tier.isCurrentFreeDefault"
+            :class="tier.recommended ? PROSPECTUS_BTN_PRIMARY : PROSPECTUS_BTN_OUTLINE"
+            @click="handleSelectPlan(tier.plan.tier, tier.isCurrentFreeDefault)"
+          >
+            <template v-if="checkingAccess">
+              Checking session…
+            </template>
+            <template v-else>
+              {{ isSignedIn ? tier.signedInCtaLabel : tier.guestCtaLabel }}
+            </template>
+          </button>
+
+          <p
+            class="border-y border-border py-2 font-inter text-xs font-medium tabular-nums text-muted-foreground"
+            :data-testid="`pricing-quota-${tier.plan.tier}`"
+          >
+            {{ tier.plan.maxActiveSubjects !== null ? `${tier.plan.maxActiveSubjects} active subjects` : `Up to ${tier.plan.effectivePortfolioSubjectCeiling} subjects` }}
+            · {{ tier.plan.dailyHostedTutorTurns }} hosted tutor turns/day
+            · {{ tier.plan.allowedHarnessLanes.length === 1 ? '1 built-in AI lane' : '4 AI lanes ($0 BYO-AI cost)' }}
+          </p>
+
+          <ul class="flex flex-1 flex-col gap-2.5">
+            <li
+              v-for="feature in tier.plan.features"
+              :key="feature"
+              class="flex items-start gap-2 text-sm leading-normal text-foreground"
+            >
+              <Check class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+              <span class="min-w-0 flex-1 break-words">{{ feature }}</span>
+            </li>
+          </ul>
+        </article>
+      </div>
+
+      <div
+        data-testid="pricing-footnote"
+        class="mt-5 flex flex-wrap items-start justify-between gap-x-5 gap-y-2.5 rounded-xl border border-border bg-background px-4 py-3.5"
+      >
+        <p class="font-inter text-xs font-medium text-muted-foreground">
+          <strong class="text-foreground">Metered top-up packs:</strong>
+          Add one-time $9 packs for extra Audio Overview hours or managed frontier compute anytime—no forced tier jumps.
+        </p>
+        <p class="font-inter text-xs font-medium text-muted-foreground">
+          <strong class="text-foreground">Teams &amp; Academies ($29/seat/mo):</strong>
+          Private verified tracks, cohort retention reporting, org BYOK, and Zero Data Retention (coming soon).
+        </p>
+        <p class="w-full font-inter text-xs font-medium text-muted-foreground" data-testid="pricing-ceiling-footnote">
+          <strong class="text-foreground">Portfolio ceiling:</strong>
+          Paid unlimited active subject tiers enforce the real {{ MAX_PORTFOLIO_SUBJECTS }}-subject active portfolio ceiling truthfully across scheduling and retention engines.
+        </p>
+      </div>
+    </div>
+  </section>
+</template>

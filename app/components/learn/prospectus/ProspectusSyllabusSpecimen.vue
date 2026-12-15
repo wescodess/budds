@@ -1,0 +1,175 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import {
+  PROSPECTUS_CADENCE_OPTIONS,
+  PROSPECTUS_CITE_PILL,
+  PROSPECTUS_FOCUS_RING,
+  PROSPECTUS_MASTERY_LADDER_RUNGS,
+  type ProspectusCadencePreset,
+  type ProspectusTrackCardView,
+} from '~/utils/learn-m3-prospectus'
+
+const props = defineProps<{
+  track: ProspectusTrackCardView
+  cadence: ProspectusCadencePreset
+  hintIndex: number
+}>()
+
+const emit = defineEmits<{
+  'update:cadence': [preset: ProspectusCadencePreset]
+  'update:hintIndex': [index: number]
+}>()
+
+const activeCadenceOption = computed(
+  () => PROSPECTUS_CADENCE_OPTIONS.find(option => option.id === props.cadence) ?? PROSPECTUS_CADENCE_OPTIONS[1]!,
+)
+
+const safeHintIndex = computed(() => {
+  const maxIndex = props.track.specimen.hintSteps.length - 1
+  if (!Number.isInteger(props.hintIndex) || props.hintIndex < 0) return 0
+  return Math.min(props.hintIndex, maxIndex)
+})
+
+const activeHintStep = computed(
+  () => props.track.specimen.hintSteps[safeHintIndex.value] ?? props.track.specimen.hintSteps[0],
+)
+</script>
+
+<template>
+  <aside
+    aria-label="Interactive syllabus specimen"
+    data-testid="prospectus-syllabus-specimen"
+    class="min-w-0 overflow-hidden rounded-xl border border-border bg-card"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3.5 sm:px-5">
+      <div class="min-w-0 flex-1 basis-40">
+        <p class="font-inter text-xs font-medium text-muted-foreground" data-testid="specimen-week-meta">
+          Syllabus specimen · Week 1 of {{ track.preview.cadence.estimatedWeeks }}
+        </p>
+        <p class="break-words text-base font-semibold text-foreground" data-testid="specimen-track-title">
+          {{ track.preview.title }}
+        </p>
+      </div>
+      <span :class="PROSPECTUS_CITE_PILL" data-testid="specimen-license-badge">
+        {{ track.licenseSummaryLine }}
+      </span>
+    </div>
+
+    <div class="flex min-w-0 flex-col gap-3.5 px-4 py-4 sm:px-5">
+      <div>
+        <p class="mb-1.5 font-inter text-xs font-medium text-muted-foreground">
+          Today’s session budget
+        </p>
+        <div
+          role="group"
+          aria-label="Session duration preview"
+          class="flex flex-wrap gap-1.5"
+        >
+          <button
+            v-for="option in PROSPECTUS_CADENCE_OPTIONS"
+            :key="option.id"
+            type="button"
+            :data-testid="`specimen-cadence-${option.id}`"
+            :aria-pressed="cadence === option.id"
+            class="inline-flex min-h-11 items-center justify-center rounded-lg border px-3 py-1.5 font-inter text-xs font-medium transition-colors motion-reduce:transition-none"
+            :class="[
+              PROSPECTUS_FOCUS_RING,
+              cadence === option.id
+                ? 'border-primary bg-primary/10 text-foreground'
+                : 'border-input bg-background text-muted-foreground hover:bg-secondary hover:text-foreground',
+            ]"
+            @click="emit('update:cadence', option.id)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+        <p
+          class="mt-1.5 font-inter text-xs font-medium text-muted-foreground"
+          data-testid="specimen-cadence-note"
+          aria-live="polite"
+        >
+          {{ activeCadenceOption.summaryNote }}
+        </p>
+      </div>
+
+      <div class="flex flex-col gap-1.5 rounded-r-lg border-l-2 border-primary bg-source-highlight px-3.5 py-3">
+        <span class="font-inter text-xs font-medium text-foreground" data-testid="specimen-passage-ref">
+          T0 excerpt format · {{ track.specimen.passageReference }}
+        </span>
+        <p
+          class="break-words font-mono text-[13px] leading-[1.54] text-foreground"
+          data-testid="specimen-passage-excerpt"
+        >
+          “{{ track.specimen.passageExcerpt }}”
+        </p>
+        <p class="font-inter text-xs font-medium text-muted-foreground" data-testid="specimen-provenance-disclosure">
+          {{ track.specimen.provenanceDisclosure }}
+        </p>
+      </div>
+
+      <div>
+        <p class="mb-1.5 font-inter text-xs font-medium text-muted-foreground">
+          Anti-sycophancy hint ladder (click to inspect)
+        </p>
+        <div
+          role="group"
+          aria-label="Progressive hint level"
+          class="flex flex-wrap gap-1.5"
+        >
+          <button
+            v-for="(step, idx) in track.specimen.hintSteps"
+            :key="step.levelCode"
+            type="button"
+            :data-testid="`specimen-hint-${step.levelCode.toLowerCase()}`"
+            :aria-pressed="safeHintIndex === idx"
+            class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border px-2.5 py-1.5 font-inter text-xs font-medium transition-colors motion-reduce:transition-none"
+            :class="[
+              PROSPECTUS_FOCUS_RING,
+              safeHintIndex === idx
+                ? 'border-primary bg-primary/10 text-foreground'
+                : 'border-input bg-background text-muted-foreground hover:bg-secondary hover:text-foreground',
+            ]"
+            @click="emit('update:hintIndex', idx)"
+          >
+            {{ step.buttonLabel }}
+          </button>
+        </div>
+        <div class="mt-2 space-y-1" aria-live="polite">
+          <p class="font-inter text-xs font-medium text-muted-foreground" data-testid="specimen-hint-heading">
+            {{ activeHintStep.stepHeading }}
+          </p>
+          <p class="break-words text-sm text-foreground" data-testid="specimen-hint-text">
+            {{ activeHintStep.guidanceText }}
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div
+      aria-label="Mastery ladder"
+      data-testid="prospectus-mastery-ladder"
+      class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border bg-background px-4 py-3 sm:px-5"
+    >
+      <template v-for="(rung, index) in PROSPECTUS_MASTERY_LADDER_RUNGS" :key="rung.id">
+        <span
+          class="inline-flex items-center gap-1.5 font-inter text-xs font-medium"
+          :class="rung.activeInSpecimen ? 'text-foreground' : 'text-muted-foreground'"
+        >
+          <span
+            aria-hidden="true"
+            class="inline-block size-[7px] rounded-full"
+            :class="rung.activeInSpecimen ? 'bg-primary' : 'bg-border'"
+          />
+          <span>{{ rung.label }}</span>
+        </span>
+        <span
+          v-if="index < PROSPECTUS_MASTERY_LADDER_RUNGS.length - 1"
+          aria-hidden="true"
+          class="font-inter text-xs text-muted-foreground"
+        >
+          →
+        </span>
+      </template>
+    </div>
+  </aside>
+</template>
