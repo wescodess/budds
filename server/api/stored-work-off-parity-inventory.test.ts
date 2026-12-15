@@ -145,6 +145,21 @@ const m3HarnessDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m3RemoteMcpDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+    reason: 'm3_remote_mcp_disabled',
+  },
+}
+
+const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
+  status: 404,
+  headers: { 'content-type': 'application/json' },
+  body: { statusCode: 404, stack: [] },
+}
+
 const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -205,11 +220,28 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
 }
 
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'Convex POST /learn-m3/mcp/bridge': {
+    status: 404,
+    headers: {
+      'cache-control': 'no-store',
+      'content-type': 'application/json; charset=utf-8',
+      'pragma': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    },
+    body: { error: 'not_found', error_description: 'Not found' },
+  },
+  'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
+  'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/tutor': {
     status: 404,
     headers: { 'content-type': 'application/json' },
     body: { statusCode: 404, stack: [] },
   },
+  'POST /api/mcp/oauth/authorize': m3RemoteMcpHttp404Outcome,
+  'POST /api/mcp/oauth/register': m3RemoteMcpHttp404Outcome,
+  'POST /api/mcp/oauth/revoke': m3RemoteMcpHttp404Outcome,
+  'POST /api/mcp/oauth/token': m3RemoteMcpHttp404Outcome,
+  'POST /api/mcp/v1': m3RemoteMcpHttp404Outcome,
   'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:createConcept': conceptIdentityDisabledOutcome,
@@ -244,6 +276,9 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM3HarnessFoundation:getHarnessPreferences': m3HarnessDisabledOutcome,
   'learnM3HarnessFoundation:listHarnessCredentialMetadata': m3HarnessDisabledOutcome,
   'learnM3HarnessFoundation:updateHarnessPreferences': m3HarnessDisabledOutcome,
+  'learnM3OAuth:createHarnessOAuthAuthorization': m3RemoteMcpDisabledOutcome,
+  'learnM3OAuth:listHarnessOAuthGrants': m3RemoteMcpDisabledOutcome,
+  'learnM3OAuth:revokeHarnessOAuthGrant': m3RemoteMcpDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

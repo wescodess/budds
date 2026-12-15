@@ -8,8 +8,11 @@ import { invokeRegistration, measuredModules, observeParityCase, type Owner } fr
 import { now, prepareRegistrationArgs, seedRegistration, userId, type Validator } from './registration-parity-inputs'
 import { convexModules, type getRegistrations } from './registration-parity-scope'
 
-const nitroHandlers = import.meta.glob(['../../../server/{api,routes}/**/*.{ts,js,mjs,mts,cts,cjs,tsx,jsx}',
-  '!../../../server/**/*.test.*'])
+const nitroHandlers = import.meta.glob([
+  '../../../server/{api,routes}/**/*.{ts,js,mjs,mts,cts,cjs,tsx,jsx}',
+  '../../../server/routes/.well-known/*.{ts,js,mjs,mts,cts,cjs,tsx,jsx}',
+  '!../../../server/**/*.test.*',
+])
 type Registration = Awaited<ReturnType<typeof getRegistrations>>['registrations'][number]
 const tables = Object.keys(schema.tables) as (keyof typeof schema.tables)[]
 const moduleTraces = measuredModules(convexModules)

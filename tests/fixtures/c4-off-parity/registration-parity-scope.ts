@@ -24,7 +24,7 @@ function tableFingerprints() {
 
 function readSources(): SourceMap {
   return Object.fromEntries(['convex', 'server', 'shared', 'app/utils'].flatMap(directory =>
-    ts.sys.readDirectory(join(root, directory), extensions, ['_generated', '**/*.test.*', '**/*.d.ts'], ['**/*'])
+    ts.sys.readDirectory(join(root, directory), extensions, ['_generated', '**/*.test.*', '**/*.d.ts'], ['**/*', 'routes/.well-known/**/*'])
       .map(file => [relative(root, file), readFileSync(file, 'utf8')]),
   ))
 }

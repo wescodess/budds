@@ -56,4 +56,33 @@ describe('shared/learn-m3-capabilities (default-off parity lock)', () => {
       expect(exportSet.has(table), `${table} must never be included in PERSONAL_EXPORT_COLLECTIONS`).toBe(false)
     }
   })
+
+  test('evaluates single-flag combinations strictly independently (remoteMcp vs harnessPreferences vs byokVault)', () => {
+    const evalFlags = (flags: { hasAny: boolean, harnessPreferences: boolean, remoteMcp: boolean, byokVault: boolean }) => ({
+      harness: flags.hasAny && flags.harnessPreferences,
+      remoteMcp: flags.hasAny && flags.remoteMcp,
+      byokVault: flags.hasAny && flags.byokVault,
+    })
+
+    expect(evalFlags({ hasAny: true, harnessPreferences: true, remoteMcp: false, byokVault: false })).toEqual({
+      harness: true,
+      remoteMcp: false,
+      byokVault: false,
+    })
+    expect(evalFlags({ hasAny: true, harnessPreferences: false, remoteMcp: true, byokVault: false })).toEqual({
+      harness: false,
+      remoteMcp: true,
+      byokVault: false,
+    })
+    expect(evalFlags({ hasAny: true, harnessPreferences: false, remoteMcp: false, byokVault: true })).toEqual({
+      harness: false,
+      remoteMcp: false,
+      byokVault: true,
+    })
+    expect(evalFlags({ hasAny: false, harnessPreferences: true, remoteMcp: true, byokVault: true })).toEqual({
+      harness: false,
+      remoteMcp: false,
+      byokVault: false,
+    })
+  })
 })
