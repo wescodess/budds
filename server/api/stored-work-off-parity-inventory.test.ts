@@ -13,6 +13,7 @@ import { LEARN_M2_TRANSCRIPT_VERSION } from '../../shared/learn-m2-transcript-ex
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION, LEARN_M2_EXPANDING_MAPS_POLICY_VERSION, LEARN_M2_TUTOR_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
+import { LEARN_M3_HARNESS_POLICY_VERSION } from '../../shared/learn-m3-capabilities'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -135,6 +136,15 @@ const m2TutorDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m3HarnessDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+    reason: 'm3_harness_disabled',
+  },
+}
+
 const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -230,6 +240,10 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM2Tutor:getSessionTutorContext': m2TutorDisabledOutcome,
   'learnM2Tutor:recordTutorInteraction': m2TutorDisabledOutcome,
   'learnM2Tutor:requestFreshIndependentProblem': m2TutorDisabledOutcome,
+  'learnM3HarnessFoundation:getHarnessCredentialMetadata': m3HarnessDisabledOutcome,
+  'learnM3HarnessFoundation:getHarnessPreferences': m3HarnessDisabledOutcome,
+  'learnM3HarnessFoundation:listHarnessCredentialMetadata': m3HarnessDisabledOutcome,
+  'learnM3HarnessFoundation:updateHarnessPreferences': m3HarnessDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

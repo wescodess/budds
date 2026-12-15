@@ -16,6 +16,7 @@ import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
 import { drainM2DailyLoopForAccountDeletion } from './learnM2DailyLoop'
+import { drainM3HarnessForAccountDeletion } from './learnM3HarnessFoundation'
 import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
@@ -929,6 +930,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasM2DailyLoopRecords === true) {
     const drainedM2 = await drainM2DailyLoopForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
     if (drainedM2 > 0) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasM3HarnessRecords === true) {
+    const drainedM3 = await drainM3HarnessForAccountDeletion(ctx, userRow._id, DELETE_BATCH_SIZE)
+    if (drainedM3.deleted > 0 || drainedM3.hasMore) {
       await continuePhase(ctx, job)
       return
     }

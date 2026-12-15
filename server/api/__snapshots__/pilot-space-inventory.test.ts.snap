@@ -492,6 +492,18 @@ learnM2Tutor
   recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
+learnM3HarnessFoundation
+  getHarnessCredentialMetadata [shared guard]
+  getHarnessPreferences [shared guard]
+  internalDrainOwnerM3HarnessBatch [shared guard]
+  internalGetOwnerCredentialMetadataByKeyId [shared guard]: keyId -> identifier or key
+  internalGetOwnerPreferences [shared guard]
+  internalListOwnerCredentialMetadata [shared guard]
+  internalStoreEncryptedCredential [shared guard]: keyId -> identifier or key
+  internalUpsertOwnerPreferences [shared guard]
+  listHarnessCredentialMetadata [shared guard]
+  updateHarnessPreferences [shared guard]
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
