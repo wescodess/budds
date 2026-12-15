@@ -497,11 +497,14 @@ const MONGODB_SECURITY_OVERRIDE_VERSION = '7.8.0'
 
 const UNUSED_SECURITY_OVERRIDES = Object.freeze({
   [MONGODB_SECURITY_OVERRIDE_KEY]: MONGODB_SECURITY_OVERRIDE_VERSION,
+  'semver@>=6.0.0 <6.3.2': '6.3.2',
+  'semver@>=7.0.0 <7.8.6': '7.8.6',
 } as const)
 
 const UNUSED_SECURITY_OVERRIDE_PACKAGE_PATTERNS = [
   /\bmongodb\b/,
   /@better-auth\/mongo-adapter/,
+  /\bsemver\b/,
 ] as const
 
 const MONGODB_OPTIONAL_PEER_PACKAGES = new Set([
@@ -936,8 +939,8 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const normalizedLock = stripIsolatedLockfileEntries(currentLock, hasMongodbOverride)
   expect(createHash('sha256').update(expectedLock).digest('hex'), `${route}: pre-linkedom/convex update lock`)
     .toBe('df18fcbaec75961bf052ad155e0511b9a4b191d782e019bdb8a8eadc54d27475')
-  expect(createHash('sha256').update(normalizedLock).digest('hex'), `${route}: linkedom 0.18.13 + convex 1.48.0 lock`)
-    .toBe('58212699d00230b2a0aab6e197b168ccb55b3905fdb99335d372883edd0ef019')
+  expect(createHash('sha256').update(normalizedLock).digest('hex'), `${route}: linkedom 0.18.13 + convex 1.48.0 + semver 6.3.2/7.8.6 lock`)
+    .toBe('2d4f2f644730bb6755c4343d6ccbe8cbb36fc36bfb6698bde171dc015b60faa7')
 
   const selfTestPath = fileURLToPath(import.meta.url)
   const nuxtRuntimeFiles = [
