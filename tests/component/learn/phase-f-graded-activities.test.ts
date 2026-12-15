@@ -954,6 +954,13 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
 
     it('retains keyboard focus on the feedback withdrawal notice when feedback and lesson share a sourceRef while Guided Review is closed', async () => {
       const client = createMockClient({
+        getPostSealTeaching: vi.fn(async () => makePostSealTeaching({
+          lesson: {
+            tier: 'T0',
+            paragraphs: ['Higher heat first increases collision frequency before unfolding the enzyme active site.'],
+            citations: [{ sourceRef: 'src_bio_notes_1', label: 'Biology notes: Enzymes and temperature' }],
+          },
+        })),
         getPostSealCitationSource: vi.fn(async () => ({
           version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
           status: 'unavailable',
@@ -986,6 +993,7 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
 
       const withdrawnNotice = wrapper.get('[data-testid="phase-f-citation-withdrawn"]').element
       expect(wrapper.vm.controller.guidedReviewOpen.value).toBe(false)
+      expect(wrapper.vm.controller.lessonSuppressedNotice.value).toBeTruthy()
       expect(document.activeElement).toBe(withdrawnNotice)
       wrapper.unmount()
     })
