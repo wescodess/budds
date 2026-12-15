@@ -277,6 +277,15 @@ export function assertCombinedCodeSandboxHeadingClean(
         assertWasmSandboxStandard20Clean(pairSpaced, `${label} (pair ${i}-${j})`)
         assertMicroLabStandard20Clean(pairCompact, `${label} (compact pair ${i}-${j})`)
         assertWasmSandboxStandard20Clean(pairCompact, `${label} (compact pair ${i}-${j})`)
+
+        for (let k = j + 1; k < present.length; k++) {
+          const tripleSpaced = `${present[i]!} ${present[j]!} ${present[k]!}`
+          const tripleCompact = `${present[i]!}${present[j]!}${present[k]!}`
+          assertMicroLabStandard20Clean(tripleSpaced, `${label} (triple ${i}-${j}-${k})`)
+          assertWasmSandboxStandard20Clean(tripleSpaced, `${label} (triple ${i}-${j}-${k})`)
+          assertMicroLabStandard20Clean(tripleCompact, `${label} (compact triple ${i}-${j}-${k})`)
+          assertWasmSandboxStandard20Clean(tripleCompact, `${label} (compact triple ${i}-${j}-${k})`)
+        }
       }
     }
   }

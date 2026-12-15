@@ -911,7 +911,53 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       expect(w3.get('[data-testid="code-sandbox-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
       expect(w3.text()).not.toContain('Review grading')
 
-      // 4. Tainted starterCode / seedFixture rejected with zero leaked sentinel
+      // 4. Three-field display-sequence split (subjectTitle -> title -> prompt with benign summary)
+      //    MUST fail closed on available, live-withdrawn, AND pre-projected suppressed inputs
+      const splitTriple = buildRightsDependentTemplate('wasm-python-moving-average', 'T1')
+      splitTriple.title = 'answer'
+      splitTriple.summary = 'Practice moving averages.'
+      splitTriple.prompt = 'is B for this exercise.'
+
+      const gateTripleAvailable = evaluateCodeSandboxTemplateGate(splitTriple, [], 'The correct')
+      expect(gateTripleAvailable.status).toBe('unavailable')
+      expect(gateTripleAvailable.unavailableReason).toBe('disclosure_rejected')
+      expect(gateTripleAvailable.sandboxTemplate).toBeNull()
+      expect(gateTripleAvailable.projection).toBeNull()
+
+      const gateTripleWithdrawn = evaluateCodeSandboxTemplateGate(
+        splitTriple,
+        [splitTriple.sourceDependencies[0]!.canonicalUrl],
+        'The correct',
+      )
+      expect(gateTripleWithdrawn.status).toBe('unavailable')
+      expect(gateTripleWithdrawn.unavailableReason).toBe('disclosure_rejected')
+      expect(gateTripleWithdrawn.sandboxTemplate).toBeNull()
+
+      const suppressedBase = projectSafeWasmLabTemplate(splitTriple, [
+        splitTriple.sourceDependencies[0]!.canonicalUrl,
+      ])
+      const pollutedTripleSuppressed = {
+        ...suppressedBase,
+        title: 'answer',
+        summary: 'Practice moving averages.',
+        prompt: 'is B for this exercise.',
+      }
+      const gateTriplePreProjected = evaluateCodeSandboxTemplateGate(pollutedTripleSuppressed, null, 'The correct')
+      expect(gateTriplePreProjected.status).toBe('unavailable')
+      expect(gateTriplePreProjected.unavailableReason).toBe('disclosure_rejected')
+      expect(gateTriplePreProjected.sandboxTemplate).toBeNull()
+
+      const wTriple = mountSandbox({
+        template: splitTriple,
+        subjectTitle: 'The correct',
+        withdrawnCanonicalUrls: [],
+      })
+      expect(wTriple.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wTriple.get('[data-testid="code-sandbox-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wTriple.text()).not.toContain('The correct')
+      expect(wTriple.text()).not.toContain('is B for this exercise')
+
+      // 5. Tainted starterCode / seedFixture rejected with zero leaked sentinel
       const taintedCode = cloneReferenceTemplate('wasm-python-moving-average')
       taintedCode.starterCode = 'rubricCriteria = "SENTINEL_CODE_LEAK_7712"\nprint(rubricCriteria)'
       const w4 = mountSandbox({ template: taintedCode })
