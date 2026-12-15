@@ -25,6 +25,17 @@ function hasNoStoreCacheControl(response) {
     .some(directive => directive.trim().toLowerCase().split('=')[0].trim() === 'no-store')
 }
 
+function isExcludedPathname(rawPathname) {
+  if (EXCLUDED_PATH_PATTERN.test(rawPathname)) return true
+  try {
+    const decoded = decodeURIComponent(rawPathname)
+    return EXCLUDED_PATH_PATTERN.test(decoded)
+  } catch {
+    // Fail closed on malformed percent-encoding so requests are never cached.
+    return true
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION).then(cache => cache.addAll(APP_SHELL_ASSETS)),
@@ -53,7 +64,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
 
-  const isExcludedPath = EXCLUDED_PATH_PATTERN.test(url.pathname)
+  const isExcludedPath = isExcludedPathname(url.pathname)
 
   if (request.mode === 'navigate') {
     const isLearnSection = !isExcludedPath && LEARN_SECTION_PATTERN.test(url.pathname)
@@ -115,7 +126,15 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith((async () => {
     const cached = await caches.match(request, { cacheName: CACHE_VERSION })
-    if (cached && !hasNoStoreCacheControl(cached)) return cached
+    if (cached) {
+      if (!hasNoStoreCacheControl(cached)) return cached
+      try {
+        const cache = await caches.open(CACHE_VERSION)
+        await cache.delete(request)
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
 
     const response = await fetch(request)
     if (response.ok && !hasNoStoreCacheControl(response)) {

@@ -311,4 +311,35 @@ describe('public/sw.js rights-dependent Learn offline exclusion', () => {
     expect(sectionStore.entries.has(`${ORIGIN}/app/folders/f1/learn/c1/s2`)).toBe(false)
     expect(sectionStore.entries.has(`${ORIGIN}/app/folders/f1/learn/c1/s22`)).toBe(true)
   })
+
+  test('excludes percent-encoded /api/** and /app/learn/** paths (and malformed encodings) from static asset caching', async () => {
+    const sw = createSwHarness(async req => new Response(`payload:${req.url}`, { status: 200 }))
+    await sw.dispatchLifecycle('install')
+
+    for (const [path, destination] of [
+      ['/%41pi/audio-overview/media/a1', 'image'],
+      ['/app/%6Cearn/today', 'script'],
+      ['/app/%4Cearn/void_1/sessions/s1', 'style'],
+      ['/app/%E0%A4%A/today', 'script'],
+    ] as const) {
+      const res = await sw.dispatchFetch(path, { destination })
+      expect(res.intercepted).toBe(false)
+      expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}${path}`)).toBe(false)
+    }
+  })
+
+  test('purges pre-existing no-store static cache entry before fetching even when offline', async () => {
+    const sw = createSwHarness(async () => {
+      throw new Error('Offline')
+    })
+    await sw.dispatchLifecycle('install')
+    const shellCache = await sw.caches.open('budds-shell-v1')
+    await shellCache.put(
+      new Request(`${ORIGIN}/_nuxt/private.js`),
+      new Response('secret', { status: 200, headers: { 'Cache-Control': 'private, no-store' } }),
+    )
+
+    await expect(sw.dispatchFetch('/_nuxt/private.js', { destination: 'script' })).rejects.toThrow('Offline')
+    expect(sw.caches.stores.get('budds-shell-v1')?.entries.has(`${ORIGIN}/_nuxt/private.js`)).toBe(false)
+  })
 })
