@@ -135,7 +135,7 @@ watch(
     if (nextState === 'suppressed') {
       suppressedHeadingRef.value?.focus()
     }
-    else if (nextState === 'pending_access') {
+    else if (nextState === 'pending_access' || nextState === 'unavailable' || nextState === 'empty') {
       mainHeadingRef.value?.focus()
     }
   },

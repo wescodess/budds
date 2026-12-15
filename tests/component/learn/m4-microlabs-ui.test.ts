@@ -493,6 +493,40 @@ describe('M4-03 Declarative Tier 2 Micro-Labs UI (Quiet Void Sheet)', () => {
       expect(result.template?.sourceDependencies).toEqual([])
       expect(result.template?.suppressionNotice).toBe(MICROLAB_WITHDRAWN_SUPPRESSION_NOTICE)
     })
+
+    it('clears source-derived liveAnnouncement on ready -> pending_access -> suppressed and across same-labId revisions (G-01)', async () => {
+      const template = buildRightsDependentTemplate('T1', 'bfs-queue-traversal')
+      const wrapper = mountSheet({ template, checkingAccess: false, withdrawnCanonicalUrls: [] })
+      const liveRegion = wrapper.get('[data-testid="microlab-live-region"]')
+
+      // Step forward in ready state so liveAnnouncement holds source-derived step label text
+      await wrapper.get('[data-testid="microlab-stepper-next"]').trigger('click')
+      expect(liveRegion.text()).toContain('Step 2 of')
+      const stepLabelAnnouncement = liveRegion.text()
+
+      // Enter pending_access -> then trigger canonical rights withdrawal
+      await wrapper.setProps({ checkingAccess: true })
+      expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('pending_access')
+
+      await wrapper.setProps({
+        withdrawnCanonicalUrls: [template.sourceDependencies[0]!.canonicalUrl],
+      })
+      expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('suppressed')
+      expect(liveRegion.text()).toBe(MICROLAB_WITHDRAWN_SUPPRESSION_NOTICE)
+      expect(liveRegion.text()).not.toContain('Step 2 of')
+      expect(liveRegion.text()).not.toBe(stepLabelAnnouncement)
+
+      // Clear withdrawal and apply a same-labId content revision -> liveAnnouncement resets cleanly
+      const revised = buildRightsDependentTemplate('T1', 'bfs-queue-traversal')
+      revised.title = 'Breadth-First Search Queue Order (Revised)'
+      await wrapper.setProps({
+        checkingAccess: false,
+        withdrawnCanonicalUrls: [],
+        template: revised,
+      })
+      expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('ready')
+      expect(liveRegion.text()).toBe('')
+    })
   })
 
   describe('Learn Standard #20 Structural Isolation across primary, secondary, and split fields (G-03)', () => {

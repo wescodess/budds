@@ -100,6 +100,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
     monteCarloOverrides.value = null
     discreteBayesOverrides.value = null
     showAccessibleFallback.value = false
+    liveAnnouncement.value = ''
   }
 
   function wipeAllClientState(): void {
@@ -158,6 +159,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
     monteCarloOverrides.value = null
     discreteBayesOverrides.value = null
     showAccessibleFallback.value = false
+    liveAnnouncement.value = ''
 
     if (spec.engine === 'curve_slider_plotter') {
       const defaults: Record<string, number> = {}
@@ -252,7 +254,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
       templateFingerprint.value = nextFingerprint
       lastAppliedFingerprint = nextFingerprint
       lifecycle.value = 'suppressed'
-      if (transitioning && lastLifecycle === 'ready') {
+      if (transitioning && (lastLifecycle === 'ready' || lastLifecycle === 'pending_access')) {
         liveAnnouncement.value = MICROLAB_WITHDRAWN_SUPPRESSION_NOTICE
       }
       lastLifecycle = 'suppressed'
