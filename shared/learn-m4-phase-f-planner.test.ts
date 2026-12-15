@@ -424,10 +424,18 @@ describe('Part A: Frozen Next-Move Planner (ADR-0015)', () => {
     const forbiddenPayloads: unknown[] = [
       { ...makeSnapshot(), answerKey: 'x = 2' },
       { ...makeSnapshot(), answerKeys: ['x = 2'] },
+      { ...makeSnapshot(), expectedAnswer: 'x = 2' },
+      { ...makeSnapshot(), expectedAnswers: ['x = 2'] },
+      { ...makeSnapshot(), correctAnswer: 'x = 2' },
+      { ...makeSnapshot(), correctAnswers: ['x = 2'] },
+      { ...makeSnapshot(), modelAnswer: 'x = 2' },
+      { ...makeSnapshot(), modelAnswers: ['x = 2'] },
       { ...makeSnapshot(), gradingCriteria: ['must show vertex'] },
       { ...makeSnapshot(), gradingCriterion: 'must show vertex' },
       { ...makeSnapshot(), scoringCriterion: 'complete the square' },
+      { ...makeSnapshot(), scoringCriteria: ['complete the square'] },
       { ...makeSnapshot(), rubricCriterion: 'states axis' },
+      { ...makeSnapshot(), rubricCriteria: ['states axis'] },
       { ...makeSnapshot(), criterion: 'exact match' },
       { ...makeSnapshot(), criteria: ['exact match'] },
       { ...makeSnapshot(), criterionResult: 'pass' },
@@ -435,23 +443,42 @@ describe('Part A: Frozen Next-Move Planner (ADR-0015)', () => {
       { ...makeSnapshot(), criterionKey: 'crit-1' },
       { ...makeSnapshot(), criteriaKey: 'crit-1' },
       { ...makeSnapshot(), essentialCriterionKey: 'crit-1' },
+      { ...makeSnapshot(), weight: 0.5 },
       { ...makeSnapshot(), weights: [0.5, 0.5] },
       { ...makeSnapshot(), tolerance: 0.01 },
       { ...makeSnapshot(), tolerances: [0.01] },
       { ...makeSnapshot(), rubric: { pass: 80 } },
+      { ...makeSnapshot(), rubrics: [{ pass: 80 }] },
       { ...makeSnapshot(), heldOutPrompt: 'Unseen exam item' },
       { ...makeSnapshot(), modelSolution: 'Complete the square' },
       { conceptId: 'concept-1', note: 'answer_key: x=4' },
       { conceptId: 'concept-1', note: 'Embedded {"rubricCriteria": ["step1"]}' },
       { conceptId: 'concept-1', note: 'The correct answer is 42' },
-      { conceptId: 'concept-1', note: 'Use criterion and weights with tolerance 0.05' },
-      { conceptId: 'concept-1', note: 'Check criteria and tolerances for answerKeys' },
-      // Underscore-delimited valid IDs containing forbidden disclosure tokens.
+      { conceptId: 'concept-1', note: 'The correct answers are A and B' },
+      { conceptId: 'concept-1', note: 'Use criterion and weight with tolerance 0.05' },
+      { conceptId: 'concept-1', note: 'Check criteria, weights, and tolerances for answerKeys' },
+      // Underscore-, camelCase-, hyphen-, and colon-delimited valid IDs containing singular & plural forbidden tokens.
+      { ...makeSnapshot({ conceptId: 'correctAnswers:42' }) },
+      { ...makeSnapshot({ conceptId: 'correct_answers:42' }) },
+      { ...makeSnapshot({ conceptId: 'expectedAnswers:07' }) },
+      { ...makeSnapshot({ conceptId: 'expected_answers:07' }) },
+      { ...makeSnapshot({ conceptId: 'modelAnswers:03' }) },
+      { ...makeSnapshot({ conceptId: 'model_answers:03' }) },
+      { ...makeSnapshot({ conceptId: 'concept-correct-answers-42' }) },
+      { ...makeSnapshot({ conceptId: 'concept-grading-criteria-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-scoring-criteria-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-rubric-criteria-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-rubrics-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-tolerances-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-weight-01' }) },
+      { ...makeSnapshot({ conceptId: 'concept-weights-01' }) },
       { ...makeSnapshot({ opportunityId: 'opp_answer_key_01' }) },
+      { ...makeSnapshot({ opportunityId: 'opp_answer_keys_01' }) },
       { ...makeSnapshot({ conceptId: 'concept_criterion_01' }) },
       { learnerKey: 'lrn_rubric_001' },
       // Cross-field split payloads (space-joined & tightly joined).
       { opportunityId: 'answer', conceptId: 'key' },
+      { opportunityId: 'correct', conceptId: 'answers' },
       { a: 'the correct', b: 'answer is 42' },
       { a: 'rub', b: 'ric' },
       { ...makeSnapshot({ opportunityId: 'answer', conceptId: 'key' }) },
@@ -487,13 +514,43 @@ describe('Part A: Frozen Next-Move Planner (ADR-0015)', () => {
     const circularViolations = detectPhaseFPlannerForbiddenDisclosureKeys(circular)
     expect(circularViolations.some(v => v.kind === 'circular_reference')).toBe(true)
 
-    // Even in default-off mode, #20-violating snapshots are rejected rather than silently ignored.
+    // Even in default-off mode, #20-violating snapshots (including plural colon-delimited
+    // identifiers like `correctAnswers:42` and `correct_answers:42`) are rejected fail-closed
+    // on BOTH disabled (`undefined` / `false`) AND enabled paths before any output is emitted.
     expect(() =>
       derivePhaseFNextMove({
         ...makeSnapshot(),
         answerKey: 'secret',
       }),
     ).toThrow(LearnInputValidationError)
+
+    for (const forbiddenConceptId of [
+      'correctAnswers:42',
+      'correct_answers:42',
+      'expectedAnswers:42',
+      'model_answers:42',
+      'grading_criteria:42',
+      'weights:42',
+      'weight:42',
+    ]) {
+      const taintedSnapshot = makeSnapshot({ conceptId: forbiddenConceptId })
+      // Disabled default (options omitted / capabilities false)
+      expect(() => derivePhaseFNextMove(taintedSnapshot), `disabled default: ${forbiddenConceptId}`)
+        .toThrow(LearnInputValidationError)
+      // Explicitly disabled
+      expect(() => derivePhaseFNextMove(taintedSnapshot, { enabled: false }), `disabled explicit: ${forbiddenConceptId}`)
+        .toThrow(LearnInputValidationError)
+      // Enabled
+      expect(() => derivePhaseFNextMove(taintedSnapshot, { enabled: true }), `enabled: ${forbiddenConceptId}`)
+        .toThrow(LearnInputValidationError)
+    }
+
+    // Benign compound words containing 'weight' as a non-bounded substring stay clean.
+    const benignLightweight = derivePhaseFNextMove(
+      makeSnapshot({ conceptId: 'concept-lightweight-graphs-01' }),
+      { enabled: true },
+    )
+    expect(benignLightweight.status).toBe('planned')
   })
 
   test('point-of-use live-authority validation separates unstarted invalidation, admitted resume, and withdrawn fail-closed', () => {
@@ -682,6 +739,132 @@ describe('Part A: Frozen Next-Move Planner (ADR-0015)', () => {
       expect(revoked.action).toBe('withhold_unavailable')
       expect(revoked.reasonCode).toBe('live_authority_revoked')
     }
+
+    // 7. Original frozen sourceDependencies are cryptographically bound into PhaseFPlannedMoveDecision:
+    // (a) Withdrawing original source A while caller passes ONLY replacement source B or [] as live
+    //     sourceDependencies MUST fail closed to source_withdrawn_suppressed (NEVER resume_original_pins).
+    const replacementSourceB = [
+      {
+        canonicalUrl: 'https://open-math.example.org/algebra/replacement-source-b',
+        sourceSnapshotId: 'src-snap-replacement-b',
+      },
+    ]
+    for (const workState of ['unstarted', 'admitted', 'submitted'] as const) {
+      for (const liveDeps of [replacementSourceB, [] as const]) {
+        const suppressedViaOriginalBinding = evaluatePhaseFDecisionAtPointOfUse(
+          {
+            decision: planned,
+            workState,
+            liveAuthorityValid: true,
+            liveEvidenceAvailability: 'available',
+            liveEvidenceDigest: snap.evidenceDigest,
+            liveTeachingEpochId: planned.teachingEpochId,
+            sourceDependencies: [...liveDeps],
+            originalActivityPinId: 'act-pin-original-99',
+            originalSubmissionPinId: workState === 'submitted' ? 'sub-pin-original-42' : null,
+          },
+          {
+            withdrawnCanonicalUrls: ['https://OPEN-MATH.EXAMPLE.ORG/algebra/quadratics'],
+          },
+        )
+        expect(suppressedViaOriginalBinding.action).toBe('withhold_unavailable')
+        expect(suppressedViaOriginalBinding.reasonCode).toBe('source_withdrawn_suppressed')
+        expect(suppressedViaOriginalBinding.preserveOriginalPins).toBe(false)
+        expect(suppressedViaOriginalBinding.originalActivityPinId).toBeNull()
+        expect(suppressedViaOriginalBinding.originalSubmissionPinId).toBeNull()
+        expect(suppressedViaOriginalBinding.withdrawnSourceCount).toBe(1)
+      }
+    }
+
+    // (b) Tampering with decision.sourceDependencies or decision.sourceDependenciesDigest fails closed.
+    expect(() =>
+      evaluatePhaseFDecisionAtPointOfUse({
+        decision: {
+          ...planned,
+          sourceDependencies: replacementSourceB,
+        },
+        workState: 'admitted',
+        liveAuthorityValid: true,
+        liveEvidenceAvailability: 'available',
+        liveEvidenceDigest: snap.evidenceDigest,
+        liveTeachingEpochId: planned.teachingEpochId,
+        sourceDependencies: replacementSourceB,
+        originalActivityPinId: 'act-pin-original-99',
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    expect(() =>
+      evaluatePhaseFDecisionAtPointOfUse({
+        decision: {
+          ...planned,
+          sourceDependencies: [],
+        },
+        workState: 'admitted',
+        liveAuthorityValid: true,
+        liveEvidenceAvailability: 'available',
+        liveEvidenceDigest: snap.evidenceDigest,
+        liveTeachingEpochId: planned.teachingEpochId,
+        sourceDependencies: [],
+        originalActivityPinId: 'act-pin-original-99',
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    expect(() =>
+      evaluatePhaseFDecisionAtPointOfUse({
+        decision: {
+          ...planned,
+          sourceDependenciesDigest: '0000000000000000000000000000000000000000000000000000000000000000',
+        },
+        workState: 'admitted',
+        liveAuthorityValid: true,
+        liveEvidenceAvailability: 'available',
+        liveEvidenceDigest: snap.evidenceDigest,
+        liveTeachingEpochId: planned.teachingEpochId,
+        sourceDependencies: snap.sourceDependencies,
+        originalActivityPinId: 'act-pin-original-99',
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    // Mismatched optional frozenSnapshot also fails closed.
+    expect(() =>
+      evaluatePhaseFDecisionAtPointOfUse({
+        decision: planned,
+        frozenSnapshot: makeSnapshot({
+          masteryRung: 'practising',
+          activeInteractiveLabAvailable: true,
+          sourceDependencies: replacementSourceB,
+        }),
+        workState: 'admitted',
+        liveAuthorityValid: true,
+        liveEvidenceAvailability: 'available',
+        liveEvidenceDigest: snap.evidenceDigest,
+        liveTeachingEpochId: planned.teachingEpochId,
+        sourceDependencies: snap.sourceDependencies,
+        originalActivityPinId: 'act-pin-original-99',
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    // (c) Non-withdrawn original dependencies still resume cleanly when pins and frozenSnapshot are valid.
+    const cleanResumeWithSnapshot = evaluatePhaseFDecisionAtPointOfUse(
+      {
+        decision: planned,
+        frozenSnapshot: snap,
+        workState: 'admitted',
+        liveAuthorityValid: true,
+        liveEvidenceAvailability: 'stale',
+        liveEvidenceDigest: '0000000000000000000000000000000000000000000000000000000000000000',
+        liveTeachingEpochId: 'epoch-2026-12-18-d',
+        sourceDependencies: replacementSourceB,
+        originalActivityPinId: 'act-pin-original-99',
+      },
+      {
+        withdrawnCanonicalUrls: ['https://open-math.example.org/calculus/unrelated'],
+      },
+    )
+    expect(cleanResumeWithSnapshot.action).toBe('resume_original_pins')
+    expect(cleanResumeWithSnapshot.preserveOriginalPins).toBe(true)
+    expect(cleanResumeWithSnapshot.originalActivityPinId).toBe('act-pin-original-99')
+    expect(cleanResumeWithSnapshot.withdrawnSourceCount).toBe(0)
   })
 
   test('exact replay verifies matching frozen snapshot/policy and fails closed on unsupported version, tamper, or drift', () => {
@@ -723,6 +906,22 @@ describe('Part A: Frozen Next-Move Planner (ADR-0015)', () => {
         move: 'unknown_v1_move',
       }),
     ).toThrow(LearnInputValidationError)
+
+    // Supported v1 policy MUST include recorded evidenceDigest (omitting it fails closed).
+    const { evidenceDigest: _omittedEvidenceDigest, ...plannedWithoutEvidenceDigest } = planned
+    expect(() =>
+      replayPhaseFNextMoveDecision(snap, plannedWithoutEvidenceDigest),
+    ).toThrow(LearnInputValidationError)
+
+    // Tampered sourceDependencies on v1 recorded decision fails closed (snapshot_digest_mismatch).
+    const tamperedRecordedDeps = replayPhaseFNextMoveDecision(snap, {
+      ...planned,
+      sourceDependencies: [],
+    })
+    expect(tamperedRecordedDeps.status).toBe('unavailable')
+    expect(tamperedRecordedDeps.exactMatch).toBe(false)
+    expect(tamperedRecordedDeps.move).toBeNull()
+    expect(tamperedRecordedDeps.reasonCode).toBe('snapshot_digest_mismatch')
 
     // Snapshot tampered after recording -> snapshot_digest_mismatch.
     const tamperedSnap = makeSnapshot({
@@ -1614,6 +1813,7 @@ describe('Part B: Milestone-Bound Sequencing Experiment (ADR-0016)', () => {
         },
       ],
     })
+    expect(withOpenWindows.totalEnrolledAssignmentCount).toBe(6)
     expect(withOpenWindows.totalAssignedCount).toBe(4)
     expect(withOpenWindows.openWindowExcludedCount).toBe(2)
     expect(withOpenWindows.arms.fixed.assignedCount).toBe(2)
@@ -1624,6 +1824,116 @@ describe('Part B: Milestone-Bound Sequencing Experiment (ADR-0016)', () => {
     expect(withOpenWindows.arms.adaptive.meanVerifiedLearningGain).toBeCloseTo(0.45, 10)
     expect(withOpenWindows.meanGainDifference).toBeCloseTo(0.20, 10)
     expect(withOpenWindows.overallOutcomeCoverageRatio).toBeCloseTo(1, 10)
+
+    // 3b. Open-window assignments STILL count against preregistration maxAccrualCap:
+    // Cap = 4, 4 closed assignments + 1 open assignment = 5 total enrolled > 4 -> withinAccrualCap === false
+    // and readinessStatus === 'accrual_cap_exceeded' (NEVER 'practical_gain_met'), while closed-window
+    // ITT denominators and means still exclude the open assignment.
+    const capFourPrereg = makePreregistration({
+      minSampleSizePerArm: 2,
+      maxAccrualCap: 4,
+      minOutcomeCoverageRatio: 0.75,
+      maxClusterStandardError: 0.5,
+      minPracticalGainDelta: 0.05,
+    })
+    const baselineFourClosed = summarizeClusteredVerifiedLearningGain({
+      preregistration: capFourPrereg,
+      records: closedRecords,
+    })
+    expect(baselineFourClosed.totalEnrolledAssignmentCount).toBe(4)
+    expect(baselineFourClosed.gates.withinAccrualCap).toBe(true)
+    expect(baselineFourClosed.readinessStatus).toBe('practical_gain_met')
+
+    const fourClosedPlusOneOpen = summarizeClusteredVerifiedLearningGain({
+      preregistration: capFourPrereg,
+      records: [
+        ...closedRecords,
+        {
+          assignment: openAdaptiveAssign,
+          exposure: null,
+          day30VerifiedLearningGain: null,
+          outcomeWindowClosed: false,
+        },
+      ],
+    })
+    expect(fourClosedPlusOneOpen.totalEnrolledAssignmentCount).toBe(5)
+    expect(fourClosedPlusOneOpen.totalAssignedCount).toBe(4)
+    expect(fourClosedPlusOneOpen.openWindowExcludedCount).toBe(1)
+    expect(fourClosedPlusOneOpen.arms.fixed.assignedCount).toBe(2)
+    expect(fourClosedPlusOneOpen.arms.adaptive.assignedCount).toBe(2)
+    expect(fourClosedPlusOneOpen.arms.fixed.meanVerifiedLearningGain).toBeCloseTo(0.25, 10)
+    expect(fourClosedPlusOneOpen.arms.adaptive.meanVerifiedLearningGain).toBeCloseTo(0.45, 10)
+    expect(fourClosedPlusOneOpen.overallOutcomeCoverageRatio).toBeCloseTo(1, 10)
+    expect(fourClosedPlusOneOpen.gates.withinAccrualCap).toBe(false)
+    expect(fourClosedPlusOneOpen.readinessStatus).toBe('accrual_cap_exceeded')
+    expect(fourClosedPlusOneOpen.readinessStatus).not.toBe('practical_gain_met')
+
+    // 3c. ITT rejects any assignment whose arm contradicts its deterministic (assignmentId, assignmentDigest)
+    // identity — both with exposure: null AND with non-null exposure (and even on open-window rows).
+    const legitimateFixed = makeAssignedRecord({
+      learnerKey: 'learner-tamper-01',
+      milestoneRevisionId: 'ms-tamper-01',
+      forceArm: 'fixed',
+    })
+    const flippedArmAssignment: PhaseFMilestoneAssignment = {
+      ...legitimateFixed,
+      arm: 'adaptive',
+    }
+    expect(() =>
+      summarizeClusteredVerifiedLearningGain({
+        preregistration: closedPrereg,
+        records: [
+          {
+            assignment: flippedArmAssignment,
+            exposure: null,
+            day30VerifiedLearningGain: 0.45,
+            outcomeWindowClosed: true,
+          },
+        ],
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    expect(() =>
+      summarizeClusteredVerifiedLearningGain({
+        preregistration: closedPrereg,
+        records: [
+          {
+            assignment: flippedArmAssignment,
+            exposure: {
+              exposureId: 'exp-tamper-01',
+              assignmentId: legitimateFixed.assignmentId,
+              assignmentDigest: legitimateFixed.assignmentDigest,
+              learnerKey: legitimateFixed.learnerKey,
+              milestoneRevisionId: legitimateFixed.milestoneRevisionId,
+              analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+              exposureStatus: 'delivered',
+              deliveredMove: 'interactive_microlab',
+              recordedAtMs: BASE_TIMESTAMP_MS + 1000,
+              outcomeWindowClosedAtMs: BASE_TIMESTAMP_MS + 30 * 86_400_000,
+            },
+            day30VerifiedLearningGain: 0.45,
+            outcomeWindowClosed: true,
+          },
+        ],
+      }),
+    ).toThrow(LearnInputValidationError)
+
+    expect(() =>
+      summarizeClusteredVerifiedLearningGain({
+        preregistration: closedPrereg,
+        records: [
+          {
+            assignment: {
+              ...legitimateFixed,
+              assignmentDigest: '0000000000000000000000000000000000000000000000000000000000000000',
+            },
+            exposure: null,
+            day30VerifiedLearningGain: null,
+            outcomeWindowClosed: false,
+          },
+        ],
+      }),
+    ).toThrow(LearnInputValidationError)
 
     // 4. Duplicate (learnerKey, milestoneRevisionId, analysisVersion) randomization unit with distinct assignmentIds fails closed.
     const dupUnitA = makeAssignedRecord({

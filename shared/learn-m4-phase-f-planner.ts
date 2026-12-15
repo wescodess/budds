@@ -274,6 +274,22 @@ function normalizePhaseFCanonicalUrlForMatching(rawUrl: string): {
   }
 }
 
+function mergeUniqueSourceDependencies(
+  left: ReadonlyArray<{ readonly canonicalUrl: string }>,
+  right: ReadonlyArray<{ readonly canonicalUrl: string }>,
+): ReadonlyArray<{ readonly canonicalUrl: string }> {
+  const seen = new Set<string>()
+  const merged: Array<{ readonly canonicalUrl: string }> = []
+  for (const dep of [...left, ...right]) {
+    const normalized = normalizePhaseFCanonicalUrl(dep.canonicalUrl)
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      merged.push(dep)
+    }
+  }
+  return merged
+}
+
 function countWithdrawnSourceDependencies(
   sourceDependencies: ReadonlyArray<{ readonly canonicalUrl: string }>,
   withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string>,
@@ -523,15 +539,44 @@ export const PHASE_F_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'answer_keys',
   'expectedAnswer',
   'expected_answer',
+  'expectedAnswers',
+  'expected_answers',
   'correctAnswer',
   'correct_answer',
+  'correctAnswers',
+  'correct_answers',
+  'correctChoice',
+  'correct_choice',
+  'correctChoices',
+  'correct_choices',
+  'correctOption',
+  'correct_option',
+  'correctOptions',
+  'correct_options',
+  'correctResponse',
+  'correct_response',
+  'correctResponses',
+  'correct_responses',
   'modelAnswer',
   'model_answer',
+  'modelAnswers',
+  'model_answers',
   'modelSolution',
   'model_solution',
+  'modelSolutions',
+  'model_solutions',
   'solutionKey',
+  'solution_key',
+  'solutionKeys',
+  'solution_keys',
   'workedSolution',
+  'worked_solution',
+  'workedSolutions',
+  'worked_solutions',
   'h4WorkedSolution',
+  'h4_worked_solution',
+  'h4WorkedSolutions',
+  'h4_worked_solutions',
   'rubric',
   'rubrics',
   'rubricCriterion',
@@ -539,65 +584,99 @@ export const PHASE_F_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'rubricCriteria',
   'rubric_criteria',
   'rubricSnapshot',
+  'rubric_snapshot',
+  'rubricSnapshots',
+  'rubric_snapshots',
   'assessmentRubric',
+  'assessmentRubrics',
   'assessmentRubricSnapshot',
+  'assessmentRubricSnapshots',
   'assessmentContract',
+  'assessmentContracts',
   'assessmentItem',
   'assessmentItems',
   'assessmentPrompt',
+  'assessmentPrompts',
   'gradingCriterion',
   'grading_criterion',
   'gradingCriteria',
   'grading_criteria',
   'gradingGuide',
   'grading_guide',
+  'gradingGuides',
+  'grading_guides',
   'scoringCriterion',
   'scoring_criterion',
   'scoringCriteria',
+  'scoring_criteria',
+  'scoringWeight',
+  'scoring_weight',
   'scoringWeights',
   'scoring_weights',
   'scoringThreshold',
   'scoringThresholds',
   'scoringBinding',
+  'scoringBindings',
   'scoringSpec',
+  'scoringSpecs',
   'scoringPrompt',
+  'scoringPrompts',
   'gradingTolerance',
+  'gradingTolerances',
   'answerTolerance',
+  'answerTolerances',
   'tolerance',
   'tolerances',
+  'weight',
   'weights',
   'passingScorePercent',
   'passing_score_percent',
   'passThreshold',
+  'passThresholds',
   'masteryFormula',
   'mastery_formula',
+  'masteryFormulas',
+  'mastery_formulas',
   'criterion',
   'criteria',
   'criterionResult',
   'criterion_result',
   'criterionResults',
+  'criterion_results',
   'criterionWeight',
   'criterion_weight',
   'criterionWeights',
+  'criterion_weights',
   'criterionKey',
   'criterion_key',
+  'criterionKeys',
+  'criterion_keys',
   'criteriaKey',
   'criteria_key',
   'criteriaKeys',
+  'criteria_keys',
   'essentialCriterionKey',
   'essential_criterion_key',
   'essentialCriterionKeys',
+  'essential_criterion_keys',
   'weightPercent',
+  'weight_percent',
   'allEssentialCriteriaMet',
+  'scorerNote',
+  'scorer_note',
   'scorerNotes',
   'scorer_notes',
   'heldOutItem',
   'heldOutItems',
   'heldOutPrompt',
+  'heldOutPrompts',
   'heldOutContent',
   'heldOutAssessment',
+  'heldOutAssessments',
   'heldOutQuestion',
+  'heldOutQuestions',
   'unseenPrompt',
+  'unseenPrompts',
   'learnerBrief',
   'activityContent',
   'generatedActivity',
@@ -616,7 +695,9 @@ const FORBIDDEN_DISCLOSURE_KEY_SET: ReadonlySet<string> = new Set(
 
 const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|(?<![A-Za-z0-9])([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
-const FORBIDDEN_DISCLOSURE_PROSE_RE = /(?:(?<![A-Za-z0-9])(?:answer[\s_.:-]?keys?|expected[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|rubric[\s_.:-]?(?:criteria|criterion|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?|prompts?)|(?:grading|scoring)[\s_.:-]?(?:criteria|criterion|guide|weights?|thresholds?|tolerances?|spec|prompt|binding)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?formula|criterion[\s_.:-]?(?:results?|weights?|keys?)|criteria[\s_.:-]?keys?|essential[\s_.:-]?criterion[\s_.:-]?keys?|criterion|criteria|weights|tolerances?|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?|content)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteria[\s_.:-]?met)(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
+const IDENTIFIER_SEGMENT_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]{1,64}/gu
+
+const FORBIDDEN_DISCLOSURE_PROSE_RE = /(?:(?<![A-Za-z])(?:answer[\s_.:-]?keys?|expected[\s_.:-]?answers?|correct[\s_.:-]?(?:answers?|choices?|options?|responses?)|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|worked[\s_.:-]?solutions?|h4[\s_.:-]?worked[\s_.:-]?solutions?|rubrics?|rubric[\s_.:-]?(?:criteria|criterion|snapshots?)|assessment[\s_.:-]?(?:rubrics?(?:[\s_.:-]?snapshots?)?|contracts?|items?|prompts?)|(?:grading|scoring)[\s_.:-]?(?:criteria|criterion|guides?|weights?|thresholds?|tolerances?|specs?|prompts?|bindings?)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|pass[\s_.:-]?thresholds?|mastery[\s_.:-]?formulas?|criterion[\s_.:-]?(?:results?|weights?|keys?)|criteria[\s_.:-]?keys?|essential[\s_.:-]?criterion[\s_.:-]?keys?|criterion|criteria|weights?|tolerances?|scorer[\s_.:-]?notes?|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?|content)|unseen[\s_.:-]?prompts?|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteria[\s_.:-]?met)(?![A-Za-z]))/iu
 
 export interface PhaseFDisclosureViolation {
   readonly path: string
@@ -689,6 +770,21 @@ export function detectPhaseFPlannerForbiddenDisclosureKeys(
         })
       }
       match = EMBEDDED_KEY_TOKEN_RE.exec(sanitized)
+    }
+
+    IDENTIFIER_SEGMENT_TOKEN_RE.lastIndex = 0
+    let segmentMatch: RegExpExecArray | null = IDENTIFIER_SEGMENT_TOKEN_RE.exec(sanitized)
+    while (segmentMatch !== null) {
+      const candidateToken = segmentMatch[0]
+      if (FORBIDDEN_DISCLOSURE_KEY_SET.has(normalizeDisclosureKey(candidateToken))) {
+        violations.push({
+          path,
+          kind: 'forbidden_embedded_key',
+          key: candidateToken,
+          detail: `Forbidden Learn #20 identifier "${candidateToken}" detected inside string`,
+        })
+      }
+      segmentMatch = IDENTIFIER_SEGMENT_TOKEN_RE.exec(sanitized)
     }
 
     const proseMatch = FORBIDDEN_DISCLOSURE_PROSE_RE.exec(sanitized)
@@ -933,6 +1029,8 @@ export const phaseFPlannedMoveDecisionSchema = z.object({
   teachingEpochId: stableIdSchema,
   opportunityId: stableIdSchema,
   conceptId: stableIdSchema,
+  sourceDependencies: z.array(phaseFSourceDependencySchema).max(PHASE_F_PLANNER_LIMITS.maxSourceDependencies),
+  sourceDependenciesDigest: sha256HexSchema,
   withdrawnSourceCount: z.literal(0),
   awardsMastery: z.literal(false),
 }).strict()
@@ -989,6 +1087,94 @@ function parseStrict<TSchema extends z.ZodType>(
 function computeSnapshotDigestFromValidated(snapshot: z.infer<typeof phaseFReplaySnapshotSchema>): string {
   const canonicalPayload = serializeCanonicalPhaseFJson(snapshot)
   return sha256HexPure(`phase-f-snapshot:v1:${canonicalPayload}`)
+}
+
+function canonicalizePhaseFSourceDependencies(
+  sourceDependencies: readonly PhaseFSourceDependency[],
+): readonly PhaseFSourceDependency[] {
+  const seen = new Set<string>()
+  const unique: PhaseFSourceDependency[] = []
+  for (const dep of sourceDependencies) {
+    const normalized: PhaseFSourceDependency = dep.sourceSnapshotId !== undefined
+      ? {
+          canonicalUrl: normalizePhaseFCanonicalUrl(dep.canonicalUrl),
+          sourceSnapshotId: dep.sourceSnapshotId,
+        }
+      : {
+          canonicalUrl: normalizePhaseFCanonicalUrl(dep.canonicalUrl),
+        }
+    const key = serializeCanonicalPhaseFJson(normalized)
+    if (!seen.has(key)) {
+      seen.add(key)
+      unique.push(normalized)
+    }
+  }
+  unique.sort((left, right) => {
+    const urlCmp = compareStringsBinary(left.canonicalUrl, right.canonicalUrl)
+    if (urlCmp !== 0) return urlCmp
+    return compareStringsBinary(left.sourceSnapshotId ?? '', right.sourceSnapshotId ?? '')
+  })
+  return unique
+}
+
+function computePhaseFSourceDependenciesDigest(fields: {
+  readonly snapshotDigest: string
+  readonly teachingEpochId: string
+  readonly opportunityId: string
+  readonly conceptId: string
+  readonly sourceDependencies: readonly PhaseFSourceDependency[]
+}): string {
+  const canonicalPayload = serializeCanonicalPhaseFJson({
+    conceptId: fields.conceptId,
+    opportunityId: fields.opportunityId,
+    snapshotDigest: fields.snapshotDigest,
+    sourceDependencies: fields.sourceDependencies,
+    teachingEpochId: fields.teachingEpochId,
+  })
+  return sha256HexPure(`phase-f-source-dependencies:v1:${canonicalPayload}`)
+}
+
+function assertValidPlannedDecisionSourceBinding(
+  decision: PhaseFPlannedMoveDecision,
+  frozenSnapshot?: PhaseFPlannerSnapshot,
+): void {
+  const canonicalDecisionDeps = canonicalizePhaseFSourceDependencies(decision.sourceDependencies)
+  if (
+    serializeCanonicalPhaseFJson(decision.sourceDependencies)
+    !== serializeCanonicalPhaseFJson(canonicalDecisionDeps)
+  ) {
+    throw new LearnInputValidationError(
+      'Phase F planned decision sourceDependencies must be canonicalized and bound',
+    )
+  }
+  const expectedDigest = computePhaseFSourceDependenciesDigest({
+    snapshotDigest: decision.snapshotDigest,
+    teachingEpochId: decision.teachingEpochId,
+    opportunityId: decision.opportunityId,
+    conceptId: decision.conceptId,
+    sourceDependencies: decision.sourceDependencies,
+  })
+  if (decision.sourceDependenciesDigest !== expectedDigest) {
+    throw new LearnInputValidationError(
+      'Phase F planned decision failed sourceDependenciesDigest binding verification',
+    )
+  }
+  if (frozenSnapshot !== undefined) {
+    const actualSnapshotDigest = computeSnapshotDigestFromValidated(frozenSnapshot)
+    const canonicalSnapshotDeps = canonicalizePhaseFSourceDependencies(frozenSnapshot.sourceDependencies)
+    if (
+      actualSnapshotDigest !== decision.snapshotDigest
+      || frozenSnapshot.teachingEpochId !== decision.teachingEpochId
+      || frozenSnapshot.opportunityId !== decision.opportunityId
+      || frozenSnapshot.conceptId !== decision.conceptId
+      || frozenSnapshot.evidenceDigest !== decision.evidenceDigest
+      || serializeCanonicalPhaseFJson(canonicalSnapshotDeps) !== serializeCanonicalPhaseFJson(decision.sourceDependencies)
+    ) {
+      throw new LearnInputValidationError(
+        'Phase F planned decision failed frozenSnapshot sourceDependencies binding verification',
+      )
+    }
+  }
 }
 
 /**
@@ -1102,6 +1288,14 @@ function evaluateValidatedPhaseFNextMovePolicy(
   }
 
   const { move, reasonCode } = selectMoveForAvailableSnapshot(snapshot)
+  const canonicalSourceDependencies = canonicalizePhaseFSourceDependencies(snapshot.sourceDependencies)
+  const sourceDependenciesDigest = computePhaseFSourceDependenciesDigest({
+    snapshotDigest,
+    teachingEpochId: snapshot.teachingEpochId,
+    opportunityId: snapshot.opportunityId,
+    conceptId: snapshot.conceptId,
+    sourceDependencies: canonicalSourceDependencies,
+  })
   const decision: PhaseFPlannedMoveDecision = {
     status: 'planned',
     policyVersion: snapshot.policyVersion,
@@ -1112,6 +1306,8 @@ function evaluateValidatedPhaseFNextMovePolicy(
     teachingEpochId: snapshot.teachingEpochId,
     opportunityId: snapshot.opportunityId,
     conceptId: snapshot.conceptId,
+    sourceDependencies: [...canonicalSourceDependencies],
+    sourceDependenciesDigest,
     withdrawnSourceCount: 0,
     awardsMastery: false,
   }
@@ -1157,6 +1353,7 @@ export function derivePhaseFNextMove(
       withdrawnSourceCount: 0,
       awardsMastery: false,
     }
+    assertPhaseFPlannerStandard20Clean(disabled, 'Phase F disabled decision')
     return deepFreeze(disabled)
   }
   return evaluateValidatedPhaseFNextMovePolicy(snapshot, {
@@ -1172,6 +1369,7 @@ export const derivePhaseFNextMoveDecision = derivePhaseFNextMove
 
 export const phaseFPointOfUseInputSchema = z.object({
   decision: phaseFPlannedMoveDecisionSchema,
+  frozenSnapshot: phaseFPlannerSnapshotSchema.optional(),
   workState: z.enum(PHASE_F_WORK_STATES),
   liveAuthorityValid: z.boolean(),
   liveEvidenceAvailability: z.enum(PHASE_F_EVIDENCE_AVAILABILITIES),
@@ -1216,8 +1414,11 @@ export interface PhaseFPointOfUseResult {
 /**
  * Evaluates live authority, evidence freshness, teaching-epoch identity, and
  * canonical rights withdrawals at the point of use (ADR-0015):
- * - Withdrawn sources or revoked/unavailable live authority ALWAYS fail closed
- *   with `action: 'withhold_unavailable'`.
+ * - Verifies immutable `sourceDependenciesDigest` binding on the frozen decision
+ *   (and optional `frozenSnapshot` binding) before evaluating authority/pins.
+ * - Withdrawn sources on EITHER the verified original frozen pin dependencies OR
+ *   live candidate dependencies, as well as revoked/unavailable live authority,
+ *   ALWAYS fail closed with `action: 'withhold_unavailable'`.
  * - Admitted/submitted work under valid live authority returns
  *   `action: 'resume_original_pins'`, preserving original activity & submission pins.
  * - Unstarted work whose live digest, freshness, or teaching epoch diverged
@@ -1228,8 +1429,14 @@ export function evaluatePhaseFDecisionAtPointOfUse(
   options: EvaluatePhaseFPolicyOptions = {},
 ): PhaseFPointOfUseResult {
   const validated = parseStrict(phaseFPointOfUseInputSchema, input, 'Phase F point-of-use check')
-  const withdrawnMatches = countWithdrawnSourceDependencies(
+  assertValidPlannedDecisionSourceBinding(validated.decision, validated.frozenSnapshot)
+
+  const boundAndLiveSourceDependencies = mergeUniqueSourceDependencies(
+    validated.decision.sourceDependencies,
     validated.sourceDependencies,
+  )
+  const withdrawnMatches = countWithdrawnSourceDependencies(
+    boundAndLiveSourceDependencies,
     options.withdrawnCanonicalUrls,
   )
 
@@ -1390,6 +1597,8 @@ const phaseFRecordedDecisionEnvelopeSchema = z.object({
   teachingEpochId: stableIdSchema,
   opportunityId: stableIdSchema,
   conceptId: stableIdSchema,
+  sourceDependencies: z.array(phaseFSourceDependencySchema).max(PHASE_F_PLANNER_LIMITS.maxSourceDependencies).optional(),
+  sourceDependenciesDigest: sha256HexSchema.optional(),
   withdrawnSourceCount: z.literal(0).optional(),
   awardsMastery: z.literal(false),
 }).strict()
@@ -1400,10 +1609,12 @@ const phaseFRecordedDecisionForReplaySchema = z.object({
   move: z.enum(PHASE_F_NEXT_MOVES),
   reasonCode: z.enum(PHASE_F_PLANNED_REASON_CODES),
   snapshotDigest: sha256HexSchema,
-  evidenceDigest: hexDigestSchema.optional(),
+  evidenceDigest: hexDigestSchema,
   teachingEpochId: stableIdSchema,
   opportunityId: stableIdSchema,
   conceptId: stableIdSchema,
+  sourceDependencies: z.array(phaseFSourceDependencySchema).max(PHASE_F_PLANNER_LIMITS.maxSourceDependencies),
+  sourceDependenciesDigest: sha256HexSchema,
   withdrawnSourceCount: z.literal(0).optional(),
   awardsMastery: z.literal(false),
 }).strict()
@@ -1496,9 +1707,19 @@ export function replayPhaseFNextMoveDecision(
   }
 
   const actualSnapshotDigest = computeSnapshotDigestFromValidated(v1Snapshot)
+  const canonicalSourceDependencies = canonicalizePhaseFSourceDependencies(v1Snapshot.sourceDependencies)
+  const expectedSourceDependenciesDigest = computePhaseFSourceDependenciesDigest({
+    snapshotDigest: actualSnapshotDigest,
+    teachingEpochId: v1Snapshot.teachingEpochId,
+    opportunityId: v1Snapshot.opportunityId,
+    conceptId: v1Snapshot.conceptId,
+    sourceDependencies: canonicalSourceDependencies,
+  })
   if (
     actualSnapshotDigest !== recorded.snapshotDigest
-    || (recorded.evidenceDigest !== undefined && v1Snapshot.evidenceDigest !== recorded.evidenceDigest)
+    || v1Snapshot.evidenceDigest !== recorded.evidenceDigest
+    || recorded.sourceDependenciesDigest !== expectedSourceDependenciesDigest
+    || serializeCanonicalPhaseFJson(recorded.sourceDependencies) !== serializeCanonicalPhaseFJson(canonicalSourceDependencies)
     || v1Snapshot.teachingEpochId !== recorded.teachingEpochId
     || v1Snapshot.opportunityId !== recorded.opportunityId
     || v1Snapshot.conceptId !== recorded.conceptId
@@ -1657,6 +1878,30 @@ function computeAssignmentIdentity(fields: {
   return { assignmentId, assignmentDigest }
 }
 
+function assertValidMilestoneAssignmentIdentity(
+  assignment: PhaseFMilestoneAssignment,
+  label: string,
+): void {
+  const expectedIdentity = computeAssignmentIdentity({
+    arm: assignment.arm,
+    analysisVersion: assignment.analysisVersion,
+    learnerKey: assignment.learnerKey,
+    milestoneRevisionId: assignment.milestoneRevisionId,
+    blueprintRevisionId: assignment.blueprintRevisionId,
+    measurementObjectiveId: assignment.measurementObjectiveId,
+    predecessorAssignmentId: assignment.predecessorAssignmentId,
+    preregistrationId: assignment.preregistrationId,
+  })
+  if (
+    assignment.assignmentId !== expectedIdentity.assignmentId
+    || assignment.assignmentDigest !== expectedIdentity.assignmentDigest
+  ) {
+    throw new LearnInputValidationError(
+      `${label} failed assignmentId/assignmentDigest identity verification`,
+    )
+  }
+}
+
 /**
  * Deterministically assigns `fixed` vs `adaptive` sequencing once per
  * `(learnerKey, milestoneRevisionId, analysisVersion, randomizationSalt)`.
@@ -1757,24 +2002,7 @@ export function linkGraphSuccessorAssignment(
     'Phase F graph successor input',
   )
 
-  const expectedOriginalIdentity = computeAssignmentIdentity({
-    arm: original.arm,
-    analysisVersion: original.analysisVersion,
-    learnerKey: original.learnerKey,
-    milestoneRevisionId: original.milestoneRevisionId,
-    blueprintRevisionId: original.blueprintRevisionId,
-    measurementObjectiveId: original.measurementObjectiveId,
-    predecessorAssignmentId: original.predecessorAssignmentId,
-    preregistrationId: original.preregistrationId,
-  })
-  if (
-    original.assignmentId !== expectedOriginalIdentity.assignmentId
-    || original.assignmentDigest !== expectedOriginalIdentity.assignmentDigest
-  ) {
-    throw new LearnInputValidationError(
-      'Original milestone assignment failed assignmentId/assignmentDigest identity verification',
-    )
-  }
+  assertValidMilestoneAssignmentIdentity(original, 'Original milestone assignment')
 
   if (successor.learnerKey !== original.learnerKey) {
     throw new LearnInputValidationError(
@@ -2011,6 +2239,7 @@ export type PhaseFExperimentReadinessStatus =
 export interface PhaseFClusteredVlgSummary {
   readonly analysisVersion: typeof LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION
   readonly preregistrationId: string
+  readonly totalEnrolledAssignmentCount: number
   readonly totalAssignedCount: number
   readonly openWindowExcludedCount: number
   readonly totalObservedOutcomeCount: number
@@ -2110,11 +2339,15 @@ function summarizeSingleArm(
 
 /**
  * Summarizes Intention-To-Treat (ITT) Day-30 Verified Learning Gain by assigned
- * arm (`fixed` vs `adaptive`), explicitly retaining untreated and missing-outcome
- * closed-window assignments in the ITT denominator while segregating open-window
+ * arm (`fixed` vs `adaptive`), verifying every assignment's deterministic
+ * `(assignmentId, assignmentDigest, arm)` identity before deduplication and
+ * grouping, explicitly retaining untreated and missing-outcome closed-window
+ * assignments in the ITT denominator while segregating open-window
  * (`outcomeWindowClosed === false`) records into `openWindowExcludedCount` so
- * they never enter the closed-window ITT denominator or mean VLG. Deduplicates
- * on both `assignmentId` and `(learnerKey, milestoneRevisionId, analysisVersion)`,
+ * they never enter the closed-window ITT denominator or mean VLG. Enforces
+ * `withinAccrualCap` against ALL unique enrolled assignments including open
+ * windows (`totalEnrolledAssignmentCount = totalAssignedCount + openWindowExcludedCount`),
+ * deduplicates on both `assignmentId` and `(learnerKey, milestoneRevisionId, analysisVersion)`,
  * computes learner-clustered mean difference and CR1 cluster-robust standard error
  * clustered by `learnerKey` (requiring >= 2 observed learner clusters per arm),
  * and enforces frozen preregistration accrual, coverage, precision, and
@@ -2145,6 +2378,10 @@ export function summarizeClusteredVerifiedLearningGain(input: {
       phaseFIttOutcomeRecordSchema,
       validatedInput.records[i],
       `Phase F ITT record [${i}]`,
+    )
+    assertValidMilestoneAssignmentIdentity(
+      record.assignment,
+      `Phase F ITT record [${i}] milestone assignment`,
     )
     if (record.assignment.preregistrationId !== preregistration.preregistrationId) {
       throw new LearnInputValidationError(
@@ -2201,6 +2438,7 @@ export function summarizeClusteredVerifiedLearningGain(input: {
 
   const totalAssignedCount = fixedSummary.assignedCount + adaptiveSummary.assignedCount
   const openWindowExcludedCount = fixedSummary.openWindowExcludedCount + adaptiveSummary.openWindowExcludedCount
+  const totalEnrolledAssignmentCount = totalAssignedCount + openWindowExcludedCount
   const totalObservedOutcomeCount = fixedSummary.observedOutcomeCount + adaptiveSummary.observedOutcomeCount
   const totalMissingOutcomeCount = totalAssignedCount - totalObservedOutcomeCount
   const overallOutcomeCoverageRatio = totalAssignedCount > 0
@@ -2259,7 +2497,7 @@ export function summarizeClusteredVerifiedLearningGain(input: {
 
   const meetsMinSampleSizePerArm = fixedSummary.assignedCount >= preregistration.minSampleSizePerArm
     && adaptiveSummary.assignedCount >= preregistration.minSampleSizePerArm
-  const withinAccrualCap = totalAssignedCount <= preregistration.maxAccrualCap
+  const withinAccrualCap = totalEnrolledAssignmentCount <= preregistration.maxAccrualCap
   const meetsOutcomeCoverageFloor = fixedSummary.outcomeCoverageRatio >= preregistration.minOutcomeCoverageRatio
     && adaptiveSummary.outcomeCoverageRatio >= preregistration.minOutcomeCoverageRatio
   const meetsPrecisionFloor = clusterStandardError !== null
@@ -2292,6 +2530,7 @@ export function summarizeClusteredVerifiedLearningGain(input: {
   const summary: PhaseFClusteredVlgSummary = {
     analysisVersion: preregistration.analysisVersion,
     preregistrationId: preregistration.preregistrationId,
+    totalEnrolledAssignmentCount,
     totalAssignedCount,
     openWindowExcludedCount,
     totalObservedOutcomeCount,
