@@ -100,6 +100,7 @@ export type M3OAuthDigestPurpose = typeof M3_OAUTH_DIGEST_PURPOSES[keyof typeof 
 
 export const M3_MCP_SUPPORTED_METHODS = Object.freeze([
   'initialize',
+  'notifications/initialized',
   'ping',
   'tools/list',
   'tools/call',
@@ -584,6 +585,70 @@ export const m3OAuthClientRegistrationRequestSchema = z.object({
 
 export type M3OAuthClientRegistrationRequest = z.infer<typeof m3OAuthClientRegistrationRequestSchema>
 
+export const m3OAuthAuthorizeQuerySchema = z.object({
+  response_type: z.literal('code'),
+  client_id: z.string().regex(CLIENT_ID_RE, 'Invalid client_id format'),
+  redirect_uri: safeBoundedString(1, M3_OAUTH_LIMITS.maxRedirectUriChars),
+  scope: safeBoundedString(1, 128),
+  code_challenge: z.string().regex(PKCE_S256_CHALLENGE_RE, 'code_challenge must be a valid S256 base64url digest'),
+  code_challenge_method: z.literal('S256'),
+  state: z.string().regex(SAFE_STATE_RE, 'state must be 8..256 URL-safe characters'),
+  resource: z.literal(M3_OAUTH_CANONICAL_RESOURCE).optional(),
+}).strict().superRefine((data, ctx) => {
+  const parsedScopes = parseAndValidateOAuthScopes(data.scope)
+  if (!parsedScopes.ok) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['scope'],
+      message: parsedScopes.error,
+    })
+  }
+  const matchesAnyApprovedProfile = M3_OAUTH_CLIENT_PROFILES.some(
+    profile => isApprovedOAuthRedirectUri(profile, data.redirect_uri),
+  )
+  if (!matchesAnyApprovedProfile) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['redirect_uri'],
+      message: 'redirect_uri is not an approved OAuth callback URL',
+    })
+  }
+})
+
+export type M3OAuthAuthorizeQuery = z.infer<typeof m3OAuthAuthorizeQuerySchema>
+
+/**
+ * Reconstructs a strictly first-party relative `/api/mcp/oauth/authorize?...`
+ * path exclusively from schema-validated OAuth 2.1 GET query parameters so
+ * unauthenticated `/login?redirect=...` redirects can never become open redirects.
+ */
+export function buildCanonicalRelativeOAuthAuthorizePath(params: M3OAuthAuthorizeQuery): string {
+  const parsedScopes = parseAndValidateOAuthScopes(params.scope)
+  const canonicalScope = parsedScopes.ok ? parsedScopes.scopes.join(' ') : params.scope.trim()
+  const search = new URLSearchParams()
+  search.set('response_type', params.response_type)
+  search.set('client_id', params.client_id)
+  search.set('redirect_uri', params.redirect_uri)
+  search.set('scope', canonicalScope)
+  search.set('code_challenge', params.code_challenge)
+  search.set('code_challenge_method', params.code_challenge_method)
+  search.set('state', params.state)
+  search.set('resource', params.resource ?? M3_OAUTH_CANONICAL_RESOURCE)
+  return `/api/mcp/oauth/authorize?${search.toString()}`
+}
+
+export function buildOAuthErrorRedirectUrl(
+  redirectUri: string,
+  error: 'access_denied',
+  state: string,
+): string {
+  const url = new URL(redirectUri)
+  url.searchParams.set('error', error)
+  url.searchParams.set('state', state)
+  url.searchParams.set('iss', M3_OAUTH_CANONICAL_ISSUER)
+  return url.toString()
+}
+
 export const m3OAuthAuthorizeRequestSchema = z.object({
   response_type: z.literal('code'),
   client_id: z.string().regex(CLIENT_ID_RE, 'Invalid client_id format'),
@@ -654,7 +719,25 @@ export const m3McpJsonRpcRequestSchema = z.object({
   id: m3McpJsonRpcIdSchema.optional(),
   method: z.enum(M3_MCP_SUPPORTED_METHODS),
   params: z.record(z.string(), z.unknown()).optional(),
-}).strict()
+}).strict().superRefine((data, ctx) => {
+  if (data.method === 'notifications/initialized') {
+    if (data.id !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['id'],
+        message: 'JSON-RPC notification "notifications/initialized" must omit id',
+      })
+    }
+    return
+  }
+  if (data.id === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id'],
+      message: `JSON-RPC request "${data.method}" requires an id`,
+    })
+  }
+})
 
 export type M3McpJsonRpcRequest = z.infer<typeof m3McpJsonRpcRequestSchema>
 

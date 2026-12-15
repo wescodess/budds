@@ -456,6 +456,105 @@ async function pruneOwnerStaleOAuthGrants(
 // Public Authenticated Browser Consent, Grant Listing & Rollback-Safe Revocation
 // ============================================================================
 
+export const getHarnessOAuthConsentContext = query({
+  args: {
+    clientId: v.string(),
+    redirectUri: v.string(),
+    requestedScopes: v.array(v.string()),
+    resource: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM3RemoteMcpEnabled()) return remoteMcpDisabledResponse()
+    await requireLearnV2QueryAccess(ctx)
+    await assertNonTombstonedHarnessOwner(ctx)
+
+    // Pre-DB syntax and canonical audience validation (G-02).
+    if (args.resource !== undefined && !isCanonicalOAuthResource(args.resource)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_target' as const,
+        errorDescription: 'Invalid OAuth resource audience',
+      }
+    }
+    if (!isValidClientId(args.clientId)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Invalid OAuth client_id',
+      }
+    }
+    const parsedScopes = parseAndValidateOAuthScopes(args.requestedScopes)
+    if (!parsedScopes.ok) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_scope' as const,
+        errorDescription: parsedScopes.error,
+      }
+    }
+
+    const clientRows = await ctx.db
+      .query('learnM3OAuthClients')
+      .withIndex('by_client_id', q => q.eq('clientId', args.clientId))
+      .take(2)
+    if (clientRows.length > 1) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Duplicate OAuth client authority records detected',
+      }
+    }
+    const client = clientRows[0]
+    if (!client || client.status !== 'active') {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Unknown or inactive OAuth client',
+      }
+    }
+    if (!matchesRegisteredRedirectUri(client.profile, client.allowedRedirectUris, args.redirectUri)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_request' as const,
+        errorDescription: 'Redirect URI is not permitted for this OAuth client',
+      }
+    }
+    if (!areScopesSubset(parsedScopes.scopes, client.allowedScopes)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_scope' as const,
+        errorDescription: 'Requested scopes exceed client allowed scopes',
+      }
+    }
+
+    return {
+      enabled: true as const,
+      valid: true as const,
+      policyVersion: M3_OAUTH_POLICY_VERSION,
+      clientId: client.clientId,
+      displayName: client.displayName,
+      profile: client.profile,
+      redirectUri: args.redirectUri,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      scopes: parsedScopes.scopes,
+    }
+  },
+})
+
 export const createHarnessOAuthAuthorization = mutation({
   args: {
     responseType: v.string(),

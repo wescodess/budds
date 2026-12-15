@@ -142,6 +142,9 @@ export default definePilotRoute(async (event) => {
       resource: targetResource,
       rpc: parsedRpc.data,
     })
+    if (bridgeResult.status === 202 && bridgeResult.body === null) {
+      return send(event, '')
+    }
     return bridgeResult.body
   }
   finally {

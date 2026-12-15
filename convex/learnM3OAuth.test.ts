@@ -1895,4 +1895,155 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       expect(verifyRead.scopes).toEqual(['budds.learn.read'])
     }
   })
+
+  test('[B1 Launch Gate] getHarnessOAuthConsentContext enforces off-mode +0 reads, Learn V2 access, client/redirect/scope authority, and bridge handles notifications/initialized as HTTP 202', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, USER_A, { entitled: true })
+    await seedOwner(t, USER_B, { entitled: false })
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+
+    const regClient = await registerClient(t, {
+      profile: 'claude',
+      displayName: 'Claude Consent Client',
+      redirectUris: ['https://claude.ai/api/mcp/auth_callback'],
+      allowedScopes: ['budds.learn.read'],
+    })
+    if (!regClient.ok) throw new Error('Expected client registration')
+    const issued = await issueGrantPair(t, USER_A, {
+      client: regClient,
+      scopes: ['budds.learn.read'],
+      state: 'b1_consent_ctx_state_001',
+    })
+
+    // 1. Valid consent lookup returns verified client metadata.
+    const okConsent = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: issued.client.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      requestedScopes: ['budds.learn.read'],
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(okConsent).toEqual({
+      enabled: true,
+      valid: true,
+      policyVersion: M3_OAUTH_POLICY_VERSION,
+      clientId: issued.client.clientId,
+      displayName: 'Claude Consent Client',
+      profile: 'claude',
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      scopes: ['budds.learn.read'],
+    })
+
+    // 2. Unregistered client, mismatched redirect URI, and disallowed scope fail closed (`valid: false`).
+    const unknownClient = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: 'm3cl_unknown_client_000000000000',
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      requestedScopes: ['budds.learn.read'],
+    })
+    expect(unknownClient).toMatchObject({ enabled: true, valid: false, error: 'invalid_client' })
+
+    const wrongRedirect = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: issued.client.clientId,
+      redirectUri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      requestedScopes: ['budds.learn.read'],
+    })
+    expect(wrongRedirect).toMatchObject({ enabled: true, valid: false, error: 'invalid_request' })
+
+    const excessScope = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: issued.client.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      requestedScopes: ['budds.learn.write'],
+    })
+    expect(excessScope).toMatchObject({ enabled: true, valid: false, error: 'invalid_scope' })
+
+    // 3. Non-entitled user is rejected by requireLearnV2QueryAccess (G-01).
+    await expect(asB.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: issued.client.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      requestedScopes: ['budds.learn.read'],
+    })).rejects.toThrow(/Learn V2 access denied/i)
+
+    // 4. Bridge handles authenticated `notifications/initialized` as HTTP 202 with empty body + `no-store`.
+    const accessDigest = await computeKeyedPurposeDigest(
+      TEST_HMAC_KEY,
+      M3_OAUTH_DIGEST_PURPOSES.accessToken,
+      issued.tokens.accessToken,
+    )
+    const notif202 = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: {
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      },
+    })
+    expect(notif202.status).toBe(202)
+    expect(notif202.headers.get('cache-control')).toBe('no-store')
+    expect(await notif202.text()).toBe('')
+
+    // Learn Standard #12 caller-identity scan still applies to `notifications/initialized` params!
+    const notifIdentityLeak = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: {
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+        params: { userId: 'spoofed_owner' },
+      },
+    })
+    expect(notifIdentityLeak.status).toBe(200)
+    expect(await notifIdentityLeak.json()).toMatchObject({
+      jsonrpc: '2.0',
+      error: {
+        code: -32602,
+        data: { code: 'forbidden_identity_field' },
+      },
+    })
+
+    // Invalid bearer token on `notifications/initialized` fails closed with HTTP 401!
+    const badDigest = await computeKeyedPurposeDigest(
+      TEST_HMAC_KEY,
+      M3_OAUTH_DIGEST_PURPOSES.accessToken,
+      'm3a_invalid_token_000000000000000000000000',
+    )
+    const notifUnauth = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: badDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: {
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      },
+    })
+    expect(notifUnauth.status).toBe(401)
+    expect(notifUnauth.headers.get('www-authenticate')).toContain('invalid_token')
+
+    // 5. Off-mode returns disabled response with exact +0 DB reads.
+    m3Flags.hasAny = false
+    m3Flags.remoteMcp = false
+    const offObserved = await observeParityCase(
+      t,
+      ['learnM3OAuthClients', 'users'],
+      true,
+      async () => {
+        const res = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+          clientId: issued.client.clientId,
+          redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+          requestedScopes: ['budds.learn.read'],
+        })
+        expect(res).toEqual({
+          enabled: false,
+          policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+          reason: 'm3_remote_mcp_disabled',
+        })
+        return null
+      },
+    )
+    expect(offObserved.cost.documents).toBe(0)
+    expect(offObserved.cost.writes).toBe(0)
+  })
 })

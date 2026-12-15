@@ -180,6 +180,18 @@ const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
   body: { statusCode: 404, stack: [] },
 }
 
+const m3RemoteMcpNoStoreHttp404Outcome: Sample['outcome'] = {
+  status: 404,
+  headers: {
+    'cache-control': 'no-store',
+    'content-type': 'application/json',
+    'pragma': 'no-cache',
+    'vary': 'Origin, Authorization',
+    'x-content-type-options': 'nosniff',
+  },
+  body: { statusCode: 404, stack: [] },
+}
+
 const m3BillingHttp404Outcome: Sample['outcome'] = {
   status: 404,
   headers: {
@@ -284,6 +296,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   },
   'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
   'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
+  'GET /api/mcp/oauth/authorize': m3RemoteMcpNoStoreHttp404Outcome,
   'POST /api/learn/m3/billing/checkout': m3BillingHttp404Outcome,
   'POST /api/learn/m3/billing/portal': m3BillingHttp404Outcome,
   'POST /api/learn/m3/billing/webhooks/stripe': m3BillingHttp404Outcome,
@@ -342,6 +355,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM3HarnessFoundation:listHarnessCredentialMetadata': m3HarnessDisabledOutcome,
   'learnM3HarnessFoundation:updateHarnessPreferences': m3HarnessDisabledOutcome,
   'learnM3OAuth:createHarnessOAuthAuthorization': m3RemoteMcpDisabledOutcome,
+  'learnM3OAuth:getHarnessOAuthConsentContext': m3RemoteMcpDisabledOutcome,
   'learnM3OAuth:listHarnessOAuthGrants': m3RemoteMcpDisabledOutcome,
   'learnM3OAuth:revokeHarnessOAuthGrant': m3RemoteMcpDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,

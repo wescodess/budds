@@ -79,6 +79,21 @@ function noStoreJsonResponse(
   })
 }
 
+function noStoreEmptyResponse(
+  status: number,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  return new Response(null, {
+    status,
+    headers: {
+      'cache-control': 'no-store',
+      'pragma': 'no-cache',
+      'x-content-type-options': 'nosniff',
+      ...extraHeaders,
+    },
+  })
+}
+
 function mapOAuthErrorToHttpStatus(error: string): number {
   switch (error) {
     case 'm3_remote_mcp_disabled':
@@ -921,6 +936,10 @@ export async function handleM3McpBridgeHttpRequest(
         id: rpcId,
         result: buildMcpInitializeResult(),
       })
+    }
+
+    if (rpc.method === 'notifications/initialized') {
+      return noStoreEmptyResponse(202)
     }
 
     if (rpc.method === 'ping') {

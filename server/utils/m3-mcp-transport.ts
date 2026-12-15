@@ -78,6 +78,7 @@ export function resetM3TransportStateForTests(): void {
 }
 
 export function applyM3NoStoreHeaders(event: H3Event): void {
+  if (typeof setResponseHeader !== 'function') return
   setResponseHeader(event, 'Cache-Control', 'no-store')
   setResponseHeader(event, 'Pragma', 'no-cache')
   setResponseHeader(event, 'X-Content-Type-Options', 'nosniff')
@@ -629,13 +630,18 @@ export async function invokeConvexM3Bridge(
 
     const responseText = await response.text()
     let parsedBody: unknown
-    try {
-      parsedBody = responseText ? JSON.parse(responseText) : {}
+    if ((response.status === 202 || response.status === 204) && responseText.length === 0) {
+      parsedBody = null
     }
-    catch {
-      parsedBody = {
-        error: 'server_error',
-        error_description: sanitizeOAuthLogOrError(responseText || 'Unexpected bridge response'),
+    else {
+      try {
+        parsedBody = responseText ? JSON.parse(responseText) : {}
+      }
+      catch {
+        parsedBody = {
+          error: 'server_error',
+          error_description: sanitizeOAuthLogOrError(responseText || 'Unexpected bridge response'),
+        }
       }
     }
 

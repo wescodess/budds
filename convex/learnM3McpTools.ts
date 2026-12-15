@@ -105,7 +105,7 @@ import {
 
 export const M3_MCP_TOOL_BOUNDED_LIMITS = Object.freeze({
   maxOwnerVoids: M3_HARNESS_LIMITS.maxActiveSubjects,
-  maxOwnerPortfolioProfiles: 32,
+  maxOwnerPortfolioProfiles: M3_HARNESS_LIMITS.maxActiveSubjects,
   maxSessionsPerStatus: 64,
   maxReviewClocks: 64,
   maxObjectivesPerBlueprint: 64,
