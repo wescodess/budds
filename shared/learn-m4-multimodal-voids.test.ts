@@ -31,6 +31,7 @@ import {
   MULTIMODAL_T0_PROVENANCE_LABEL,
   MULTIMODAL_T1_PROVENANCE_LABEL,
   MULTIMODAL_T2_PROVENANCE_LABEL,
+  MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES,
   MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES,
   ORAL_TEACH_BACK_PROTOCOL_CODE,
   assertMultimodalStandard20Clean,
@@ -53,6 +54,7 @@ import {
   validateActiveViewingVideoLesson,
   validateAudioMilestoneLecture,
   validateConceptMicroLabCacheEntry,
+  validateMaintenanceDrillCandidate,
   validateOralTeachBackFeedback,
   validateOralTeachBackPrompt,
 } from './learn-m4-multimodal-voids'
@@ -317,6 +319,20 @@ describe('M4-05A: module purity & cross-module contract alignment', () => {
     expect(envelope.contractVersion).toBe('learn-v2.m4-multimodal.v1')
     expect(envelope.modes).toEqual([...LEARN_M4_MULTIMODAL_MODES])
     expect(envelope.awardsMastery).toBe(false)
+
+    // Exact-membership uniqueness: rejects duplicate modes, tiers, or eligible rungs.
+    expect(multimodalCapabilityEnvelopeSchema.safeParse({
+      ...envelope,
+      modes: ['audio_milestone_lecture', 'audio_milestone_lecture', 'oral_teach_back', 'maintenance_drill', 'active_viewing_video'],
+    }).success).toBe(false)
+    expect(multimodalCapabilityEnvelopeSchema.safeParse({
+      ...envelope,
+      provenanceTiers: ['T0', 'T0', 'T2'],
+    }).success).toBe(false)
+    expect(multimodalCapabilityEnvelopeSchema.safeParse({
+      ...envelope,
+      maintenanceEligibleRungs: ['independent', 'independent'],
+    }).success).toBe(false)
   })
 })
 
@@ -385,6 +401,26 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       title: 'Linear Algebra Expected',
       summary: 'Answer is always zero for singular matrices.',
     }))).toThrow(/Standard #20/)
+    // Cross-segment split phrase across adjacent transcript segments (independent of speaker/timing/citation metadata).
+    expect(() => projectPublicMilestoneLecture(buildValidAudioLecture({
+      transcriptSegments: [
+        {
+          segmentIndex: 0,
+          speaker: 'host_a',
+          startSeconds: 0,
+          endSeconds: 45,
+          text: 'The correct',
+          citedSourceUrls: ['https://oer.example.org/guides/Linear-Algebra/Eigenvalues?a=1&b=2'],
+        },
+        {
+          segmentIndex: 1,
+          speaker: 'host_b',
+          startSeconds: 45,
+          endSeconds: 95,
+          text: 'answer is 42.',
+        },
+      ],
+    }))).toThrow(/Standard #20/)
   })
 
   test('enforces canonical rights-withdrawal fail-closed suppression across URL variants', () => {
@@ -395,10 +431,15 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       'https://oer.example.org/guides/Linear-Algebra/Eigenvalues#top',
     ]
 
+    const titleWithSourceUrlAndExcerpt = 'Excerpt-9f2a from https://oer.example.org/guides/Linear-Algebra/Eigenvalues?a=1&b=2'
     for (const withdrawnUrl of urlVariants) {
-      const suppressed = projectPublicMilestoneLecture(buildValidAudioLecture(), [withdrawnUrl])
+      const suppressed = projectPublicMilestoneLecture(
+        buildValidAudioLecture({ title: titleWithSourceUrlAndExcerpt }),
+        [withdrawnUrl],
+      )
       expect(suppressed.availability).toBe('source_withdrawn_suppressed')
       expect(suppressed.withdrawnSourceCount).toBe(1)
+      expect(suppressed.title).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.audio_milestone_lecture)
       expect(suppressed.suppressionNotice).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.audio_milestone_lecture)
       expect(suppressed.summary).toBeNull()
       expect(suppressed.audioUrl).toBeNull()
@@ -407,6 +448,7 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       expect(suppressed.sourceDependencies).toEqual([])
       const serialized = JSON.stringify(suppressed)
       expect(serialized).not.toContain('oer.example.org')
+      expect(serialized).not.toContain('Excerpt-9f2a')
       expect(serialized).not.toContain('cdn.budds.app')
       expect(serialized).not.toContain('Welcome back')
       expect(detectMultimodalForbiddenDisclosureKeys(suppressed)).toEqual([])
@@ -500,7 +542,27 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       expect(shortPack.upgradeRequired).toBe(true)
     }
 
-    // Duration bounds & invalid/negative/NaN/tampered inputs fail closed
+    // Active canceled_at_period_end Studio grace snapshot succeeds while nowMs < currentPeriodEndAt.
+    const graceStudioEntitlement = resolveEffectiveEntitlement({
+      nowMs: NOW_MS,
+      record: {
+        provider: 'stripe',
+        planTier: 'studio',
+        billingInterval: 'monthly',
+        status: 'canceled_at_period_end',
+        cancelAtPeriodEnd: true,
+        currentPeriodEndAt: NOW_MS + 86_400_000,
+      },
+    })
+    const graceOk = evaluateAudioMilestoneQuota({
+      entitlement: graceStudioEntitlement,
+      requestedDurationMinutes: 6,
+      studioMinutesUsedThisPeriod: 10,
+    })
+    expect(graceOk.allowed).toBe(true)
+    expect(graceOk.reason).toBe('allowed_studio_included')
+
+    // Duration bounds & invalid/negative/NaN/null/tampered inputs fail closed
     expect(evaluateAudioMilestoneQuota({
       entitlement: studioEntitlement,
       requestedDurationMinutes: 1,
@@ -519,6 +581,10 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       { entitlement: studioEntitlement, requestedDurationMinutes: 5.5 },
       { entitlement: studioEntitlement, requestedDurationMinutes: 5, mediaPackRemainingMinutes: -1 },
       { entitlement: studioEntitlement, requestedDurationMinutes: 5, studioMinutesUsedThisPeriod: Number.NaN },
+      // Explicit null for minute counters MUST fail closed (never silently coerced to 0 via ??).
+      { entitlement: studioEntitlement, requestedDurationMinutes: 5, studioMinutesUsedThisPeriod: null },
+      { entitlement: studioEntitlement, requestedDurationMinutes: 5, studioIncludedMinutesLimit: null },
+      { entitlement: studioEntitlement, requestedDurationMinutes: 5, mediaPackRemainingMinutes: null },
       {
         entitlement: { ...freeEntitlement, audioOverviewsAllowed: true },
         requestedDurationMinutes: 5,
@@ -533,6 +599,47 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       },
       {
         entitlement: { ...studioEntitlement, audioOverviewsAllowed: false },
+        requestedDurationMinutes: 5,
+      },
+      // Contradictory non-active/revoked/unknown subscriptionStatus on Studio or Harness Pro snapshots fail closed.
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'refunded' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'chargeback_revoked' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'past_due' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'canceled_immediately' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'unpaid' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'incomplete_expired' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'free_default' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...studioEntitlement, subscriptionStatus: 'none' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...proEntitlement, subscriptionStatus: 'refunded' },
+        requestedDurationMinutes: 5,
+      },
+      {
+        entitlement: { ...graceStudioEntitlement, evaluatedAt: NOW_MS + 86_400_000 },
         requestedDurationMinutes: 5,
       },
     ]) {
@@ -574,6 +681,19 @@ describe('Modality 2 — Oral Teach-Back & Speaking Protocol (oral_teach_back / 
     expect(() => validateOralTeachBackFeedback(buildValidOralFeedback({
       followUpPrompt: 'Compare against scoringCriteria: 80 percent threshold.',
     }))).toThrow(/Standard #20/)
+    // Singular grading/rubric/scoring criterion terminology fails closed in oral feedback projection.
+    expect(() => projectPublicOralTeachBackFeedback(buildValidOralFeedback({
+      conceptCoverageNotes: ['Grading criterion: Identifies the base rate (100%).'],
+    }))).toThrow(/Standard #20/)
+    expect(() => projectPublicOralTeachBackFeedback(buildValidOralFeedback({
+      conceptCoverageNotes: ['Rubric criterion met for base rate framing.'],
+    }))).toThrow(/Standard #20/)
+    expect(() => projectPublicOralTeachBackFeedback(buildValidOralFeedback({
+      conceptCoverageNotes: ['Scoring criterion requires naming false positives.'],
+    }))).toThrow(/Standard #20/)
+    expect(() => projectPublicOralTeachBackFeedback(buildValidOralFeedback({
+      conceptCoverageNotes: ['The correct', 'answer is 42.'],
+    }))).toThrow(/Standard #20/)
   })
 
   test('fails closed on rights-withdrawal across URL variants for both prompt and feedback', () => {
@@ -581,13 +701,20 @@ describe('Modality 2 — Oral Teach-Back & Speaking Protocol (oral_teach_back / 
       'HTTPS://STATS-OER.EXAMPLE.ORG:443/chapters/bayes-rule/?rev=2&lang=en#top',
       'https://stats-oer.example.org/chapters/Bayes-Rule/',
     ]
+    const promptTitleWithSourceUrlAndExcerpt = 'Excerpt-7c4d from https://stats-oer.example.org/chapters/Bayes-Rule?lang=en&rev=2'
     for (const withdrawn of withdrawnVariants) {
-      const suppressedPrompt = projectPublicOralTeachBackPrompt(buildValidOralPrompt(), [withdrawn])
+      const suppressedPrompt = projectPublicOralTeachBackPrompt(
+        buildValidOralPrompt({ title: promptTitleWithSourceUrlAndExcerpt }),
+        [withdrawn],
+      )
       expect(suppressedPrompt.availability).toBe('source_withdrawn_suppressed')
+      expect(suppressedPrompt.title).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.oral_teach_back)
       expect(suppressedPrompt.prompt).toBeNull()
       expect(suppressedPrompt.sourceDependencies).toEqual([])
-      expect(JSON.stringify(suppressedPrompt)).not.toContain('stats-oer.example.org')
-      expect(JSON.stringify(suppressedPrompt)).not.toContain('screening test')
+      const serializedPrompt = JSON.stringify(suppressedPrompt)
+      expect(serializedPrompt).not.toContain('stats-oer.example.org')
+      expect(serializedPrompt).not.toContain('Excerpt-7c4d')
+      expect(serializedPrompt).not.toContain('screening test')
 
       const suppressedFeedback = projectPublicOralTeachBackFeedback(buildValidOralFeedback(), [withdrawn])
       expect(suppressedFeedback.availability).toBe('source_withdrawn_suppressed')
@@ -607,6 +734,14 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
   test('strictly gates eligibility to Phase E independent or retained rungs only', () => {
     expect(isConceptEligibleForMaintenanceDrill('independent')).toBe(true)
     expect(isConceptEligibleForMaintenanceDrill('retained')).toBe(true)
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'independent',
+      evidenceAvailability: 'available',
+    })).toBe(true)
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'retained',
+      evidenceAvailability: 'available',
+    })).toBe(true)
 
     for (const ineligible of [
       'unseen',
@@ -622,20 +757,38 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
       undefined,
     ]) {
       expect(isConceptEligibleForMaintenanceDrill(ineligible as never)).toBe(false)
-      expect(isConceptEligibleForMaintenanceDrill({ masteryRung: ineligible as never })).toBe(false)
+      expect(isConceptEligibleForMaintenanceDrill({
+        masteryRung: ineligible as never,
+        evidenceAvailability: 'available',
+      })).toBe(false)
     }
 
+    // Missing/undefined/null evidenceAvailability fails closed on object eligibility inputs.
+    expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'independent' })).toBe(false)
+    expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'retained', evidenceAvailability: undefined })).toBe(false)
+    expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'retained', evidenceAvailability: null })).toBe(false)
+
     // Withdrawn, suppressed, or unavailable evidence fail closed even on retained rung.
-    expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'retained', isWithdrawn: true })).toBe(false)
-    expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'independent', isSuppressed: true })).toBe(false)
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'retained',
+      evidenceAvailability: 'available',
+      isWithdrawn: true,
+    })).toBe(false)
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'independent',
+      evidenceAvailability: 'available',
+      isSuppressed: true,
+    })).toBe(false)
     expect(isConceptEligibleForMaintenanceDrill({ masteryRung: 'independent', evidenceAvailability: 'stale' })).toBe(false)
     expect(isConceptEligibleForMaintenanceDrill({
       masteryRung: 'retained',
+      evidenceAvailability: 'available',
       sourceDependencies: [sampleSourceDep('https://algorithms-oer.example.org/graphs/BFS?a=1&b=2')],
     }, ['https://algorithms-oer.example.org:443/graphs/bfs/'])).toBe(false)
     // Malformed source dependency URLs fail closed even on unvalidated direct calls.
     expect(isConceptEligibleForMaintenanceDrill({
       masteryRung: 'retained',
+      evidenceAvailability: 'available',
       sourceDependencies: [{ canonicalUrl: 'not-a-valid-url', license: 'CC-BY-4.0', attribution: 'Bad' }],
     })).toBe(false)
   })
@@ -779,6 +932,13 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
       { cardId: 'c-ev-stale', conceptId: 'concept-s', reason: 'evidence_unavailable' },
     ])
 
+    // Omitting evidenceAvailability fails closed across schema validation, single-card projection, and queue selection.
+    const cardMissingEvidence = buildValidDrillCard()
+    delete cardMissingEvidence.evidenceAvailability
+    expect(() => validateMaintenanceDrillCandidate(cardMissingEvidence)).toThrow(LearnInputValidationError)
+    expect(() => projectPublicMaintenanceDrillCard(cardMissingEvidence, { nowMs: NOW_MS })).toThrow(LearnInputValidationError)
+    expect(() => selectMaintenanceDrillQueue([cardMissingEvidence], { nowMs: NOW_MS })).toThrow(LearnInputValidationError)
+
     // Rejects maxDurationSeconds > 300s (hard 5-minute ceiling).
     expect(() => selectMaintenanceDrillQueue([], { nowMs: NOW_MS, maxDurationSeconds: 301 })).toThrow(LearnInputValidationError)
   })
@@ -885,10 +1045,19 @@ describe('Modality 4 — Active-Viewing Video Protocol (active_viewing_video)', 
       accessibleTranscript: '   ',
     }))).toThrow(LearnInputValidationError)
 
-    // Rejects unknown keys & #20 disclosure
+    // Rejects unknown keys & #20 disclosure (including cross-cue split narrative phrases)
     expect(() => validateActiveViewingVideoLesson(buildValidVideoLesson({ extraField: 1 }))).toThrow(LearnInputValidationError)
     expect(() => validateActiveViewingVideoLesson(buildValidVideoLesson({
       freshTransferPrompt: 'Show your work and compare with the answer key for full credit.',
+    }))).toThrow(/Standard #20/)
+    expect(() => projectPublicActiveViewingLesson(buildValidVideoLesson({
+      captionTrack: {
+        language: 'en-US',
+        cues: [
+          { startSeconds: 0, endSeconds: 20, text: 'The correct' },
+          { startSeconds: 20, endSeconds: 45, text: 'answer is 42.' },
+        ],
+      },
     }))).toThrow(/Standard #20/)
   })
 
@@ -938,10 +1107,15 @@ describe('Modality 4 — Active-Viewing Video Protocol (active_viewing_video)', 
       'https://media-oer.example.org:443/videos/sql-left-join?lang=en&res=1080p',
     ]
 
+    const videoTitleWithSourceUrlAndExcerpt = 'Excerpt-3e8b from https://sql-oer.example.org/joins/Left-Outer?a=1&b=2'
     for (const withdrawn of withdrawnVariants) {
-      const suppressed = projectPublicActiveViewingLesson(buildValidVideoLesson(), [withdrawn])
+      const suppressed = projectPublicActiveViewingLesson(
+        buildValidVideoLesson({ title: videoTitleWithSourceUrlAndExcerpt }),
+        [withdrawn],
+      )
       expect(suppressed.availability).toBe('source_withdrawn_suppressed')
       expect(suppressed.withdrawnSourceCount).toBe(1)
+      expect(suppressed.title).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.active_viewing_video)
       expect(suppressed.suppressionNotice).toBe(MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES.active_viewing_video)
       expect(suppressed.videoUrl).toBeNull()
       expect(suppressed.captionTrack).toBeNull()
@@ -954,6 +1128,7 @@ describe('Modality 4 — Active-Viewing Video Protocol (active_viewing_video)', 
       expect(suppressed.sourceDependencies).toEqual([])
       const serialized = JSON.stringify(suppressed)
       expect(serialized).not.toContain('sql-oer.example.org')
+      expect(serialized).not.toContain('Excerpt-3e8b')
       expect(serialized).not.toContain('media-oer.example.org')
       expect(serialized).not.toContain('left outer join preserves')
       expect(serialized).not.toContain('Text-only walkthrough')

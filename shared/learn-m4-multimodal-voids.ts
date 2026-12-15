@@ -2,10 +2,15 @@ import { z } from 'zod'
 import {
   M3_BILLING_PLAN_CATALOG,
   M3_BILLING_PLAN_TIERS,
+  M3_BILLING_SUBSCRIPTION_STATUSES,
   evaluateStudioCapabilityAccess,
   isM3BillingPlanTier,
+  isM3BillingSubscriptionStatus,
+  m3BillingEntitlementSnapshotSchema,
+  type M3BillingEffectiveReason,
   type M3BillingEntitlementSnapshot,
   type M3BillingPlanTier,
+  type M3BillingSubscriptionStatus,
 } from './learn-m3-billing'
 import {
   LEARN_M4_MICROLAB_CONTRACT_VERSION,
@@ -118,6 +123,12 @@ export const MULTIMODAL_WITHDRAWN_SUPPRESSION_NOTICES = Object.freeze({
   maintenance_drill: 'One or more sources backing this maintenance drill card have been withdrawn pending rights review. This card has been temporarily suppressed from review.',
   active_viewing_video: 'One or more sources backing this active-viewing video lesson have been withdrawn pending rights review. Video playback, captions, transcripts, and prompts are temporarily unavailable.',
   concept_lab_cache: 'One or more sources backing this cached concept micro-lab have been withdrawn pending rights review. The cached lab has been invalidated and suppressed.',
+} as const)
+
+export const MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES = Object.freeze({
+  audio_milestone_lecture: 'Milestone lecture unavailable',
+  oral_teach_back: 'Oral teach-back unavailable',
+  active_viewing_video: 'Active-viewing lesson unavailable',
 } as const)
 
 export const AUDIO_MILESTONE_HOST_FORMATS = Object.freeze([
@@ -266,6 +277,7 @@ export {
   LEARN_M4_MICROLAB_CONTRACT_VERSION,
   LEARN_M4_MICROLAB_ENGINES,
   M3_BILLING_PLAN_TIERS,
+  M3_BILLING_SUBSCRIPTION_STATUSES,
   isSafeMicroLabText,
   isValidMicroLabHttpsUrl,
   microLabSourceDependencySchema,
@@ -602,6 +614,19 @@ export const MULTIMODAL_EXTRA_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'oral_rubric',
   'gradingKey',
   'grading_key',
+  'criterion',
+  'gradingCriterion',
+  'grading_criterion',
+  'scoringCriterion',
+  'scoring_criterion',
+  'rubricCriterion',
+  'rubric_criterion',
+  'criterionResult',
+  'criterion_result',
+  'criterionWeight',
+  'criterion_weight',
+  'criterionKey',
+  'criterion_key',
   'masteryThreshold',
   'mastery_threshold',
   'keyPointsRequired',
@@ -619,13 +644,53 @@ const MULTIMODAL_FORBIDDEN_KEY_SET: ReadonlySet<string> = new Set(
 
 const PROSE_AMBIGUOUS_COLON_KEYS: ReadonlySet<string> = new Set([
   'criteria',
+  'criterion',
   'weights',
   'tolerances',
 ])
 
+const SERIALIZATION_METADATA_KEYS: ReadonlySet<string> = new Set([
+  'contractVersion',
+  'mode',
+  'protocolCode',
+  'lectureId',
+  'subjectId',
+  'milestoneId',
+  'promptId',
+  'feedbackId',
+  'cardId',
+  'lessonId',
+  'conceptId',
+  'conceptIds',
+  'labId',
+  'objectiveKey',
+  'cacheKey',
+  'conceptSlug',
+  'engineKind',
+  'schemaVersion',
+  'sourceDigest',
+  'verifiedTrackSlug',
+  'provenanceTier',
+  'provenanceLabel',
+  'availability',
+  'hostFormat',
+  'speaker',
+  'language',
+  'masteryRung',
+  'evidenceAvailability',
+  'intelligibilityBand',
+  'organizationBand',
+  'audioUrl',
+  'videoUrl',
+  'canonicalUrl',
+  'citedSourceUrls',
+  'license',
+  'attribution',
+])
+
 const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
-const MULTIMODAL_FORBIDDEN_PROSE_RE = /(?:\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?(?:answers?|responses?|explanations?)|reference[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|(?:grading|scoring|oral)[\s_.:-]?rubrics?|rubric[\s_.:-]?(?:criteria|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteria|guide|weights?|thresholds?|tolerances?|spec|prompt|binding|key)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?(?:formula|threshold)|criterion[\s_.:-]?(?:results|weights)|criteria[\s_.:-]?keys|essential[\s_.:-]?criterion[\s_.:-]?keys|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteria[\s_.:-]?met)\b|\b(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
+const MULTIMODAL_FORBIDDEN_PROSE_RE = /(?:\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?(?:answers?|responses?|explanations?)|reference[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|(?:grading|scoring|oral)[\s_.:-]?rubrics?|rubric[\s_.:-]?(?:criteri(?:a|on)|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteri(?:a|on)|guide|weights?|thresholds?|tolerances?|spec|prompt|binding|key)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?(?:formula|threshold)|criteri(?:on|a)[\s_.:-]?(?:results?|weights?|keys?)|essential[\s_.:-]?criteri(?:on|a)(?:[\s_.:-]?keys?)?|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteri(?:a|on)[\s_.:-]?met)\b|\b(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
 
 export type MultimodalDisclosureViolation = MicroLabDisclosureViolation
 
@@ -664,10 +729,13 @@ export function detectMultimodalForbiddenDisclosureKeys(
   payload: unknown,
   options: { readonly maxDepth?: number } = {},
 ): readonly MultimodalDisclosureViolation[] {
-  const maxDepth = options.maxDepth ?? MULTIMODAL_ENVELOPE_LIMITS.maxObjectScanDepth
+  const maxDepth = options.maxDepth === undefined
+    ? MULTIMODAL_ENVELOPE_LIMITS.maxObjectScanDepth
+    : options.maxDepth
   const violations: MultimodalDisclosureViolation[] = []
   const dedupeSignatures = new Set<string>()
   const collectedStrings: string[] = []
+  const collectedNarrativeStrings: string[] = []
   const activeAncestors = new WeakSet<object>()
 
   function recordViolation(violation: MultimodalDisclosureViolation): void {
@@ -682,12 +750,7 @@ export function detectMultimodalForbiddenDisclosureKeys(
     recordViolation(baseViolation)
   }
 
-  function scanString(text: string, path: string, depth: number): void {
-    if (text.length === 0) return
-    const sanitized = text.replace(/\p{Cf}/gu, '')
-    if (sanitized.length === 0) return
-    collectedStrings.push(sanitized)
-
+  function scanSanitizedText(sanitized: string, path: string, locationLabel: string): void {
     EMBEDDED_KEY_TOKEN_RE.lastIndex = 0
     let match: RegExpExecArray | null = EMBEDDED_KEY_TOKEN_RE.exec(sanitized)
     while (match !== null) {
@@ -705,7 +768,7 @@ export function detectMultimodalForbiddenDisclosureKeys(
             path,
             kind: 'forbidden_embedded_key',
             key: candidateKey,
-            detail: `Forbidden Learn #20 key "${candidateKey}" detected inside string`,
+            detail: `Forbidden Learn #20 key "${candidateKey}" detected ${locationLabel}`,
           })
         }
       }
@@ -718,23 +781,35 @@ export function detectMultimodalForbiddenDisclosureKeys(
         path,
         kind: 'forbidden_disclosure_prose',
         key: proseMatch[0],
-        detail: `Forbidden Learn #20 disclosure phrase "${proseMatch[0]}" detected in text`,
+        detail: `Forbidden Learn #20 disclosure phrase "${proseMatch[0]}" detected ${locationLabel}`,
       })
     }
+  }
+
+  function scanString(text: string, path: string, depth: number, inMetadata: boolean): void {
+    if (text.length === 0) return
+    const sanitized = text.replace(/\p{Cf}/gu, '')
+    if (sanitized.length === 0) return
+    collectedStrings.push(sanitized)
+    if (!inMetadata) {
+      collectedNarrativeStrings.push(sanitized)
+    }
+
+    scanSanitizedText(sanitized, path, 'in text')
 
     if (sanitized.includes('{') || sanitized.includes('[')) {
       for (const parsed of extractEmbeddedJsonCandidates(sanitized)) {
         if (parsed !== null && typeof parsed === 'object') {
-          walk(parsed, `${path}<json>`, depth + 1)
+          walk(parsed, `${path}<json>`, depth + 1, inMetadata)
         }
       }
     }
   }
 
-  function walk(value: unknown, path: string, depth: number): void {
+  function walk(value: unknown, path: string, depth: number, inMetadata: boolean): void {
     if (value === null || value === undefined) return
     if (typeof value === 'string') {
-      scanString(value, path, depth)
+      scanString(value, path, depth, inMetadata)
       return
     }
     if (typeof value !== 'object') return
@@ -762,8 +837,51 @@ export function detectMultimodalForbiddenDisclosureKeys(
     activeAncestors.add(value)
     try {
       if (Array.isArray(value)) {
+        const orderedStrings: string[] = []
+        const orderedFieldStreams = new Map<string, string[]>()
+
         for (let i = 0; i < value.length; i++) {
-          walk(value[i], `${path}[${i}]`, depth + 1)
+          const item = value[i]
+          walk(item, `${path}[${i}]`, depth + 1, inMetadata)
+          if (typeof item === 'string') {
+            const sanitized = item.replace(/\p{Cf}/gu, '')
+            if (sanitized.length > 0) {
+              orderedStrings.push(sanitized)
+            }
+          }
+          else if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+            for (const [fieldKey, fieldVal] of Object.entries(item as Record<string, unknown>)) {
+              if (typeof fieldVal !== 'string') continue
+              const sanitized = fieldVal.replace(/\p{Cf}/gu, '')
+              if (sanitized.length === 0) continue
+              let stream = orderedFieldStreams.get(fieldKey)
+              if (!stream) {
+                stream = []
+                orderedFieldStreams.set(fieldKey, stream)
+              }
+              stream.push(sanitized)
+            }
+          }
+        }
+
+        // Scan ordered narrative arrays (e.g., conceptCoverageNotes) directly without intervening metadata.
+        if (orderedStrings.length > 1) {
+          scanSanitizedText(
+            orderedStrings.join(' '),
+            `${path}[*]<joined>`,
+            'across ordered text entries',
+          )
+        }
+        // Scan ordered per-field narrative streams (e.g., transcriptSegments[*].text, captionTrack.cues[*].text)
+        // independently of speaker identifiers, timing stamps, indices, or citations.
+        for (const [fieldKey, stream] of orderedFieldStreams.entries()) {
+          if (stream.length > 1) {
+            scanSanitizedText(
+              stream.join(' '),
+              `${path}[*].${fieldKey}<joined>`,
+              `across ordered "${fieldKey}" narrative segments`,
+            )
+          }
         }
         return
       }
@@ -790,7 +908,7 @@ export function detectMultimodalForbiddenDisclosureKeys(
             detail: `Forbidden Learn #20 identifier "${entry}" detected in "${key}" field`,
           })
         }
-        walk(entry, nextPath, depth + 1)
+        walk(entry, nextPath, depth + 1, inMetadata || SERIALIZATION_METADATA_KEYS.has(key))
       }
     }
     finally {
@@ -798,20 +916,24 @@ export function detectMultimodalForbiddenDisclosureKeys(
     }
   }
 
-  walk(payload, '$', 0)
+  walk(payload, '$', 0, false)
 
-  // Secondary cross-field concatenation check: catches phrases split across adjacent fields.
+  // Secondary cross-field narrative concatenation check (independent of serialization metadata).
+  if (collectedNarrativeStrings.length > 1) {
+    scanSanitizedText(
+      collectedNarrativeStrings.join(' '),
+      '$<narrative>',
+      'across concatenated narrative fields',
+    )
+  }
+
+  // Fallback cross-field concatenation check across all collected strings.
   if (violations.length === 0 && collectedStrings.length > 1) {
-    const combined = collectedStrings.join(' ')
-    const combinedMatch = MULTIMODAL_FORBIDDEN_PROSE_RE.exec(combined)
-    if (combinedMatch) {
-      recordViolation({
-        path: '$<combined>',
-        kind: 'forbidden_disclosure_prose',
-        key: combinedMatch[0],
-        detail: `Forbidden Learn #20 disclosure phrase "${combinedMatch[0]}" detected across concatenated text fields`,
-      })
-    }
+    scanSanitizedText(
+      collectedStrings.join(' '),
+      '$<combined>',
+      'across concatenated text fields',
+    )
   }
 
   return Object.freeze(violations)
@@ -836,9 +958,18 @@ export function assertMultimodalStandard20Clean(
 
 export const multimodalCapabilityEnvelopeSchema = z.object({
   contractVersion: z.literal(LEARN_M4_MULTIMODAL_CONTRACT_VERSION),
-  modes: z.array(z.enum(LEARN_M4_MULTIMODAL_MODES)).length(LEARN_M4_MULTIMODAL_MODES.length),
-  provenanceTiers: z.array(z.enum(LEARN_M4_MICROLAB_PROVENANCE_TIERS)).length(LEARN_M4_MICROLAB_PROVENANCE_TIERS.length),
-  maintenanceEligibleRungs: z.array(z.enum(MAINTENANCE_DRILL_ELIGIBLE_RUNGS)).length(MAINTENANCE_DRILL_ELIGIBLE_RUNGS.length),
+  modes: z
+    .array(z.enum(LEARN_M4_MULTIMODAL_MODES))
+    .length(LEARN_M4_MULTIMODAL_MODES.length)
+    .refine(arr => new Set(arr).size === arr.length, 'modes must contain every canonical multimodal mode without duplicates'),
+  provenanceTiers: z
+    .array(z.enum(LEARN_M4_MICROLAB_PROVENANCE_TIERS))
+    .length(LEARN_M4_MICROLAB_PROVENANCE_TIERS.length)
+    .refine(arr => new Set(arr).size === arr.length, 'provenanceTiers must contain every canonical provenance tier without duplicates'),
+  maintenanceEligibleRungs: z
+    .array(z.enum(MAINTENANCE_DRILL_ELIGIBLE_RUNGS))
+    .length(MAINTENANCE_DRILL_ELIGIBLE_RUNGS.length)
+    .refine(arr => new Set(arr).size === arr.length, 'maintenanceEligibleRungs must contain every eligible mastery rung without duplicates'),
   awardsMastery: z.literal(false),
   rightsWithdrawalFailClosed: z.literal(true),
   standard20Isolated: z.literal(true),
@@ -1016,7 +1147,7 @@ export function projectPublicMilestoneLecture(
       lectureId: lecture.lectureId,
       subjectId: lecture.subjectId,
       milestoneId: lecture.milestoneId,
-      title: lecture.title,
+      title: MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.audio_milestone_lecture,
       summary: null,
       conceptIds: [...lecture.conceptIds],
       provenanceTier: lecture.provenanceTier,
@@ -1107,6 +1238,70 @@ function isValidQuotaNonNegativeInt(value: unknown, ceiling: number): value is n
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= ceiling
 }
 
+const PAID_ACTIVE_SUBSCRIPTION_STATUSES: ReadonlySet<M3BillingSubscriptionStatus> = new Set([
+  'active',
+  'trialing',
+  'canceled_at_period_end',
+])
+
+const PAID_ACTIVE_EFFECTIVE_REASONS: ReadonlySet<M3BillingEffectiveReason> = new Set([
+  'paid_active',
+  'paid_trialing',
+  'canceled_at_period_end_grace',
+])
+
+function isConsistentBillingEntitlementSnapshot(entitlement: M3BillingEntitlementSnapshot): boolean {
+  const parsed = m3BillingEntitlementSnapshotSchema.safeParse(entitlement)
+  if (!parsed.success) return false
+
+  const snapshot = parsed.data
+  if (!isM3BillingPlanTier(snapshot.effectiveTier) || !isM3BillingSubscriptionStatus(snapshot.subscriptionStatus)) {
+    return false
+  }
+
+  const canonicalPlan = M3_BILLING_PLAN_CATALOG[snapshot.effectiveTier]
+  if (
+    snapshot.audioOverviewsAllowed !== canonicalPlan.audioOverviewsAllowed
+    || snapshot.managedFrontierReasoningAllowed !== canonicalPlan.managedFrontierReasoningAllowed
+    || snapshot.oralDefensePacksAllowed !== canonicalPlan.oralDefensePacksAllowed
+  ) {
+    return false
+  }
+
+  if (snapshot.effectiveTier === 'free') {
+    if (snapshot.isPaidActive || snapshot.audioOverviewsAllowed) {
+      return false
+    }
+    if (PAID_ACTIVE_EFFECTIVE_REASONS.has(snapshot.reason)) {
+      return false
+    }
+    return true
+  }
+
+  // Paid tiers (`harness_pro` | `studio`) MUST carry an active/grace subscriptionStatus and matching flags/reason.
+  if (!snapshot.isPaidActive || !PAID_ACTIVE_SUBSCRIPTION_STATUSES.has(snapshot.subscriptionStatus)) {
+    return false
+  }
+  if (snapshot.subscriptionStatus === 'active') {
+    if (snapshot.reason !== 'paid_active' || snapshot.cancelAtPeriodEnd) return false
+  }
+  else if (snapshot.subscriptionStatus === 'trialing') {
+    if (snapshot.reason !== 'paid_trialing' || snapshot.cancelAtPeriodEnd) return false
+  }
+  else {
+    // `canceled_at_period_end`
+    if (snapshot.reason !== 'canceled_at_period_end_grace' || !snapshot.cancelAtPeriodEnd || snapshot.currentPeriodEndAt === null) {
+      return false
+    }
+  }
+
+  if (snapshot.currentPeriodEndAt !== null && snapshot.evaluatedAt >= snapshot.currentPeriodEndAt) {
+    return false
+  }
+
+  return true
+}
+
 /**
  * Deterministic fail-closed quota evaluator for Grounded Milestone Lectures,
  * integrated with `shared/learn-m3-billing.ts` tiers (`free`, `harness_pro`, `studio`)
@@ -1140,26 +1335,18 @@ export function evaluateAudioMilestoneQuota(
   if (
     !entitlement
     || typeof entitlement !== 'object'
+    || Array.isArray(entitlement)
     || !isM3BillingPlanTier(entitlement.effectiveTier)
-    || typeof entitlement.isPaidActive !== 'boolean'
-    || typeof entitlement.audioOverviewsAllowed !== 'boolean'
   ) {
     return invalidResult('free', 'invalid_quota_input')
   }
 
   const effectiveTier = entitlement.effectiveTier
-  const canonicalPlan = M3_BILLING_PLAN_CATALOG[effectiveTier]
+  if (!isConsistentBillingEntitlementSnapshot(entitlement)) {
+    return invalidResult(effectiveTier, 'invalid_quota_input')
+  }
 
-  // Reject tampered entitlement snapshots where paid flags disagree with canonical tier.
-  if (effectiveTier === 'free' && (entitlement.isPaidActive || entitlement.audioOverviewsAllowed)) {
-    return invalidResult('free', 'invalid_quota_input')
-  }
-  if (effectiveTier === 'harness_pro' && (!entitlement.isPaidActive || entitlement.audioOverviewsAllowed)) {
-    return invalidResult('harness_pro', 'invalid_quota_input')
-  }
-  if (effectiveTier === 'studio' && (!entitlement.isPaidActive || !entitlement.audioOverviewsAllowed)) {
-    return invalidResult('studio', 'invalid_quota_input')
-  }
+  const canonicalPlan = M3_BILLING_PLAN_CATALOG[effectiveTier]
 
   const requested = input.requestedDurationMinutes
   if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested <= 0) {
@@ -1173,9 +1360,15 @@ export function evaluateAudioMilestoneQuota(
     return invalidResult(effectiveTier, 'duration_out_of_bounds', requested)
   }
 
-  const studioIncludedLimit = input.studioIncludedMinutesLimit ?? AUDIO_MILESTONE_LECTURE_LIMITS.studioMonthlyIncludedMinutes
-  const studioMinutesUsed = input.studioMinutesUsedThisPeriod ?? 0
-  const mediaPackRemaining = input.mediaPackRemainingMinutes ?? 0
+  const studioIncludedLimit = input.studioIncludedMinutesLimit === undefined
+    ? AUDIO_MILESTONE_LECTURE_LIMITS.studioMonthlyIncludedMinutes
+    : input.studioIncludedMinutesLimit
+  const studioMinutesUsed = input.studioMinutesUsedThisPeriod === undefined
+    ? 0
+    : input.studioMinutesUsedThisPeriod
+  const mediaPackRemaining = input.mediaPackRemainingMinutes === undefined
+    ? 0
+    : input.mediaPackRemainingMinutes
 
   if (
     !isValidQuotaNonNegativeInt(studioIncludedLimit, AUDIO_MILESTONE_LECTURE_LIMITS.maxMediaPackBalanceMinutes)
@@ -1402,7 +1595,7 @@ export function projectPublicOralTeachBackPrompt(
       protocolCode: ORAL_TEACH_BACK_PROTOCOL_CODE,
       promptId: prompt.promptId,
       conceptId: prompt.conceptId,
-      title: prompt.title,
+      title: MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.oral_teach_back,
       prompt: null,
       targetDurationSeconds: prompt.targetDurationSeconds,
       supportsTranscriptFallback: true,
@@ -1550,11 +1743,7 @@ export function isConceptEligibleForMaintenanceDrill(
   if (!input || typeof input !== 'object') return false
   if (!isMasteryRungEligibleForMaintenanceDrill(input.masteryRung)) return false
   if (input.isWithdrawn === true || input.isSuppressed === true) return false
-  if (
-    input.evidenceAvailability !== undefined
-    && input.evidenceAvailability !== null
-    && input.evidenceAvailability !== 'available'
-  ) {
+  if (input.evidenceAvailability !== 'available') {
     return false
   }
   if (input.sourceDependencies) {
@@ -1583,7 +1772,7 @@ export const maintenanceDrillCandidateSchema = z.object({
     'inventory_unavailable',
     'reconciliation_pending',
     'source_withdrawn_suppressed',
-  ]).optional(),
+  ]),
   prompt: safeTextSchema(4, 600),
   estimatedSeconds: z
     .number()
@@ -1697,7 +1886,7 @@ export function projectPublicMaintenanceDrillCard(
     )
   }
 
-  const nowMs = options.nowMs ?? 0
+  const nowMs = options.nowMs === undefined ? 0 : options.nowMs
   if (typeof nowMs !== 'number' || !Number.isSafeInteger(nowMs) || nowMs < 0) {
     throw new LearnInputValidationError('nowMs must be a non-negative finite safe integer')
   }
@@ -1744,10 +1933,7 @@ export function projectPublicMaintenanceDrillCard(
     return suppressed
   }
 
-  if (
-    card.evidenceAvailability !== undefined
-    && card.evidenceAvailability !== 'available'
-  ) {
+  if (card.evidenceAvailability !== 'available') {
     throw new LearnInputValidationError(
       `Maintenance drill card "${card.cardId}" cannot be projected while evidenceAvailability is "${card.evidenceAvailability}"`,
     )
@@ -1813,7 +1999,9 @@ export function selectMaintenanceDrillQueue(
     throw new LearnInputValidationError('options.nowMs must be a non-negative finite safe integer')
   }
 
-  const maxDurationSeconds = options.maxDurationSeconds ?? MAINTENANCE_DRILL_LIMITS.defaultMaxDurationSeconds
+  const maxDurationSeconds = options.maxDurationSeconds === undefined
+    ? MAINTENANCE_DRILL_LIMITS.defaultMaxDurationSeconds
+    : options.maxDurationSeconds
   if (
     typeof maxDurationSeconds !== 'number'
     || !Number.isSafeInteger(maxDurationSeconds)
@@ -1825,7 +2013,9 @@ export function selectMaintenanceDrillQueue(
     )
   }
 
-  const maxCards = options.maxCards ?? MAINTENANCE_DRILL_LIMITS.defaultMaxCards
+  const maxCards = options.maxCards === undefined
+    ? MAINTENANCE_DRILL_LIMITS.defaultMaxCards
+    : options.maxCards
   if (
     typeof maxCards !== 'number'
     || !Number.isSafeInteger(maxCards)
@@ -1877,10 +2067,7 @@ export function selectMaintenanceDrillQueue(
       continue
     }
 
-    if (
-      candidate.evidenceAvailability !== undefined
-      && candidate.evidenceAvailability !== 'available'
-    ) {
+    if (candidate.evidenceAvailability !== 'available') {
       excludedReasons.push({
         cardId: candidate.cardId,
         conceptId: candidate.conceptId,
@@ -2377,7 +2564,7 @@ export function projectPublicActiveViewingLesson(
       contractVersion: lesson.contractVersion,
       mode: 'active_viewing_video',
       lessonId: lesson.lessonId,
-      title: lesson.title,
+      title: MULTIMODAL_WITHDRAWN_SUPPRESSED_TITLES.active_viewing_video,
       conceptIds: [...lesson.conceptIds],
       durationSeconds: lesson.durationSeconds,
       videoUrl: null,
