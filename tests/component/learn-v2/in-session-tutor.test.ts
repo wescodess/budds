@@ -2754,7 +2754,8 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     })
     await flushPromises()
 
-    // Cycle 2: must NOT short-circuit on promptCycle1; must open opp_c2 and display distinct promptCycle2.
+    // Cycle 2 requires a grant for a distinct case. Cycle 3 still returns the previous prompt.
+    readPromptSpy.mockResolvedValueOnce({ status: 'withheld', reasonCode: 'delivery_grant_required' })
     await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
     await flushPromises()
     expect(openAppSpy).toHaveBeenCalledTimes(2)
@@ -2781,41 +2782,23 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
     await flushPromises()
 
-    expect(openAppSpy).toHaveBeenCalledTimes(3)
+    expect(openAppSpy).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain(promptCycle2)
     wrapper.unmount()
   })
 
-  it('reconciles a pending openIndependentApplication command on retry with the original idempotencyKey even after prompt read becomes available, preserving guided draft while pending', async () => {
+  it('probes a pending fresh handoff before retry and recovers the committed opportunity without reopening it', async () => {
     const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
     const guidedDraft = 'My guided working draft stays intact across transport drops.'
     const recoveredPrompt = 'Recovered unseen case: evaluate posterior probability after a second independent test.'
 
     let serverCommittedOppId: string | null = null
-    let openAttempts = 0
-    const seenKeys: string[] = []
 
-    const openAppSpy = vi.fn(async (request: { idempotencyKey: string, studySessionId: string, expectedSessionRevision: number }) => {
-      openAttempts += 1
-      seenKeys.push(request.idempotencyKey)
-      // Server commits the opportunity on attempt 1, then transport drops the response.
+    const openAppSpy = vi.fn(async () => {
       serverCommittedOppId = 'opp_rec_1'
-      if (openAttempts === 1) {
-        throw new Error('Network dropped after server commit')
-      }
-      return {
-        status: 'opened' as const,
-        version: 'learn-v2.open-independent-application.v1' as const,
-        policyVersion: 'learn-v2.open-independent-application.v1' as const,
-        assessmentOpportunityId: serverCommittedOppId,
-        deliveryGrantId: 'grant_rec_1',
-        studySessionId: request.studySessionId,
-        revision: 1,
-        openedAt: Date.now(),
-        replayed: true,
-      }
+      throw new Error('Network dropped after server commit')
     })
     const readPromptSpy = vi.fn(async (input: { studySessionId: string, assessmentOpportunityId?: string }) => {
       // Mirrors learnV2ApplicationAuthority.ts:1989 — once the server stored the opportunity,
@@ -2975,18 +2958,16 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(true)
     expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe(guidedDraft)
 
-    // Retry: even though readPromptSpy would now return available, pending opener replays FIRST
-    // with the exact same idempotencyKey and expectedSessionRevision (5), reconciling opp_rec_1 + revision 6.
+    readPromptSpy.mockRejectedValueOnce(new Error('Prompt read failed'))
     await wrapper.get('[data-testid="mc-retry-fresh-prompt-btn"]').trigger('click')
     await flushPromises()
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe(guidedDraft)
 
-    expect(openAppSpy).toHaveBeenCalledTimes(2)
-    expect(seenKeys[0]).toBeTruthy()
-    expect(seenKeys[1]).toBe(seenKeys[0])
-    expect(openAppSpy).toHaveBeenLastCalledWith(expect.objectContaining({
-      idempotencyKey: seenKeys[0],
-      expectedSessionRevision: 5,
-    }))
+    await wrapper.get('[data-testid="mc-retry-fresh-prompt-btn"]').trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenLastCalledWith({ studySessionId: SESSION_ID, flow: 'today' })
+    expect(openAppSpy).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(recoveredPrompt)
 
@@ -3991,7 +3972,7 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     reactiveWrapper.unmount()
   })
 
-  it('PR #904 fail-closed probe: evidence_unavailable and thrown prompt-read errors never dispatch openIndependentApplication or surface stale cached prompts', async () => {
+  async function mountPromptProbe(startSession?: ReturnType<typeof vi.fn>) {
     const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
     const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
     const baseProjection = {
@@ -3999,21 +3980,10 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       studySessionId: SESSION_ID,
     }
 
-    const openApplicationSpy = vi.fn(async () => ({
-      status: 'opened' as const,
-      assessmentOpportunityId: 'opp_should_never_open',
-      revision: 1,
-      deliveryGrantId: 'grant_should_never_open',
-    }))
+    const openApplicationSpy = vi.fn()
     const acceptMutate = vi.fn()
     const readPromptSpy = vi.fn()
-      .mockRejectedValueOnce(new Error('transient_network_failure'))
-      .mockResolvedValueOnce({
-        status: 'withheld',
-        reasonCode: 'evidence_unavailable',
-        studySessionId: SESSION_ID,
-      })
-
+    const sessionContentData = ref<unknown>({ revision: 2, blocks: [], teachingProjection: baseProjection })
     const contextData = ref<unknown>(makeBaseContext())
     const workingData = ref<unknown>({
       enabled: true,
@@ -4028,12 +3998,13 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
       if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
       if (name.includes('getSessionContent')) {
-        return { data: ref({ revision: 2, blocks: [], teachingProjection: baseProjection }), error: ref(null) }
+        return { data: sessionContentData, error: ref(null) }
       }
       return { data: ref(null), error: ref(null) }
     })
     convexMutationSpy.mockImplementation((refFn: unknown) => {
       const name = getFunctionName(refFn as never) ?? ''
+      if (startSession && name.includes('startStudySession')) return { mutate: startSession }
       if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
       if (name.includes('saveSessionWorkingState')) {
         return {
@@ -4051,7 +4022,7 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       props: {
         candidate: {
           studySessionId: SESSION_ID,
-          status: 'in_progress',
+          status: startSession ? 'ready' : 'in_progress',
           sessionRevision: 4,
           contentRevision: 2,
           planRecordRevision: 1,
@@ -4075,6 +4046,140 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       route: '/login',
     })
     await flushPromises()
+
+    return { wrapper, readPromptSpy, openApplicationSpy, acceptMutate, sessionContentData, baseProjection }
+  }
+
+  const grantRequired = { status: 'withheld', reasonCode: 'delivery_grant_required' }
+  const availablePrompt = {
+    status: 'available',
+    studySessionId: SESSION_ID,
+    assessmentOpportunityId: 'opp_verified',
+    deliveryGrantId: 'grant_verified',
+    phase: 'test_open',
+    revision: 7,
+    prompt: 'Use the new evidence to update the odds.',
+  }
+
+  it('probes before replaying a pending check and keeps the original open command across a transient read error', async () => {
+    const { wrapper, readPromptSpy, openApplicationSpy, acceptMutate } = await mountPromptProbe()
+    readPromptSpy.mockResolvedValueOnce(grantRequired)
+      .mockRejectedValueOnce(new Error('Prompt read failed'))
+      .mockResolvedValueOnce(grantRequired)
+      .mockResolvedValueOnce(availablePrompt)
+    openApplicationSpy.mockRejectedValueOnce(new Error('Open response lost'))
+      .mockResolvedValueOnce({ ...availablePrompt, status: 'opened' })
+
+    const check = wrapper.get('[data-testid="mc-submit-draft-btn"]')
+    await check.trigger('click')
+    await flushPromises()
+    expect(openApplicationSpy).toHaveBeenCalledTimes(1)
+    const original = openApplicationSpy.mock.calls[0]![0]
+    expect(original.idempotencyKey).toBeTruthy()
+    expect(original.expectedSessionRevision).toBe(4)
+    await wrapper.setProps({ candidate: { ...wrapper.props('candidate'), sessionRevision: 5 } })
+
+    await check.trigger('click')
+    await flushPromises()
+    expect(openApplicationSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Could not load independent prompt')
+
+    await check.trigger('click')
+    await flushPromises()
+    expect(openApplicationSpy).toHaveBeenCalledTimes(2)
+    expect(openApplicationSpy).toHaveBeenLastCalledWith(original)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(availablePrompt.prompt)
+    expect(acceptMutate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { status: 'withheld', reasonCode: 'evidence_unavailable' },
+    { status: 'withheld', reasonCode: 'legacy_session_frozen' },
+    { status: 'unavailable', reasonCode: 'unavailable' },
+  ])('retires a pending check command without opening on $reasonCode', async (terminal) => {
+    const { wrapper, readPromptSpy, openApplicationSpy, acceptMutate } = await mountPromptProbe()
+    readPromptSpy.mockResolvedValueOnce(grantRequired).mockResolvedValueOnce(terminal).mockResolvedValueOnce(grantRequired)
+    openApplicationSpy.mockRejectedValue(new Error('Open response lost'))
+    const check = wrapper.get('[data-testid="mc-submit-draft-btn"]')
+    await check.trigger('click')
+    await flushPromises()
+    expect(openApplicationSpy).toHaveBeenCalledTimes(1)
+    await check.trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenCalledTimes(2)
+    expect(openApplicationSpy).toHaveBeenCalledTimes(1)
+    await check.trigger('click')
+    await flushPromises()
+    expect(openApplicationSpy).toHaveBeenCalledTimes(2)
+    expect(openApplicationSpy.mock.calls[1]![0].idempotencyKey).not.toBe(openApplicationSpy.mock.calls[0]![0].idempotencyKey)
+    expect(acceptMutate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['prompt', 'session start'])('ignores a delayed %s across an active-test pause and resumes with a session-scoped check', async (source) => {
+    let resolveRead!: (result: unknown) => void
+    const deferred = new Promise((resolve) => { resolveRead = resolve })
+    const startSession = source === 'session start' ? vi.fn(() => deferred) : undefined
+    const { wrapper, readPromptSpy, openApplicationSpy, acceptMutate, sessionContentData, baseProjection } = await mountPromptProbe(startSession)
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const paused = { ...buildAllTeachingApiFixtures().today.activeTestOpen, studySessionId: SESSION_ID }
+    if (startSession) {
+      expect(startSession).toHaveBeenCalledTimes(1)
+    }
+    else {
+      readPromptSpy.mockReturnValueOnce(deferred)
+      await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+      await flushPromises()
+      expect(readPromptSpy).toHaveBeenCalledTimes(1)
+    }
+    sessionContentData.value = { revision: 3, blocks: [], teachingProjection: paused }
+    await wrapper.setProps({ teachingProjection: paused as never })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="learn-session-test-open-paused"]').exists()).toBe(true)
+
+    resolveRead(startSession
+      ? { deliveryGrant: { status: 'granted', assessmentOpportunityId: 'opp_stale' } }
+      : { ...availablePrompt, assessmentOpportunityId: 'opp_stale', revision: 99, deliveryGrantId: 'grant_stale', prompt: 'Stale case' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="learn-session-test-open-paused"]').exists()).toBe(true)
+    sessionContentData.value = { revision: 4, blocks: [], teachingProjection: baseProjection }
+    await wrapper.setProps({
+      candidate: { ...wrapper.props('candidate'), status: 'in_progress' },
+      teachingProjection: baseProjection as never,
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Stale case')
+    readPromptSpy.mockClear().mockResolvedValueOnce(availablePrompt)
+
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenCalledTimes(1)
+    expect(readPromptSpy).toHaveBeenLastCalledWith({ studySessionId: SESSION_ID, flow: 'today' })
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(availablePrompt.prompt)
+    expect(openApplicationSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+
+    acceptMutate.mockResolvedValueOnce({ kind: 'retryable' })
+    await wrapper.get('[data-testid="mc-learner-draft"]').setValue('I updated the odds using the new likelihood ratio.')
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(acceptMutate).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        response: expect.objectContaining({ target: { assessmentOpportunityId: 'opp_verified' }, expectedRevision: 7 }),
+      }),
+    })
+    wrapper.unmount()
+  })
+
+  it('PR #904 fail-closed probe: evidence_unavailable and thrown prompt-read errors never dispatch openIndependentApplication or surface stale cached prompts', async () => {
+    const { wrapper, readPromptSpy, openApplicationSpy, acceptMutate } = await mountPromptProbe()
+    readPromptSpy.mockRejectedValueOnce(new Error('transient_network_failure'))
+      .mockResolvedValueOnce({
+        status: 'withheld',
+        reasonCode: 'evidence_unavailable',
+        studySessionId: SESSION_ID,
+      })
 
     // 1. Thrown probe error fails closed with retryable request error and ZERO openIndependentApplication calls.
     await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
