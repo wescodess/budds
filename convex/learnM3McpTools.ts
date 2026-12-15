@@ -723,7 +723,7 @@ async function loadOwnedPortfolioBounded(
     readBoundedRows(
       takeCount => ctx.db
         .query('learningVoids')
-        .withIndex('by_userId', q => q.eq('userId', userId))
+        .withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
         .take(takeCount),
       M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerVoids,
       'learningVoids',

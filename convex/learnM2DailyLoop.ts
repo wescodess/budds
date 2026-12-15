@@ -464,7 +464,10 @@ async function loadOwnedPortfolioSubjects(
   profileByVoidId: Map<Id<'learningVoids'>, Doc<'learnSubjectPortfolioProfiles'>>
 }> {
   const [voidsRaw, profilesRaw] = await Promise.all([
-    ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_PORTFOLIO_SUBJECTS),
+    ctx.db
+      .query('learningVoids')
+      .withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+      .take(MAX_PORTFOLIO_SUBJECTS),
     ctx.db.query('learnSubjectPortfolioProfiles').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_PORTFOLIO_SUBJECTS),
   ])
   const voids = voidsRaw.filter(row => !hasStoredPilotScope(row))

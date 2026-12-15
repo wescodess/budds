@@ -154,10 +154,17 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   const withdrawnIds = new Set<string>()
   for (const source of rows) {
     const rawStatus = source.effectiveStatus ?? source.status
-    let withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
-      && source.rightsStatus === 'permitted'
-      && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source) || isVoidDownstreamAuditPending(learningVoid))
-      && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
+    const hasPhaseGProvenance = HAS_PHASE_G_CAPABILITIES
+      || hasStoredPublicSourceProvenance(source)
+      || isVoidDownstreamAuditPending(learningVoid)
+    let withdrawn = hasPhaseGProvenance
+      && (source.rightsStatus === 'prohibited' || source.publicRightsKey === 'denied')
+    if (!withdrawn) {
+      withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
+        && source.rightsStatus === 'permitted'
+        && hasPhaseGProvenance
+        && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
+    }
     if (!withdrawn && rawStatus === 'candidate' && hasStoredPublicSourceProvenance(source)) {
       withdrawn = await isTrackedCandidateSnapshotWithdrawn(ctx, source)
     }

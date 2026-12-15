@@ -1835,6 +1835,9 @@ export async function isTrackedCandidateSnapshotWithdrawn(
   if (snapshot.status !== 'candidate' || !hasStoredPublicSourceProvenance(snapshot)) {
     return false
   }
+  if (snapshot.rightsStatus === 'prohibited' || snapshot.publicRightsKey === 'denied') {
+    return true
+  }
   const url = snapshot.privateLocator ?? snapshot.publicLocator
   if (!url) return true
   const pathAuthority = await readAuthority(ctx, url)
@@ -1851,7 +1854,7 @@ export async function isSnapshotWithdrawnForExport(
 ): Promise<boolean> {
   if (snapshot.status === 'candidate') return await isTrackedCandidateSnapshotWithdrawn(ctx, snapshot)
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(snapshot)) return false
-  if (snapshot.rightsStatus === 'prohibited') return true
+  if (snapshot.rightsStatus === 'prohibited' || snapshot.publicRightsKey === 'denied') return true
   if (!hasPublicEvidence(snapshot)) return false
   return await isPhaseGSnapshotWithdrawn(ctx, snapshot)
 }
