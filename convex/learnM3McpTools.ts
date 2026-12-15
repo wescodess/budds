@@ -1782,7 +1782,8 @@ export const internalGetSessionContext = internalMutation({
       && latestContent.status === 'published'
       && latestContent.studyPlanRevisionId === session.studyPlanRevisionId
       && latestContent.objectiveId === session.primaryObjectiveId
-      && (!blueprintRev || latestContent.blueprintRevisionId === blueprintRev._id)
+      && blueprintRev !== null
+      && latestContent.blueprintRevisionId === blueprintRev._id
       && latestContentPublicAuthorityOk
 
     if (canAdmitReadySession && latestContent) {
@@ -3082,28 +3083,47 @@ export const internalManageSubject = internalMutation({
         M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals,
         'learnM3HarnessApprovals',
       )
-      // Preserve the single highest-revision reflow_preview row for this grant as a monotonic
-      // high-water mark so subject proposals never reset reflow previewRevision counters.
+      // Preserve the single highest-revision reflow_preview row for this grant (and non-expired
+      // high-water marks for other active grants) so concurrent subject proposals never reset
+      // reflow previewRevision counters.
       let grantHighWaterReflowId: Id<'learnM3HarnessApprovals'> | null = null
       let grantHighWaterReflowRev = 0
+      const otherGrantMaxRev = new Map<string, { id: Id<'learnM3HarnessApprovals'>, rev: number }>()
       for (const row of ownerApprovals) {
-        if (
-          row.grantId === args.grantId
-          && row.kind === 'reflow_preview'
-          && row.previewRevision !== undefined
-          && row.previewRevision >= grantHighWaterReflowRev
-        ) {
-          grantHighWaterReflowRev = row.previewRevision
-          grantHighWaterReflowId = row._id
+        if (row.kind !== 'reflow_preview' || row.previewRevision === undefined) continue
+        if (row.grantId === args.grantId) {
+          if (row.previewRevision >= grantHighWaterReflowRev) {
+            grantHighWaterReflowRev = row.previewRevision
+            grantHighWaterReflowId = row._id
+          }
         }
+        else if (row.expiresAt > now) {
+          const prev = otherGrantMaxRev.get(row.grantId)
+          if (!prev || row.previewRevision >= prev.rev) {
+            otherGrantMaxRev.set(row.grantId, { id: row._id, rev: row.previewRevision })
+          }
+        }
+      }
+      const otherGrantHighWaterIds = new Set<Id<'learnM3HarnessApprovals'>>()
+      for (const entry of otherGrantMaxRev.values()) {
+        otherGrantHighWaterIds.add(entry.id)
       }
 
       let remainingApprovals = ownerApprovals.length
       for (const row of ownerApprovals) {
-        if (row._id === grantHighWaterReflowId) continue
+        if (row._id === grantHighWaterReflowId || otherGrantHighWaterIds.has(row._id)) continue
         if (row.expiresAt <= now || row.status === 'consumed' || row.status === 'expired' || row.status === 'revoked') {
           await ctx.db.delete(row._id)
           remainingApprovals -= 1
+        }
+      }
+      if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) {
+        for (const row of ownerApprovals) {
+          if (remainingApprovals < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) break
+          if (otherGrantHighWaterIds.has(row._id) && row.status !== 'pending') {
+            await ctx.db.delete(row._id)
+            remainingApprovals -= 1
+          }
         }
       }
       if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals && grantHighWaterReflowId !== null) {
@@ -3852,9 +3872,8 @@ export const internalReflowWeek = internalMutation({
       const isCurrentGrantReflowPreview = row.grantId === args.grantId && row.kind === 'reflow_preview'
       const isProtectedOtherGrantHighWater = otherGrantHighWaterIds.has(row._id)
       const isTerminalOrExpired = row.expiresAt <= now
-        || row.status === 'expired'
-        || row.status === 'revoked'
-        || (row.status === 'consumed' && !isProtectedOtherGrantHighWater)
+        || ((row.status === 'expired' || row.status === 'revoked' || row.status === 'consumed')
+          && !isProtectedOtherGrantHighWater)
       if (isCurrentGrantReflowPreview || isTerminalOrExpired) {
         await ctx.db.delete(row._id)
         remainingApprovals -= 1

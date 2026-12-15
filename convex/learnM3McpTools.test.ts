@@ -3231,4 +3231,79 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(primarySubject?.overdueFsrs7ReviewsCount).toBe(0)
     expect(secondarySubject?.overdueFsrs7ReviewsCount).toBe(1)
   })
+
+  test('preserves another active grant high-water reflow previewRevision across concurrent subject proposals and sibling reflow previews', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grantA = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const grantB = await issueAccessTokenDigest(t, USER_A, 'chatgpt')
+
+    // Grant A previews and accepts reflow (previewRevision = 1 -> status 'consumed', expiresAt > now).
+    const previewA1Res = await callMcpToolViaBridge(t, grantA.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1101)
+    expect(previewA1Res.status).toBe(200)
+    const previewA1 = (previewA1Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA1.previewRevision).toBe(1)
+
+    const acceptA1Res = await callMcpToolViaBridge(t, grantA.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_cross_grant_accept_a1',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+      previewRevision: previewA1.previewRevision,
+    }, 1102)
+    expect(acceptA1Res.status).toBe(200)
+
+    // Grant B runs budds_manage_subject(propose) and budds_reflow_week(preview) for the same owner.
+    const proposeBRes = await callMcpToolViaBridge(t, grantB.tokenDigest, 'budds_manage_subject', {
+      idempotencyKey: 'idem_cross_grant_propose_b1',
+      stage: 'propose',
+      action: 'pause',
+      learningVoidId: encodeM3ExternalId(String(fx.secondaryVoidId)),
+    }, 1103)
+    expect(proposeBRes.status).toBe(200)
+
+    const previewB1Res = await callMcpToolViaBridge(t, grantB.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1104)
+    expect(previewB1Res.status).toBe(200)
+
+    // Grant A's next reflow preview must strictly advance to previewRevision 2 (never reset to 1).
+    const previewA2Res = await callMcpToolViaBridge(t, grantA.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1105)
+    expect(previewA2Res.status).toBe(200)
+    const previewA2 = (previewA2Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA2.previewRevision).toBe(2)
+
+    // Mark Grant A's previewRevision 2 row as revoked (still non-expired); Grant B's next preview must preserve it.
+    await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query('learnM3HarnessApprovals')
+        .withIndex('by_user', q => q.eq('userId', fx.ownerId))
+        .collect()
+      for (const row of rows) {
+        if (row.grantId === grantA.grantId && row.kind === 'reflow_preview' && row.previewRevision === 2) {
+          await ctx.db.patch(row._id, { status: 'revoked' })
+        }
+      }
+    })
+
+    const previewB2Res = await callMcpToolViaBridge(t, grantB.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1106)
+    expect(previewB2Res.status).toBe(200)
+
+    const previewA3Res = await callMcpToolViaBridge(t, grantA.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1107)
+    expect(previewA3Res.status).toBe(200)
+    const previewA3 = (previewA3Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA3.previewRevision).toBe(3)
+  })
 })
