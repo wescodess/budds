@@ -13,6 +13,16 @@ import {
 } from './learnM3McpTools'
 import { sourceRepresentationRightsKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2SessionStates'
+import {
+  advanceReviewClock,
+  FSRS7_DEFAULT_WEIGHTS,
+  FSRS7_DEFAULT_WEIGHTS_DIGEST,
+  FSRS7_GRADES,
+  initializeReviewClock,
+} from './lib/fsrs'
+import { buildConceptCapabilityTargetKey, toFsrs7ClockState } from './lib/learnReviewClock'
+import { localDateAtInstant } from '../shared/learn-m2-timetable'
+import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../shared/learn-concept-identity'
 import { measuredModules, observeParityCase } from '../tests/fixtures/c4-off-parity/registration-parity'
 import {
   CONFORMANCE_BASE_NOW_MS,
@@ -57,7 +67,8 @@ import {
   LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
   LEARN_REVIEW_CLOCK_LIBRARY_PIN,
 } from '../shared/learn-review-clock'
-import { LEARN_V2_ASSESSMENT_VERSION } from '../shared/learn-v2-blueprint'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, LEARN_V2_ASSESSMENT_VERSION } from '../shared/learn-v2-blueprint'
+import { LEARN_V2_MASTERY_THRESHOLD } from '../shared/learn-v2-mastery'
 
 const m3Flags = vi.hoisted(() => ({
   hasAny: true,
@@ -251,6 +262,7 @@ interface SeededLearningFixture {
   readonly t2SessionId: Id<'studySessions'>
   readonly missedSessionId: Id<'studySessions'>
   readonly contentId: Id<'sessionContent'>
+  readonly independentContentId: Id<'sessionContent'>
   readonly webSourceUrl: string
   readonly webSnapshotId: Id<'learnSourceSnapshots'>
   readonly folderSnapshotId: Id<'learnSourceSnapshots'>
@@ -384,15 +396,28 @@ async function seedLearningWorld(
     })
     await ctx.db.patch(secondaryVoidId, { activeBlueprintRevisionId: secondaryBpRevId })
 
-    const canaryRubricContract = options.includeRubricCanaries
-      ? JSON.stringify({
-          answerKey: CONFORMANCE_CANARIES[0],
-          heldOutPrompt: CONFORMANCE_CANARIES[1],
-          rawFolderSecret: CONFORMANCE_CANARIES[2],
-          cjkRubric: CONFORMANCE_CANARIES[3],
-          symbolRubric: CONFORMANCE_CANARIES[4],
-        })
-      : undefined
+    const primaryAssessmentContract = JSON.stringify({
+      version: LEARN_V2_ASSESSMENT_V2_VERSION,
+      kind: 'bounded_rubric',
+      responseFormat: 'short_text',
+      instructions: options.includeRubricCanaries
+        ? `Grade strictly on termination invariants without revealing ${CONFORMANCE_CANARIES[2]}.`
+        : 'Grade strictly on termination invariants.',
+      passingScorePercent: 80,
+      criteria: [
+        {
+          key: 'base-case-condition',
+          description: 'Specify the halting base case',
+          weightPercent: 50,
+        },
+        {
+          key: 'recursion-termination',
+          description: 'Explain stack termination stopping recursion',
+          weightPercent: 50,
+        },
+      ],
+      essentialCriterionKeys: ['base-case-condition', 'recursion-termination'],
+    })
 
     const primaryObjectiveId = await ctx.db.insert('learnObjectives', {
       userId,
@@ -401,7 +426,7 @@ async function seedLearningWorld(
       title: 'Recursive base cases',
       capability: 'Trace recursive call stacks and identify terminating base cases.',
       estimatedMinutes: 25,
-      ...(canaryRubricContract ? { assessmentContract: canaryRubricContract } : {}),
+      assessmentContract: primaryAssessmentContract,
     })
 
     const sealedObjectiveId = await ctx.db.insert('learnObjectives', {
@@ -411,7 +436,7 @@ async function seedLearningWorld(
       title: 'Delayed retention transfer check',
       capability: 'Complete a delayed retention transfer check without external hints.',
       estimatedMinutes: 20,
-      ...(canaryRubricContract ? { assessmentContract: canaryRubricContract } : {}),
+      assessmentContract: primaryAssessmentContract,
     })
 
     const t2ObjectiveId = await ctx.db.insert('learnObjectives', {
@@ -636,9 +661,28 @@ async function seedLearningWorld(
       status: 'published',
       publicSourceSnapshotIds: [webSnapshotId],
       publicSourceAuditStatus: 'web_tracked',
-      ...(canaryRubricContract ? { assessmentRubricSnapshot: canaryRubricContract } : {}),
+      assessmentRubricSnapshot: primaryAssessmentContract,
       createdAt: BASE_TIME,
       publishedAt: BASE_TIME,
+    })
+
+    const independentContentId = await ctx.db.insert('sessionContent', {
+      userId,
+      studySessionId: independentSessionId,
+      studyPlanRevisionId: primaryPlanRevId,
+      blueprintRevisionId: primaryBpRevId,
+      objectiveId: primaryObjectiveId,
+      revision: 1,
+      status: 'published',
+      publicSourceSnapshotIds: [webSnapshotId],
+      publicSourceAuditStatus: 'web_tracked',
+      assessmentRubricSnapshot: primaryAssessmentContract,
+      createdAt: BASE_TIME,
+      publishedAt: BASE_TIME,
+    })
+    await ctx.db.patch(independentSessionId, {
+      startedSessionContentId: independentContentId,
+      startedSessionContentRevision: 1,
     })
 
     await ctx.db.insert('sessionContentBlocks', {
@@ -688,6 +732,7 @@ async function seedLearningWorld(
       t2SessionId,
       missedSessionId,
       contentId,
+      independentContentId,
       webSourceUrl,
       webSnapshotId,
       folderSnapshotId,
@@ -757,9 +802,12 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       awardsMastery: false,
       countsAsT0Evidence: false,
     })
-    // Verify ready -> in_progress admission persisted
-    const admittedStatus = await t.run(async ctx => (await ctx.db.get(fx.guidedSessionId))?.status)
-    expect(admittedStatus).toBe('in_progress')
+    // Verify ready -> in_progress canonical admission persisted with content pins & incremented revision
+    const admittedSession = await t.run(async ctx => await ctx.db.get(fx.guidedSessionId))
+    expect(admittedSession?.status).toBe('in_progress')
+    expect(admittedSession?.startedSessionContentId).toBe(fx.contentId)
+    expect(admittedSession?.startedSessionContentRevision).toBe(1)
+    expect(ctxOut.sessionRevision).toBe(2)
 
     // Sealed session context sets sealed_in_app_preferred + externalHintDeliveryAllowed=false + valid deep link
     const sealedExtId = encodeM3ExternalId(String(fx.sealedSessionId))
@@ -775,24 +823,24 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const draftRes = await callMcpToolViaBridge(t, claudeGrant.tokenDigest, 'budds_save_session_draft', {
       idempotencyKey: 'idem_e2e_draft_0001',
       studySessionId: guidedExtId,
-      expectedSessionRevision: 1,
+      expectedSessionRevision: ctxOut.sessionRevision,
       phase: 'guided_practice',
       draftText: 'def fact(n): return 1 if n <= 1 else n * fact(n - 1)',
       activeStudySeconds: 180,
     }, 4)
     const draftOut = (draftRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_save_session_draft'] }).structuredContent
-    expect(draftOut.sessionRevision).toBe(2)
+    expect(draftOut.sessionRevision).toBe(ctxOut.sessionRevision + 1)
     expect(draftOut.handoffReady).toBe(true)
 
     // 4. budds_record_hint (marks guided, bumps sessionRevision, blocks sealed)
     const hintRes = await callMcpToolViaBridge(t, claudeGrant.tokenDigest, 'budds_record_hint', {
       idempotencyKey: 'idem_e2e_hint_00001',
       studySessionId: guidedExtId,
-      expectedSessionRevision: 2,
+      expectedSessionRevision: draftOut.sessionRevision,
       hintTierCode: 'H1_question',
     }, 5)
     const hintOut = (hintRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_record_hint'] }).structuredContent
-    expect(hintOut.sessionRevision).toBe(3)
+    expect(hintOut.sessionRevision).toBe(draftOut.sessionRevision + 1)
     expect(hintOut.attemptMode).toBe('guided')
     expect(hintOut.awardsMastery).toBe(false)
 
@@ -800,7 +848,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const guidedSubmitRes = await callMcpToolViaBridge(t, claudeGrant.tokenDigest, 'budds_submit_attempt', {
       idempotencyKey: 'idem_e2e_subm_g0001',
       studySessionId: guidedExtId,
-      expectedSessionRevision: 3,
+      expectedSessionRevision: hintOut.sessionRevision,
       expectedAssessmentRevision: 1,
       response: 'When n <= 1 return 1; otherwise return n * fact(n - 1).',
       confidence: 4,
@@ -970,7 +1018,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const ownerRow = await t.run(async ctx => await ctx.db.get(fx.ownerId))
     expect(ownerRow?.hasM3HarnessRecords).toBe(true)
     expect(ownerRow?.hasM2DailyLoopRecords).toBe(true)
-  }, 15_000)
+  }, 30_000)
 
   test('enforces live canonical rights-withdrawal fail-closed (forceCanonicalCheck: true) on budds_get_session_context and budds_submit_attempt', async () => {
     const t = convexTest(schema, modules)
@@ -2454,5 +2502,733 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     finally {
       vi.useRealTimers()
     }
+  })
+
+  test('Astra P1 #1 (ADR-0006 / ADR-0009 / G-01): authoritative rubric scoring rejects "I don\'t know", verifies pinned sessionContent live authority, and schedules via real FSRS-7 clocks', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { includeRubricCanaries: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+
+    // 1. Seed a real FSRS-7 review clock mapped to primaryObjectiveId via learnConceptMappings
+    const DAY_MS = 24 * 60 * 60 * 1000
+    const { clockId } = await t.run(async (ctx) => {
+      const conceptId = await ctx.db.insert('learnConcepts', {
+        userId: fx.userId,
+        conceptKey: 'concept_recursion_base_cases',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        status: 'active',
+        currentRevision: 1,
+        label: 'Recursive base cases',
+        aliases: [],
+        canonicalDefinition: 'Base cases that terminate recursive call stacks.',
+        disambiguators: [],
+        inclusions: [],
+        exclusions: [],
+        definitionDigest: `sha256:${'1'.repeat(64)}`,
+        createdAt: BASE_TIME - 14 * DAY_MS,
+        updatedAt: BASE_TIME - 14 * DAY_MS,
+      })
+      const capabilityId = await ctx.db.insert('learnConceptCapabilities', {
+        userId: fx.userId,
+        conceptId,
+        capabilityKey: 'cap_recursion_base_cases',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        operation: 'Identify terminating base cases in recursive functions',
+        coverageSummary: 'Covers base case identification and recursive stack termination.',
+        exclusions: [],
+        depth: 'working',
+        assumptionsContext: 'Standard recursive functions',
+        transferDemand: 'near',
+        permittedSupport: 'unassisted',
+        responseRequirement: 'short_text',
+        scoringDemandDigest: `sha256:${'9'.repeat(64)}`,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        criterionKeys: ['base-case-condition', 'recursion-termination'],
+        demandDigest: `sha256:${'2'.repeat(64)}`,
+        createdAt: BASE_TIME - 14 * DAY_MS,
+      })
+      await ctx.db.insert('learnConceptMappings', {
+        userId: fx.userId,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${String(fx.primaryObjectiveId)}`,
+        subjectRevision: 1,
+        subjectDigest: `sha256:${'3'.repeat(64)}`,
+        learningVoidId: fx.primaryVoidId,
+        blueprintRevisionId: fx.primaryBpRevId,
+        objectiveId: fx.primaryObjectiveId,
+        conceptId,
+        conceptRevision: 1,
+        capabilityId,
+        capabilityDemandDigest: `sha256:${'2'.repeat(64)}`,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['base-case-condition', 'recursion-termination'],
+        lastEventSequence: 1,
+        createdAt: BASE_TIME - 14 * DAY_MS,
+        updatedAt: BASE_TIME - 14 * DAY_MS,
+      })
+      const policyId = await ctx.db.insert('learnReviewClockPolicies', {
+        userId: fx.userId,
+        policyKey: `fsrs7:${LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION}:${FSRS7_DEFAULT_WEIGHTS_DIGEST}`,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        libraryPin: LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+        algorithm: LEARN_REVIEW_CLOCK_ALGORITHM,
+        weightsVersion: 'fsrs7.defaults.v1',
+        weights: [...FSRS7_DEFAULT_WEIGHTS],
+        weightsDigest: FSRS7_DEFAULT_WEIGHTS_DIGEST,
+        ratingAdapterVersion: 'fsrs7.rating.v1',
+        timePolicyVersion: 'fsrs7.time.v1',
+        desiredRetention: 0.9,
+        maximumInterval: 36500,
+        enableFuzz: false,
+        fractionalDays: true,
+        enableShortTerm: false,
+        learningSteps: [],
+        relearningSteps: [],
+        graduatingInterval: 1,
+        allowModelOverride: true,
+        createdAt: BASE_TIME - 14 * DAY_MS,
+      })
+      const initial = initializeReviewClock({ initializedAtUtcMs: BASE_TIME - 10 * DAY_MS })
+      const firstStep = advanceReviewClock(initial, {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: BASE_TIME - 10 * DAY_MS,
+      }).nextClock
+      const secondStep = advanceReviewClock(firstStep, {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: BASE_TIME - 5 * DAY_MS,
+      }).nextClock
+      const insertedClockId = await ctx.db.insert('learnReviewClocks', {
+        userId: fx.userId,
+        policyId,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        targetKind: 'concept_capability',
+        targetKey: buildConceptCapabilityTargetKey(conceptId, capabilityId),
+        targetRevision: 1,
+        evidenceKind: 'concept_assessment',
+        conceptId,
+        capabilityId,
+        clockRevision: 2,
+        resetEpoch: 0,
+        initializationProvenance: 'prospective_new',
+        pinnedTimezone: CONFORMANCE_FIXTURE_IDS.timezone,
+        stability: secondStep.stability,
+        stabilityFast: secondStep.stabilityFast,
+        difficulty: secondStep.difficulty,
+        state: 'review',
+        scheduleStatus: 'scheduled',
+        lastReviewAtUtcMs: secondStep.lastReviewAtUtcMs,
+        dueAtUtcMs: secondStep.dueAtUtcMs,
+        reps: secondStep.reps,
+        lapses: secondStep.lapses,
+        scheduledDays: secondStep.scheduledDays,
+        step: secondStep.step,
+        lastEventSequence: 2,
+        createdAt: BASE_TIME - 10 * DAY_MS,
+        updatedAt: BASE_TIME - 5 * DAY_MS,
+      })
+      return { clockId: insertedClockId }
+    })
+
+    // 2. Paired differential control: submitting "I don't know" (12 chars!) MUST FAIL (< 80, awardsMastery=false, no independent promotion!)
+    const nonAnswerRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_p1_non_answer1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: "I don't know",
+      confidence: 1,
+      provenanceBasis: 'T0',
+    }, 601)
+    expect(nonAnswerRes.status).toBe(200)
+    const nonAnswerOut = (nonAnswerRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', nonAnswerOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(nonAnswerOut.awardsMastery).toBe(false)
+    expect(nonAnswerOut.satisfiesT0Mastery).toBe(false)
+    expect(nonAnswerOut.updatedMasteryRung).not.toBe('independent')
+    expect(nonAnswerOut.updatedMasteryRung).toBe('needs_review')
+    // Must never echo rubric criterion keys or descriptions (#20)
+    expect(nonAnswerOut.disclosurePermittedFeedback).not.toContain('base-case-condition')
+    expect(nonAnswerOut.disclosurePermittedFeedback).not.toContain('recursion-termination')
+
+    const nonAnswerAttempt = await t.run(async (ctx) => {
+      const attempts = await ctx.db
+        .query('masteryAttempts')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      return { attempt: attempts[0]!, record: records[0]! }
+    })
+    expect(nonAnswerAttempt.attempt.serverScorePercent).toBeLessThan(LEARN_V2_MASTERY_THRESHOLD)
+    expect(nonAnswerAttempt.attempt.allEssentialCriteriaMet).toBe(false)
+    expect(nonAnswerAttempt.record.state).not.toBe('independent')
+
+    // 3. Paired differential variant: substantive answer addressing essential criteria passes AND matches real FSRS-7 due date!
+    const expectedFsrsBefore = await t.run(async (ctx) => {
+      const clockDoc = (await ctx.db.get(clockId))!
+      const advanced = advanceReviewClock(toFsrs7ClockState(clockDoc, BASE_TIME), {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: BASE_TIME,
+      })
+      return localDateAtInstant(advanced.nextClock.dueAtUtcMs, CONFORMANCE_FIXTURE_IDS.timezone)
+    })
+
+    const substantiveRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_p1_substantive1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: nonAnswerOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition (n <= 1) terminates recursion and stops the call stack from growing.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 602)
+    expect(substantiveRes.status).toBe(200)
+    const substantiveOut = (substantiveRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', substantiveOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(substantiveOut.awardsMastery).toBe(true)
+    expect(substantiveOut.satisfiesT0Mastery).toBe(true)
+    expect(substantiveOut.updatedMasteryRung).toBe('independent')
+    // Must match real FSRS-7 scheduling state (NOT hardcoded +3d = 2026-12-17!)
+    expect(substantiveOut.nextFsrs7ReviewDate).toBe(expectedFsrsBefore)
+    expect(substantiveOut.nextFsrs7ReviewDate).not.toBe('2026-12-17')
+
+    // 4. Advance the linked learnReviewClocks row and prove nextFsrs7ReviewDate tracks the updated FSRS-7 clock!
+    const expectedFsrsAfterAdvance = await t.run(async (ctx) => {
+      const clockDoc = (await ctx.db.get(clockId))!
+      const step3 = advanceReviewClock(toFsrs7ClockState(clockDoc, BASE_TIME), {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: BASE_TIME,
+      }).nextClock
+      await ctx.db.patch(clockId, {
+        stability: step3.stability,
+        stabilityFast: step3.stabilityFast,
+        difficulty: step3.difficulty,
+        lastReviewAtUtcMs: step3.lastReviewAtUtcMs,
+        dueAtUtcMs: step3.dueAtUtcMs,
+        reps: step3.reps,
+        lapses: step3.lapses,
+        scheduledDays: step3.scheduledDays,
+        clockRevision: clockDoc.clockRevision + 1,
+        updatedAt: BASE_TIME,
+      })
+      const updatedDoc = (await ctx.db.get(clockId))!
+      const step4 = advanceReviewClock(toFsrs7ClockState(updatedDoc, BASE_TIME + DAY_MS), {
+        grade: FSRS7_GRADES.Good,
+        reviewedAtUtcMs: BASE_TIME + DAY_MS,
+      })
+      return localDateAtInstant(step4.nextClock.dueAtUtcMs, CONFORMANCE_FIXTURE_IDS.timezone)
+    })
+
+    vi.setSystemTime(BASE_TIME + DAY_MS)
+    const grantDay2 = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const afterAdvanceRes = await callMcpToolViaBridge(t, grantDay2.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_p1_fsrs_adv_01',
+      studySessionId: indepExtId,
+      expectedSessionRevision: substantiveOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: 'A terminating base case stops recursion so the call stack unwinds safely.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 603)
+    expect(afterAdvanceRes.status).toBe(200)
+    const afterAdvanceOut = (afterAdvanceRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(afterAdvanceOut.awardsMastery).toBe(true)
+    expect(afterAdvanceOut.nextFsrs7ReviewDate).toBe(expectedFsrsAfterAdvance)
+    expect(afterAdvanceOut.nextFsrs7ReviewDate).not.toBe(expectedFsrsBefore)
+
+    // 5. Withdraw the pinned sessionContent web dependency while folderSnapshotId STILL remains permitted ->
+    //    MUST force awardsMastery=false and downgrade provenanceTier to T2!
+    const webReprKey = (await sourceRepresentationRightsKey(fx.webSourceUrl))!
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: webReprKey,
+        normalizedPathKey: 'authority',
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsWithdrawnAt: BASE_TIME + DAY_MS + 1_000,
+        rightsRevision: 3,
+        observationVersion: 3,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        verifiedAt: BASE_TIME + DAY_MS + 1_000,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      // Confirm separate folder snapshot is STILL clean & permitted!
+      const folderSnap = await ctx.db.get(fx.folderSnapshotId)
+      expect(folderSnap?.rightsStatus).toBe('permitted')
+      expect(folderSnap?.evidencePurgedAt).toBeUndefined()
+    })
+
+    const withdrawnPinnedRes = await callMcpToolViaBridge(t, grantDay2.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_p1_pinned_wd1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: afterAdvanceOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition terminates recursion and stops the call stack.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 604)
+    expect(withdrawnPinnedRes.status).toBe(200)
+    const withdrawnPinnedOut = (withdrawnPinnedRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(withdrawnPinnedOut.provenanceTier).toBe('T2')
+    expect(withdrawnPinnedOut.awardsMastery).toBe(false)
+    expect(withdrawnPinnedOut.satisfiesT0Mastery).toBe(false)
+  })
+
+  test('Astra P1 #2: budds_get_session_context pins startedSessionContentId & revision for Web/Mobile getSessionContent continuation and never leaves withdrawn/unready sessions pinless in_progress', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    // Align blueprint & study plan revision statuses to canonical Learn V2 'accepted' and seed a claim+support
+    // (matching real published sessionContent) so Web/Mobile getSessionContent continuation runs end-to-end.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(fx.primaryBpRevId, { status: 'accepted' })
+      await ctx.db.patch(fx.primaryPlanRevId, { status: 'accepted', blueprintRecordRevision: 1 })
+      const folderDocs = await ctx.db
+        .query('documents')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      for (const doc of folderDocs) {
+        await ctx.db.patch(doc._id, {
+          contentHash: 'f'.repeat(64),
+          sourceRevision: 'v1',
+        })
+      }
+      const folderExcerpts = await ctx.db
+        .query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+          q.eq('userId', fx.userId).eq('sourceSnapshotId', fx.folderSnapshotId).eq('evidencePurgedAt', undefined))
+        .collect()
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 1,
+        claim: 'Recursive routines halt when they reach their terminating condition.',
+        provenanceTier: 'T0_accepted_evidence',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId: fx.userId,
+        sessionContentClaimId: claimId,
+        sourceSnapshotId: fx.folderSnapshotId,
+        sourceExcerptId: folderExcerpts[0]!._id,
+        entailment: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.95,
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+      })
+    })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const guidedExtId = encodeM3ExternalId(String(fx.guidedSessionId))
+
+    // 1. Admit ready session via budds_get_session_context
+    const ctxRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: guidedExtId,
+    }, 701)
+    expect(ctxRes.status).toBe(200)
+    const ctxOut = (ctxRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context'] }).structuredContent
+    expect(ctxOut.sessionRevision).toBe(2)
+
+    const admitted = await t.run(async ctx => await ctx.db.get(fx.guidedSessionId))
+    expect(admitted?.status).toBe('in_progress')
+    expect(admitted?.startedSessionContentId).toBe(fx.contentId)
+    expect(admitted?.startedSessionContentRevision).toBe(1)
+    expect(admitted?.revision).toBe(2)
+
+    // 2. Call the REAL registered Web/Mobile continuation endpoint api.learnV2SessionContent.getSessionContent
+    const webContinuation = await t.withIdentity(USER_A).query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: fx.guidedSessionId,
+    })
+    expect(webContinuation).not.toBeNull()
+    expect(webContinuation).toMatchObject({
+      _id: fx.contentId,
+      studySessionId: fx.guidedSessionId,
+      revision: 1,
+      status: 'published',
+    })
+
+    // 3. Create a second ready session with a canonically withdrawn web snapshot in its sessionContent ->
+    //    budds_get_session_context MUST NOT transition it to pinless in_progress!
+    const withdrawnSessionId = await t.run(async (ctx) => {
+      const sId = await ctx.db.insert('studySessions', {
+        userId: fx.userId,
+        studyPlanRevisionId: fx.primaryPlanRevId,
+        primaryObjectiveId: fx.primaryObjectiveId,
+        status: 'ready',
+        revision: 1,
+        scheduledStartAt: BASE_TIME + 5 * 60 * 60 * 1000,
+        scheduledEndAt: BASE_TIME + 5 * 60 * 60 * 1000 + 25 * 60_000,
+        timezone: CONFORMANCE_FIXTURE_IDS.timezone,
+        placementKind: 'learning',
+        effectiveDurationMinutes: 25,
+      })
+      await ctx.db.insert('sessionContent', {
+        userId: fx.userId,
+        studySessionId: sId,
+        studyPlanRevisionId: fx.primaryPlanRevId,
+        blueprintRevisionId: fx.primaryBpRevId,
+        objectiveId: fx.primaryObjectiveId,
+        revision: 1,
+        status: 'published',
+        publicSourceSnapshotIds: [fx.webSnapshotId],
+        publicSourceAuditStatus: 'web_tracked',
+        createdAt: BASE_TIME,
+        publishedAt: BASE_TIME,
+      })
+      const webReprKey = (await sourceRepresentationRightsKey(fx.webSourceUrl))!
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: webReprKey,
+        normalizedPathKey: 'authority',
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsWithdrawnAt: BASE_TIME + 1_000,
+        rightsRevision: 4,
+        observationVersion: 4,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        verifiedAt: BASE_TIME + 1_000,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      return sId
+    })
+
+    const wdCtxRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: encodeM3ExternalId(String(withdrawnSessionId)),
+    }, 702)
+    expect(wdCtxRes.status).toBe(200)
+    const wdSessionAfter = await t.run(async ctx => await ctx.db.get(withdrawnSessionId))
+    expect(wdSessionAfter?.status).toBe('ready')
+    expect(wdSessionAfter?.startedSessionContentId).toBeUndefined()
+    expect(wdSessionAfter?.startedSessionContentRevision).toBeUndefined()
+    expect(wdSessionAfter?.revision).toBe(1)
+  }, 45_000)
+
+  test('Astra P2 #3: budds_reflow_week issues strictly monotonic non-reused previewRevision across replacements and binds accept to exact scheduled intervals', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { missedSession: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+
+    // 1. Preview A -> previewRevision: 1
+    const previewARes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 801)
+    expect(previewARes.status).toBe(200)
+    const previewA = (previewARes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA.previewRevision).toBe(1)
+
+    // 2. Change schedule and run Preview B -> MUST receive previewRevision: 2 (NEVER reuse 1!)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(fx.missedSessionId, { revision: 2 })
+    })
+    const previewBRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 802)
+    expect(previewBRes.status).toBe(200)
+    const previewB = (previewBRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewB.previewRevision).toBe(2)
+
+    // 3. Attempting accept with superseded previewRevision: 1 MUST fail closed with preview_revision_mismatch!
+    const acceptRev1 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_p2_reflow_old1',
+      previewRevision: 1,
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 803)
+    expect(acceptRev1.status).toBe(200)
+    expect(acceptRev1.body.error).toMatchObject({ data: { code: 'preview_revision_mismatch' } })
+
+    // 4. Changing ONLY dailyWindows time-of-day (same toLocalDate, DIFFERENT exact scheduled interval!)
+    //    must reject accept of previewRevision: 2 with preview_revision_mismatch!
+    await t.run(async (ctx) => {
+      const profiles = await ctx.db
+        .query('learnWeeklyAvailabilityProfiles')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      for (const p of profiles) {
+        await ctx.db.patch(p._id, {
+          dailyWindows: [
+            { weekday: 1, start: '19:30', end: '20:30' },
+            { weekday: 2, start: '19:30', end: '20:30' },
+            { weekday: 3, start: '19:30', end: '20:30' },
+            { weekday: 4, start: '19:30', end: '20:30' },
+            { weekday: 5, start: '19:30', end: '20:30' },
+          ],
+        })
+      }
+    })
+    const acceptMovedInterval = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_p2_reflow_int2',
+      previewRevision: 2,
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 804)
+    expect(acceptMovedInterval.status).toBe(200)
+    expect(acceptMovedInterval.body.error).toMatchObject({ data: { code: 'preview_revision_mismatch' } })
+
+    // 5. Preview C -> previewRevision: 3, then accept with previewRevision: 3 succeeds cleanly!
+    const previewCRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 805)
+    expect(previewCRes.status).toBe(200)
+    const previewC = (previewCRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewC.previewRevision).toBe(3)
+
+    const acceptRev3 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_p2_reflow_ok03',
+      previewRevision: 3,
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 806)
+    expect(acceptRev3.status).toBe(200)
+    const acceptRev3Out = (acceptRev3.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'accept' }> }).structuredContent
+    expect(acceptRev3Out.committed).toBe(true)
+    expect(acceptRev3Out.acceptedPreviewRevision).toBe(3)
+  })
+
+  test('Astra P2 #4: budds_reflow_week guarantees 1-to-1 bounds parity between preview changes and committed patches (never mutating unshown sessions)', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { missedSession: false })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+
+    // Give wide daily windows + weekly cap so computeGuiltFreeMissedSessionReflow schedules > 64 sessions
+    const candidateIds: Id<'studySessions'>[] = []
+    await t.run(async (ctx) => {
+      const profiles = await ctx.db
+        .query('learnWeeklyAvailabilityProfiles')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      for (const p of profiles) {
+        await ctx.db.patch(p._id, {
+          timezone: 'UTC',
+          weeklyMinutesCap: 2400,
+          minRestMinutes: 5,
+          dailyWindows: [
+            { weekday: 1, start: '08:00', end: '22:00' },
+            { weekday: 2, start: '08:00', end: '22:00' },
+            { weekday: 3, start: '08:00', end: '22:00' },
+            { weekday: 4, start: '08:00', end: '22:00' },
+            { weekday: 5, start: '08:00', end: '22:00' },
+            { weekday: 6, start: '08:00', end: '22:00' },
+            { weekday: 7, start: '08:00', end: '22:00' },
+          ],
+        })
+      }
+      // Delete default overdue missedSessionId so candidateIds are the exact 68 reflowable sessions
+      // (35 missed + 33 needs_reschedule: each status <= maxSessionsPerStatus = 64 while total > maxReflowChanges = 64!)
+      await ctx.db.delete(fx.missedSessionId)
+      for (let i = 0; i < 68; i++) {
+        const startAt = BASE_TIME - (i + 2) * 30 * 60_000
+        const id = await ctx.db.insert('studySessions', {
+          userId: fx.userId,
+          studyPlanRevisionId: fx.primaryPlanRevId,
+          primaryObjectiveId: fx.primaryObjectiveId,
+          status: i < 35 ? 'missed' : 'needs_reschedule',
+          revision: 1,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 15 * 60_000,
+          timezone: 'UTC',
+          placementKind: 'learning',
+          effectiveDurationMinutes: 15,
+          ...(i < 35 ? { missedAt: startAt + 15 * 60_000 } : {}),
+        })
+        candidateIds.push(id)
+      }
+    })
+
+    const previewRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 901)
+    expect(previewRes.status).toBe(200)
+    const previewOut = (previewRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewOut.changes).toHaveLength(64)
+    expect(previewOut.changes.every(c => c.changeKind === 'moved')).toBe(true)
+
+    const previewMovedExtIds = new Set(previewOut.changes.map(c => c.studySessionId))
+    expect(previewMovedExtIds.size).toBe(64)
+
+    const acceptRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_p2_bounds_ac1',
+      previewRevision: previewOut.previewRevision,
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 902)
+    expect(acceptRes.status).toBe(200)
+    const acceptOut = (acceptRes.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'accept' }> }).structuredContent
+    expect(acceptOut.committed).toBe(true)
+    expect(acceptOut.appliedChangeCount).toBe(64)
+
+    // Verify 1-to-1 parity in DB: ONLY the exact 64 previewed sessions were patched to 'planned';
+    // the 4 unshown sessions remain untouched in 'missed' / 'needs_reschedule' with revision === 1!
+    const postStates = await t.run(async (ctx) => {
+      const rows = []
+      for (const id of candidateIds) {
+        const doc = (await ctx.db.get(id))!
+        rows.push({
+          extId: encodeM3ExternalId(String(id)),
+          status: doc.status,
+          revision: doc.revision,
+        })
+      }
+      return rows
+    })
+    const committedRows = postStates.filter(r => r.status === 'planned')
+    const untouchedRows = postStates.filter(r => r.status !== 'planned')
+    expect(committedRows).toHaveLength(64)
+    expect(untouchedRows).toHaveLength(4)
+    expect(new Set(committedRows.map(r => r.extId))).toEqual(previewMovedExtIds)
+    expect(untouchedRows.every(r => r.revision === 1)).toBe(true)
+  })
+
+  test('Astra P2-low polish: budds_start_day attributes due FSRS-7 review clocks to their mapped subject instead of activeSubjects[0]', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const DAY_MS = 24 * 60 * 60 * 1000
+
+    // Seed a due learnReviewClocks row mapped to secondaryVoidId ('Relational SQL'), NOT activeSubjects[0] ('Python Foundations')!
+    await t.run(async (ctx) => {
+      const conceptId = await ctx.db.insert('learnConcepts', {
+        userId: fx.userId,
+        conceptKey: 'concept_sql_joins',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        status: 'active',
+        currentRevision: 1,
+        label: 'SQL Joins',
+        aliases: [],
+        canonicalDefinition: 'Combining rows from relational tables using join predicates.',
+        disambiguators: [],
+        inclusions: [],
+        exclusions: [],
+        definitionDigest: `sha256:${'4'.repeat(64)}`,
+        createdAt: BASE_TIME - 10 * DAY_MS,
+        updatedAt: BASE_TIME - 10 * DAY_MS,
+      })
+      const capabilityId = await ctx.db.insert('learnConceptCapabilities', {
+        userId: fx.userId,
+        conceptId,
+        capabilityKey: 'cap_sql_joins',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        operation: 'Write inner and outer SQL joins accurately',
+        coverageSummary: 'Covers relational join predicates across tables.',
+        exclusions: [],
+        depth: 'working',
+        assumptionsContext: 'Standard SQL tables',
+        transferDemand: 'near',
+        permittedSupport: 'unassisted',
+        responseRequirement: 'short_text',
+        scoringDemandDigest: `sha256:${'8'.repeat(64)}`,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        criterionKeys: ['sql-join-predicate'],
+        demandDigest: `sha256:${'5'.repeat(64)}`,
+        createdAt: BASE_TIME - 10 * DAY_MS,
+      })
+      await ctx.db.insert('learnConceptMappings', {
+        userId: fx.userId,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${String(fx.t2ObjectiveId)}`,
+        subjectRevision: 1,
+        subjectDigest: `sha256:${'6'.repeat(64)}`,
+        learningVoidId: fx.secondaryVoidId,
+        objectiveId: fx.t2ObjectiveId,
+        conceptId,
+        conceptRevision: 1,
+        capabilityId,
+        capabilityDemandDigest: `sha256:${'5'.repeat(64)}`,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['sql-join-predicate'],
+        lastEventSequence: 1,
+        createdAt: BASE_TIME - 10 * DAY_MS,
+        updatedAt: BASE_TIME - 10 * DAY_MS,
+      })
+      const policyId = await ctx.db.insert('learnReviewClockPolicies', {
+        userId: fx.userId,
+        policyKey: `fsrs7:${LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION}:${FSRS7_DEFAULT_WEIGHTS_DIGEST}`,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        libraryPin: LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+        algorithm: LEARN_REVIEW_CLOCK_ALGORITHM,
+        weightsVersion: 'fsrs7.defaults.v1',
+        weights: [...FSRS7_DEFAULT_WEIGHTS],
+        weightsDigest: FSRS7_DEFAULT_WEIGHTS_DIGEST,
+        ratingAdapterVersion: 'fsrs7.rating.v1',
+        timePolicyVersion: 'fsrs7.time.v1',
+        desiredRetention: 0.9,
+        maximumInterval: 36500,
+        enableFuzz: false,
+        fractionalDays: true,
+        enableShortTerm: false,
+        learningSteps: [],
+        relearningSteps: [],
+        graduatingInterval: 1,
+        allowModelOverride: true,
+        createdAt: BASE_TIME - 10 * DAY_MS,
+      })
+      await ctx.db.insert('learnReviewClocks', {
+        userId: fx.userId,
+        policyId,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        targetKind: 'concept_capability',
+        targetKey: buildConceptCapabilityTargetKey(conceptId, capabilityId),
+        targetRevision: 1,
+        evidenceKind: 'concept_assessment',
+        conceptId,
+        capabilityId,
+        clockRevision: 1,
+        resetEpoch: 0,
+        initializationProvenance: 'prospective_new',
+        pinnedTimezone: CONFORMANCE_FIXTURE_IDS.timezone,
+        stability: 3,
+        stabilityFast: 3,
+        difficulty: 5,
+        state: 'review',
+        scheduleStatus: 'scheduled',
+        lastReviewAtUtcMs: BASE_TIME - 5 * DAY_MS,
+        dueAtUtcMs: BASE_TIME - 60_000,
+        reps: 1,
+        lapses: 0,
+        scheduledDays: 5,
+        step: null,
+        lastEventSequence: 1,
+        createdAt: BASE_TIME - 5 * DAY_MS,
+        updatedAt: BASE_TIME - 5 * DAY_MS,
+      })
+    })
+
+    const startRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 1001)
+    expect(startRes.status).toBe(200)
+    const startOut = (startRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_start_day'] }).structuredContent
+    expect(startOut.overdueFsrs7ReviewsCount).toBe(1)
+
+    const primarySubject = startOut.activeSubjects.find(s => s.title === 'Python Foundations')
+    const secondarySubject = startOut.activeSubjects.find(s => s.title === 'Relational SQL')
+    expect(primarySubject?.overdueFsrs7ReviewsCount).toBe(0)
+    expect(secondarySubject?.overdueFsrs7ReviewsCount).toBe(1)
   })
 })
