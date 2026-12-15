@@ -104,6 +104,24 @@ describe('learn-no-store.server plugin', () => {
     expect(setResponseHeaderMock).not.toHaveBeenCalled()
   })
 
+  it.each([
+    '/app/settings/harness',
+    '/app/settings/harness?code=or_code_1&state=state_1',
+    '/App/Settings/Harness',
+  ])('emits Cache-Control: private, no-store on %s when M3 Harness is enabled and stays off otherwise', (path) => {
+    capabilityState.responses = false
+    capabilityState.m3 = true
+    requestEvent.current = { path }
+    plugin({})
+    expect(setResponseHeaderMock).toHaveBeenCalledWith(requestEvent.current, 'Cache-Control', 'private, no-store')
+
+    setResponseHeaderMock.mockReset()
+    capabilityState.m3 = false
+    capabilityState.responses = true
+    plugin({})
+    expect(setResponseHeaderMock).not.toHaveBeenCalled()
+  })
+
   it('is a no-op when all rights-dependent Learn capabilities are off (off-mode parity)', () => {
     capabilityState.responses = false
     capabilityState.phaseG = false

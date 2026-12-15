@@ -6,6 +6,7 @@ import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
 } from '~~/shared/learn-phase-e-capabilities'
+import { HAS_M3_HARNESS_CAPABILITIES } from '~~/shared/learn-m3-capabilities'
 import { useMediaQuery } from '@vueuse/core'
 import {
   FolderOpen,
@@ -45,7 +46,8 @@ const route = useRoute()
 const isDashboard = computed(() => route.path === '/')
 const isChatRoute = computed(() => route.path === '/chat')
 const isLearnRoute = computed(() => route.path.includes('/learn'))
-const isStandaloneRoute = computed(() => isDashboard.value || isChatRoute.value || isLearnRoute.value)
+const isSettingsRoute = computed(() => route.path.startsWith('/app/settings'))
+const isStandaloneRoute = computed(() => isDashboard.value || isChatRoute.value || isLearnRoute.value || isSettingsRoute.value)
 const mainContentRef = ref<HTMLElement | null>(null)
 const mobileSidebarOpen = ref(false)
 const { shouldStartHorizontalGesture } = useGestureGuards()
@@ -445,6 +447,7 @@ useHorizontalSwipeGesture({
         </UiSidebarGroup>
         <LazyLearnMeasurementReportSidebarItem v-if="LEARN_MEASUREMENT_CAPABILITIES.reports" />
         <LazyLearnHowYoureLearningSidebarItem v-if="HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.proofOfLearningUi" />
+        <LazyLearnHarnessSidebarItem v-if="HAS_M3_HARNESS_CAPABILITIES" />
       </UiSidebarContent>
 
       <div class="border-t border-sidebar-border p-3">
@@ -566,7 +569,7 @@ useHorizontalSwipeGesture({
       id="main-content"
       ref="mainContentRef"
       data-testid="main-content"
-      :class="['min-h-0', (isStandaloneRoute && !isLearnRoute) ? 'overflow-hidden' : 'overflow-y-auto']"
+      :class="['min-h-0', (isStandaloneRoute && !isLearnRoute && !isSettingsRoute) ? 'overflow-hidden' : 'overflow-y-auto']"
     >
       <header class="sticky top-0 z-20 shrink-0 flex items-center gap-2 border-b border-border bg-background/90 px-4 py-2 backdrop-blur supports-[backdrop-filter]:bg-background/80">
         <UiSidebarTrigger data-testid="sidebar-trigger" />
@@ -623,6 +626,19 @@ useHorizontalSwipeGesture({
                 </UiBreadcrumbPage>
               </UiBreadcrumbItem>
             </template>
+            <template v-else-if="isSettingsRoute">
+              <UiBreadcrumbItem>
+                <UiBreadcrumbLink as-child>
+                  <NuxtLink to="/">Home</NuxtLink>
+                </UiBreadcrumbLink>
+              </UiBreadcrumbItem>
+              <UiBreadcrumbSeparator />
+              <UiBreadcrumbItem>
+                <UiBreadcrumbPage>
+                  {{ route.path === '/app/settings/harness' ? 'Settings · Harness' : 'Settings' }}
+                </UiBreadcrumbPage>
+              </UiBreadcrumbItem>
+            </template>
             <template v-else>
               <UiBreadcrumbItem>
                 <UiBreadcrumbLink as-child>
@@ -637,7 +653,7 @@ useHorizontalSwipeGesture({
         </UiBreadcrumb>
       </header>
 
-      <div :class="['flex min-h-0 flex-1 flex-col', (isDashboard || isLearnRoute) ? '' : 'overflow-hidden']">
+      <div :class="['flex min-h-0 flex-1 flex-col', (isDashboard || isLearnRoute || isSettingsRoute) ? '' : 'overflow-hidden']">
         <template v-if="isStandaloneRoute">
           <slot />
         </template>
