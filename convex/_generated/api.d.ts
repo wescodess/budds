@@ -57,6 +57,7 @@ import type * as learnM2DailyLoop from "../learnM2DailyLoop.js";
 import type * as learnM2ExpandingMaps from "../learnM2ExpandingMaps.js";
 import type * as learnM2Exports from "../learnM2Exports.js";
 import type * as learnM2Tutor from "../learnM2Tutor.js";
+import type * as learnM3Billing from "../learnM3Billing.js";
 import type * as learnM3Byok from "../learnM3Byok.js";
 import type * as learnM3HarnessFoundation from "../learnM3HarnessFoundation.js";
 import type * as learnM3McpTools from "../learnM3McpTools.js";
@@ -188,6 +189,7 @@ declare const fullApi: ApiFromModules<{
   learnM2ExpandingMaps: typeof learnM2ExpandingMaps;
   learnM2Exports: typeof learnM2Exports;
   learnM2Tutor: typeof learnM2Tutor;
+  learnM3Billing: typeof learnM3Billing;
   learnM3Byok: typeof learnM3Byok;
   learnM3HarnessFoundation: typeof learnM3HarnessFoundation;
   learnM3McpTools: typeof learnM3McpTools;

@@ -492,6 +492,14 @@ learnM2Tutor
   recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
+learnM3Billing
+  getEffectiveBillingEntitlement [shared guard]
+  internalApplyNormalizedBillingWebhookEvent [shared guard]: event.eventId -> identifier or key
+  internalDrainOwnerM3BillingBatch [shared guard]
+  internalGetBillingCustomerForCheckout [shared guard]
+  internalRecordBillingCustomer [shared guard]: providerCustomerId -> identifier or key
+  resolveAuthenticatedBillingActor [shared guard]
+
 learnM3Byok
   getByokVaultSummary [shared guard]
   internalConsumeOpenRouterPkceTransaction [shared guard]

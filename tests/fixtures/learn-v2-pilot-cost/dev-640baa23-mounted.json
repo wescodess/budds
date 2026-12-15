@@ -104,6 +104,10 @@
     }
   },
   "learn.tutor": null,
+  "m3.billingCheckout": null,
+  "m3.billingConvexBridge": null,
+  "m3.billingPortal": null,
+  "m3.billingStripeWebhook": null,
   "m3.byokConvexBridge": null,
   "m3.byokCredentials": null,
   "m3.byokCredentialsRevoke": null,

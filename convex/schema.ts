@@ -132,6 +132,7 @@ export default defineSchema({
     hasPhaseGFolderlessRecords: v.optional(v.boolean()),
     hasM2DailyLoopRecords: v.optional(v.boolean()),
     hasM3HarnessRecords: v.optional(v.boolean()),
+    hasM3BillingRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3447,4 +3448,91 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_owner_grant_tool_key', ['userId', 'grantId', 'tool', 'idempotencyKey'])
     .index('by_expires_at', ['expiresAt']),
+
+  // Milestone M3 Billing Vault & Entitlement Authority (strictly additive).
+  learnM3BillingCustomers: defineTable({
+    userId: v.id('users'),
+    provider: v.union(
+      v.literal('stripe'),
+      v.literal('polar'),
+    ),
+    providerCustomerId: v.string(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_user', ['userId'])
+    .index('by_user_provider', ['userId', 'provider'])
+    .index('by_provider_customer_id', ['provider', 'providerCustomerId']),
+
+  learnM3BillingSubscriptions: defineTable({
+    userId: v.id('users'),
+    provider: v.union(
+      v.literal('stripe'),
+      v.literal('polar'),
+    ),
+    providerCustomerId: v.string(),
+    providerSubscriptionId: v.string(),
+    planTier: v.union(
+      v.literal('harness_pro'),
+      v.literal('studio'),
+    ),
+    billingInterval: v.union(
+      v.literal('monthly'),
+      v.literal('annual'),
+    ),
+    status: v.union(
+      v.literal('free_default'),
+      v.literal('active'),
+      v.literal('trialing'),
+      v.literal('canceled_at_period_end'),
+      v.literal('canceled_immediately'),
+      v.literal('past_due'),
+      v.literal('unpaid'),
+      v.literal('incomplete_expired'),
+      v.literal('refunded'),
+      v.literal('chargeback_revoked'),
+    ),
+    currentPeriodStartMs: v.optional(v.number()),
+    currentPeriodEndMs: v.optional(v.number()),
+    cancelAtPeriodEnd: v.boolean(),
+    revokedAt: v.optional(v.number()),
+    gracePeriodEndsAtMs: v.optional(v.number()),
+    lastEventCreatedMs: v.number(),
+    lastProviderEventId: v.string(),
+    generation: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_user', ['userId'])
+    .index('by_user_provider', ['userId', 'provider'])
+    .index('by_provider_subscription_id', ['provider', 'providerSubscriptionId']),
+
+  learnM3BillingWebhookEvents: defineTable({
+    userId: v.optional(v.id('users')),
+    provider: v.union(
+      v.literal('stripe'),
+      v.literal('polar'),
+    ),
+    providerEventId: v.string(),
+    eventType: v.union(
+      v.literal('checkout.completed'),
+      v.literal('subscription.created'),
+      v.literal('subscription.updated'),
+      v.literal('subscription.deleted'),
+      v.literal('charge.refunded'),
+      v.literal('charge.disputed'),
+      v.literal('invoice.payment_failed'),
+    ),
+    eventCreatedMs: v.number(),
+    payloadDigest: v.string(),
+    outcome: v.union(
+      v.literal('applied'),
+      v.literal('ignored_stale'),
+      v.literal('ignored_unmatched'),
+    ),
+    processedAt: v.number(),
+  })
+    .index('by_provider_event_id', ['provider', 'providerEventId'])
+    .index('by_user', ['userId'])
+    .index('by_processed_at', ['processedAt']),
 })

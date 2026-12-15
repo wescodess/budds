@@ -31,6 +31,15 @@
     "POST /api/learn/tutor": [
       "learn.tutor"
     ],
+    "POST /api/learn/m3/billing/checkout": [
+      "m3.billingCheckout"
+    ],
+    "POST /api/learn/m3/billing/portal": [
+      "m3.billingPortal"
+    ],
+    "POST /api/learn/m3/billing/webhooks/stripe": [
+      "m3.billingStripeWebhook"
+    ],
     "POST /api/learn/m3/byok/credentials": [
       "m3.byokCredentials"
     ],
@@ -74,6 +83,9 @@
     ],
     "POST /api/auth/*": [
       "auth.delete-user"
+    ],
+    "POST /learn-m3/billing/bridge": [
+      "m3.billingConvexBridge"
     ],
     "POST /learn-m3/byok/bridge": [
       "m3.byokConvexBridge"

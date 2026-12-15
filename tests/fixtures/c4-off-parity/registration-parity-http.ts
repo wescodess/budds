@@ -220,6 +220,13 @@ function configureNativeAuth(t: Backend) {
 export async function prepareConvexHttp(t: Backend, name: string) {
   configureNativeAuth(t)
   if (name.includes('/.well-known/')) return async () => await httpResponse(await t.fetch('/.well-known/openid-configuration'))
+  if (name.includes('/learn-m3/billing/bridge')) {
+    return async () => await httpResponse(await t.fetch('/learn-m3/billing/bridge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'get_customer_for_checkout' }),
+    }))
+  }
   if (name.includes('/learn-m3/byok/bridge')) {
     return async () => await httpResponse(await t.fetch('/learn-m3/byok/bridge', {
       method: 'POST',
