@@ -8,8 +8,9 @@ const defaultRoot = resolve(import.meta.dirname, '..')
 export const TODAY_POINTERS_TEST_FILE = 'convex/learnV2TodayPointers.test.ts'
 export const POST_SEAL_TEST_FILE = 'convex/learnV2PostSealTransitions.test.ts'
 
-export const UNIT_TEST_SHARD_COUNT = 4
-export const UNIT_TEST_EXCLUDES = Object.freeze([
+export const UNIT_TEST_SHARD_COUNT = 3
+export const UNIT_TEST_PARITY_GOLDENS_SHARD = UNIT_TEST_SHARD_COUNT
+export const UNIT_TEST_LONG_CONTRACT_EXCLUDES = Object.freeze([
   TODAY_POINTERS_TEST_FILE,
   POST_SEAL_TEST_FILE,
 ])
@@ -26,22 +27,23 @@ const DEFAULT_IGNORED_DIRS = new Set([
 ])
 
 // Measured unit test durations (seconds) from GitHub Actions `Test Pipeline`
-// runs on `dev` (run 49398070723, ubuntu-latest 2-vCPU runners). Unmeasured or
-// newly added test files fall back deterministically to file-size weighting.
+// runs on `dev` (ubuntu-latest 2-vCPU runners, refreshed with recent parity
+// and Learn V2 shard timings). Unmeasured or newly added test files fall back
+// deterministically to file-size weighting.
 export const UNIT_TEST_FILE_WEIGHTS = Object.freeze({
   'convex/learnV2Measurement.e2e.test.ts': 371,
   'convex/learnV2Separation.test.ts': 365,
   'scripts/learn-v2-scorer-harness.test.ts': 363,
   'server/api/export/me.get.test.ts': 117,
+  'server/api/pilot-space-inventory.test.ts': 108,
+  'server/api/pilot-cost-parity.test.ts': 106,
   'convex/learnV2Sources.test.ts': 103,
-  'server/api/pilot-space-inventory.test.ts': 83,
-  'server/api/pilot-ordinary-registrations.test.ts': 77,
+  'server/api/pilot-ordinary-registrations.test.ts': 92,
+  'convex/learnV2R5IssuanceAndV2Rubric.test.ts': 85,
+  'convex/learnV2TodayDelivery.test.ts': 70,
   'shared/e2e-stack-runtime.test.ts': 63,
-  'convex/learnV2R5IssuanceAndV2Rubric.test.ts': 62,
   'convex/learnV2MeasurementReports.test.ts': 61,
   'convex/learnV2C5ReportsIntegration.test.ts': 52,
-  'convex/learnV2TodayDelivery.test.ts': 51,
-  'server/api/pilot-cost-parity.test.ts': 49,
   'convex/learnV2ArtifactPreparation.test.ts': 43,
   'convex/learnV2ArtifactLineage.test.ts': 41,
   'convex/learnV2CanvasContract.test.ts': 39,
@@ -455,7 +457,7 @@ export function packUnitTestShards(weightedFiles, shardCount = UNIT_TEST_SHARD_C
 export function resolveUnitTestShards(root = defaultRoot, options = {}) {
   const shardCount = options.shardCount ?? UNIT_TEST_SHARD_COUNT
   const measuredWeights = options.measuredWeights ?? UNIT_TEST_FILE_WEIGHTS
-  const excludedFiles = [...(options.excludeFiles ?? UNIT_TEST_EXCLUDES)]
+  const excludedFiles = [...new Set(options.excludeFiles ?? resolveUnitTestExcludes(root))].sort(comparePaths)
   const excludeSet = new Set(excludedFiles)
 
   const allConfigFiles = discoverUnitTestFiles(root)
@@ -483,7 +485,7 @@ export function resolveUnitTestShards(root = defaultRoot, options = {}) {
         throw new Error(`Unit test file "${file}" assigned to multiple shards: ${prev}, ${shard}`)
       }
       if (excludeSet.has(file)) {
-        throw new Error(`Excluded long-contract file "${file}" leaked into unit shard ${shard}`)
+        throw new Error(`Excluded unit file "${file}" leaked into unit shard ${shard}`)
       }
       seen.set(file, shard)
     }
@@ -602,6 +604,20 @@ export function resolveLearnV2BetaUnitScope(root = defaultRoot) {
   return [...matched].sort(comparePaths)
 }
 
+/**
+ * Dynamically resolves all unit test files excluded from `test-unit` because
+ * they already run in mandatory co-scheduled CI jobs with identical `classify`
+ * gating (`learn-v2-beta-unit`, `learn-v2-post-seal-calendar`, and
+ * `learn-v2-today-pointers-shards`).
+ * @param {string} [root]
+ */
+export function resolveUnitTestExcludes(root = defaultRoot) {
+  const betaScope = resolveLearnV2BetaUnitScope(root)
+  return [...new Set([...UNIT_TEST_LONG_CONTRACT_EXCLUDES, ...betaScope])].sort(comparePaths)
+}
+
+export const UNIT_TEST_EXCLUDES = Object.freeze(resolveUnitTestExcludes(defaultRoot))
+
 export function resolveLearnV2BetaUnitPartitions(root = defaultRoot) {
   const allScopeFiles = resolveLearnV2BetaUnitScope(root)
   const excludeSet = new Set(LEARN_V2_BETA_UNIT_EXCLUDES)
@@ -704,7 +720,7 @@ function main(argv = process.argv.slice(2)) {
     return
   }
   if (command === 'run-unit-shard') {
-    if (!target) throw new Error('Usage: node scripts/ci-test-partitions.mjs run-unit-shard <1..4>')
+    if (!target) throw new Error(`Usage: node scripts/ci-test-partitions.mjs run-unit-shard <1..${UNIT_TEST_SHARD_COUNT}>`)
     runUnitTestShard(target)
     return
   }
@@ -718,6 +734,7 @@ function main(argv = process.argv.slice(2)) {
     const summary = {
       shardCount: resolved.shardCount,
       totalFiles: resolved.expectedFiles.length,
+      excludedFileCount: resolved.excludedFiles.length,
       excludedFiles: resolved.excludedFiles,
       totalWeight: resolved.totalWeight,
       shards: Object.values(resolved.shards).map(shard => ({
