@@ -256,6 +256,26 @@ const m3LocalLabSummaryValidator = v.object({
   signedAt: v.number(),
 })
 
+const m3SubmitAttemptInputValidator = v.object({
+  idempotencyKey: v.string(),
+  studySessionId: v.string(),
+  expectedSessionRevision: v.number(),
+  expectedAssessmentRevision: v.number(),
+  response: v.string(),
+  confidence: v.number(),
+  provenanceBasis: v.optional(m3ProvenanceTierValidator),
+  localLabSummary: v.optional(m3LocalLabSummaryValidator),
+})
+
+const m3AuthoritativeCriterionEvaluationValidator = v.object({
+  rubricDigest: v.string(),
+  scorerModel: v.string(),
+  criterionResults: v.array(v.object({
+    key: v.string(),
+    awarded: v.boolean(),
+  })),
+})
+
 type ToolOutcome<T extends BuddsHarnessMcpToolName> =
   | { readonly ok: true, readonly data: BuddsHarnessMcpToolOutputMap[T] }
   | { readonly ok: false, readonly error: BuddsHarnessMcpError }
@@ -986,64 +1006,8 @@ const NON_ANSWER_EXACT_RE = /^(?:i\s+(?:do\s*n['’]?t|dont|do\s+not)\s+know|idk
 const NON_ANSWER_LEADING_RE = /^(?:i\s+(?:do\s*n['’]?t|dont|do\s+not)\s+know|idk|dunno|no\s+idea|i\s+have\s+no\s+(?:idea|clue)|no\s+clue|i\s+give\s+up|skip\s+this|pass\s+on\s+this)\b/iu
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu
 
-const RUBRIC_EVALUATION_STOPWORDS = new Set<string>([
-  'a', 'about', 'accurately', 'after', 'all', 'also', 'an', 'and', 'answer', 'any', 'are', 'as', 'at',
-  'be', 'because', 'been', 'before', 'being', 'between', 'both', 'by',
-  'can', 'check', 'clearly', 'correctly', 'criteria', 'criterion',
-  'demonstrate', 'describe', 'description', 'do', 'does', 'during',
-  'each', 'every', 'explain', 'explanation',
-  'for', 'from', 'further',
-  'grade',
-  'had', 'has', 'have', 'how',
-  'identification', 'identify', 'in', 'into', 'is', 'it', 'its',
-  'learner',
-  'more', 'most', 'must',
-  'not',
-  'of', 'on', 'only', 'onto', 'or', 'other', 'our', 'over',
-  'proper', 'properly', 'prove',
-  'response',
-  'should', 'show', 'some', 'state', 'strictly', 'student', 'such',
-  'than', 'that', 'the', 'their', 'them', 'then', 'they', 'this', 'through', 'to',
-  'under', 'use', 'using',
-  'valid', 'verify',
-  'was', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'why', 'will', 'with', 'without',
-  'your',
-])
-
-function stemEvaluationToken(rawToken: string): string {
-  const token = rawToken.toLowerCase()
-  if (token.length <= 3 || !/^[a-z]+$/u.test(token)) return token
-
-  let stem = token
-  const rules: readonly RegExp[] = [
-    /(?:ations|ation|ating|ates|ated|ate)$/u,
-    /(?:itions|ition)$/u,
-    /(?:ions|ion|ive|ing|ed|es|er|ly)$/u,
-  ]
-  for (const rule of rules) {
-    if (rule.test(stem)) {
-      const candidate = stem.replace(rule, '')
-      if (candidate.length >= 4) {
-        stem = candidate
-        break
-      }
-    }
-  }
-  if (stem === token && stem.endsWith('s') && !stem.endsWith('ss') && stem.length >= 4) {
-    stem = stem.slice(0, -1)
-  }
-  if (
-    stem.length >= 4
-    && stem[stem.length - 1] === stem[stem.length - 2]
-    && !/[slzf]/u.test(stem[stem.length - 1]!)
-  ) {
-    stem = stem.slice(0, -1)
-  }
-  return stem
-}
-
-function extractEvaluationStems(text: string): Set<string> {
-  const stems = new Set<string>()
+function countDistinctResponseTerms(text: string): number {
+  const terms = new Set<string>()
   const expanded = text
     .normalize('NFKC')
     .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2')
@@ -1052,21 +1016,17 @@ function extractEvaluationStems(text: string): Set<string> {
 
   const wordTokens = expanded.replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(/\s+/u).filter(Boolean)
   for (const token of wordTokens) {
-    if (token.length < 2) continue
-    if (RUBRIC_EVALUATION_STOPWORDS.has(token)) continue
-    const stem = stemEvaluationToken(token)
-    if (stem.length < 2 || RUBRIC_EVALUATION_STOPWORDS.has(stem)) continue
-    stems.add(stem)
+    if (token.length >= 2) terms.add(token)
   }
 
   const cjkMatches = expanded.match(CJK_SCRIPT_RE)
   if (cjkMatches && cjkMatches.length >= 2) {
     for (let i = 0; i < cjkMatches.length - 1; i++) {
-      stems.add(`${cjkMatches[i]}${cjkMatches[i + 1]}`)
+      terms.add(`${cjkMatches[i]}${cjkMatches[i + 1]}`)
     }
   }
 
-  return stems
+  return terms.size
 }
 
 function normalizeEchoFingerprint(text: string): string {
@@ -1076,9 +1036,40 @@ function normalizeEchoFingerprint(text: string): string {
     .replace(/[^\p{L}\p{N}]+/gu, '')
 }
 
+function isNonAnswerOrVerbatimEcho(input: {
+  readonly response: string
+  readonly objectiveTitle: string
+  readonly objectiveCapability?: string
+  readonly promptText?: string
+}): boolean {
+  const trimmed = input.response.trim()
+  const compactChars = trimmed.replace(/\s+/gu, '').length
+  const cjkCount = (trimmed.match(CJK_SCRIPT_RE) ?? []).length
+  const responseFingerprint = normalizeEchoFingerprint(trimmed)
+  const titleFingerprint = normalizeEchoFingerprint(input.objectiveTitle)
+  const capabilityFingerprint = normalizeEchoFingerprint(input.objectiveCapability ?? '')
+  const promptFingerprint = normalizeEchoFingerprint(input.promptText ?? '')
+  const isVerbatimPromptEcho = responseFingerprint.length > 0 && (
+    responseFingerprint === titleFingerprint
+    || (capabilityFingerprint.length > 0 && responseFingerprint === capabilityFingerprint)
+    || (promptFingerprint.length > 0 && responseFingerprint === promptFingerprint)
+  )
+  const failsSubstanceFloor = (compactChars < 12 && cjkCount < 6) || countDistinctResponseTerms(trimmed) < 3
+  return NON_ANSWER_EXACT_RE.test(trimmed)
+    || NON_ANSWER_LEADING_RE.test(trimmed)
+    || isVerbatimPromptEcho
+    || failsSubstanceFloor
+}
+
 interface ParsedAuthoritativeRubric {
   readonly contract: LearnV2StructuredAssessmentContract
   readonly extraEssentialKeys: ReadonlySet<string>
+}
+
+interface AuthoritativeCriterionEvaluationInput {
+  readonly rubricDigest: string
+  readonly scorerModel: string
+  readonly criterionResults: ReadonlyArray<{ readonly key: string, readonly awarded: boolean }>
 }
 
 function parseAuthoritativeAssessmentContract(
@@ -1138,8 +1129,35 @@ function parseAuthoritativeAssessmentContract(
   return null
 }
 
+async function computeAuthoritativeRubricPin(
+  parsedRubric: ParsedAuthoritativeRubric,
+): Promise<{
+  readonly rubricJson: string
+  readonly rubricDigest: string
+}> {
+  const { contract, extraEssentialKeys } = parsedRubric
+  const essentialKeySet = contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+    ? new Set<string>(contract.essentialCriterionKeys)
+    : extraEssentialKeys
+  const serialized = {
+    version: contract.version,
+    passingScorePercent: contract.passingScorePercent,
+    criteria: contract.criteria.map(criterion => ({
+      key: criterion.key,
+      description: criterion.description,
+      weightPercent: criterion.weightPercent,
+      ...(essentialKeySet.has(criterion.key) ? { essential: true } : {}),
+    })),
+    ...(essentialKeySet.size > 0 ? { essentialCriterionKeys: [...essentialKeySet].sort() } : {}),
+  }
+  const rubricJson = canonicalStableStringify(serialized)
+  const rubricDigest = await sha256Hex(`m3-rubric-pin.v1:${rubricJson}`)
+  return { rubricJson, rubricDigest }
+}
+
 interface AuthoritativeRubricEvaluation {
   readonly hasAuthoritativeRubric: boolean
+  readonly hasVerifiedScorerVerdict: boolean
   readonly contractVersion: LearnV2StructuredAssessmentContract['version'] | null
   readonly isNonAnswer: boolean
   readonly serverScorePercent: number
@@ -1148,15 +1166,25 @@ interface AuthoritativeRubricEvaluation {
   readonly criterionResults: ReadonlyArray<{ readonly key: string, readonly awarded: boolean }>
 }
 
-function evaluateResponseAgainstAuthoritativeRubric(input: {
+/**
+ * Strictly evaluates a learner attempt against the pinned authoritative rubric using
+ * server-verified criterion-level correctness evidence ONLY. Keyword overlap is
+ * strictly forbidden from awarding any criterion or promoting mastery; missing,
+ * incomplete, or digest-mismatched verdicts always fail closed.
+ */
+function evaluateAuthoritativeRubricVerdict(input: {
   readonly response: string
   readonly parsedRubric: ParsedAuthoritativeRubric | null
+  readonly pinnedRubricDigest: string | null
+  readonly authoritativeCriterionEvaluation?: AuthoritativeCriterionEvaluationInput
   readonly objectiveTitle: string
   readonly objectiveCapability?: string
+  readonly promptText?: string
 }): AuthoritativeRubricEvaluation {
-  if (!input.parsedRubric) {
+  if (!input.parsedRubric || !input.pinnedRubricDigest) {
     return {
       hasAuthoritativeRubric: false,
+      hasVerifiedScorerVerdict: false,
       contractVersion: null,
       isNonAnswer: false,
       serverScorePercent: 0,
@@ -1167,27 +1195,16 @@ function evaluateResponseAgainstAuthoritativeRubric(input: {
   }
   const { contract, extraEssentialKeys } = input.parsedRubric
 
-  const trimmed = input.response.trim()
-  const compactChars = trimmed.replace(/\s+/gu, '').length
-  const cjkCount = (trimmed.match(CJK_SCRIPT_RE) ?? []).length
-  const responseFingerprint = normalizeEchoFingerprint(trimmed)
-  const titleFingerprint = normalizeEchoFingerprint(input.objectiveTitle)
-  const capabilityFingerprint = normalizeEchoFingerprint(input.objectiveCapability ?? '')
-  const isVerbatimPromptEcho = responseFingerprint.length > 0 && (
-    responseFingerprint === titleFingerprint
-    || (capabilityFingerprint.length > 0 && responseFingerprint === capabilityFingerprint)
-  )
-
-  const responseStems = extractEvaluationStems(trimmed)
-  const failsSubstanceFloor = (compactChars < 12 && cjkCount < 6) || responseStems.size < 3
-  const isNonAnswer = NON_ANSWER_EXACT_RE.test(trimmed)
-    || NON_ANSWER_LEADING_RE.test(trimmed)
-    || isVerbatimPromptEcho
-    || failsSubstanceFloor
-
+  const isNonAnswer = isNonAnswerOrVerbatimEcho({
+    response: input.response,
+    objectiveTitle: input.objectiveTitle,
+    objectiveCapability: input.objectiveCapability,
+    promptText: input.promptText,
+  })
   if (isNonAnswer) {
     return {
       hasAuthoritativeRubric: true,
+      hasVerifiedScorerVerdict: false,
       contractVersion: contract.version,
       isNonAnswer: true,
       serverScorePercent: 0,
@@ -1197,54 +1214,89 @@ function evaluateResponseAgainstAuthoritativeRubric(input: {
     }
   }
 
-  const criterionResults = contract.criteria.map((criterion) => {
-    const criterionStems = extractEvaluationStems(`${criterion.key} ${criterion.description}`)
-    if (criterionStems.size === 0) {
-      return { key: criterion.key, awarded: false }
-    }
-    let hits = 0
-    for (const stem of criterionStems) {
-      if (responseStems.has(stem)) hits += 1
-    }
-    const requiredHits = criterionStems.size === 1
-      ? 1
-      : criterionStems.size <= 4
-        ? 2
-        : Math.max(2, Math.min(4, Math.ceil(criterionStems.size * 0.35)))
+  const evidence = input.authoritativeCriterionEvaluation
+  if (
+    !evidence
+    || evidence.rubricDigest !== input.pinnedRubricDigest
+    || evidence.scorerModel.trim().length === 0
+    || evidence.criterionResults.length !== contract.criteria.length
+  ) {
     return {
-      key: criterion.key,
-      awarded: hits >= requiredHits,
+      hasAuthoritativeRubric: true,
+      hasVerifiedScorerVerdict: false,
+      contractVersion: contract.version,
+      isNonAnswer: false,
+      serverScorePercent: 0,
+      allEssentialCriteriaMet: false,
+      passed: false,
+      criterionResults: [],
     }
-  })
+  }
+
+  const declaredKeys = new Set(contract.criteria.map(criterion => criterion.key))
+  const awardedByKey = new Map<string, boolean>()
+  for (const row of evidence.criterionResults) {
+    if (!declaredKeys.has(row.key) || awardedByKey.has(row.key) || typeof row.awarded !== 'boolean') {
+      return {
+        hasAuthoritativeRubric: true,
+        hasVerifiedScorerVerdict: false,
+        contractVersion: contract.version,
+        isNonAnswer: false,
+        serverScorePercent: 0,
+        allEssentialCriteriaMet: false,
+        passed: false,
+        criterionResults: [],
+      }
+    }
+    awardedByKey.set(row.key, row.awarded)
+  }
+  if (awardedByKey.size !== contract.criteria.length) {
+    return {
+      hasAuthoritativeRubric: true,
+      hasVerifiedScorerVerdict: false,
+      contractVersion: contract.version,
+      isNonAnswer: false,
+      serverScorePercent: 0,
+      allEssentialCriteriaMet: false,
+      passed: false,
+      criterionResults: [],
+    }
+  }
+
+  const orderedCriterionResults = contract.criteria.map(criterion => ({
+    key: criterion.key,
+    awarded: awardedByKey.get(criterion.key) === true,
+  }))
 
   if (contract.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
     const evaluated = evaluateLearnV2AssessmentV2Pass({
       contract,
-      criterionResults,
+      criterionResults: orderedCriterionResults,
     })
     return {
       hasAuthoritativeRubric: true,
+      hasVerifiedScorerVerdict: true,
       contractVersion: contract.version,
       isNonAnswer: false,
       serverScorePercent: evaluated.scorePercent,
       allEssentialCriteriaMet: evaluated.missingEssentialCriterionKeys.length === 0,
       passed: evaluated.passed,
-      criterionResults,
+      criterionResults: orderedCriterionResults,
     }
   }
 
-  const scorePercent = scoreCriteria(contract.criteria, criterionResults)
-  const awardedKeys = new Set(criterionResults.filter(row => row.awarded).map(row => row.key))
-  const allV1EssentialMet = [...extraEssentialKeys].every(key => awardedKeys.has(key))
+  const scorePercent = scoreCriteria(contract.criteria, orderedCriterionResults)
+  const allV1EssentialMet = [...extraEssentialKeys].every(key => awardedByKey.get(key) === true)
   const passed = scorePercent >= contract.passingScorePercent && allV1EssentialMet
   return {
     hasAuthoritativeRubric: true,
+    hasVerifiedScorerVerdict: true,
     contractVersion: contract.version,
     isNonAnswer: false,
     serverScorePercent: scorePercent,
-    allEssentialCriteriaMet: passed,
+    allEssentialCriteriaMet: allV1EssentialMet && passed,
     passed,
-    criterionResults,
+    criterionResults: orderedCriterionResults,
   }
 }
 
@@ -2253,24 +2305,363 @@ export const internalRecordHint = internalMutation({
 })
 
 // ============================================================================
-// Tool 4: `budds_submit_attempt`
+// Tool 4: `budds_submit_attempt` (Prepare Scoring Query + Authoritative Commit)
 // ============================================================================
+
+async function loadSubmitAttemptAuthorityState(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+  learningVoid: Doc<'learningVoids'>,
+  objective: Doc<'learnObjectives'>,
+  requestedProvenanceBasis: M3HarnessProvenanceTier | undefined,
+  includePromptAndEvidence: boolean,
+) {
+  const [
+    objectiveSources,
+    workingState,
+    rawBlueprintRev,
+    rawPinnedById,
+    sessionContentRows,
+  ] = await Promise.all([
+    readBoundedRows(
+      takeCount => ctx.db
+        .query('learnObjectiveSources')
+        .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
+          q.eq('userId', userId).eq('objectiveId', objective._id))
+        .take(takeCount),
+      M3_MCP_TOOL_BOUNDED_LIMITS.maxObjectiveSources,
+      'learnObjectiveSources',
+    ),
+    readWorkingStateUnique(ctx, userId, session._id),
+    ctx.db.get(objective.blueprintRevisionId),
+    session.startedSessionContentId !== undefined
+      ? ctx.db.get(session.startedSessionContentId)
+      : Promise.resolve(null),
+    session.startedSessionContentId === undefined
+      ? readBoundedRows(
+          takeCount => ctx.db
+            .query('sessionContent')
+            .withIndex('by_userId_and_studySessionId_and_revision', q =>
+              q.eq('userId', userId).eq('studySessionId', session._id))
+            .order('desc')
+            .take(takeCount),
+          M3_MCP_TOOL_BOUNDED_LIMITS.maxSessionContentRows,
+          'sessionContent',
+        )
+      : Promise.resolve([] as Doc<'sessionContent'>[]),
+  ])
+
+  const blueprintRev = rawBlueprintRev && rawBlueprintRev.userId === userId && !hasStoredPilotScope(rawBlueprintRev)
+    ? rawBlueprintRev
+    : null
+
+  let pinnedContent: Doc<'sessionContent'> | null = null
+  let pinnedContentPublicAuthorityOk = false
+  if (session.startedSessionContentId !== undefined) {
+    if (
+      rawPinnedById
+      && rawPinnedById.userId === userId
+      && !hasStoredPilotScope(rawPinnedById)
+      && rawPinnedById.studySessionId === session._id
+      && rawPinnedById.status === 'published'
+    ) {
+      pinnedContent = rawPinnedById
+    }
+  }
+  else {
+    pinnedContent = sessionContentRows.find(row =>
+      row.userId === userId
+      && !hasStoredPilotScope(row)
+      && row.status === 'published',
+    ) ?? null
+  }
+
+  if (pinnedContent) {
+    const publicAuthority = await verifySessionContentPublicSourcesLive(
+      ctx,
+      userId,
+      pinnedContent,
+      learningVoid._id,
+      {
+        blueprint: blueprintRev,
+        learningVoid,
+        forceCanonicalCheck: true,
+      },
+    )
+    pinnedContentPublicAuthorityOk = publicAuthority.ok
+  }
+
+  let hasLiveCleanT0 = false
+  let hasLiveCleanT1 = false
+  const liveCleanT0SnapshotIds: Id<'learnSourceSnapshots'>[] = []
+
+  for (const objSource of objectiveSources) {
+    if (hasStoredPilotScope(objSource)) continue
+    const liveCheck = await isSourceSnapshotCleanLiveInTx(
+      ctx,
+      userId,
+      learningVoid._id,
+      objSource.sourceSnapshotId,
+      learningVoid,
+    )
+    if (!liveCheck.clean) continue
+    if (liveCheck.provenanceTier === 'T0') {
+      hasLiveCleanT0 = true
+      liveCleanT0SnapshotIds.push(liveCheck.snapshot._id)
+    }
+    else if (liveCheck.provenanceTier === 'T1') {
+      hasLiveCleanT1 = true
+    }
+  }
+
+  // ADR-0006 / ADR-0009 / G-01: if the session's pinned sessionContent fails live canonical
+  // public-source authority (or is missing), the attempt CANNOT qualify as T0 evidence even if
+  // another unrelated folder source remains permitted.
+  const authoritativeBaseline: M3HarnessProvenanceTier = (hasLiveCleanT0 && pinnedContentPublicAuthorityOk)
+    ? 'T0'
+    : (hasLiveCleanT1 && pinnedContentPublicAuthorityOk)
+        ? 'T1'
+        : 'T2'
+
+  // ADR-0006 / ADR-0009: callers may monotonically downgrade provenance (e.g. T0 -> T2),
+  // but MUST NEVER upgrade authoritative provenance (e.g. T2 -> T0 or T1 -> T0).
+  const requestedProvenance = requestedProvenanceBasis ?? authoritativeBaseline
+  const effectiveProvenance: M3HarnessProvenanceTier =
+    PROVENANCE_TIER_RANK[requestedProvenance] > PROVENANCE_TIER_RANK[authoritativeBaseline]
+      ? requestedProvenance
+      : authoritativeBaseline
+
+  const assisted = Boolean(
+    workingState?.assistedHelpUsed
+    || (workingState?.hintTierUsed ?? 0) > 0
+    || session.substantiveHintUsedAt !== undefined
+    || session.answerRevealedAt !== undefined,
+  )
+
+  const authoritativeRubric = parseAuthoritativeAssessmentContract([
+    pinnedContent?.assessmentRubricSnapshot,
+    objective.assessmentContract,
+  ])
+  const rubricPin = authoritativeRubric
+    ? await computeAuthoritativeRubricPin(authoritativeRubric)
+    : null
+
+  let promptText = objective.capability || objective.title
+  const evidence: Array<{ readonly alias: string, readonly claim: string, readonly excerpt?: string }> = []
+
+  if (includePromptAndEvidence) {
+    if (pinnedContent) {
+      const blocks = await readBoundedRows(
+        takeCount => ctx.db
+          .query('sessionContentBlocks')
+          .withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', pinnedContent._id))
+          .take(takeCount),
+        M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
+        'sessionContentBlocks',
+      )
+      const promptBlock = blocks.find(block =>
+        !hasStoredPilotScope(block)
+        && (
+          block.kind === 'independent_application_prompt'
+          || block.kind === 'independent_application'
+          || block.kind === 'assessment_prompt'
+          || block.caseRole === 'independent_application_b'
+        ),
+      )
+      if (promptBlock && typeof promptBlock.content === 'string' && promptBlock.content.trim().length > 0) {
+        promptText = promptBlock.content.trim().slice(0, 1_000)
+      }
+    }
+
+    if (pinnedContentPublicAuthorityOk && liveCleanT0SnapshotIds.length > 0) {
+      for (const snapshotId of liveCleanT0SnapshotIds.slice(0, 4)) {
+        if (evidence.length >= 6) break
+        const excerpts = await readBoundedRows(
+          takeCount => ctx.db
+            .query('learnSourceExcerpts')
+            .withIndex('by_userId_and_sourceSnapshotId', q =>
+              q.eq('userId', userId).eq('sourceSnapshotId', snapshotId))
+            .take(takeCount),
+          M3_MCP_TOOL_BOUNDED_LIMITS.maxExcerptsPerSnapshot,
+          'learnSourceExcerpts',
+        )
+        for (const row of excerpts) {
+          if (evidence.length >= 6) break
+          if (hasStoredPilotScope(row) || row.rightsStatus !== 'permitted') continue
+          const snippet = (row.excerpt ?? '').trim().slice(0, 600)
+          if (snippet.length === 0) continue
+          evidence.push({
+            alias: `S${evidence.length + 1}`,
+            claim: objective.capability || objective.title,
+            excerpt: snippet,
+          })
+        }
+      }
+    }
+  }
+
+  return {
+    pinnedContent,
+    pinnedContentPublicAuthorityOk,
+    liveCleanT0SnapshotIds,
+    effectiveProvenance,
+    assisted,
+    authoritativeRubric,
+    rubricPin,
+    promptText,
+    evidence,
+  }
+}
+
+export type PrepareSubmitAttemptScoringOutcome =
+  | { readonly status: 'replay' }
+  | { readonly status: 'error', readonly error: BuddsHarnessMcpError }
+  | {
+    readonly status: 'ready'
+    readonly rubricJson: string | null
+    readonly rubricDigest: string | null
+    readonly objectiveTitle: string
+    readonly objectiveCapability: string
+    readonly promptText: string
+    readonly expectedSessionRevision: number
+    readonly expectedAssessmentRevision: number
+    readonly alreadyAssisted: boolean
+    readonly pinnedContentPublicAuthorityOk: boolean
+    readonly effectiveProvenance: M3HarnessProvenanceTier
+    readonly isNonAnswer: boolean
+    readonly labPassed: boolean
+    readonly evidence: ReadonlyArray<{ readonly alias: string, readonly claim: string, readonly excerpt?: string }>
+  }
+
+export const internalPrepareSubmitAttemptScoring = internalQuery({
+  args: {
+    ownerUserId: v.id('users'),
+    grantId: v.string(),
+    lane: m3HarnessLaneValidator,
+    input: m3SubmitAttemptInputValidator,
+  },
+  handler: async (ctx, args): Promise<PrepareSubmitAttemptScoringOutcome> => {
+    if (!isLearnM3RemoteMcpEnabled()) {
+      return {
+        status: 'error',
+        error: toolError('capability_disabled', 'Remote MCP is disabled', false).error,
+      }
+    }
+
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const userId = owner.tokenIdentifier
+
+    const idem = await checkIdempotencyReceipt(
+      ctx,
+      owner._id,
+      args.grantId,
+      'budds_submit_attempt',
+      args.input.idempotencyKey,
+      args.lane,
+      args.input,
+    )
+    if (idem.status === 'replay') return { status: 'replay' }
+    if (idem.status === 'conflict') {
+      return {
+        status: 'error',
+        error: toolError(
+          'idempotency_key_conflict',
+          'idempotencyKey was already used with a different budds_submit_attempt payload',
+          false,
+        ).error,
+      }
+    }
+
+    if (args.input.localLabSummary !== undefined && !BUDDS_HARNESS_LANE_DESCRIPTORS[args.lane].supportsLocalLabSummary) {
+      return {
+        status: 'error',
+        error: toolError(
+          'local_lab_lane_unsupported',
+          `Lane ${args.lane} does not accept signed localLabSummary receipts (budds_bridge only)`,
+          false,
+        ).error,
+      }
+    }
+
+    const resolved = await resolveOwnedSessionContext(ctx, userId, args.input.studySessionId)
+    if (!resolved) {
+      return { status: 'error', error: toolError('not_found', 'Study session not found', false).error }
+    }
+    const { session, learningVoid, objective } = resolved
+
+    if (isSealedSession(session)) {
+      return {
+        status: 'error',
+        error: toolError(
+          'sealed_assessment_in_app_required',
+          'Sealed delayed retention checks must be submitted inside Budds Web/Mobile',
+          false,
+        ).error,
+      }
+    }
+
+    const currentSessionRevision = Math.max(1, session.revision)
+    const currentAssessmentRevision = await resolveAssessmentRevision(ctx, userId, session)
+    if (
+      args.input.expectedSessionRevision !== currentSessionRevision
+      || args.input.expectedAssessmentRevision !== currentAssessmentRevision
+    ) {
+      return {
+        status: 'error',
+        error: toolError(
+          'revision_conflict',
+          'Session or assessment revision conflict on budds_submit_attempt',
+          true,
+        ).error,
+      }
+    }
+
+    const authority = await loadSubmitAttemptAuthorityState(
+      ctx,
+      userId,
+      session,
+      learningVoid,
+      objective,
+      args.input.provenanceBasis,
+      true,
+    )
+    const isNonAnswer = isNonAnswerOrVerbatimEcho({
+      response: args.input.response,
+      objectiveTitle: objective.title,
+      objectiveCapability: objective.capability ?? '',
+      promptText: authority.promptText,
+    })
+    const labPassed = !args.input.localLabSummary
+      || (args.input.localLabSummary.failedCount === 0 && args.input.localLabSummary.passedCount > 0)
+
+    return {
+      status: 'ready',
+      rubricJson: authority.rubricPin?.rubricJson ?? null,
+      rubricDigest: authority.rubricPin?.rubricDigest ?? null,
+      objectiveTitle: objective.title,
+      objectiveCapability: objective.capability ?? '',
+      promptText: authority.promptText,
+      expectedSessionRevision: currentSessionRevision,
+      expectedAssessmentRevision: currentAssessmentRevision,
+      alreadyAssisted: authority.assisted,
+      pinnedContentPublicAuthorityOk: authority.pinnedContentPublicAuthorityOk,
+      effectiveProvenance: authority.effectiveProvenance,
+      isNonAnswer,
+      labPassed,
+      evidence: authority.evidence,
+    }
+  },
+})
 
 export const internalSubmitAttempt = internalMutation({
   args: {
     ownerUserId: v.id('users'),
     grantId: v.string(),
     lane: m3HarnessLaneValidator,
-    input: v.object({
-      idempotencyKey: v.string(),
-      studySessionId: v.string(),
-      expectedSessionRevision: v.number(),
-      expectedAssessmentRevision: v.number(),
-      response: v.string(),
-      confidence: v.number(),
-      provenanceBasis: v.optional(m3ProvenanceTierValidator),
-      localLabSummary: v.optional(m3LocalLabSummaryValidator),
-    }),
+    input: m3SubmitAttemptInputValidator,
+    authoritativeCriterionEvaluation: v.optional(m3AuthoritativeCriterionEvaluationValidator),
   },
   handler: async (ctx, args): Promise<ToolOutcome<'budds_submit_attempt'>> => {
     if (!isLearnM3RemoteMcpEnabled()) {
@@ -2336,147 +2727,46 @@ export const internalSubmitAttempt = internalMutation({
 
     // Live canonical source authority verification (forceCanonicalCheck: true via
     // isSourceSnapshotCleanLiveInTx AND verifySessionContentPublicSourcesLive on pinned sessionContent).
-    const [
-      objectiveSources,
-      workingState,
-      scopedMastery,
-      { budget },
-      rawBlueprintRev,
-      rawPinnedById,
-      sessionContentRows,
-    ] = await Promise.all([
-      readBoundedRows(
-        takeCount => ctx.db
-          .query('learnObjectiveSources')
-          .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
-            q.eq('userId', userId).eq('objectiveId', objective._id))
-          .take(takeCount),
-        M3_MCP_TOOL_BOUNDED_LIMITS.maxObjectiveSources,
-        'learnObjectiveSources',
+    const [authority, scopedMastery, { budget }] = await Promise.all([
+      loadSubmitAttemptAuthorityState(
+        ctx,
+        userId,
+        session,
+        learningVoid,
+        objective,
+        args.input.provenanceBasis,
+        false,
       ),
-      readWorkingStateUnique(ctx, userId, session._id),
       getScopedMasteryRecord(ctx, userId, objective.blueprintRevisionId, objective._id),
       resolveOwnedBudgetBounded(ctx, userId),
-      ctx.db.get(objective.blueprintRevisionId),
-      session.startedSessionContentId !== undefined
-        ? ctx.db.get(session.startedSessionContentId)
-        : Promise.resolve(null),
-      session.startedSessionContentId === undefined
-        ? readBoundedRows(
-            takeCount => ctx.db
-              .query('sessionContent')
-              .withIndex('by_userId_and_studySessionId_and_revision', q =>
-                q.eq('userId', userId).eq('studySessionId', session._id))
-              .order('desc')
-              .take(takeCount),
-            M3_MCP_TOOL_BOUNDED_LIMITS.maxSessionContentRows,
-            'sessionContent',
-          )
-        : Promise.resolve([] as Doc<'sessionContent'>[]),
     ])
 
-    const blueprintRev = rawBlueprintRev && rawBlueprintRev.userId === userId && !hasStoredPilotScope(rawBlueprintRev)
-      ? rawBlueprintRev
-      : null
-
-    let pinnedContent: Doc<'sessionContent'> | null = null
-    let pinnedContentPublicAuthorityOk = false
-    if (session.startedSessionContentId !== undefined) {
-      if (
-        rawPinnedById
-        && rawPinnedById.userId === userId
-        && !hasStoredPilotScope(rawPinnedById)
-        && rawPinnedById.studySessionId === session._id
-        && rawPinnedById.status === 'published'
-      ) {
-        pinnedContent = rawPinnedById
-      }
-    }
-    else {
-      pinnedContent = sessionContentRows.find(row =>
-        row.userId === userId
-        && !hasStoredPilotScope(row)
-        && row.status === 'published',
-      ) ?? null
-    }
-
-    if (pinnedContent) {
-      const publicAuthority = await verifySessionContentPublicSourcesLive(
-        ctx,
-        userId,
-        pinnedContent,
-        learningVoid._id,
-        {
-          blueprint: blueprintRev,
-          learningVoid,
-          forceCanonicalCheck: true,
-        },
-      )
-      pinnedContentPublicAuthorityOk = publicAuthority.ok
-    }
-
-    let hasLiveCleanT0 = false
-    let hasLiveCleanT1 = false
-    const liveCleanT0SnapshotIds: Id<'learnSourceSnapshots'>[] = []
-
-    for (const objSource of objectiveSources) {
-      if (hasStoredPilotScope(objSource)) continue
-      const liveCheck = await isSourceSnapshotCleanLiveInTx(
-        ctx,
-        userId,
-        learningVoid._id,
-        objSource.sourceSnapshotId,
-        learningVoid,
-      )
-      if (!liveCheck.clean) continue
-      if (liveCheck.provenanceTier === 'T0') {
-        hasLiveCleanT0 = true
-        liveCleanT0SnapshotIds.push(liveCheck.snapshot._id)
-      }
-      else if (liveCheck.provenanceTier === 'T1') {
-        hasLiveCleanT1 = true
-      }
-    }
-
-    // ADR-0006 / ADR-0009 / G-01: if the session's pinned sessionContent fails live canonical
-    // public-source authority (or is missing), the attempt CANNOT qualify as T0 evidence even if
-    // another unrelated folder source remains permitted.
-    const authoritativeBaseline: M3HarnessProvenanceTier = (hasLiveCleanT0 && pinnedContentPublicAuthorityOk)
-      ? 'T0'
-      : (hasLiveCleanT1 && pinnedContentPublicAuthorityOk)
-          ? 'T1'
-          : 'T2'
-
-    // ADR-0006 / ADR-0009: callers may monotonically downgrade provenance (e.g. T0 -> T2),
-    // but MUST NEVER upgrade authoritative provenance (e.g. T2 -> T0 or T1 -> T0).
-    const requestedProvenance = args.input.provenanceBasis ?? authoritativeBaseline
-    const effectiveProvenance: M3HarnessProvenanceTier =
-      PROVENANCE_TIER_RANK[requestedProvenance] > PROVENANCE_TIER_RANK[authoritativeBaseline]
-        ? requestedProvenance
-        : authoritativeBaseline
-
-    const assisted = Boolean(
-      workingState?.assistedHelpUsed
-      || (workingState?.hintTierUsed ?? 0) > 0
-      || session.substantiveHintUsedAt !== undefined
-      || session.answerRevealedAt !== undefined,
-    )
+    const {
+      pinnedContent,
+      pinnedContentPublicAuthorityOk,
+      liveCleanT0SnapshotIds,
+      effectiveProvenance,
+      assisted,
+      authoritativeRubric,
+      rubricPin,
+      promptText,
+    } = authority
     const attemptMode: 'independent' | 'guided' = assisted ? 'guided' : 'independent'
 
-    const authoritativeRubric = parseAuthoritativeAssessmentContract([
-      pinnedContent?.assessmentRubricSnapshot,
-      objective.assessmentContract,
-    ])
-    const rubricEvaluation = evaluateResponseAgainstAuthoritativeRubric({
+    const rubricEvaluation = evaluateAuthoritativeRubricVerdict({
       response: args.input.response,
       parsedRubric: authoritativeRubric,
+      pinnedRubricDigest: rubricPin?.rubricDigest ?? null,
+      authoritativeCriterionEvaluation: args.authoritativeCriterionEvaluation,
       objectiveTitle: objective.title,
-      objectiveCapability: objective.capability,
+      objectiveCapability: objective.capability ?? '',
+      promptText,
     })
 
     const labPassed = !args.input.localLabSummary
       || (args.input.localLabSummary.failedCount === 0 && args.input.localLabSummary.passedCount > 0)
     const passedCheck = rubricEvaluation.hasAuthoritativeRubric
+      && rubricEvaluation.hasVerifiedScorerVerdict
       && !rubricEvaluation.isNonAnswer
       && rubricEvaluation.passed
       && labPassed
@@ -2536,6 +2826,9 @@ export const internalSubmitAttempt = internalMutation({
       }
       else if (rubricEvaluation.isNonAnswer) {
         misconceptionTags.push('incomplete_explanation')
+      }
+      else if (!rubricEvaluation.hasVerifiedScorerVerdict) {
+        misconceptionTags.push('authoritative_scorer_unavailable')
       }
       else {
         misconceptionTags.push('missing_essential_concepts')
@@ -2642,7 +2935,9 @@ export const internalSubmitAttempt = internalMutation({
                           ? 'Attempt recorded. Authoritative assessment criteria are not available for this session yet.'
                           : !labPassed
                               ? 'Attempt recorded. Resolve the failing local lab checks and submit a complete independent explanation.'
-                              : 'Attempt recorded. Review the core concept steps and provide a complete independent explanation.'
+                              : !rubricEvaluation.isNonAnswer && !rubricEvaluation.hasVerifiedScorerVerdict
+                                  ? 'Attempt recorded. Authoritative mastery verification is temporarily unavailable; retry when verification is ready.'
+                                  : 'Attempt recorded. Review the core concept steps and provide a complete independent explanation.'
 
     const output: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] = {
       contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
@@ -3083,56 +3378,12 @@ export const internalManageSubject = internalMutation({
         M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals,
         'learnM3HarnessApprovals',
       )
-      // Preserve the single highest-revision reflow_preview row for this grant (and non-expired
-      // high-water marks for other active grants) so concurrent subject proposals never reset
-      // reflow previewRevision counters.
-      let grantHighWaterReflowId: Id<'learnM3HarnessApprovals'> | null = null
-      let grantHighWaterReflowRev = 0
-      const otherGrantMaxRev = new Map<string, { id: Id<'learnM3HarnessApprovals'>, rev: number }>()
-      for (const row of ownerApprovals) {
-        if (row.kind !== 'reflow_preview' || row.previewRevision === undefined) continue
-        if (row.grantId === args.grantId) {
-          if (row.previewRevision >= grantHighWaterReflowRev) {
-            grantHighWaterReflowRev = row.previewRevision
-            grantHighWaterReflowId = row._id
-          }
-        }
-        else if (row.expiresAt > now) {
-          const prev = otherGrantMaxRev.get(row.grantId)
-          if (!prev || row.previewRevision >= prev.rev) {
-            otherGrantMaxRev.set(row.grantId, { id: row._id, rev: row.previewRevision })
-          }
-        }
-      }
-      const otherGrantHighWaterIds = new Set<Id<'learnM3HarnessApprovals'>>()
-      for (const entry of otherGrantMaxRev.values()) {
-        otherGrantHighWaterIds.add(entry.id)
-      }
-
+      // Reflow previewRevision counters are persisted monotonically on learnM3OAuthGrants, so
+      // all expired/consumed/revoked approval rows can be pruned cleanly without resetting counters.
       let remainingApprovals = ownerApprovals.length
       for (const row of ownerApprovals) {
-        if (row._id === grantHighWaterReflowId || otherGrantHighWaterIds.has(row._id)) continue
         if (row.expiresAt <= now || row.status === 'consumed' || row.status === 'expired' || row.status === 'revoked') {
           await ctx.db.delete(row._id)
-          remainingApprovals -= 1
-        }
-      }
-      if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) {
-        for (const row of ownerApprovals) {
-          if (remainingApprovals < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) break
-          if (otherGrantHighWaterIds.has(row._id) && row.status !== 'pending') {
-            await ctx.db.delete(row._id)
-            remainingApprovals -= 1
-          }
-        }
-      }
-      if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals && grantHighWaterReflowId !== null) {
-        const highWaterRow = ownerApprovals.find(row => row._id === grantHighWaterReflowId)
-        if (
-          highWaterRow
-          && (highWaterRow.expiresAt <= now || highWaterRow.status !== 'pending')
-        ) {
-          await ctx.db.delete(grantHighWaterReflowId)
           remainingApprovals -= 1
         }
       }
@@ -3809,6 +4060,23 @@ export const internalReflowWeek = internalMutation({
     }
 
     // mode === 'preview' (ZERO session or calendar mutations!)
+    const grantRow = await ctx.db
+      .query('learnM3OAuthGrants')
+      .withIndex('by_grant_id', q => q.eq('grantId', args.grantId))
+      .unique()
+    if (
+      !grantRow
+      || grantRow.userId !== owner._id
+      || grantRow.status !== 'active'
+      || grantRow.expiresAt <= now
+    ) {
+      return toolError(
+        'invalid_input',
+        'Active OAuth grant is required to issue a reflow preview',
+        false,
+      )
+    }
+
     const [{ budget }, { subjects, voidById }, ownerApprovals] = await Promise.all([
       resolveOwnedBudgetBounded(ctx, userId),
       loadOwnedPortfolioBounded(ctx, userId),
@@ -3832,60 +4100,34 @@ export const internalReflowWeek = internalMutation({
       now,
     )
 
-    // Strictly monotonic non-reused previewRevision across ALL prior pending, superseded,
-    // expired, revoked, and consumed reflow previews for this grant (NEVER reuse revision 1 -> 1!).
-    const grantPreviews = ownerApprovals.filter(
-      row => row.grantId === args.grantId && row.kind === 'reflow_preview',
-    )
-    let highestSeenRevision = 0
-    for (const row of grantPreviews) {
-      if (row.previewRevision !== undefined && row.previewRevision > highestSeenRevision) {
-        highestSeenRevision = row.previewRevision
-      }
-    }
-    const nextPreviewRevision = highestSeenRevision + 1
-
-    // Prune superseded pending previews for this grant (replaced atomically by nextPreviewRevision
-    // in this same mutation) and terminal/expired rows across grants, while preserving non-expired
-    // high-water reflow_preview marks for other active grants unless at capacity.
-    const otherGrantHighWaterIds = new Set<Id<'learnM3HarnessApprovals'>>()
-    const otherGrantMaxRev = new Map<string, { id: Id<'learnM3HarnessApprovals'>, rev: number }>()
+    // Strictly monotonic non-reused previewRevision persisted atomically on the active
+    // learnM3OAuthGrants row so preview expiry and cross-grant approval pruning NEVER reset
+    // any live grant's previewRevision counter (NEVER reuse revision 1 -> 1!).
+    let highestSeenApprovalRevision = 0
     for (const row of ownerApprovals) {
       if (
-        row.grantId !== args.grantId
+        row.grantId === args.grantId
         && row.kind === 'reflow_preview'
-        && row.expiresAt > now
         && row.previewRevision !== undefined
+        && row.previewRevision > highestSeenApprovalRevision
       ) {
-        const prev = otherGrantMaxRev.get(row.grantId)
-        if (!prev || row.previewRevision >= prev.rev) {
-          otherGrantMaxRev.set(row.grantId, { id: row._id, rev: row.previewRevision })
-        }
+        highestSeenApprovalRevision = row.previewRevision
       }
     }
-    for (const entry of otherGrantMaxRev.values()) {
-      otherGrantHighWaterIds.add(entry.id)
-    }
+    const nextPreviewRevision = Math.max(grantRow.reflowPreviewRevision ?? 0, highestSeenApprovalRevision) + 1
 
+    // Prune superseded pending previews for this grant (replaced atomically by nextPreviewRevision
+    // in this same mutation) and ALL expired/consumed/revoked rows across grants cleanly.
     let remainingApprovals = ownerApprovals.length
     for (const row of ownerApprovals) {
       const isCurrentGrantReflowPreview = row.grantId === args.grantId && row.kind === 'reflow_preview'
-      const isProtectedOtherGrantHighWater = otherGrantHighWaterIds.has(row._id)
       const isTerminalOrExpired = row.expiresAt <= now
-        || ((row.status === 'expired' || row.status === 'revoked' || row.status === 'consumed')
-          && !isProtectedOtherGrantHighWater)
+        || row.status === 'expired'
+        || row.status === 'revoked'
+        || row.status === 'consumed'
       if (isCurrentGrantReflowPreview || isTerminalOrExpired) {
         await ctx.db.delete(row._id)
         remainingApprovals -= 1
-      }
-    }
-    if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) {
-      for (const row of ownerApprovals) {
-        if (remainingApprovals < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) break
-        if (otherGrantHighWaterIds.has(row._id) && row.status !== 'pending') {
-          await ctx.db.delete(row._id)
-          remainingApprovals -= 1
-        }
       }
     }
     if (remainingApprovals >= M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals) {
@@ -3900,6 +4142,10 @@ export const internalReflowWeek = internalMutation({
     )
 
     await stampOwnerMarkersForM3Write(ctx, owner)
+
+    await ctx.db.patch(grantRow._id, {
+      reflowPreviewRevision: nextPreviewRevision,
+    })
 
     await ctx.db.insert('learnM3HarnessApprovals', {
       userId: owner._id,

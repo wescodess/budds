@@ -1,7 +1,18 @@
 import type { ActionCtx } from '../_generated/server'
 import { internal } from '../_generated/api'
 import type { Id } from '../_generated/dataModel'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
+import { resolveCertifiedOpenWeightR5Pair } from '../../shared/learn-model-routing'
 import { isLearnM3RemoteMcpEnabled } from '../../shared/learn-m3-capabilities'
+import { serializeCompletionRequest } from '../../server/utils/ai-gateway'
+import {
+  buildOpenWeightMasteryScoringRequest,
+  evaluateEssentialMasteryPass,
+  parseOpenWeightMasteryScoringResponse,
+  type EssentialCriterionSpec,
+} from '../../server/utils/learn-open-weight-scorer'
+import { buildBaselineMasteryScoringPayload } from '../../server/utils/learn-v2-mastery-scorer'
+import { readConfiguredRuntimeValue } from '../../server/utils/runtime-config'
 import {
   BUDDS_HARNESS_MCP_CONTRACT_VERSION,
   BUDDS_HARNESS_MCP_TOOLS,
@@ -97,6 +108,327 @@ type M3McpToolDispatchResult =
   | { readonly ok: true, readonly data: unknown }
   | { readonly ok: false, readonly error: BuddsHarnessMcpError }
 
+export interface M3AuthoritativeCriterionEvaluation {
+  readonly rubricDigest: string
+  readonly scorerModel: string
+  readonly criterionResults: Array<{ readonly key: string, readonly awarded: boolean }>
+}
+
+interface ParsedPreparedM3Rubric {
+  readonly version: string
+  readonly passingScorePercent: number
+  readonly criteria: Array<{
+    readonly key: string
+    readonly description?: string
+    readonly weightPercent: number
+    readonly essential?: boolean
+  }>
+  readonly essentialCriterionKeys?: readonly string[]
+}
+
+function parsePreparedM3RubricJson(rubricJson: string): ParsedPreparedM3Rubric | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rubricJson)
+  }
+  catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  if (
+    typeof record.version !== 'string'
+    || record.version.trim().length === 0
+    || typeof record.passingScorePercent !== 'number'
+    || !Number.isSafeInteger(record.passingScorePercent)
+    || record.passingScorePercent < 1
+    || record.passingScorePercent > 100
+    || !Array.isArray(record.criteria)
+    || record.criteria.length < 1
+  ) {
+    return null
+  }
+  const criteria: ParsedPreparedM3Rubric['criteria'] = []
+  for (const row of record.criteria) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+    const entry = row as Record<string, unknown>
+    if (
+      typeof entry.key !== 'string'
+      || entry.key.trim().length === 0
+      || typeof entry.weightPercent !== 'number'
+      || !Number.isSafeInteger(entry.weightPercent)
+    ) {
+      return null
+    }
+    criteria.push({
+      key: entry.key,
+      ...(typeof entry.description === 'string' ? { description: entry.description } : {}),
+      weightPercent: entry.weightPercent,
+      ...(entry.essential === true ? { essential: true } : {}),
+    })
+  }
+  const essentialCriterionKeys = Array.isArray(record.essentialCriterionKeys)
+    && record.essentialCriterionKeys.every(k => typeof k === 'string')
+    ? record.essentialCriterionKeys as string[]
+    : undefined
+  return {
+    version: record.version,
+    passingScorePercent: record.passingScorePercent,
+    criteria,
+    ...(essentialCriterionKeys ? { essentialCriterionKeys } : {}),
+  }
+}
+
+function resolveM3ScorerEndpointConfig(): {
+  readonly url: string
+  readonly headers: Record<string, string>
+} | null {
+  const openrouterApiKey = readConfiguredRuntimeValue(
+    undefined,
+    'NUXT_OPENROUTER_API_KEY',
+    'OPENROUTER_API_KEY',
+  )
+  if (!openrouterApiKey) return null
+
+  const accountId = readConfiguredRuntimeValue(
+    undefined,
+    'NUXT_CLOUDFLARE_ACCOUNT_ID',
+    'CF_ACCOUNT_ID',
+  )
+  const gatewayId = readConfiguredRuntimeValue(
+    undefined,
+    'NUXT_CLOUDFLARE_AI_GATEWAY_ID',
+    'CLOUDFLARE_AI_GATEWAY_ID',
+  )
+  const gatewayApiKey = readConfiguredRuntimeValue(
+    undefined,
+    'NUXT_CLOUDFLARE_AI_GATEWAY_API_KEY',
+    'CLOUDFLARE_AI_GATEWAY_API_KEY',
+  )
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${openrouterApiKey}`,
+  }
+
+  if (accountId && gatewayId) {
+    if (gatewayApiKey) {
+      headers['cf-aig-authorization'] = `Bearer ${gatewayApiKey}`
+    }
+    headers['cf-aig-max-attempts'] = String(ADAPTIVE_V2_PILOT_MANIFEST.limits.maxAttempts)
+    headers['cf-aig-collect-log-payload'] = 'false'
+    headers['cf-aig-skip-cache'] = 'true'
+    return {
+      url: `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/openrouter/v1/chat/completions`,
+      headers,
+    }
+  }
+
+  return {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    headers,
+  }
+}
+
+async function readBoundedWebResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<{ readonly ok: true, readonly bytes: Uint8Array } | { readonly ok: false }> {
+  const declaredLength = response.headers?.get?.('content-length')
+  if (declaredLength !== null && declaredLength !== undefined) {
+    const trimmed = declaredLength.trim()
+    if (trimmed.length > 0) {
+      const parsed = Number(trimmed)
+      if (Number.isFinite(parsed) && parsed > maxBytes) {
+        await response.body?.cancel().catch(() => {})
+        return { ok: false }
+      }
+    }
+  }
+  if (!response.body) {
+    const buffer = await response.arrayBuffer()
+    if (buffer.byteLength > maxBytes) {
+      return { ok: false }
+    }
+    return { ok: true, bytes: new Uint8Array(buffer) }
+  }
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return { ok: false }
+      }
+      chunks.push(value)
+    }
+  }
+  finally {
+    reader.releaseLock()
+  }
+
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { ok: true, bytes: combined }
+}
+
+/**
+ * Invokes Budds's canonical certified server-side R5 mastery scorer via `fetch`
+ * using `buildOpenWeightMasteryScoringRequest` and `parseOpenWeightMasteryScoringResponse`.
+ * Fails closed (`undefined`) on unconfigured env, HTTP/network/timeout error,
+ * malformed JSON, or criterion key mismatch — NEVER leaking rubric details or
+ * trusting caller-supplied scores.
+ */
+export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
+  readonly rubricJson: string | null
+  readonly rubricDigest: string | null
+  readonly objectiveTitle: string
+  readonly objectiveCapability: string
+  readonly promptText: string
+  readonly response: string
+  readonly evidence: ReadonlyArray<{ readonly alias: string, readonly claim: string, readonly excerpt?: string }>
+}): Promise<M3AuthoritativeCriterionEvaluation | undefined> {
+  if (!prepared.rubricJson || !prepared.rubricDigest) return undefined
+  const certifiedPair = resolveCertifiedOpenWeightR5Pair()
+  if (!certifiedPair) return undefined
+  const endpoint = resolveM3ScorerEndpointConfig()
+  if (!endpoint) return undefined
+
+  const rubric = parsePreparedM3RubricJson(prepared.rubricJson)
+  if (!rubric) return undefined
+
+  const essentialKeySet = new Set<string>(rubric.essentialCriterionKeys ?? [])
+  const essentialSpecs: EssentialCriterionSpec[] = rubric.criteria.map(criterion => ({
+    key: criterion.key,
+    weightPercent: criterion.weightPercent,
+    ...(criterion.essential === true || essentialKeySet.has(criterion.key) ? { essential: true } : {}),
+  }))
+
+  const providerPayloadJson = buildBaselineMasteryScoringPayload({
+    rubric: {
+      version: rubric.version,
+      criteria: rubric.criteria.map(({ key, description, weightPercent }) => ({
+        key,
+        ...(description !== undefined ? { description } : {}),
+        weightPercent,
+      })),
+    },
+    challenge: prepared.promptText || prepared.objectiveCapability || prepared.objectiveTitle,
+    evidence: prepared.evidence.map(({ alias, claim, excerpt }) => ({
+      alias,
+      claim,
+      ...(excerpt !== undefined ? { excerpt } : {}),
+    })),
+    learnerResponse: prepared.response,
+  })
+
+  const controller = new AbortController()
+  const timeoutMs = ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
+  const timeoutHandle = setTimeout(() => {
+    controller.abort(new DOMException('Aborted', 'AbortError'))
+  }, timeoutMs)
+
+  try {
+    const requestParams = buildOpenWeightMasteryScoringRequest(
+      certifiedPair.primaryModel,
+      providerPayloadJson,
+      controller.signal,
+    )
+    const requestBody = serializeCompletionRequest(requestParams)
+    const maxRequestBytes = requestParams.maxRequestBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes
+    if (new TextEncoder().encode(requestBody).byteLength > maxRequestBytes) {
+      return undefined
+    }
+
+    const response = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: endpoint.headers,
+      body: requestBody,
+      signal: controller.signal,
+      redirect: 'error',
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      return undefined
+    }
+
+    const maxResponseBytes = requestParams.maxResponseBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxResponseBytes
+    const bounded = await readBoundedWebResponseBytes(response, maxResponseBytes)
+    if (!bounded.ok) {
+      return undefined
+    }
+
+    let envelope: unknown
+    try {
+      envelope = JSON.parse(new TextDecoder().decode(bounded.bytes))
+    }
+    catch {
+      return undefined
+    }
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+      return undefined
+    }
+    const root = envelope as Record<string, unknown>
+    if (root.error !== undefined || !Array.isArray(root.choices) || root.choices.length !== 1) {
+      return undefined
+    }
+    const firstChoice = root.choices[0] as Record<string, unknown> | null
+    if (!firstChoice || typeof firstChoice !== 'object' || firstChoice.error !== undefined) {
+      return undefined
+    }
+    if (firstChoice.finish_reason !== 'stop') {
+      return undefined
+    }
+    const message = firstChoice.message as Record<string, unknown> | null
+    if (
+      !message
+      || typeof message !== 'object'
+      || message.role !== 'assistant'
+      || (message.refusal !== undefined && message.refusal !== null && message.refusal !== '')
+      || typeof message.content !== 'string'
+    ) {
+      return undefined
+    }
+
+    const verdict = parseOpenWeightMasteryScoringResponse(message.content)
+    if (!verdict) {
+      return undefined
+    }
+
+    // Strict fail-closed criterion key & weight verification against pinned rubric.
+    evaluateEssentialMasteryPass(
+      essentialSpecs,
+      verdict.criterionResults,
+      rubric.passingScorePercent,
+    )
+
+    return {
+      rubricDigest: prepared.rubricDigest,
+      scorerModel: certifiedPair.primaryModel,
+      criterionResults: verdict.criterionResults.map(row => ({
+        key: row.key,
+        awarded: row.awarded,
+      })),
+    }
+  }
+  catch {
+    return undefined
+  }
+  finally {
+    clearTimeout(timeoutHandle)
+  }
+}
+
 /**
  * Authoritative dispatch from the authenticated MCP HTTP bridge to the 8 frozen
  * `budds.harness-mcp.v1` Convex domain tool adapters (`convex/learnM3McpTools.ts`).
@@ -131,11 +463,42 @@ async function dispatchM3McpToolAdapter<T extends BuddsHarnessMcpToolName>(
         ...baseArgs,
         input: validatedInput as BuddsHarnessMcpToolInputMap['budds_record_hint'],
       })
-    case 'budds_submit_attempt':
+    case 'budds_submit_attempt': {
+      const submitInput = validatedInput as BuddsHarnessMcpToolInputMap['budds_submit_attempt']
+      const prepared = await ctx.runQuery(internal.learnM3McpTools.internalPrepareSubmitAttemptScoring, {
+        ...baseArgs,
+        input: submitInput,
+      })
+      if (prepared.status === 'error') {
+        return { ok: false, error: prepared.error }
+      }
+      let authoritativeCriterionEvaluation: M3AuthoritativeCriterionEvaluation | undefined
+      if (
+        prepared.status === 'ready'
+        && prepared.pinnedContentPublicAuthorityOk
+        && !prepared.isNonAnswer
+        && !prepared.alreadyAssisted
+        && prepared.effectiveProvenance === 'T0'
+        && prepared.labPassed
+        && prepared.rubricJson !== null
+        && prepared.rubricDigest !== null
+      ) {
+        authoritativeCriterionEvaluation = await scorePreparedM3AttemptWithCertifiedScorer({
+          rubricJson: prepared.rubricJson,
+          rubricDigest: prepared.rubricDigest,
+          objectiveTitle: prepared.objectiveTitle,
+          objectiveCapability: prepared.objectiveCapability,
+          promptText: prepared.promptText,
+          response: submitInput.response,
+          evidence: prepared.evidence,
+        })
+      }
       return await ctx.runMutation(internal.learnM3McpTools.internalSubmitAttempt, {
         ...baseArgs,
-        input: validatedInput as BuddsHarnessMcpToolInputMap['budds_submit_attempt'],
+        input: submitInput,
+        ...(authoritativeCriterionEvaluation !== undefined ? { authoritativeCriterionEvaluation } : {}),
       })
+    }
     case 'budds_log_misconception':
       return await ctx.runMutation(internal.learnM3McpTools.internalLogMisconception, {
         ...baseArgs,

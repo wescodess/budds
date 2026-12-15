@@ -3362,6 +3362,7 @@ export default defineSchema({
     ),
     deviceLabel: v.optional(v.string()),
     lastUsedAt: v.optional(v.number()),
+    reflowPreviewRevision: v.optional(v.number()),
     expiresAt: v.number(),
     createdAt: v.number(),
     revokedAt: v.optional(v.number()),

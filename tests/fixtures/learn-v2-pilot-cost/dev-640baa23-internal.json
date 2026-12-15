@@ -956,6 +956,7 @@
   "learnM3McpTools:internalGetSessionContext": null,
   "learnM3McpTools:internalLogMisconception": null,
   "learnM3McpTools:internalManageSubject": null,
+  "learnM3McpTools:internalPrepareSubmitAttemptScoring": null,
   "learnM3McpTools:internalRecordHint": null,
   "learnM3McpTools:internalReflowWeek": null,
   "learnM3McpTools:internalSaveSessionDraft": null,

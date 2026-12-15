@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
-import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
+import {
+  handleM3McpBridgeHttpRequest,
+  scorePreparedM3AttemptWithCertifiedScorer,
+  type M3AuthoritativeCriterionEvaluation,
+} from './lib/learnM3McpBridge'
 import type { ActionCtx } from './_generated/server'
 import {
   encodeM3ExternalId,
@@ -46,6 +50,7 @@ import {
   validateHarnessMcpToolOutput,
   type BuddsHarnessLane,
   type BuddsHarnessMcpError,
+  type BuddsHarnessMcpToolInputMap,
   type BuddsHarnessMcpToolName,
   type BuddsHarnessMcpToolOutputMap,
 } from '../shared/learn-m3-harness-mcp'
@@ -150,6 +155,7 @@ async function issueAccessTokenDigest(
   scopes: string[] = ['budds.learn.read', 'budds.learn.write'],
 ): Promise<{
   readonly tokenDigest: string
+  readonly refreshToken: string
   readonly grantId: string
   readonly clientId: string
   readonly lane: 'remote_mcp' | 'budds_bridge'
@@ -198,10 +204,130 @@ async function issueAccessTokenDigest(
   )
   return {
     tokenDigest,
+    refreshToken: exchanged.refreshToken,
     grantId: exchanged.grantId,
     clientId: reg.clientId,
     lane: profile === 'budds_bridge' ? 'budds_bridge' : 'remote_mcp',
   }
+}
+
+async function refreshAccessTokenDigest(
+  t: TestConvex<typeof schema>,
+  grant: { readonly refreshToken: string, readonly clientId: string },
+): Promise<{ readonly tokenDigest: string, readonly refreshToken: string }> {
+  const refreshTokenDigest = await computeKeyedPurposeDigest(
+    TEST_HMAC_KEY,
+    M3_OAUTH_DIGEST_PURPOSES.refreshToken,
+    grant.refreshToken,
+  )
+  const rotated = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+    refreshTokenDigest,
+    clientId: grant.clientId,
+    resource: M3_OAUTH_CANONICAL_RESOURCE,
+    issuer: M3_OAUTH_CANONICAL_ISSUER,
+  })
+  if (!rotated.ok) throw new Error(`Token refresh failed: ${rotated.error}`)
+  const tokenDigest = await computeKeyedPurposeDigest(
+    TEST_HMAC_KEY,
+    M3_OAUTH_DIGEST_PURPOSES.accessToken,
+    rotated.accessToken,
+  )
+  return {
+    tokenDigest,
+    refreshToken: rotated.refreshToken,
+  }
+}
+
+interface ParsedScorerRequestEnvelope {
+  readonly model: string
+  readonly temperature: number
+  readonly response_format?: {
+    readonly type?: string
+    readonly json_schema?: {
+      readonly name?: string
+      readonly strict?: boolean
+    }
+  }
+  readonly messages: Array<{ readonly role: string, readonly content: string }>
+}
+
+interface ParsedScorerPayload {
+  readonly rubric: {
+    readonly version: string
+    readonly criteria: Array<{ readonly key: string, readonly description?: string, readonly weightPercent: number }>
+  }
+  readonly challenge: string
+  readonly evidence: Array<{ readonly alias: string, readonly claim: string, readonly excerpt?: string }>
+  readonly learnerResponse: string
+}
+
+function stubCertifiedM3MasteryScorer(
+  resolver?: (
+    envelope: ParsedScorerRequestEnvelope,
+    payload: ParsedScorerPayload,
+  ) => Response | {
+    readonly criterionResults: Array<{ readonly key: string, readonly awarded: boolean }>
+    readonly misconceptionTags?: string[]
+  },
+) {
+  vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+  vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+  vi.stubEnv('OPENROUTER_API_KEY', 'test-m3-scorer-key')
+  vi.stubEnv('CF_ACCOUNT_ID', 'test-m3-cf-account')
+  vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'test-m3-cf-gateway')
+
+  const scorerFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawBody = typeof init?.body === 'string' ? init.body : ''
+    const envelope = JSON.parse(rawBody) as ParsedScorerRequestEnvelope
+    const userMessage = envelope.messages.find(m => m.role === 'user')?.content ?? '{}'
+    const payload = JSON.parse(userMessage) as ParsedScorerPayload
+
+    // Verify canonical buildOpenWeightMasteryScoringRequest wire contract
+    expect(envelope.model).toBe('qwen/qwen3-32b')
+    expect(envelope.temperature).toBe(0)
+    expect(envelope.response_format?.type).toBe('json_schema')
+    expect(envelope.response_format?.json_schema?.name).toBe('learn_v2_mastery_score')
+    expect(envelope.response_format?.json_schema?.strict).toBe(true)
+
+    const resolved = resolver
+      ? resolver(envelope, payload)
+      : {
+          criterionResults: payload.rubric.criteria.map(criterion => ({
+            key: criterion.key,
+            awarded: true,
+          })),
+          misconceptionTags: [],
+        }
+
+    if (resolved instanceof Response) {
+      return resolved
+    }
+
+    return new Response(
+      JSON.stringify({
+        id: 'm3-r5-score-gen-1',
+        model: envelope.model,
+        choices: [
+          {
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                criterionResults: resolved.criterionResults,
+                misconceptionTags: resolved.misconceptionTags ?? [],
+              }),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  })
+
+  vi.stubGlobal('fetch', scorerFetch)
+  return scorerFetch
 }
 
 async function callMcpToolViaBridge(
@@ -758,10 +884,12 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
 
   test('executes all 8 canonical MCP tools end-to-end through the authenticated HTTP bridge with strict schema & #20 validation', async () => {
+    const scorerFetch = stubCertifiedM3MasteryScorer()
     const t = convexTest(schema, modules)
     const fx = await seedLearningWorld(t, USER_A, { includeRubricCanaries: true })
     const claudeGrant = await issueAccessTokenDigest(t, USER_A, 'claude')
@@ -890,6 +1018,8 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(bridgeLabOut.awardsMastery).toBe(true)
     expect(bridgeLabOut.satisfiesT0Mastery).toBe(true)
     expect(bridgeLabOut.updatedMasteryRung).toBe('independent')
+    // Scorer invoked ONLY for the independent T0 submission (NOT guided or rejected remote_mcp lab)
+    expect(scorerFetch).toHaveBeenCalledTimes(1)
 
     // 6. budds_log_misconception (advisory Layer 2 ONLY, never mutates masteryRecords)
     const masteryBeforeMisc = await t.run(async ctx =>
@@ -1321,6 +1451,21 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
         })
         expect(hintOff).toMatchObject({ ok: false, error: { code: 'capability_disabled' } })
 
+        const prepareSubmitOff = await t.query(internal.learnM3McpTools.internalPrepareSubmitAttemptScoring, {
+          ownerUserId: fx.ownerId,
+          grantId: grant.grantId,
+          lane: 'remote_mcp',
+          input: {
+            idempotencyKey: 'idem_off_subm_00001',
+            studySessionId: encodeM3ExternalId(String(fx.independentSessionId)),
+            expectedSessionRevision: 1,
+            expectedAssessmentRevision: 1,
+            response: 'Off mode response text.',
+            confidence: 4,
+          },
+        })
+        expect(prepareSubmitOff).toMatchObject({ status: 'error', error: { code: 'capability_disabled' } })
+
         const submitOff = await t.mutation(internal.learnM3McpTools.internalSubmitAttempt, {
           ownerUserId: fx.ownerId,
           grantId: grant.grantId,
@@ -1440,6 +1585,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
   })
 
   test('passes 100% of runFourLaneHarnessConformanceSuite backed by real registered Convex adapters and HTTP bridge', async () => {
+    stubCertifiedM3MasteryScorer()
     function createRegisteredConvexLaneAdapter(lane: BuddsHarnessLane): BuddsHarnessLaneAdapter {
       let t!: TestConvex<typeof schema>
       let fx!: SeededLearningFixture
@@ -1483,6 +1629,20 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
         else {
           grantId = `m3g_conformance_${lane}_00000000`
           tokenDigest = ''
+          await t.run(async (ctx) => {
+            await ctx.db.insert('learnM3OAuthGrants', {
+              userId: fx.ownerId,
+              grantId,
+              clientId: `m3c_conformance_${lane}`,
+              lane: 'remote_mcp',
+              audience: M3_OAUTH_CANONICAL_RESOURCE,
+              scopes: ['budds.learn.read', 'budds.learn.write'],
+              generation: 1,
+              status: 'active',
+              expiresAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+              createdAt: BASE_TIME,
+            })
+          })
         }
 
         const pairs: Array<[string, string]> = [
@@ -1560,12 +1720,44 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
                 input: validated.data as never,
               })
               break
-            case 'budds_submit_attempt':
+            case 'budds_submit_attempt': {
+              const submitInput = validated.data as BuddsHarnessMcpToolInputMap['budds_submit_attempt']
+              const prepared = await t.query(internal.learnM3McpTools.internalPrepareSubmitAttemptScoring, {
+                ...baseArgs,
+                input: submitInput,
+              })
+              if (prepared.status === 'error') {
+                outcome = { ok: false, error: prepared.error }
+                break
+              }
+              let authoritativeCriterionEvaluation: M3AuthoritativeCriterionEvaluation | undefined
+              if (
+                prepared.status === 'ready'
+                && prepared.pinnedContentPublicAuthorityOk
+                && !prepared.isNonAnswer
+                && !prepared.alreadyAssisted
+                && prepared.effectiveProvenance === 'T0'
+                && prepared.labPassed
+                && prepared.rubricJson !== null
+                && prepared.rubricDigest !== null
+              ) {
+                authoritativeCriterionEvaluation = await scorePreparedM3AttemptWithCertifiedScorer({
+                  rubricJson: prepared.rubricJson,
+                  rubricDigest: prepared.rubricDigest,
+                  objectiveTitle: prepared.objectiveTitle,
+                  objectiveCapability: prepared.objectiveCapability,
+                  promptText: prepared.promptText,
+                  response: submitInput.response,
+                  evidence: prepared.evidence,
+                })
+              }
               outcome = await t.mutation(internal.learnM3McpTools.internalSubmitAttempt, {
                 ...baseArgs,
-                input: validated.data as never,
+                input: submitInput,
+                ...(authoritativeCriterionEvaluation !== undefined ? { authoritativeCriterionEvaluation } : {}),
               })
               break
+            }
             case 'budds_log_misconception':
               outcome = await t.mutation(internal.learnM3McpTools.internalLogMisconception, {
                 ...baseArgs,
@@ -2111,6 +2303,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const sealedExtId = encodeM3ExternalId(String(fx.sealedSessionId))
 
     // 1. budds_submit_attempt readinessAttemptId: pass -> fail clears -> subsequent pass refreshes
+    stubCertifiedM3MasteryScorer()
     const pass1 = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
       idempotencyKey: 'idem_readiness_p1',
       studySessionId: indepExtId,
@@ -2636,6 +2829,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     })
 
     // 2. Paired differential control: submitting "I don't know" (12 chars!) MUST FAIL (< 80, awardsMastery=false, no independent promotion!)
+    const scorerFetch = stubCertifiedM3MasteryScorer()
     const nonAnswerRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
       idempotencyKey: 'idem_p1_non_answer1',
       studySessionId: indepExtId,
@@ -2670,6 +2864,8 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(nonAnswerAttempt.attempt.serverScorePercent).toBeLessThan(LEARN_V2_MASTERY_THRESHOLD)
     expect(nonAnswerAttempt.attempt.allEssentialCriteriaMet).toBe(false)
     expect(nonAnswerAttempt.record.state).not.toBe('independent')
+    // Non-answer pre-filter rejects before making any outbound scorer call
+    expect(scorerFetch).toHaveBeenCalledTimes(0)
 
     // 3. Paired differential variant: substantive answer addressing essential criteria passes AND matches real FSRS-7 due date!
     const expectedFsrsBefore = await t.run(async (ctx) => {
@@ -3305,5 +3501,400 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(previewA3Res.status).toBe(200)
     const previewA3 = (previewA3Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
     expect(previewA3.previewRevision).toBe(3)
+  })
+
+  test('Finding #1 Regression A: contradictory answer earns zero mastery and external caller cannot forge authoritativeCriterionEvaluation', async () => {
+    const scorerFetch = stubCertifiedM3MasteryScorer((_envelope, payload) => {
+      // Certified server scorer rejects the contradictory negation answer
+      expect(payload.learnerResponse).toContain('does not terminate recursion')
+      return {
+        criterionResults: payload.rubric.criteria.map(criterion => ({
+          key: criterion.key,
+          awarded: false,
+        })),
+        misconceptionTags: ['wrong_mechanism'],
+      }
+    })
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { includeRubricCanaries: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+
+    // 1. Caller attempting to forge authoritativeCriterionEvaluation in MCP payload is rejected by Zod .strict() BEFORE scoring/DB writes
+    const forgedPayloadRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_forge_attempt_01',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition does not terminate recursion and does not stop the call stack.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+      authoritativeCriterionEvaluation: {
+        rubricDigest: 'a'.repeat(64),
+        scorerModel: 'qwen/qwen3-32b',
+        criterionResults: [
+          { key: 'base-case-condition', awarded: true },
+          { key: 'recursion-termination', awarded: true },
+        ],
+      },
+    }, 1201)
+    expect(forgedPayloadRes.status).toBe(200)
+    expect(forgedPayloadRes.body.error).toMatchObject({
+      code: -32602,
+      data: { code: 'invalid_input' },
+    })
+    expect(scorerFetch).toHaveBeenCalledTimes(0)
+
+    // 2. Contradictory answer containing all rubric keywords ("base case condition", "terminate recursion", "stop call stack")
+    //    MUST fail mastery when certified server scorer awards false (zero keyword-overlap promotion!)
+    const contradictoryRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_contradict_01',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition does not terminate recursion and does not stop the call stack.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1202)
+    expect(contradictoryRes.status).toBe(200)
+    expect(scorerFetch).toHaveBeenCalledTimes(1)
+    const out = (contradictoryRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', out, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(out.awardsMastery).toBe(false)
+    expect(out.satisfiesT0Mastery).toBe(false)
+    expect(out.updatedMasteryRung).toBe('needs_review')
+    // Zero #20 leak of rubric criteria, keys, or canaries
+    expect(out.disclosurePermittedFeedback).not.toContain('base-case-condition')
+    expect(out.disclosurePermittedFeedback).not.toContain('recursion-termination')
+    for (const canary of CONFORMANCE_CANARIES) {
+      expect(out.disclosurePermittedFeedback).not.toContain(canary)
+    }
+
+    const persisted = await t.run(async (ctx) => {
+      const attempts = await ctx.db
+        .query('masteryAttempts')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      return { attempt: attempts[0]!, record: records[0]! }
+    })
+    expect(persisted.attempt.serverScorePercent).toBe(0)
+    expect(persisted.attempt.allEssentialCriteriaMet).toBe(false)
+    expect(persisted.attempt.result).toBe('practice_recorded')
+    expect(persisted.record.state).toBe('needs_review')
+  })
+
+  test('Finding #1 Regression B: fails closed without keyword-overlap promotion when scorer is unconfigured, returns HTTP 500, malformed JSON, or incomplete keys; replays never re-call scorer', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { includeRubricCanaries: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+    const perfectKeywordResponse = 'The base case condition terminates recursion and stops the call stack.'
+
+    // 1. Unconfigured scorer env -> MUST FAIL CLOSED (0 fetch calls, 0 score, awardsMastery=false)
+    const unexpectedFetch = vi.fn(async () => {
+      throw new Error('fetch should not be called when scorer env is unconfigured')
+    })
+    vi.stubGlobal('fetch', unexpectedFetch)
+    const noEnvRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_no_env_00001',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: perfectKeywordResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1211)
+    expect(noEnvRes.status).toBe(200)
+    expect(unexpectedFetch).toHaveBeenCalledTimes(0)
+    const noEnvOut = (noEnvRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', noEnvOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(noEnvOut.awardsMastery).toBe(false)
+    expect(noEnvOut.satisfiesT0Mastery).toBe(false)
+    expect(noEnvOut.updatedMasteryRung).toBe('needs_review')
+
+    const noEnvAttempt = await t.run(async (ctx) => {
+      const attempts = await ctx.db
+        .query('masteryAttempts')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      return attempts[attempts.length - 1]!
+    })
+    expect(noEnvAttempt.serverScorePercent).toBe(0)
+    expect(noEnvAttempt.allEssentialCriteriaMet).toBe(false)
+
+    // 2. Scorer returns HTTP 500 -> FAILS CLOSED
+    const err500Fetch = stubCertifiedM3MasteryScorer(() => new Response('upstream error', { status: 500 }))
+    const err500Res = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_http500_0001',
+      studySessionId: indepExtId,
+      expectedSessionRevision: noEnvOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: perfectKeywordResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1212)
+    expect(err500Res.status).toBe(200)
+    expect(err500Fetch).toHaveBeenCalledTimes(1)
+    const err500Out = (err500Res.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(err500Out.awardsMastery).toBe(false)
+    expect(err500Out.satisfiesT0Mastery).toBe(false)
+    expect(err500Out.updatedMasteryRung).toBe('needs_review')
+
+    // 3. Scorer returns malformed JSON content -> FAILS CLOSED
+    const malformedFetch = stubCertifiedM3MasteryScorer(() => new Response(JSON.stringify({
+      id: 'm3-bad-json',
+      model: 'qwen/qwen3-32b',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '{not-valid-json' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    const malformedRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_badjson_0001',
+      studySessionId: indepExtId,
+      expectedSessionRevision: err500Out.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: perfectKeywordResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1213)
+    expect(malformedRes.status).toBe(200)
+    expect(malformedFetch).toHaveBeenCalledTimes(1)
+    const malformedOut = (malformedRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(malformedOut.awardsMastery).toBe(false)
+    expect(malformedOut.satisfiesT0Mastery).toBe(false)
+    expect(malformedOut.updatedMasteryRung).toBe('needs_review')
+
+    // 4. Scorer omits a pinned rubric criterion key -> FAILS CLOSED
+    const partialFetch = stubCertifiedM3MasteryScorer(() => ({
+      criterionResults: [{ key: 'base-case-condition', awarded: true }],
+      misconceptionTags: [],
+    }))
+    const partialRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_f1_partial_0001',
+      studySessionId: indepExtId,
+      expectedSessionRevision: malformedOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: perfectKeywordResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1214)
+    expect(partialRes.status).toBe(200)
+    expect(partialFetch).toHaveBeenCalledTimes(1)
+    const partialOut = (partialRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(partialOut.awardsMastery).toBe(false)
+    expect(partialOut.satisfiesT0Mastery).toBe(false)
+    expect(partialOut.updatedMasteryRung).toBe('needs_review')
+
+    const failedAttempts = await t.run(async (ctx) =>
+      await ctx.db
+        .query('masteryAttempts')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect(),
+    )
+    expect(failedAttempts).toHaveLength(4)
+    for (const attempt of failedAttempts) {
+      expect(attempt.serverScorePercent).toBe(0)
+      expect(attempt.allEssentialCriteriaMet).toBe(false)
+    }
+
+    // 5. Passing attempt calls scorer ONCE; idempotent replay MUST NOT re-call scorer!
+    const passFetch = stubCertifiedM3MasteryScorer()
+    const passArgs = {
+      idempotencyKey: 'idem_f1_pass_replay1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: partialOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: perfectKeywordResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }
+    const passRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', passArgs, 1215)
+    expect(passRes.status).toBe(200)
+    const passOut = (passRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(passOut.awardsMastery).toBe(true)
+    expect(passOut.idempotentReplay).toBe(false)
+    expect(passFetch).toHaveBeenCalledTimes(1)
+
+    const replayRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', passArgs, 1216)
+    expect(replayRes.status).toBe(200)
+    const replayOut = (replayRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(replayOut.idempotentReplay).toBe(true)
+    expect(replayOut.awardsMastery).toBe(true)
+    expect(passFetch).toHaveBeenCalledTimes(1)
+  })
+
+  test('Finding #1 Regression C: direct internalSubmitAttempt without authoritativeCriterionEvaluation or with mismatched rubricDigest fails closed', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+
+    // 1. Missing authoritativeCriterionEvaluation -> fails closed
+    const missingEval = await t.mutation(internal.learnM3McpTools.internalSubmitAttempt, {
+      ownerUserId: fx.ownerId,
+      grantId: grant.grantId,
+      lane: 'remote_mcp',
+      input: {
+        idempotencyKey: 'idem_f1_direct_none1',
+        studySessionId: indepExtId,
+        expectedSessionRevision: 1,
+        expectedAssessmentRevision: 1,
+        response: 'The base case condition terminates recursion and stops the call stack.',
+        confidence: 5,
+        provenanceBasis: 'T0',
+      },
+    })
+    expect(missingEval.ok).toBe(true)
+    if (!missingEval.ok) throw new Error('Expected ok response with awardsMastery=false')
+    expect(missingEval.data.awardsMastery).toBe(false)
+    expect(missingEval.data.satisfiesT0Mastery).toBe(false)
+    expect(missingEval.data.updatedMasteryRung).toBe('needs_review')
+
+    // 2. Mismatched rubricDigest -> fails closed
+    const badDigestEval = await t.mutation(internal.learnM3McpTools.internalSubmitAttempt, {
+      ownerUserId: fx.ownerId,
+      grantId: grant.grantId,
+      lane: 'remote_mcp',
+      input: {
+        idempotencyKey: 'idem_f1_direct_badd1',
+        studySessionId: indepExtId,
+        expectedSessionRevision: missingEval.data.sessionRevision,
+        expectedAssessmentRevision: 1,
+        response: 'The base case condition terminates recursion and stops the call stack.',
+        confidence: 5,
+        provenanceBasis: 'T0',
+      },
+      authoritativeCriterionEvaluation: {
+        rubricDigest: '0'.repeat(64),
+        scorerModel: 'qwen/qwen3-32b',
+        criterionResults: [
+          { key: 'base-case-condition', awarded: true },
+          { key: 'recursion-termination', awarded: true },
+        ],
+      },
+    })
+    expect(badDigestEval.ok).toBe(true)
+    if (!badDigestEval.ok) throw new Error('Expected ok response with awardsMastery=false')
+    expect(badDigestEval.data.awardsMastery).toBe(false)
+    expect(badDigestEval.data.satisfiesT0Mastery).toBe(false)
+    expect(badDigestEval.data.updatedMasteryRung).toBe('needs_review')
+
+    const attempts = await t.run(async (ctx) =>
+      await ctx.db
+        .query('masteryAttempts')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect(),
+    )
+    expect(attempts).toHaveLength(2)
+    expect(attempts.every(a => a.serverScorePercent === 0 && a.allEssentialCriteriaMet === false)).toBe(true)
+  })
+
+  test('Finding #2 Regression: grant-persisted reflowPreviewRevision never resets after 15-minute preview expiry, sibling pruning, or maxOwnerApprovals capacity pruning', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grantA = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const grantB = await issueAccessTokenDigest(t, USER_A, 'chatgpt')
+
+    // 1. Grant A issues budds_reflow_week(preview) -> previewRevision: 1
+    const previewA1Res = await callMcpToolViaBridge(t, grantA.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1301)
+    expect(previewA1Res.status).toBe(200)
+    const previewA1 = (previewA1Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA1.previewRevision).toBe(1)
+
+    // 2. Advance clock past the 15-minute preview TTL (> 15 * 60_000 ms) while both OAuth grants remain active
+    const expiredNow = BASE_TIME + 16 * 60_000
+    vi.setSystemTime(expiredNow)
+    const refreshedA = await refreshAccessTokenDigest(t, grantA)
+    const refreshedB = await refreshAccessTokenDigest(t, grantB)
+
+    // 3. Grant B calls budds_manage_subject(propose) AND budds_reflow_week(preview), pruning Grant A's expired approval row
+    const proposeBRes = await callMcpToolViaBridge(t, refreshedB.tokenDigest, 'budds_manage_subject', {
+      idempotencyKey: 'idem_f2_prune_prop_b1',
+      stage: 'propose',
+      action: 'pause',
+      learningVoidId: encodeM3ExternalId(String(fx.secondaryVoidId)),
+    }, 1302)
+    expect(proposeBRes.status).toBe(200)
+
+    const previewB1Res = await callMcpToolViaBridge(t, refreshedB.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1303)
+    expect(previewB1Res.status).toBe(200)
+
+    // Verify Grant A's expired reflow_preview row is completely gone from learnM3HarnessApprovals
+    const approvalsAfterSiblingPrune = await t.run(async (ctx) =>
+      await ctx.db
+        .query('learnM3HarnessApprovals')
+        .withIndex('by_user', q => q.eq('userId', fx.ownerId))
+        .collect(),
+    )
+    expect(approvalsAfterSiblingPrune.some(row => row.grantId === grantA.grantId)).toBe(false)
+
+    // 4. Also exercise capacity pruning (maxOwnerApprovals = 32) on Grant B
+    await t.run(async (ctx) => {
+      const existingCount = (await ctx.db
+        .query('learnM3HarnessApprovals')
+        .withIndex('by_user', q => q.eq('userId', fx.ownerId))
+        .collect()).length
+      const toSeed = M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerApprovals - existingCount
+      for (let i = 0; i < toSeed; i += 1) {
+        await ctx.db.insert('learnM3HarnessApprovals', {
+          userId: fx.ownerId,
+          grantId: grantB.grantId,
+          kind: 'subject_confirmation',
+          approvalDigest: `f2-cap-prune-${i}`,
+          lane: 'remote_mcp',
+          action: 'pause',
+          canonicalPayloadDigest: 'b'.repeat(64),
+          status: 'consumed',
+          expiresAt: expiredNow + 60_000,
+          createdAt: expiredNow - 1_000,
+          consumedAt: expiredNow - 500,
+        })
+      }
+    })
+    const previewB2Res = await callMcpToolViaBridge(t, refreshedB.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1304)
+    expect(previewB2Res.status).toBe(200)
+    const previewB2 = (previewB2Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewB2.previewRevision).toBe(2)
+
+    // 5. Grant A generates a replacement budds_reflow_week(preview) -> MUST receive previewRevision: 2 (NEVER 1!)
+    const previewA2Res = await callMcpToolViaBridge(t, refreshedA.tokenDigest, 'budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+    }, 1305)
+    expect(previewA2Res.status).toBe(200)
+    const previewA2 = (previewA2Res.body.result as { structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }> }).structuredContent
+    expect(previewA2.previewRevision).toBe(2)
+
+    // 6. Grant A attempts an outstanding budds_reflow_week(accept) with previewRevision: 1 -> MUST fail with preview_revision_mismatch!
+    const staleAcceptA1Res = await callMcpToolViaBridge(t, refreshedA.tokenDigest, 'budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_f2_stale_acc_a1',
+      weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+      previewRevision: 1,
+    }, 1306)
+    expect(staleAcceptA1Res.status).toBe(200)
+    expect(staleAcceptA1Res.body.error).toMatchObject({
+      data: { code: 'preview_revision_mismatch' },
+    })
+
+    // 7. Direct internalReflowWeek(preview) with a revoked or nonexistent grant fails closed
+    const missingGrantRes = await t.mutation(internal.learnM3McpTools.internalReflowWeek, {
+      ownerUserId: fx.ownerId,
+      grantId: 'm3g_nonexistent_grant_0000',
+      lane: 'remote_mcp',
+      input: { mode: 'preview' },
+    })
+    expect(missingGrantRes).toMatchObject({ ok: false, error: { code: 'invalid_input' } })
   })
 })

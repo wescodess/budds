@@ -508,6 +508,7 @@ learnM3McpTools
   internalGetSessionContext [shared guard]: grantId -> identifier or key, input.idempotencyKey -> identifier or key, input.studySessionId -> studySessions
   internalLogMisconception [shared guard]: grantId -> identifier or key, input.conceptId -> identifier or key, input.idempotencyKey -> identifier or key, input.studySessionId -> studySessions
   internalManageSubject [shared guard]: grantId -> identifier or key, input.confirmationToken -> identifier or key, input.idempotencyKey -> identifier or key, input.learningVoidId -> learningVoids
+  internalPrepareSubmitAttemptScoring [shared guard]: grantId -> identifier or key, input.idempotencyKey -> identifier or key, input.studySessionId -> studySessions
   internalRecordHint [shared guard]: grantId -> identifier or key, input.idempotencyKey -> identifier or key, input.stepKey -> identifier or key, input.studySessionId -> studySessions
   internalReflowWeek [shared guard]: grantId -> identifier or key, input.idempotencyKey -> identifier or key
   internalSaveSessionDraft [shared guard]: grantId -> identifier or key, input.idempotencyKey -> identifier or key, input.studySessionId -> studySessions
