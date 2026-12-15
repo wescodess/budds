@@ -28,7 +28,11 @@ async function retryMissionRead() {
 }
 const attemptedIds = computed(() => new Set((mission.value?.calibration?.attempts ?? []).map((attempt: { objectiveId: unknown }) => String(attempt.objectiveId))))
 const attemptCount = computed(() => attemptedIds.value.size)
-const objective = computed(() => journey.objectives.value.find(item => !attemptedIds.value.has(item.id)) ?? null)
+const calibratableObjectives = computed(() => journey.objectives.value.filter(item => (
+  item.coverage !== 'gap'
+  && item.sourceLinks.some(link => link.coverage !== 'gap' && link.evidenceStatus !== 'evidence_unavailable')
+)))
+const objective = computed(() => calibratableObjectives.value.find(item => !attemptedIds.value.has(item.id)) ?? null)
 const canFinish = computed(() => attemptCount.value >= 3 && attemptCount.value <= 7)
 async function submit() { if (!objective.value || !response.value.trim() || attemptCount.value >= 7) return; await journey.submitCalibrationAttempt(objective.value.id, response.value, confidence.value); response.value = '' }
 async function finish() { if (!canFinish.value) return; await journey.completeCalibration(); await router.push(`/app/learn/${id.value}?section=plan`) }
@@ -76,7 +80,7 @@ async function finish() { if (!canFinish.value) return; await journey.completeCa
         </UiCard>
         <UiCard v-else class="mt-6 p-5">
           <h2 class="font-dm-sans text-lg font-semibold">Ready to build your plan?</h2>
-          <p class="mt-2 text-sm text-muted-foreground">{{ canFinish ? 'Your calibration is ready to inform the plan.' : 'Complete at least three unique calibration attempts before continuing.' }}</p>
+          <p class="mt-2 text-sm text-muted-foreground">{{ canFinish ? 'Your calibration is ready to inform the plan.' : calibratableObjectives.length < 3 ? 'Add and accept supporting sources for at least three capabilities before calibration can finish.' : 'Complete at least three unique calibration attempts before continuing.' }}</p>
           <UiButton class="mt-4" data-testid="learn-v2-calibration-complete" :disabled="busy || !canFinish" @click="finish">Build plan preview</UiButton>
         </UiCard>
         <p v-if="error" role="alert" class="mt-4 text-sm text-destructive">{{ error }}</p>

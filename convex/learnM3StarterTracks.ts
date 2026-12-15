@@ -543,7 +543,41 @@ export const enrollInStarterTrack = mutation({
       }
     }
 
-    // 7. Authoritative B2 active-subject + total-portfolio admission quota enforcement when M3 billing is enabled.
+    // 7. Fail closed with explicit retry when no verified canonical live cache exists
+    //    (or fewer than 3 capabilities are backed by verified canonical sources), so cold
+    //    enrollment NEVER creates an uncalibratable quota-consuming subject (B4 / Invariant #4).
+    const verifiedSourceAliases = new Set(
+      sourceAuthorityEntries
+        .filter(entry => entry.verifiedCanonical !== null)
+        .map(entry => entry.source.sourceAlias),
+    )
+    const verifiedSourceCount = verifiedSourceAliases.size
+    const pendingSourceCount = sourceAuthorityEntries.length - verifiedSourceCount
+    const calibratableObjectiveCount = track.objectives.filter(objective =>
+      objective.sourceAliases.some(alias => verifiedSourceAliases.has(alias)),
+    ).length
+    const MIN_STARTER_CALIBRATION_OBJECTIVES = 3
+
+    if (verifiedSourceCount === 0 || calibratableObjectiveCount < MIN_STARTER_CALIBRATION_OBJECTIVES) {
+      return {
+        enabled: true as const,
+        enrolled: false as const,
+        policyVersion: LEARN_M3_STARTER_TRACK_POLICY_VERSION,
+        code: 'starter_sources_pending_ingestion' as const,
+        reason: 'starter_sources_pending_ingestion' as const,
+        retryable: true as const,
+        slug: track.slug,
+        verifiedSourceCount,
+        pendingSourceCount,
+        calibratableObjectiveCount,
+        minimumCalibrationObjectives: MIN_STARTER_CALIBRATION_OBJECTIVES,
+        message: verifiedSourceCount === 0
+          ? `Open-licensed source verification for ${track.title} is still in progress. Retry enrollment shortly or start a custom subject plan now — no subject slot was used.`
+          : `Additional open-licensed source verification for ${track.title} is still in progress (${calibratableObjectiveCount}/${MIN_STARTER_CALIBRATION_OBJECTIVES} calibratable capabilities verified). Retry enrollment shortly or start a custom subject plan now — no subject slot was used.`,
+      }
+    }
+
+    // 8. Authoritative B2 active-subject + total-portfolio admission quota enforcement when M3 billing is enabled.
     if (isLearnM3BillingEnabled()) {
       const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
         owner: ownerRow,

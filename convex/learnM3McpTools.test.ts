@@ -74,6 +74,10 @@ import {
   LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
   LEARN_REVIEW_CLOCK_LIBRARY_PIN,
 } from '../shared/learn-review-clock'
+import {
+  LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+  LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+} from '../shared/learn-phase-e-capabilities'
 import { LEARN_V2_ASSESSMENT_V2_VERSION, LEARN_V2_ASSESSMENT_VERSION } from '../shared/learn-v2-blueprint'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../shared/learn-v2-mastery'
 
@@ -83,7 +87,29 @@ const m3Flags = vi.hoisted(() => ({
   remoteMcp: true,
   byokVault: false,
   billingEnabled: false,
+  dailyLoopEnabled: false,
 }))
+
+vi.mock('../shared/learn-m2-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m2-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M2_DAILY_LOOP_CAPABILITIES() { return m3Flags.dailyLoopEnabled },
+    get LEARN_M2_CAPABILITIES() {
+      return {
+        ...actual.LEARN_M2_CAPABILITIES,
+        dailyLoop: m3Flags.dailyLoopEnabled,
+      }
+    },
+    get LEARN_M2_DAILY_LOOP_CAPABILITIES() {
+      return {
+        ...actual.LEARN_M2_DAILY_LOOP_CAPABILITIES,
+        dailyLoop: m3Flags.dailyLoopEnabled,
+      }
+    },
+    isLearnM2DailyLoopEnabled: () => m3Flags.dailyLoopEnabled,
+  }
+})
 
 vi.mock('../shared/learn-m3-billing-capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../shared/learn-m3-billing-capabilities')>()
@@ -4768,6 +4794,233 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     }
     finally {
       m3Flags.billingEnabled = false
+    }
+  })
+
+  test('B3 Invariant #4: valid 64-subject ordinary portfolio + 1 pilot space (65 total rows) works end-to-end across Billing (sees 64, denies 65th), MCP (lists all 64 without overflow), Daily Loop (returns all 64 without truncation), and Transcript export', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    m3Flags.billingEnabled = true
+    m3Flags.dailyLoopEnabled = true
+
+    try {
+      const t = convexTest(schema, modules)
+      const ownerA = t.withIdentity(USER_A)
+      const { ownerId, folderId, pilotVoidId, ordinaryVoidIds } = await t.run(async (ctx) => {
+        const ownerId = await ctx.db.insert('users', {
+          tokenIdentifier: USER_A.tokenIdentifier,
+          name: USER_A.name,
+          email: USER_A.email,
+          learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+          hasM2DailyLoopRecords: true,
+        })
+        const folderId = await ctx.db.insert('folders', {
+          userId: USER_A.tokenIdentifier,
+          name: 'Ordinary Portfolio Folder',
+          documentCount: 0,
+          updatedAt: BASE_TIME,
+        })
+        const pilotFolderId = await ctx.db.insert('folders', {
+          userId: USER_A.tokenIdentifier,
+          name: 'Pilot Space Folder',
+          documentCount: 0,
+          updatedAt: BASE_TIME,
+        })
+
+        // Insert the pilot space FIRST so it sits at position 0 in `by_userId` order!
+        const pilotVoidId = await ctx.db.insert('learningVoids', {
+          userId: USER_A.tokenIdentifier,
+          pilotScoped: true,
+          folderId: pilotFolderId,
+          title: 'Pilot Space Sandbox',
+          status: 'active',
+          revision: 1,
+          createdAt: BASE_TIME - 10_000,
+          updatedAt: BASE_TIME - 10_000,
+        })
+        await ctx.db.patch(pilotFolderId, { pilotSpaceId: pilotVoidId })
+
+        // Seed 63 ordinary active subjects first (plus 1 pilot = 64 total rows)
+        const ordinaryVoidIds: Id<'learningVoids'>[] = []
+        for (let i = 1; i <= 63; i++) {
+          const voidId = await ctx.db.insert('learningVoids', {
+            userId: USER_A.tokenIdentifier,
+            folderId,
+            title: `Ordinary Subject ${String(i).padStart(2, '0')}`,
+            status: 'active',
+            revision: 1,
+            createdAt: BASE_TIME + i,
+            updatedAt: BASE_TIME + i,
+          })
+          ordinaryVoidIds.push(voidId)
+        }
+        return { ownerId, folderId, pilotVoidId, ordinaryVoidIds }
+      })
+
+      // Upgrade learner to Harness Pro (64-subject portfolio ceiling)
+      await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+        userId: ownerId,
+        provider: 'stripe',
+        providerCustomerId: 'cus_pilot_64_test',
+      })
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'd'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_pilot_64_pro_active',
+          eventType: 'subscription.created',
+          occurredAt: BASE_TIME + 500,
+          customerRef: 'cus_pilot_64_test',
+          subscriptionRef: 'sub_pilot_64_test',
+          checkoutSessionRef: null,
+          chargeRef: null,
+          paymentIntentRef: null,
+          ownerUserRef: String(ownerId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'active',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: false,
+          refundScope: 'none',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: null,
+        },
+      })
+
+      // (a) Billing allows creating the 64th ordinary subject (65 total rows including pilot space!)
+      const created64th = await ownerA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+        folderId,
+        title: 'Ordinary Subject 64',
+        idempotencyKey: 'create-ordinary-64th-with-pilot',
+      })
+      expect(created64th._id).toBeTruthy()
+      const allOrdinaryVoidIds = [...ordinaryVoidIds, created64th._id]
+      expect(allOrdinaryVoidIds).toHaveLength(64)
+
+      // Mark the 64th void active and verify 65 total rows exist in `learningVoids` (1 pilot + 64 ordinary)
+      await t.run(async (ctx) => {
+        await ctx.db.patch(created64th._id, { status: 'active' })
+        // Seed a verified independent mastery ladder record on the 64th ordinary subject for transcript parity proof
+        const bpId = await ctx.db.insert('learnBlueprints', {
+          userId: USER_A.tokenIdentifier,
+          learningVoidId: created64th._id,
+          revision: 1,
+          createdAt: BASE_TIME + 64,
+        })
+        const bpRevId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: USER_A.tokenIdentifier,
+          blueprintId: bpId,
+          learningVoidId: created64th._id,
+          revision: 1,
+          recordRevision: 1,
+          status: 'accepted',
+          createdAt: BASE_TIME + 64,
+          updatedAt: BASE_TIME + 64,
+        })
+        const objId = await ctx.db.insert('learnObjectives', {
+          userId: USER_A.tokenIdentifier,
+          blueprintRevisionId: bpRevId,
+          order: 0,
+          title: '64th Subject Core Capability',
+          capability: 'Prove ordinary subject 64 is never truncated by a pilot row.',
+          depth: 'working',
+        })
+        await ctx.db.patch(created64th._id, { activeBlueprintRevisionId: bpRevId })
+        await ctx.db.insert('learnMasteryLadderRecords', {
+          userId: USER_A.tokenIdentifier,
+          scopeKey: `scope:${String(created64th._id)}:${String(objId)}`,
+          learningVoidId: created64th._id,
+          blueprintRevisionId: bpRevId,
+          objectiveId: objId,
+          assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+          transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+          rung: 'independent',
+          liveReadiness: true,
+          evidenceAvailability: 'available',
+          proofSequenceEpoch: 1,
+          recordRevision: 1,
+          lastDecisionSequence: 1,
+          independentBasis: [],
+          independentAttainedAtUtcMs: BASE_TIME + 65,
+          retainedBasis: [],
+          lastVerifiedResultAtUtcMs: BASE_TIME + 65,
+          createdAt: BASE_TIME + 65,
+          updatedAt: BASE_TIME + 65,
+        })
+      })
+      const totalDbVoids = await t.run(ctx =>
+        ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).collect(),
+      )
+      expect(totalDbVoids).toHaveLength(65)
+
+      // (a.2) Billing sees exactly 64 ordinary subjects and denies a 65th ordinary subject
+      await expect(
+        ownerA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+          folderId,
+          title: 'Ordinary Subject 65 Must Fail Closed',
+          idempotencyKey: 'create-ordinary-65th-denied',
+        }),
+      ).rejects.toThrow(/portfolio_subject_ceiling_reached/i)
+
+      const mcp65thDenied = await t.mutation(internal.learnM3McpTools.internalManageSubject, {
+        ownerUserId: ownerId,
+        grantId: 'grant_pilot_64_test',
+        lane: 'remote_mcp',
+        input: {
+          idempotencyKey: 'idem_mcp_65th_denied',
+          stage: 'propose',
+          action: 'enroll_proposal',
+          subjectTitle: 'Ordinary Subject 65 Via MCP Must Fail Closed',
+        },
+      })
+      expect(mcp65thDenied).toMatchObject({
+        ok: false,
+        error: { code: 'subject_quota_exceeded' },
+      })
+
+      // (b) MCP `budds_start_day` lists ALL 64 ordinary subjects without rejecting and excludes the pilot space!
+      const mcpStartDay = await t.query(internal.learnM3McpTools.internalStartDay, {
+        ownerUserId: ownerId,
+        grantId: 'grant_pilot_64_test',
+        lane: 'remote_mcp',
+        input: {},
+      })
+      expect(mcpStartDay.ok).toBe(true)
+      if (!mcpStartDay.ok) throw new Error(`Expected MCP start_day to succeed, got ${JSON.stringify(mcpStartDay)}`)
+      expect(mcpStartDay.data.activeSubjects).toHaveLength(64)
+      const mcpTitles = mcpStartDay.data.activeSubjects.map(item => item.title)
+      expect(mcpTitles).toContain('Ordinary Subject 01')
+      expect(mcpTitles).toContain('Ordinary Subject 64')
+      expect(mcpTitles).not.toContain('Pilot Space Sandbox')
+      expect(mcpStartDay.data.activeSubjects.map(item => item.learningVoidId)).not.toContain(
+        encodeM3ExternalId(String(pilotVoidId)),
+      )
+
+      // (c) Daily Loop `listSubjectPortfolio` returns ALL 64 ordinary subjects without truncating Subject 64 and excludes the pilot space!
+      const portfolio = await ownerA.query(api.learnM2DailyLoop.listSubjectPortfolio, {
+        nowUtcMs: BASE_TIME + 1_000,
+      })
+      expect(portfolio.enabled).toBe(true)
+      if (!portfolio.enabled) throw new Error('Expected Daily Loop listSubjectPortfolio enabled')
+      expect(portfolio.subjects).toHaveLength(64)
+      const portfolioIds = portfolio.subjects.map(item => item.learningVoidId)
+      expect(portfolioIds).toContain(created64th._id)
+      expect(portfolioIds).not.toContain(pilotVoidId)
+      expect(portfolio.subjects.map(item => item.title)).toContain('Ordinary Subject 64')
+      expect(portfolio.subjects.map(item => item.title)).not.toContain('Pilot Space Sandbox')
+
+      // (d) Sibling ordinary-portfolio reader `exportVerifiedAcademicTranscript` includes Subject 64 without truncation!
+      const transcriptExport = await ownerA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {})
+      expect(transcriptExport.transcript.subjects.some(subject => subject.subjectTitle === 'Ordinary Subject 64')).toBe(true)
+      expect(transcriptExport.transcript.subjects.some(subject => subject.subjectTitle === 'Pilot Space Sandbox')).toBe(false)
+    }
+    finally {
+      m3Flags.billingEnabled = false
+      m3Flags.dailyLoopEnabled = false
+      vi.useRealTimers()
     }
   })
 })

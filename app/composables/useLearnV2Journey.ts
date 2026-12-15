@@ -10,6 +10,49 @@ import { applyLearnMapEdit, isLearnMapChangedError, LearnMapChangedError, type L
 import { readTeachingContract, routeTeachingCommand, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
 type Mission = any
+
+export function resolveMissionSourceLinkEvidenceStatus(
+  link: { coverage?: string, evidenceStatus?: string },
+  source?: {
+    effectiveStatus?: string | null
+    status?: string | null
+    rightsStatus?: string | null
+    conflictStatus?: string | null
+    origin?: string | null
+    identity?: { origin?: string | null } | null
+    excerpt?: string | { text?: string | null } | null
+  } | null,
+): 'evidence_available' | 'evidence_unavailable' {
+  if (link.coverage === 'gap' || link.evidenceStatus === 'evidence_unavailable') {
+    return 'evidence_unavailable'
+  }
+  if (!source) {
+    return 'evidence_available'
+  }
+  const status = source.effectiveStatus ?? source.status
+  if (status && status !== 'user_accepted') {
+    return 'evidence_unavailable'
+  }
+  if (source.rightsStatus === 'prohibited') {
+    return 'evidence_unavailable'
+  }
+  if (source.conflictStatus !== undefined && source.conflictStatus !== null && source.conflictStatus !== 'clear') {
+    return 'evidence_unavailable'
+  }
+  const origin = source.identity?.origin ?? source.origin ?? 'folder_document'
+  if (origin !== 'folder_document') {
+    if (source.rightsStatus !== 'permitted') {
+      return 'evidence_unavailable'
+    }
+    if (source.excerpt !== undefined) {
+      const excerptText = typeof source.excerpt === 'string' ? source.excerpt : source.excerpt?.text
+      if (!excerptText || !excerptText.trim()) {
+        return 'evidence_unavailable'
+      }
+    }
+  }
+  return 'evidence_available'
+}
 const key = (name: string) => `${name}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`
 const dateTime = (value?: number | null) => value ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(value) : 'Not scheduled yet'
 const sourceFailureMessage = (reason?: string) => (({
@@ -164,7 +207,7 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
       const milestone = map.milestones.find((item: any) => String(item._id) === String(row.milestoneId))
       const sourceLinks = (row.sourceLinks ?? []).map((link: any) => {
         const source = mission.value?.sources?.items?.find((item: any) => String(item._id) === String(link.sourceSnapshotId))
-        return { sourceKey: String(source?.identity?._id ?? source?.sourceIdentityId ?? link.sourceSnapshotId), title: source?.identity?.title ?? source?.title ?? source?.publicLocator ?? 'Evidence source', origin: source?.identity?.origin ?? source?.origin ?? 'folder_document', coverage: link.coverage, evidenceStatus: link.evidenceStatus ?? 'evidence_available' }
+        return { sourceKey: String(source?.identity?._id ?? source?.sourceIdentityId ?? link.sourceSnapshotId), title: source?.identity?.title ?? source?.title ?? source?.publicLocator ?? 'Evidence source', origin: source?.identity?.origin ?? source?.origin ?? 'folder_document', coverage: link.coverage, evidenceStatus: resolveMissionSourceLinkEvidenceStatus(link, source) }
       })
       return { id: String(row._id), stableKey: row.stableKey ?? `objective-${row.order + 1}`, title: row.title, capability: row.capability, milestoneKey: milestone?.stableKey ?? `milestone-${(milestone?.order ?? 0) + 1}`, milestone: milestone?.title ?? 'Capability', effortMinutes: row.estimatedMinutes ?? 25, depth: row.depth ?? ({ overview: 'foundational', working: 'working', deep: 'advanced' } as const)[mission.value?.currentBlueprint?.desiredDepth as 'overview' | 'working' | 'deep'] ?? 'working', mastery: mission.value?.mastery?.find((entry: any) => String(entry.objectiveId) === String(row._id))?.record?.state ?? 'unseen', coverage: row.coverage ?? 'gap', gapReason: row.gapReason, prerequisiteIds: row.prerequisiteObjectiveIds?.map(String) ?? [], prerequisiteKeys: row.prerequisiteObjectiveIds?.map((id: unknown) => objectiveKeyById.get(String(id))).filter(Boolean) ?? [], sourceLinks }
     })

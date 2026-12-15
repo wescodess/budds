@@ -940,7 +940,7 @@ export const exportVerifiedAcademicTranscript = query({
     } else {
       const ownedVoids = await ctx.db
         .query('learningVoids')
-        .withIndex('by_userId', q => q.eq('userId', userId))
+        .withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
         .take(MAX_TRANSCRIPT_VOIDS)
 
       for (const learningVoid of ownedVoids) {

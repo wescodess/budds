@@ -494,7 +494,7 @@ async function sourcePublicAccessAllowed(
   if (source.status === 'candidate') return !(await isTrackedCandidateSnapshotWithdrawn(ctx, source))
   if (identity?.origin === 'folder_document') return !source.publicAccess
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
-  if (source.rightsStatus === 'prohibited') return false
+  if (source.rightsStatus === 'prohibited' || source.publicRightsKey === 'denied') return false
   if (!hasPublicEvidence(source, identity)) return true
   return !(await isPhaseGSnapshotWithdrawn(ctx, source, identity))
 }

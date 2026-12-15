@@ -12,6 +12,7 @@ import {
 import { buildServerProspectusTrackCatalog } from '~~/convex/lib/learnM3StarterTrackProspectus'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
 import LearnCreatePage from '~/pages/app/learn/create.vue'
+import LearnCalibrationPage from '~/pages/app/learn/[learningVoidId]/calibration.vue'
 import UniversityPage from '~/pages/university.vue'
 import {
   PROSPECTUS_ACCESS_DENIED_NOTICE,
@@ -49,7 +50,14 @@ const createFoldersState = ref<Array<{ _id: string, name: string }>>([{ _id: 'fo
 const createMissionState = ref<{
   currentBlueprint?: { desiredOutcome?: string } | null
   learningVoid?: { title?: string, status?: string, folderId?: string } | null
+  calibration?: { attempts?: Array<{ objectiveId: string }> }
 } | null>(null)
+const createObjectivesState = ref<Array<{
+  id: string
+  capability: string
+  coverage: 'strong' | 'partial' | 'gap'
+  sourceLinks: Array<{ coverage: 'strong' | 'partial' | 'gap', evidenceStatus?: string }>
+}>>([])
 const createAllowedState = ref(true)
 const createCheckingState = ref(false)
 
@@ -124,10 +132,13 @@ mockNuxtImport('useLearnV2Journey', () => () => ({
   createMission: vi.fn(),
   saveOutcomeDraft: vi.fn(),
   mission: createMissionState,
+  objectives: createObjectivesState,
   busy: ref(false),
   error: ref(null),
   readFailure: ref(null),
   retryRead: vi.fn(),
+  submitCalibrationAttempt: vi.fn(),
+  completeCalibration: vi.fn(),
 }))
 mockNuxtImport('useAppTheme', () => () => ({
   mode: themeState.mode,
@@ -151,6 +162,7 @@ describe('M3-C Personal University Prospectus UI', () => {
     routerPushSpy.mockClear()
     createFoldersState.value = [{ _id: 'folder_1', name: 'Linear Algebra' }]
     createMissionState.value = null
+    createObjectivesState.value = []
     createAllowedState.value = true
     createCheckingState.value = false
     catalogQueryState.data.value = {
@@ -1063,7 +1075,45 @@ describe('M3-C Personal University Prospectus UI', () => {
     })
     expect(wrapper.find('[data-testid="starter-track-quota-upgrade-link"]').exists()).toBe(true)
 
-    // 3. Disabled enrollment flag surfaces calm notice with custom subject fallback
+    // 3. Pending live ingestion fails closed with recoverable retry & custom subject option, then retry succeeds cleanly (B4 / Invariant #4)
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: true,
+      enrolled: false,
+      code: 'starter_sources_pending_ingestion',
+      reason: 'starter_sources_pending_ingestion',
+      retryable: true,
+      verifiedSourceCount: 0,
+      pendingSourceCount: 1,
+      message: 'Open-licensed source verification for Linear Algebra for Engineers & ML is still in progress. Retry enrollment shortly or start a custom subject plan now — no subject slot was used.',
+    })
+    pushSpy.mockClear()
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="starter-track-pending-ingestion-notice"]').exists()).toBe(true)
+    })
+    expect(wrapper.get('[data-testid="starter-track-pending-ingestion-notice"]').attributes('role')).toBe('status')
+    expect(wrapper.get('[data-testid="starter-track-pending-ingestion-notice"]').text()).toContain('no subject slot was used')
+    expect(wrapper.find('[data-testid="starter-track-retry-enroll-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="starter-track-pending-custom-btn"]').exists()).toBe(true)
+    expect(pushSpy).not.toHaveBeenCalled()
+
+    // Retrying after live source verification succeeds navigates directly to the enrolled workspace
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: false,
+      slug: 'linear-algebra',
+      title: 'Linear Algebra for Engineers & ML',
+      learningVoidId: 'void_starter_retry_ok',
+      route: '/app/learn/void_starter_retry_ok?section=map',
+    })
+    await wrapper.get('[data-testid="starter-track-retry-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(pushSpy).toHaveBeenCalledWith('/app/learn/void_starter_retry_ok?section=map')
+    })
+    expect(wrapper.find('[data-testid="starter-track-pending-ingestion-notice"]').exists()).toBe(false)
+
+    // 4. Disabled enrollment flag surfaces calm notice with custom subject fallback
     enrollStarterTrackSpy.mockResolvedValueOnce({
       enabled: false,
       reason: 'm3_starter_track_enrollment_disabled',
@@ -1074,6 +1124,34 @@ describe('M3-C Personal University Prospectus UI', () => {
     })
     pushSpy.mockRestore()
     wrapper.unmount()
+
+    // 4b. Calibration page skips gap-only objectives and selects the first objective backed by non-gap evidence
+    createMissionState.value = {
+      learningVoid: { title: 'CS Foundations', status: 'calibration', folderId: 'folder_1' },
+      calibration: { attempts: [] },
+    }
+    createObjectivesState.value = [
+      {
+        id: 'obj_gap_only',
+        capability: 'Pending unverified capability that must be skipped',
+        coverage: 'gap',
+        sourceLinks: [{ coverage: 'gap', evidenceStatus: 'evidence_available' }],
+      },
+      {
+        id: 'obj_verified_1',
+        capability: 'Verified capability ready for cold calibration',
+        coverage: 'strong',
+        sourceLinks: [{ coverage: 'strong', evidenceStatus: 'evidence_available' }],
+      },
+    ]
+    const calWrapper = await mountSuspended(LearnCalibrationPage, {
+      route: '/app/learn/void_cs_1/calibration',
+    })
+    expect(calWrapper.text()).toContain('Verified capability ready for cold calibration')
+    expect(calWrapper.text()).not.toContain('Pending unverified capability that must be skipped')
+    calWrapper.unmount()
+    createMissionState.value = null
+    createObjectivesState.value = []
 
     // 4. Withdrawn starter track fails closed on /app/learn/create?track=... with enroll button disabled
     const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!

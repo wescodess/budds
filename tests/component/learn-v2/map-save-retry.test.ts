@@ -6,7 +6,8 @@ import { getFunctionName } from 'convex/server'
 import { ConvexError } from 'convex/values'
 import { convexTest } from 'convex-test'
 import LearningTrail from '~/components/learn-v2/LearningTrail.vue'
-import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
+import LearnCalibrationPage from '~/pages/app/learn/[learningVoidId]/calibration.vue'
+import { resolveMissionSourceLinkEvidenceStatus, useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import { api, internal } from '~~/convex/_generated/api'
 import schema from '~~/convex/schema'
 
@@ -215,4 +216,71 @@ describe('Learner map save retry', () => {
     expect(untouched?.objectives[0]).toMatchObject({ title: 'Objective 1', capability: 'Newer capability from another session' })
     wrapper.unmount()
   }, 30_000)
+
+  it('derives live objective link evidence availability from mission snapshots so calibration skips withdrawn public sources while preserving folder evidence', async () => {
+    expect(resolveMissionSourceLinkEvidenceStatus(
+      { coverage: 'strong' },
+      { effectiveStatus: 'unavailable', rightsStatus: 'prohibited', origin: 'open_database', excerpt: null },
+    )).toBe('evidence_unavailable')
+    expect(resolveMissionSourceLinkEvidenceStatus(
+      { coverage: 'strong' },
+      { effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', origin: 'open_database', excerpt: { text: 'Valid open text' } },
+    )).toBe('evidence_available')
+    expect(resolveMissionSourceLinkEvidenceStatus(
+      { coverage: 'strong' },
+      { effectiveStatus: 'user_accepted', origin: 'folder_document' },
+    )).toBe('evidence_available')
+
+    const attempts: Array<{ objectiveId: string }> = []
+    const buildCalibrationMission = () => ({
+      learningVoid: { _id: 'void_1', title: 'CS Foundations', status: 'calibration', revision: 2 },
+      currentBlueprint: { _id: 'bp_1', status: 'accepted', recordRevision: 2, desiredDepth: 'working' },
+      calibration: { attempts: [...attempts] },
+      map: {
+        milestones: [{ _id: 'ms_1', stableKey: 'milestone-1', order: 0, title: 'Foundations' }],
+        objectives: [
+          { _id: 'obj_1', stableKey: 'objective-1', milestoneId: 'ms_1', order: 0, title: 'Discrete Proofs', capability: 'Withdrawn discrete math capability 1', coverage: 'strong', sourceLinks: [{ sourceSnapshotId: 'snap_withdrawn', coverage: 'strong' }], prerequisiteObjectiveIds: [] },
+          { _id: 'obj_2', stableKey: 'objective-2', milestoneId: 'ms_1', order: 1, title: 'Graph Invariants', capability: 'Withdrawn discrete math capability 2', coverage: 'strong', sourceLinks: [{ sourceSnapshotId: 'snap_withdrawn', coverage: 'strong' }], prerequisiteObjectiveIds: [] },
+          { _id: 'obj_3', stableKey: 'objective-3', milestoneId: 'ms_1', order: 2, title: 'Big-O Bounds', capability: 'Surviving verified capability 3', coverage: 'strong', sourceLinks: [{ sourceSnapshotId: 'snap_verified', coverage: 'strong' }], prerequisiteObjectiveIds: [] },
+          { _id: 'obj_4', stableKey: 'objective-4', milestoneId: 'ms_1', order: 3, title: 'Recursion Trees', capability: 'Surviving verified capability 4', coverage: 'strong', sourceLinks: [{ sourceSnapshotId: 'snap_verified', coverage: 'strong' }], prerequisiteObjectiveIds: [] },
+          { _id: 'obj_5', stableKey: 'objective-5', milestoneId: 'ms_1', order: 4, title: 'Folder Notes Synthesis', capability: 'Legitimate folder capability 5', coverage: 'strong', sourceLinks: [{ sourceSnapshotId: 'snap_folder', coverage: 'strong' }], prerequisiteObjectiveIds: [] },
+        ],
+      },
+      sources: {
+        items: [
+          { _id: 'snap_withdrawn', sourceIdentityId: 'id_1', status: 'user_accepted', effectiveStatus: 'unavailable', rightsStatus: 'prohibited', conflictStatus: 'clear', origin: 'open_database', title: null, publicLocator: null, excerpt: null },
+          { _id: 'snap_verified', sourceIdentityId: 'id_2', status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', origin: 'open_database', title: 'Algorithms Guide', publicLocator: 'https://open.example.org/algos', excerpt: { locator: 'ch1', text: 'Asymptotic growth and recursion.' } },
+          { _id: 'snap_folder', sourceIdentityId: 'id_3', status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'unknown', conflictStatus: 'clear', origin: 'folder_document', title: 'Learner Notes.md', publicLocator: null, excerpt: null },
+        ],
+        counts: { total: 3, accepted: 2, evaluated: 0, rejected: 0, unavailable: 1, pending: 0 },
+      },
+    })
+
+    mission.value = buildCalibrationMission()
+    const wrapper = await mountSuspended(LearnCalibrationPage, {
+      route: '/app/learn/void_1/calibration',
+    })
+    // Skips withdrawn objectives 1 & 2 immediately, selecting supported objective 3
+    expect(wrapper.text()).toContain('Surviving verified capability 3')
+    expect(wrapper.text()).not.toContain('Withdrawn discrete math capability 1')
+    expect(wrapper.text()).not.toContain('Withdrawn discrete math capability 2')
+
+    // Progress through 3 remaining supported objectives (including legitimate folder evidence)
+    attempts.push({ objectiveId: 'obj_3' })
+    mission.value = buildCalibrationMission()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Surviving verified capability 4')
+
+    attempts.push({ objectiveId: 'obj_4' })
+    mission.value = buildCalibrationMission()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Legitimate folder capability 5')
+
+    attempts.push({ objectiveId: 'obj_5' })
+    mission.value = buildCalibrationMission()
+    await flushPromises()
+    const completeBtn = wrapper.get('[data-testid="learn-v2-calibration-complete"]')
+    expect((completeBtn.element as HTMLButtonElement).disabled).toBe(false)
+    wrapper.unmount()
+  })
 })

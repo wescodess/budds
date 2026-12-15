@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { AlertTriangle, ArrowRight, ExternalLink } from '@lucide/vue'
+import { AlertTriangle, ArrowRight, Clock, ExternalLink, RefreshCw } from '@lucide/vue'
 import { api } from '#convex/api'
 import { isValidStarterTrackSlug } from '~~/shared/learn-sign-in-destination'
 import { EmptyKbCreateEntry, PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED } from '~/lib/learn-empty-kb-create-entry'
@@ -41,6 +41,17 @@ type EnrollInStarterTrackResult =
   | {
     enabled: true
     enrolled: false
+    code: 'starter_sources_pending_ingestion'
+    reason: 'starter_sources_pending_ingestion'
+    retryable: boolean
+    verifiedSourceCount: number
+    pendingSourceCount: number
+    message: string
+  }
+  | {
+    enabled: true
+    enrolled: false
+    code?: undefined
     reason: 'unknown_starter_track' | 'source_withdrawn_suppressed' | 'tier_subject_limit_reached' | 'portfolio_subject_ceiling_reached'
     message: string
     upgradeRequired?: boolean
@@ -106,6 +117,12 @@ const resolvedStarterTrack = computed<ProspectusTrackCardView | null>(() => {
 const enrollingStarterTrack = ref(false)
 const starterTrackError = ref<string | null>(null)
 const starterTrackQuotaAlert = ref<{ message: string, upgradeRequired: boolean } | null>(null)
+const starterTrackPendingIngestionNotice = ref<{
+  message: string
+  verifiedSourceCount: number
+  pendingSourceCount: number
+  retryable: boolean
+} | null>(null)
 const starterTrackDisabledNotice = ref<string | null>(null)
 let starterTrackEnrollGeneration = 0
 let starterTrackIdempotencyKey = ''
@@ -121,6 +138,7 @@ watch(rawTrackQuery, (nextSlug) => {
   preferCustomSubject.value = false
   starterTrackError.value = null
   starterTrackQuotaAlert.value = null
+  starterTrackPendingIngestionNotice.value = null
   starterTrackDisabledNotice.value = null
   enrollingStarterTrack.value = false
   starterTrackEnrollGeneration += 1
@@ -135,6 +153,7 @@ watch(allowed, (isAllowed) => {
     enrollingStarterTrack.value = false
     starterTrackError.value = null
     starterTrackQuotaAlert.value = null
+    starterTrackPendingIngestionNotice.value = null
     starterTrackDisabledNotice.value = null
   }
 })
@@ -160,6 +179,7 @@ async function handleEnrollStarterTrack() {
   enrollingStarterTrack.value = true
   starterTrackError.value = null
   starterTrackQuotaAlert.value = null
+  starterTrackPendingIngestionNotice.value = null
   starterTrackDisabledNotice.value = null
 
   try {
@@ -179,6 +199,15 @@ async function handleEnrollStarterTrack() {
     }
     if (result.enrolled === true) {
       await router.push(result.route)
+      return
+    }
+    if (result.reason === 'starter_sources_pending_ingestion' || result.code === 'starter_sources_pending_ingestion') {
+      starterTrackPendingIngestionNotice.value = {
+        message: result.message,
+        verifiedSourceCount: result.verifiedSourceCount,
+        pendingSourceCount: result.pendingSourceCount,
+        retryable: result.retryable !== false,
+      }
       return
     }
     if (result.reason === 'tier_subject_limit_reached' || result.reason === 'portfolio_subject_ceiling_reached') {
@@ -449,6 +478,47 @@ async function handleLinkFolder(folderId?: string) {
             <NuxtLink to="/app/learn" :class="PROSPECTUS_BTN_GHOST">
               Manage active subjects
             </NuxtLink>
+          </div>
+        </div>
+
+        <div
+          v-if="starterTrackPendingIngestionNotice"
+          role="status"
+          aria-live="polite"
+          data-testid="starter-track-pending-ingestion-notice"
+          class="space-y-3 rounded-lg border border-input border-l-[3px] border-l-[var(--learn-attention)] bg-background p-4"
+        >
+          <div class="flex items-start gap-2.5">
+            <Clock class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <div class="min-w-0 flex-1 space-y-1">
+              <p class="text-sm font-medium text-foreground">
+                Source verification still in progress
+              </p>
+              <p class="break-words text-sm text-muted-foreground">
+                {{ starterTrackPendingIngestionNotice.message }}
+              </p>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              v-if="starterTrackPendingIngestionNotice.retryable"
+              type="button"
+              data-testid="starter-track-retry-enroll-btn"
+              :disabled="isStarterTrackEnrollDisabled"
+              :class="PROSPECTUS_BTN_OUTLINE"
+              @click="handleEnrollStarterTrack"
+            >
+              <RefreshCw class="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Retry enrollment</span>
+            </button>
+            <button
+              type="button"
+              data-testid="starter-track-pending-custom-btn"
+              :class="PROSPECTUS_BTN_GHOST"
+              @click="switchToCustomSubject(resolvedStarterTrack.preview.title)"
+            >
+              Start a custom subject instead
+            </button>
           </div>
         </div>
 
