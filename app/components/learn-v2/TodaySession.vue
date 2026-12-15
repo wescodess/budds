@@ -1264,6 +1264,20 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     }
   }
 
+  const hasPendingGrantForHandoff = tutorOpenCasePendingCommand.value?.handoffKey === handoffKey
+  if (hasPendingGrantForHandoff) {
+    const reconciledOppId = await openDeliveryGrantFromServer()
+    if (isStale() || tutorOpenCasePendingCommand.value?.handoffKey === handoffKey) return null
+    if (reconciledOppId) {
+      const reconciledRead = await readPromptFromServer(reconciledOppId)
+      if (isStale()) return null
+      if (reconciledRead?.status === 'available') {
+        const accepted = acceptPrompt(reconciledRead.prompt)
+        if (accepted) return accepted
+      }
+    }
+  }
+
   const initialOppId = assessmentOpportunityId.value ?? undefined
   const initialRead = await readPromptFromServer(initialOppId)
   if (isStale()) return null
@@ -1278,7 +1292,7 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     || isNewHandoffCycle
   if (needsGrant) {
     const grantedOppId = await openDeliveryGrantFromServer()
-    if (isStale()) return null
+    if (isStale() || tutorOpenCasePendingCommand.value?.handoffKey === handoffKey) return null
     if (grantedOppId) {
       const postGrantRead = await readPromptFromServer(grantedOppId)
       if (isStale()) return null
