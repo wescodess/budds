@@ -187,7 +187,7 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
     const withdrawn = withdrawnIds.has(String(source._id))
     const status = withdrawn ? 'unavailable' : (source.effectiveStatus ?? source.status)
     const identity = await ctx.db.get(source.sourceIdentityId)
-    const title = await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
+    const title = withdrawn ? null : await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
     const available = !withdrawn && (!LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && await sourceBodyAvailable(ctx, userId, source._id))
     const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id) : null
     items.push({

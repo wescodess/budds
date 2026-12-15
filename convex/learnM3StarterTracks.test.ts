@@ -598,11 +598,36 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     const missionAfterWithdrawal = await asLearner.query(api.learnV2Journey.getMission, {
       learningVoidId: enrolled.learningVoidId,
     })
+    const withdrawnPendingSource = track.sources[0]!
+    const withdrawnPendingHost = new URL(withdrawnPendingSource.canonicalUrl).hostname.toLowerCase()
     expect(missionAfterWithdrawal!.sources.counts.unavailable).toBeGreaterThanOrEqual(1)
     expect(missionAfterWithdrawal!.sources.items[0]?.effectiveStatus).toBe('unavailable')
     expect(missionAfterWithdrawal!.sources.items[0]?.publicLocator).toBeNull()
+    expect(missionAfterWithdrawal!.sources.items[0]?.title).toBeNull()
     expect(missionAfterWithdrawal!.sources.items[0]?.excerpt).toBeNull()
     expect(missionAfterWithdrawal!.sources.items[0]?.rightsStatus).toBe('prohibited')
+    const serializedMissionAfterWithdrawal = JSON.stringify(missionAfterWithdrawal!.sources.items[0])
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingSource.title)
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingSource.publisher)
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingHost)
+
+    const reviewAfterPendingWithdrawal = await asLearner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      paginationOpts: { numItems: 10, cursor: null },
+    })
+    const withdrawnPendingReview = reviewAfterPendingWithdrawal.page[0]
+    expect(withdrawnPendingReview).toBeDefined()
+    expect(withdrawnPendingReview?.identity.title).toBeNull()
+    expect(withdrawnPendingReview?.identity.publisherDomain).toBeNull()
+    expect(withdrawnPendingReview?.publicLocator).toBeUndefined()
+    expect(withdrawnPendingReview?.excerpt).toBeNull()
+    expect(withdrawnPendingReview?.retrieval.status).toBe('unavailable')
+    expect(withdrawnPendingReview?.rights.status).toBe('prohibited')
+    expect(withdrawnPendingReview?.rights.access).toBe('evidence_unavailable')
+    const serializedPendingReview = JSON.stringify(withdrawnPendingReview)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingSource.title)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingSource.publisher)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingHost)
   })
 
   test('preserves pending_live_ingestion starter sources as non-T0 across tutor and MCP, while binding verified canonical sources with real digest/excerpt/publicAccess and live withdrawal fail-closed (P1 #2)', async () => {
@@ -663,7 +688,7 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
           activeBlueprintRevisionId: blueprintRevisionId,
         })
         await ctx.db.patch(blueprintRevisionId, {
-          status: 'active',
+          status: 'accepted',
         })
         return { studySessionId, primaryObjectiveId, snapshots }
       })
@@ -887,6 +912,41 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     if (mcpAfterWithdrawal.ok) {
       expect(mcpAfterWithdrawal.data.permittedExcerpts).toEqual([])
     }
+
+    // Verified canonical starter source withdrawal also redacts identity title, publisher, and domain across Journey & Sources review
+    const withdrawnVerifiedHost = new URL(pythonSource.canonicalUrl).hostname.toLowerCase()
+    const verifiedMissionAfterWithdrawal = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: verifiedEnrolled.learningVoidId,
+    })
+    const withdrawnVerifiedMissionItem = verifiedMissionAfterWithdrawal?.sources.items[0]
+    expect(withdrawnVerifiedMissionItem).toBeDefined()
+    expect(withdrawnVerifiedMissionItem?.effectiveStatus).toBe('unavailable')
+    expect(withdrawnVerifiedMissionItem?.publicLocator).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.title).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.excerpt).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.rightsStatus).toBe('prohibited')
+    const serializedVerifiedMission = JSON.stringify(withdrawnVerifiedMissionItem)
+    expect(serializedVerifiedMission).not.toContain(pythonSource.title)
+    expect(serializedVerifiedMission).not.toContain(pythonSource.publisher)
+    expect(serializedVerifiedMission).not.toContain(withdrawnVerifiedHost)
+
+    const verifiedReviewAfterWithdrawal = await asLearner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: verifiedEnrolled.blueprintRevisionId!,
+      paginationOpts: { numItems: 10, cursor: null },
+    })
+    const withdrawnVerifiedReview = verifiedReviewAfterWithdrawal.page[0]
+    expect(withdrawnVerifiedReview).toBeDefined()
+    expect(withdrawnVerifiedReview?.identity.title).toBeNull()
+    expect(withdrawnVerifiedReview?.identity.publisherDomain).toBeNull()
+    expect(withdrawnVerifiedReview?.publicLocator).toBeUndefined()
+    expect(withdrawnVerifiedReview?.excerpt).toBeNull()
+    expect(withdrawnVerifiedReview?.retrieval.status).toBe('unavailable')
+    expect(withdrawnVerifiedReview?.rights.status).toBe('prohibited')
+    expect(withdrawnVerifiedReview?.rights.access).toBe('evidence_unavailable')
+    const serializedVerifiedReview = JSON.stringify(withdrawnVerifiedReview)
+    expect(serializedVerifiedReview).not.toContain(pythonSource.title)
+    expect(serializedVerifiedReview).not.toContain(pythonSource.publisher)
+    expect(serializedVerifiedReview).not.toContain(withdrawnVerifiedHost)
   })
 
   test('enforces authoritative B2 active-subject admission quota when billing is enabled (Free 2 -> Pro 64 -> Revoked 2)', async () => {
