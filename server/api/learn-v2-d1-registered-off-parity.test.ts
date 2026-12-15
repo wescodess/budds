@@ -183,6 +183,8 @@ const D1_NITRO_ROUTE_CLASSIFICATION: Readonly<Record<string, 'teaching_surface' 
   'api/quiz/topics.post.ts': 'teaching_surface',
   'api/rag/chat.post.ts': 'teaching_surface',
   'api/rag/search.post.ts': 'teaching_surface',
+  'routes/.well-known/oauth-authorization-server.get.ts': 'non_teaching',
+  'routes/.well-known/oauth-protected-resource.get.ts': 'non_teaching',
 }
 
 const D1_CONVEX_HTTP_ROUTES: Readonly<Record<string, 'auth' | 'calendar_webhook' | 'm3_mcp_bridge'>> = {
@@ -295,7 +297,7 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
     // Nitro API and route files must match the D1 route classification 1:1.
     const serverDir = resolve(root, 'server')
     const nitroFiles = ts.sys
-      .readDirectory(serverDir, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*'])
+      .readDirectory(serverDir, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*', 'routes/.well-known/**/*'])
       .map(path => relative(serverDir, path))
       .sort()
     expect(nitroFiles).toEqual(Object.keys(D1_NITRO_ROUTE_CLASSIFICATION).sort())

@@ -249,6 +249,34 @@ async function pruneOwnerExpiredOrTerminalTransactions(
   return remaining
 }
 
+function isConsumedRefreshToken(tok: Doc<'learnM3OAuthTokens'>): boolean {
+  return tok.tokenKind === 'refresh' && (tok.status !== 'active' || tok.consumedAt !== undefined)
+}
+
+function compareConsumedRefreshTokensNewestFirst(
+  a: Doc<'learnM3OAuthTokens'>,
+  b: Doc<'learnM3OAuthTokens'>,
+): number {
+  return (
+    b.generation - a.generation
+    || (b.consumedAt ?? b.createdAt) - (a.consumedAt ?? a.createdAt)
+    || b.createdAt - a.createdAt
+    || b._creationTime - a._creationTime
+  )
+}
+
+function compareConsumedRefreshTokensOldestFirst(
+  a: Doc<'learnM3OAuthTokens'>,
+  b: Doc<'learnM3OAuthTokens'>,
+): number {
+  return (
+    (a.consumedAt ?? a.createdAt) - (b.consumedAt ?? b.createdAt)
+    || a.createdAt - b.createdAt
+    || a._creationTime - b._creationTime
+    || a.generation - b.generation
+  )
+}
+
 /**
  * Bounded pruning of stale owner OAuth tokens before checking `maxOwnerTokens`:
  * - Deletes revoked, expired, or superseded `access` tokens (missing access
@@ -256,13 +284,25 @@ async function pruneOwnerExpiredOrTerminalTransactions(
  *   require reuse lineage).
  * - Deletes `refresh` tokens that are expired OR whose owning grant is revoked,
  *   expired, or absent.
- * - Retains unexpired consumed/rotated `refresh` tokens of *active* grants so
- *   refresh-token reuse detection continues to revoke the entire family.
+ * - Caps unexpired consumed/rotated `refresh` tokens per active grant to a
+ *   bounded rolling window (`maxRetainedConsumedRefreshTokensPerGrant`, reserving
+ *   1 slot for the grant currently rotating) so each active grant occupies at
+ *   most `1` access + `1` active refresh + `<= 4` consumed refresh = `<= 6` rows,
+ *   preserving recent refresh-token reuse detection in `O(1)` space.
+ * - Under high concurrent-grant cap pressure, additionally evicts the oldest
+ *   excess consumed refresh tokens across active grants down to `1` retained
+ *   consumed refresh token per non-rotating grant (`0` prior for a rotating
+ *   grant whose current refresh token is about to become its newest consumed
+ *   token) so fresh authorization exchanges and rotations never deadlock.
  */
 async function pruneOwnerStaleOAuthTokens(
   ctx: MutationCtx,
   ownerId: Id<'users'>,
   now: number,
+  options: {
+    readonly rotatingGrantId?: string
+    readonly ensureNewTokenSlots?: number
+  } = {},
 ): Promise<{
   readonly ownerGrants: Doc<'learnM3OAuthGrants'>[]
   readonly remainingTokens: Doc<'learnM3OAuthTokens'>[]
@@ -289,7 +329,9 @@ async function pruneOwnerStaleOAuthTokens(
     'learnM3OAuthTokens',
   )
 
-  const remainingTokens: Doc<'learnM3OAuthTokens'>[] = []
+  const survivors: Doc<'learnM3OAuthTokens'>[] = []
+  const deletedIds = new Set<Id<'learnM3OAuthTokens'>>()
+
   for (const tok of ownerTokens) {
     const owningGrant = grantById.get(tok.grantId)
     const owningGrantInactive = !owningGrant || owningGrant.status !== 'active' || owningGrant.expiresAt <= now
@@ -305,9 +347,71 @@ async function pruneOwnerStaleOAuthTokens(
     )
     if (shouldPruneAccess || shouldPruneRefresh) {
       await ctx.db.delete(tok._id)
+      deletedIds.add(tok._id)
     }
     else {
-      remainingTokens.push(tok)
+      survivors.push(tok)
+    }
+  }
+
+  // Enforce bounded per-grant rolling window of unexpired consumed refresh tokens.
+  const consumedByGrant = new Map<string, Doc<'learnM3OAuthTokens'>[]>()
+  for (const tok of survivors) {
+    if (!isConsumedRefreshToken(tok)) continue
+    let bucket = consumedByGrant.get(tok.grantId)
+    if (!bucket) {
+      bucket = []
+      consumedByGrant.set(tok.grantId, bucket)
+    }
+    bucket.push(tok)
+  }
+
+  const retainedConsumedByGrant = new Map<string, Doc<'learnM3OAuthTokens'>[]>()
+  for (const [grantId, bucket] of consumedByGrant.entries()) {
+    bucket.sort(compareConsumedRefreshTokensNewestFirst)
+    const perGrantCap = grantId === options.rotatingGrantId
+      ? Math.max(0, M3_OAUTH_LIMITS.maxRetainedConsumedRefreshTokensPerGrant - 1)
+      : M3_OAUTH_LIMITS.maxRetainedConsumedRefreshTokensPerGrant
+    for (let i = perGrantCap; i < bucket.length; i++) {
+      const victim = bucket[i]!
+      await ctx.db.delete(victim._id)
+      deletedIds.add(victim._id)
+    }
+    retainedConsumedByGrant.set(grantId, bucket.slice(0, perGrantCap))
+  }
+
+  let remainingTokens = deletedIds.size > 0
+    ? survivors.filter(tok => !deletedIds.has(tok._id))
+    : survivors
+
+  // Headroom fallback: if still over cap for the upcoming insert(s), evict the
+  // oldest excess consumed refresh tokens across active grants while preserving
+  // at least `1` consumed refresh token per active grant.
+  if (options.ensureNewTokenSlots !== undefined && options.ensureNewTokenSlots > 0) {
+    const supersededAccessCount = options.rotatingGrantId
+      ? remainingTokens.filter(tok => tok.grantId === options.rotatingGrantId && tok.tokenKind === 'access').length
+      : 0
+    const projectedTotal = remainingTokens.length - supersededAccessCount + options.ensureNewTokenSlots
+    if (projectedTotal > M3_OAUTH_LIMITS.maxOwnerTokens) {
+      let deficit = projectedTotal - M3_OAUTH_LIMITS.maxOwnerTokens
+      const evictable: Doc<'learnM3OAuthTokens'>[] = []
+      for (const [grantId, retained] of retainedConsumedByGrant.entries()) {
+        const floor = grantId === options.rotatingGrantId ? 0 : 1
+        for (let i = floor; i < retained.length; i++) {
+          evictable.push(retained[i]!)
+        }
+      }
+      evictable.sort(compareConsumedRefreshTokensOldestFirst)
+      const extraDeletedIds = new Set<Id<'learnM3OAuthTokens'>>()
+      for (let i = 0; i < evictable.length && deficit > 0; i++) {
+        const victim = evictable[i]!
+        await ctx.db.delete(victim._id)
+        extraDeletedIds.add(victim._id)
+        deficit -= 1
+      }
+      if (extraDeletedIds.size > 0) {
+        remainingTokens = remainingTokens.filter(tok => !extraDeletedIds.has(tok._id))
+      }
     }
   }
 
@@ -914,7 +1018,9 @@ export const internalExchangeAuthorizationCode = internalMutation({
     }
 
     // Bounded pruning of stale tokens and tokenless expired/revoked grants BEFORE cap checks.
-    const { ownerGrants, remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now)
+    const { ownerGrants, remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now, {
+      ensureNewTokenSlots: 2,
+    })
     const existingGrants = await pruneOwnerStaleOAuthGrants(ctx, ownerGrants, remainingTokens, now)
     if (existingGrants.length >= M3_OAUTH_LIMITS.maxOwnerGrants) {
       return {
@@ -1196,9 +1302,12 @@ export const internalRotateRefreshToken = internalMutation({
       }
     }
 
-    // Bounded pruning of expired/revoked tokens BEFORE checking `maxOwnerTokens`.
-    // Unexpired consumed refresh tokens of active grants stay retained for reuse detection.
-    const { remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now)
+    // Bounded pruning of expired/revoked tokens and excess per-grant consumed refresh history
+    // BEFORE checking `maxOwnerTokens` (reserving 1 rolling slot for the token being rotated).
+    const { remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now, {
+      rotatingGrantId: grant.grantId,
+      ensureNewTokenSlots: 2,
+    })
 
     const grantTokens = await readBoundedRows(
       takeCount => ctx.db
@@ -1219,7 +1328,7 @@ export const internalRotateRefreshToken = internalMutation({
       }
     }
 
-    // Atomically mark old refresh token rotated (retained through family expiry for reuse detection),
+    // Atomically mark old refresh token rotated (retained within the per-grant rolling window for reuse detection),
     // delete superseded access tokens in the same grant (missing access digest fails closed with 401),
     // bump generation, and mint successor pair.
     await ctx.db.patch(token._id, {

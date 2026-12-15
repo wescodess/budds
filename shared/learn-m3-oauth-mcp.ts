@@ -81,6 +81,7 @@ export const M3_OAUTH_LIMITS = Object.freeze({
   maxConcurrentRequestsPerGrant: 8,
   maxOwnerGrants: 32,
   maxOwnerTokens: 64,
+  maxRetainedConsumedRefreshTokensPerGrant: 4,
   maxOwnerTransactions: 32,
   maxTokensPerRevocationScan: 64,
 } as const)

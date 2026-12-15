@@ -1429,20 +1429,23 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     expect(await depth21Res.json()).toMatchObject({ error: 'max_nesting_depth_exceeded' })
   })
 
-  test('[Tier 1 P1 #3] bounded pruning allows >35 rotations with reuse detection intact, and >35 revoke+re-authorize cycles without permanent lockout', async () => {
+  test('[Tier 1 P1 #3] bounded rolling refresh history allows 70 consecutive rotations with <=6 rows, reuse detection intact, and guaranteed fresh re-authorization recovery', async () => {
     const t = convexTest(schema, modules)
     const userAId = await seedOwner(t, USER_A)
     const asA = t.withIdentity(USER_A)
 
-    // 1. Rotate one grant 38 times (>35, well past prior 31-refresh lockout) -> all succeed!
+    // 1. Rotate one grant 70 consecutive times (well past the 64-row maxOwnerTokens boundary) -> ALL 70 succeed!
     const issued = await issueGrantPair(t, USER_A, { profile: 'claude', deviceLabel: 'Long Study Session' })
     let currentRefresh = issued.tokens.refreshToken
     let currentAccess = issued.tokens.accessToken
-    let savedEarlierRefresh = ''
+    let savedEvictedRefresh = ''
+    let savedPreviousRefresh = ''
 
-    for (let i = 1; i <= 38; i++) {
+    for (let i = 1; i <= 70; i++) {
       vi.advanceTimersByTime(60_000)
       const refreshDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, currentRefresh)
+      if (i === 10) savedEvictedRefresh = currentRefresh
+      if (i === 70) savedPreviousRefresh = currentRefresh
       const rotated = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
         refreshTokenDigest: refreshDigest,
         clientId: issued.client.clientId,
@@ -1450,12 +1453,12 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       })
       expect(rotated.ok, `rotation #${i} should succeed`).toBe(true)
       if (!rotated.ok) throw new Error(`Rotation #${i} failed: ${rotated.errorDescription}`)
-      if (i === 10) savedEarlierRefresh = currentRefresh
       currentRefresh = rotated.refreshToken
       currentAccess = rotated.accessToken
     }
 
-    // Latest access token works; superseded access tokens were deleted (only 1 access token row exists for grant).
+    // Latest access token works, and owner token rows stay strictly bounded at <= 6
+    // (1 active access + 1 active refresh + maxRetainedConsumedRefreshTokensPerGrant=4 consumed refresh).
     const latestAccessDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, currentAccess)
     expect((await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
       tokenDigest: latestAccessDigest,
@@ -1463,21 +1466,67 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     })).ok).toBe(true)
 
     const tokenBreakdown = await t.run(async (ctx) => {
-      const rows = await ctx.db
+      const ownerRows = await ctx.db
+        .query('learnM3OAuthTokens')
+        .withIndex('by_user', q => q.eq('userId', userAId))
+        .take(100)
+      const grantRows = await ctx.db
         .query('learnM3OAuthTokens')
         .withIndex('by_grant_id', q => q.eq('grantId', issued.tokens.grantId))
         .take(100)
       return {
-        accessCount: rows.filter(r => r.tokenKind === 'access').length,
-        refreshCount: rows.filter(r => r.tokenKind === 'refresh').length,
+        ownerTotal: ownerRows.length,
+        accessCount: grantRows.filter(r => r.tokenKind === 'access').length,
+        activeRefreshCount: grantRows.filter(r => r.tokenKind === 'refresh' && r.status === 'active').length,
+        consumedRefreshCount: grantRows.filter(r => r.tokenKind === 'refresh' && r.status === 'rotated').length,
       }
     })
-    expect(tokenBreakdown).toEqual({ accessCount: 1, refreshCount: 39 })
+    expect(tokenBreakdown.ownerTotal).toBeLessThanOrEqual(6)
+    expect(tokenBreakdown).toEqual({
+      ownerTotal: 2 + M3_OAUTH_LIMITS.maxRetainedConsumedRefreshTokensPerGrant,
+      accessCount: 1,
+      activeRefreshCount: 1,
+      consumedRefreshCount: M3_OAUTH_LIMITS.maxRetainedConsumedRefreshTokensPerGrant,
+    })
 
-    // Replaying earlier consumed refresh token #10 STILL atomically revokes the ENTIRE grant family!
-    const earlierDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, savedEarlierRefresh)
+    // Fresh authorization + code exchange succeeds cleanly even AFTER 70 consecutive rotations on an active grant!
+    const freshWhileActive = await issueGrantPair(t, USER_A, { profile: 'chatgpt', deviceLabel: 'Fresh Re-Auth After 70 Rotations' })
+    const freshWhileActiveAccessDigest = await computeKeyedPurposeDigest(
+      TEST_HMAC_KEY,
+      M3_OAUTH_DIGEST_PURPOSES.accessToken,
+      freshWhileActive.tokens.accessToken,
+    )
+    expect((await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: freshWhileActiveAccessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })).ok).toBe(true)
+    await asA.mutation(api.learnM3OAuth.revokeHarnessOAuthGrant, {
+      grantId: freshWhileActive.tokens.grantId,
+      reason: 'cleanup_fresh_reauth_check',
+    })
+
+    // Replaying an evicted older refresh token (#10) fails closed with 400 invalid_grant (without revoking active grant).
+    const evictedDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, savedEvictedRefresh)
+    const evictedRes = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+      refreshTokenDigest: evictedDigest,
+      clientId: issued.client.clientId,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(evictedRes).toMatchObject({
+      ok: false,
+      error: 'invalid_grant',
+      familyRevoked: false,
+    })
+    expect((await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: latestAccessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })).ok).toBe(true)
+
+    // Replaying the immediately previous rotated refresh token (#69, consumed on rotation #70)
+    // STILL atomically revokes the ENTIRE grant family!
+    const previousDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, savedPreviousRefresh)
     const reuseRes = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
-      refreshTokenDigest: earlierDigest,
+      refreshTokenDigest: previousDigest,
       clientId: issued.client.clientId,
       resource: M3_OAUTH_CANONICAL_RESOURCE,
     })
@@ -1489,7 +1538,7 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       resource: M3_OAUTH_CANONICAL_RESOURCE,
     })).ok).toBe(false)
 
-    // 2. Revoke and re-authorize 36 consecutive times (> maxOwnerTransactions=32 & > maxOwnerGrants=32) cleanly!
+    // 2. After grant revocation, fresh authorization + code exchange (and 36 revoke+re-authorize cycles) succeeds cleanly!
     const sharedClient = await registerClient(t, { profile: 'claude', displayName: 'Reconnect Client' })
     if (!sharedClient.ok) throw new Error('Expected client registration')
     const challenge = await computePkceS256Challenge(TEST_PKCE_VERIFIER_A)
@@ -1537,6 +1586,98 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     expect(finalCounts.grants).toBeLessThanOrEqual(2)
     expect(finalCounts.tokens).toBeLessThanOrEqual(4)
     expect(finalCounts.transactions).toBeLessThanOrEqual(2)
+
+    // 3. Cap-pressure headroom fallback: even when 11 concurrent active grants fill all 64 owner token rows
+    // with consumed refresh tokens (10*6 + 1*4 = 64), fresh authorization + code exchange STILL succeeds cleanly
+    // by pruning oldest excess consumed refresh tokens down to >= 1 per active grant!
+    const userBId = await seedOwner(t, USER_B)
+    const asB = t.withIdentity(USER_B)
+    const capClient = await registerClient(t, { profile: 'claude', displayName: 'Cap Pressure Client' })
+    if (!capClient.ok) throw new Error('Expected cap client registration')
+    const grantLastRotatedDigests: Array<{ grantId: string, lastRotatedDigest: string }> = []
+
+    for (let g = 1; g <= 11; g++) {
+      vi.advanceTimersByTime(1000)
+      const auth = await asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+        responseType: 'code',
+        clientId: capClient.clientId,
+        redirectUri: capClient.redirectUris[0]!,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        codeChallenge: challenge,
+        codeChallengeMethod: 'S256',
+        state: `cap-pressure-grant-${g}`,
+        requestedScopes: ['budds.learn.read'],
+        sessionBinding: `session-bind-cap-${g}`,
+      })
+      if (!auth.enabled) throw new Error('Expected enabled auth')
+      const codeDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, auth.authorizationCode)
+      const exchanged = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
+        codeDigest,
+        codeVerifier: TEST_PKCE_VERIFIER_A,
+        clientId: capClient.clientId,
+        redirectUri: capClient.redirectUris[0]!,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      })
+      if (!exchanged.ok) throw new Error(`Cap grant #${g} exchange failed: ${exchanged.errorDescription}`)
+
+      let refresh = exchanged.refreshToken
+      let lastRotatedDigest = ''
+      const rotations = g <= 10 ? 4 : 2
+      for (let r = 1; r <= rotations; r++) {
+        vi.advanceTimersByTime(1000)
+        const digest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, refresh)
+        lastRotatedDigest = digest
+        const rotated = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+          refreshTokenDigest: digest,
+          clientId: capClient.clientId,
+          resource: M3_OAUTH_CANONICAL_RESOURCE,
+        })
+        if (!rotated.ok) throw new Error(`Cap grant #${g} rotation #${r} failed: ${rotated.errorDescription}`)
+        refresh = rotated.refreshToken
+      }
+      grantLastRotatedDigests.push({ grantId: exchanged.grantId, lastRotatedDigest })
+    }
+
+    const beforeCapExchangeCount = await t.run(async ctx =>
+      (await ctx.db.query('learnM3OAuthTokens').withIndex('by_user', q => q.eq('userId', userBId)).take(100)).length,
+    )
+    expect(beforeCapExchangeCount).toBe(M3_OAUTH_LIMITS.maxOwnerTokens)
+
+    // Fresh 12th authorization + code exchange right at the 64-row cap MUST succeed without deadlock!
+    vi.advanceTimersByTime(1000)
+    const auth12 = await asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+      responseType: 'code',
+      clientId: capClient.clientId,
+      redirectUri: capClient.redirectUris[0]!,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'cap-pressure-grant-12-recovery',
+      requestedScopes: ['budds.learn.read'],
+      sessionBinding: 'session-bind-cap-12',
+    })
+    if (!auth12.enabled) throw new Error('Expected enabled auth #12')
+    const code12Digest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, auth12.authorizationCode)
+    const exchange12 = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
+      codeDigest: code12Digest,
+      codeVerifier: TEST_PKCE_VERIFIER_A,
+      clientId: capClient.clientId,
+      redirectUri: capClient.redirectUris[0]!,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(exchange12.ok, 'Fresh code exchange at 64-row cap must succeed').toBe(true)
+
+    // Every prior active grant still retains its newest consumed refresh token so reuse detection stays active!
+    const grant1Reuse = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+      refreshTokenDigest: grantLastRotatedDigests[0]!.lastRotatedDigest,
+      clientId: capClient.clientId,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(grant1Reuse).toMatchObject({
+      ok: false,
+      error: 'invalid_grant',
+      familyRevoked: true,
+    })
   })
 
   test('[Tier 2 #1, #3, #6] revokeHarnessOAuthGrant off-mode incurs zero M3 table reads, rpc.params wrapper enforces Learn #12, and live client.allowedScopes narrowing takes immediate effect', async () => {
