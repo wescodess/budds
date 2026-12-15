@@ -541,6 +541,14 @@ describe('shared/learn-m3-byok-crypto', () => {
       )
       expect(dottedIScrubbed).toBe('Header [REDACTED] Footer')
 
+      // Combined U+0130 'İ' + Greek final sigma ('ΟΔΟΣ' -> 'οδος') exercises span-mapped quickLower without exact-match bypass
+      const greekFinalSigmaSecret = 'οδος'
+      const dottedIAndSigmaScrubbed = redactByokSecretsFromText(
+        'Header İ Prefix ΟΔΟΣ Suffix [REDACTED]',
+        [greekFinalSigmaSecret],
+      )
+      expect(dottedIAndSigmaScrubbed).toBe('Header İ Prefix [REDACTED] Suffix [REDACTED]')
+
       // Benign text with ligatures and accents remains untouched (no false-positive change)
       const benign = 'Benign ﬁligree CAFÉ output'
       expect(redactByokSecretsFromText(benign, [slashSecret, nonAsciiSecret])).toBe(benign)

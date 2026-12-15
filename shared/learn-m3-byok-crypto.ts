@@ -1005,7 +1005,11 @@ function replaceAllUnicodeCaseInsensitive(
     return out
   }
 
-  let matchIndex = lowered.indexOf(lowerNeedle, 0)
+  // Context-sensitive whole-string lowercasing (e.g. Greek final sigma 'Σ' -> 'ς')
+  // preserves 1:1 UTF-16 length with per-code-point lowercasing, so `quickLower`
+  // aligns with `origStarts`/`origEnds` even when 'İ' -> 'i\u0307' also expands.
+  const searchHaystack = quickLower.length === origStarts.length ? quickLower : lowered
+  let matchIndex = searchHaystack.indexOf(lowerNeedle, 0)
   if (matchIndex === -1) return input
 
   let out = ''
@@ -1016,8 +1020,11 @@ function replaceAllUnicodeCaseInsensitive(
     if (matchOrigStart >= origCursor) {
       out += input.slice(origCursor, matchOrigStart) + replacement
       origCursor = matchOrigEnd
+      matchIndex = searchHaystack.indexOf(lowerNeedle, matchIndex + lowerNeedle.length)
     }
-    matchIndex = lowered.indexOf(lowerNeedle, matchIndex + lowerNeedle.length)
+    else {
+      matchIndex = searchHaystack.indexOf(lowerNeedle, matchIndex + 1)
+    }
   }
   out += input.slice(origCursor)
   return out
