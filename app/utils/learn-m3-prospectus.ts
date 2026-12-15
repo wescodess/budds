@@ -8,9 +8,14 @@ import {
   MAX_PORTFOLIO_SUBJECTS,
   getM3BillingPlanPriceCents,
   type M3BillingInterval,
+  type M3BillingPaidPlanTier,
   type M3BillingPlanDefinition,
   type M3BillingPlanTier,
 } from '~~/shared/learn-m3-billing'
+import {
+  buildStarterTrackCreatePath,
+  isValidStarterTrackSlug,
+} from '~~/shared/learn-sign-in-destination'
 import type {
   FlagshipStarterTrackSlug,
   PublicStarterTrackPreview,
@@ -171,8 +176,23 @@ export interface ProspectusPricingTierView {
   readonly effectiveMonthlyDollars: string | null
   readonly guestCtaLabel: string
   readonly signedInCtaLabel: string
+  readonly isCurrentPlan: boolean
   readonly isCurrentFreeDefault: boolean
+  readonly requiresPortalChange: boolean
 }
+
+export interface ProspectusBillingEntitlementState {
+  readonly effectiveTier: M3BillingPlanTier
+  readonly isPaidActive: boolean
+  readonly hasBillingProfile: boolean
+  readonly billingInterval: M3BillingInterval | null
+  readonly cancelAtPeriodEnd: boolean
+  readonly currentPeriodEndMs: number | null
+}
+
+export type ProspectusBillingActionResult =
+  | { readonly ok: true, readonly redirectUrl: string }
+  | { readonly ok: false, readonly message: string }
 
 export interface ProspectusRouteTarget {
   readonly path: '/login' | '/app' | '/app/learn/create' | '/app/learn' | '/app/learn/today'
@@ -523,10 +543,172 @@ export function getProspectusTrackBySlug(
   return catalog.find(item => item.preview.slug === slug) ?? catalog[0]!
 }
 
+export function formatProspectusTierLabel(tier: M3BillingPlanTier): string {
+  if (tier === 'studio') return 'Studio'
+  if (tier === 'harness_pro') return 'Harness Pro'
+  return 'Explorer'
+}
+
+export function isVerifiedStripeBillingRedirectUrl(
+  rawUrl: unknown,
+  expectedKind: 'checkout' | 'portal',
+): rawUrl is string {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048) return false
+  if (rawUrl.trim() !== rawUrl || !rawUrl.startsWith('https://')) return false
+  try {
+    const parsed = new URL(rawUrl)
+    const expectedHost = expectedKind === 'checkout' ? 'checkout.stripe.com' : 'billing.stripe.com'
+    return (
+      parsed.protocol === 'https:'
+      && parsed.hostname === expectedHost
+      && parsed.username === ''
+      && parsed.password === ''
+    )
+  }
+  catch {
+    return false
+  }
+}
+
+function buildOptionalHttpsReturnUrl(pathWithQuery: string): string | undefined {
+  if (typeof window === 'undefined' || !window.location?.origin) return undefined
+  if (!window.location.origin.startsWith('https://')) return undefined
+  return `${window.location.origin}${pathWithQuery}`
+}
+
+function sanitizeClientBillingErrorMessage(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const cleaned = normalizeProspectusTopic(raw)
+  return cleaned.length > 0 ? cleaned : fallback
+}
+
+export async function requestProspectusCheckoutSession(
+  input: {
+    readonly planTier: M3BillingPaidPlanTier
+    readonly billingInterval: M3BillingInterval
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<ProspectusBillingActionResult> {
+  const successUrl = buildOptionalHttpsReturnUrl('/university?checkout=success')
+  const cancelUrl = buildOptionalHttpsReturnUrl('/university?checkout=cancelled')
+
+  let response: Response
+  try {
+    response = await fetchImpl('/api/learn/m3/billing/checkout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        planTier: input.planTier,
+        billingInterval: input.billingInterval,
+        ...(successUrl ? { successUrl } : {}),
+        ...(cancelUrl ? { cancelUrl } : {}),
+      }),
+    })
+  }
+  catch {
+    return {
+      ok: false,
+      message: 'Could not reach checkout right now. Check your connection and try again.',
+    }
+  }
+
+  const payload = await response.json().catch(() => null) as Record<string, unknown> | null
+  if (!response.ok) {
+    const fallback = response.status === 404
+      ? 'Self-serve checkout is not enabled for this workspace yet.'
+      : response.status === 409
+        ? 'An active paid subscription already exists for this account. Use the billing portal to change plans.'
+        : 'Unable to start checkout right now. Please try again.'
+    return {
+      ok: false,
+      message: sanitizeClientBillingErrorMessage(
+        payload?.message ?? payload?.statusMessage ?? payload?.error_description,
+        fallback,
+      ),
+    }
+  }
+
+  const candidateUrl = payload?.checkoutUrl ?? payload?.url
+  if (!isVerifiedStripeBillingRedirectUrl(candidateUrl, 'checkout')) {
+    return {
+      ok: false,
+      message: 'Checkout returned an unexpected redirect destination. Please try again.',
+    }
+  }
+
+  return {
+    ok: true,
+    redirectUrl: candidateUrl,
+  }
+}
+
+export async function requestProspectusBillingPortalSession(
+  fetchImpl: typeof fetch = fetch,
+): Promise<ProspectusBillingActionResult> {
+  const returnUrl = buildOptionalHttpsReturnUrl('/university')
+
+  let response: Response
+  try {
+    response = await fetchImpl('/api/learn/m3/billing/portal', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(returnUrl ? { returnUrl } : {}),
+    })
+  }
+  catch {
+    return {
+      ok: false,
+      message: 'Could not reach the billing portal right now. Check your connection and try again.',
+    }
+  }
+
+  const payload = await response.json().catch(() => null) as Record<string, unknown> | null
+  if (!response.ok) {
+    const fallback = response.status === 409
+      ? 'No active billing profile was found for this account.'
+      : 'Unable to open the billing portal right now. Please try again.'
+    return {
+      ok: false,
+      message: sanitizeClientBillingErrorMessage(
+        payload?.message ?? payload?.statusMessage ?? payload?.error_description,
+        fallback,
+      ),
+    }
+  }
+
+  const candidateUrl = payload?.portalUrl ?? payload?.url
+  if (!isVerifiedStripeBillingRedirectUrl(candidateUrl, 'portal')) {
+    return {
+      ok: false,
+      message: 'Billing portal returned an unexpected redirect destination. Please try again.',
+    }
+  }
+
+  return {
+    ok: true,
+    redirectUrl: candidateUrl,
+  }
+}
+
+const TIER_RANK: Readonly<Record<M3BillingPlanTier, number>> = Object.freeze({
+  free: 0,
+  harness_pro: 1,
+  studio: 2,
+})
+
 export function buildProspectusPricingTiers(
   interval: M3BillingInterval,
   isSignedIn: boolean,
+  effectiveTier: M3BillingPlanTier = 'free',
 ): readonly ProspectusPricingTierView[] {
+  const activeTier: M3BillingPlanTier = isSignedIn ? effectiveTier : 'free'
+
   return Object.freeze(M3_BILLING_PLAN_TIERS.map((tier) => {
     const plan = M3_BILLING_PLAN_CATALOG[tier]
     const priceCents = getM3BillingPlanPriceCents(tier, interval)
@@ -546,11 +728,21 @@ export function buildProspectusPricingTiers(
         ? 'Start Harness Pro'
         : 'Start Studio'
 
-    const signedInCtaLabel = tier === 'free'
-      ? 'Current plan · Explorer'
-      : tier === 'harness_pro'
-        ? 'Upgrade to Harness Pro'
-        : 'Upgrade to Studio'
+    const isCurrentPlan = isSignedIn && tier === activeTier
+    const hasActivePaidPlan = isSignedIn && activeTier !== 'free'
+    const requiresPortalChange = hasActivePaidPlan && !isCurrentPlan
+
+    const signedInCtaLabel = isCurrentPlan
+      ? `Current plan · ${formatProspectusTierLabel(tier)}`
+      : requiresPortalChange
+        ? (TIER_RANK[tier] > TIER_RANK[activeTier]
+            ? `Upgrade to ${formatProspectusTierLabel(tier)} in billing portal`
+            : 'Manage in billing portal')
+        : tier === 'harness_pro'
+          ? 'Upgrade to Harness Pro'
+          : tier === 'studio'
+            ? 'Upgrade to Studio'
+            : 'Current plan · Explorer'
 
     return Object.freeze({
       plan,
@@ -562,7 +754,9 @@ export function buildProspectusPricingTiers(
       effectiveMonthlyDollars,
       guestCtaLabel,
       signedInCtaLabel,
-      isCurrentFreeDefault: isSignedIn && tier === 'free',
+      isCurrentPlan,
+      isCurrentFreeDefault: isSignedIn && tier === 'free' && activeTier === 'free',
+      requiresPortalChange,
     })
   }))
 }
@@ -572,6 +766,25 @@ export function buildProspectusTopicRoute(params: {
   readonly topic: string
   readonly trackSlug?: string | null
 }): ProspectusRouteTarget {
+  const validTrackSlug = isValidStarterTrackSlug(params.trackSlug) ? params.trackSlug : null
+  if (validTrackSlug) {
+    if (!params.isSignedIn) {
+      const destination = buildStarterTrackCreatePath(validTrackSlug)!
+      return {
+        path: '/login',
+        query: {
+          redirect: destination,
+        },
+      }
+    }
+    return {
+      path: '/app/learn/create',
+      query: {
+        track: validTrackSlug,
+      },
+    }
+  }
+
   if (!params.isSignedIn) {
     return { path: '/login' }
   }

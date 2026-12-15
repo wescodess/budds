@@ -106,3 +106,63 @@ export function validateMcpOAuthAuthorizeSignInDestination(value: unknown): stri
 
   return value
 }
+
+const STARTER_TRACK_CREATE_PATH = '/app/learn/create'
+const STARTER_TRACK_SLUG_MIN_LENGTH = 2
+const STARTER_TRACK_SLUG_MAX_LENGTH = 64
+export const STARTER_TRACK_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
+
+export function isValidStarterTrackSlug(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.length >= STARTER_TRACK_SLUG_MIN_LENGTH
+    && value.length <= STARTER_TRACK_SLUG_MAX_LENGTH
+    && STARTER_TRACK_SLUG_RE.test(value)
+  )
+}
+
+export function buildStarterTrackCreatePath(slug: string): string | undefined {
+  if (!isValidStarterTrackSlug(slug)) return undefined
+  return `${STARTER_TRACK_CREATE_PATH}?track=${slug}`
+}
+
+/**
+ * Validates first-party starter-track enrollment sign-in redirects strictly
+ * matching `/app/learn/create?track=<slug>` where `<slug>` satisfies the
+ * authoritative slug format (`^[a-z0-9]+(?:-[a-z0-9]+)*$`, 2..64 chars).
+ * Rejects extra parameters, fragments, encoded control characters, traversal,
+ * and open redirects.
+ */
+export function validateLearnStarterTrackSignInDestination(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > MAX_DESTINATION_LENGTH) return
+  if (value.includes('#') || UNSAFE_RAW_CHARACTERS.test(value)) return
+
+  const queryStart = value.indexOf('?')
+  if (queryStart === -1) return
+
+  const path = value.slice(0, queryStart)
+  if (path !== STARTER_TRACK_CREATE_PATH || ENCODED_SLASH.test(path)) return
+
+  const suffix = value.slice(queryStart)
+  try {
+    if (!isSafeSuffix(suffix)) return
+  } catch {
+    return
+  }
+
+  const rawQuery = suffix.slice(1)
+  if (!rawQuery.startsWith('track=') || rawQuery.includes('&')) return
+
+  const params = new URLSearchParams(rawQuery)
+  const keys = [...params.keys()]
+  if (keys.length !== 1 || keys[0] !== 'track') return
+
+  const slug = params.get('track')
+  if (!isValidStarterTrackSlug(slug)) return
+
+  // Canonicalize strictly to `/app/learn/create?track=<slug>` so raw percent-encoded
+  // equivalents cannot smuggle alternate query encodings.
+  if (value !== `${STARTER_TRACK_CREATE_PATH}?track=${slug}`) return
+
+  return value
+}

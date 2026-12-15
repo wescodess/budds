@@ -82,7 +82,26 @@ const m3Flags = vi.hoisted(() => ({
   harnessPreferences: false,
   remoteMcp: true,
   byokVault: false,
+  billingEnabled: false,
 }))
+
+vi.mock('../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return m3Flags.billingEnabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: m3Flags.billingEnabled,
+        stripeCheckout: m3Flags.billingEnabled,
+        stripeWebhooks: m3Flags.billingEnabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => m3Flags.billingEnabled,
+    isLearnM3StripeCheckoutEnabled: () => m3Flags.billingEnabled,
+    isLearnM3StripeWebhooksEnabled: () => m3Flags.billingEnabled,
+  }
+})
 
 vi.mock('../shared/learn-m3-capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../shared/learn-m3-capabilities')>()
@@ -4622,5 +4641,133 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const voidOverflow = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2101)
     expect(voidOverflow.status).toBe(503)
     expect(voidOverflow.body).toMatchObject({ error: 'bounded_query_overflow' })
+  })
+
+  test('enforces authoritative B2 harness lane entitlement (403 fail-closed on Free/revoked) and active-subject quota on budds_manage_subject when billing is enabled', async () => {
+    try {
+      const t = convexTest(schema, modules)
+      const fx = await seedLearningWorld(t, USER_A)
+      // Issue an active remote_mcp grant prior to billing gate enforcement (e.g., pre-existing token before revocation)
+      m3Flags.billingEnabled = false
+      const grant = await issueAccessTokenDigest(t, USER_A, 'claude', ['budds.learn.read', 'budds.learn.write'])
+      m3Flags.billingEnabled = true
+
+      // 1. Free Explorer fails closed on remote_mcp tools (both direct internal call and HTTP MCP bridge -> 403!)
+      await expect(t.query(internal.learnM3McpTools.internalStartDay, {
+        ownerUserId: fx.ownerId,
+        grantId: grant.grantId,
+        lane: 'remote_mcp',
+        input: {},
+      })).rejects.toThrow(/Harness Pro or Studio subscription is required/i)
+
+      const deniedBridge = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2200)
+      expect(deniedBridge.status).toBe(403)
+      expect(deniedBridge.body).toMatchObject({
+        error: expect.objectContaining({
+          data: expect.objectContaining({ code: 'access_denied' }),
+        }),
+      })
+
+      // 2. Grant active Harness Pro -> MCP tool calls succeed cleanly
+      await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+        userId: fx.ownerId,
+        provider: 'stripe',
+        providerCustomerId: 'cus_mcp_b2_001',
+      })
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: '9'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_mcp_b2_pro_active',
+          eventType: 'subscription.created',
+          occurredAt: BASE_TIME,
+          customerRef: 'cus_mcp_b2_001',
+          subscriptionRef: 'sub_mcp_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: null,
+          paymentIntentRef: null,
+          ownerUserRef: String(fx.ownerId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'active',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: false,
+          refundScope: 'none',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: null,
+        },
+      })
+
+      const allowedBridge = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2201)
+      expect(allowedBridge.status).toBe(200)
+
+      // 3. On web_open_weight lane with Free/revoked entitlement, budds_manage_subject enforces the 2-subject Free limit
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'a'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_mcp_b2_pro_revoked',
+          eventType: 'charge.refunded',
+          occurredAt: BASE_TIME + 1_000,
+          customerRef: 'cus_mcp_b2_001',
+          subscriptionRef: 'sub_mcp_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: 'ch_mcp_b2_refund',
+          paymentIntentRef: null,
+          ownerUserRef: String(fx.ownerId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'refunded',
+          currentPeriodEndAt: null,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: true,
+          refundScope: 'full',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: 1000,
+        },
+      })
+
+      // Revoked learner immediately fails closed on remote_mcp again (403)
+      const revokedBridge = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2202)
+      expect(revokedBridge.status).toBe(403)
+
+      // Seed a 2nd active subject (fixture already has 1 active subject), then verify Free limit on web_open_weight
+      await t.run(async (ctx) => {
+        const primaryVoid = await ctx.db.get(fx.primaryVoidId)
+        await ctx.db.insert('learningVoids', {
+          userId: fx.userId,
+          folderId: primaryVoid!.folderId,
+          title: 'Second Active Subject',
+          status: 'active',
+          revision: 1,
+          createdAt: BASE_TIME + 2_000,
+          updatedAt: BASE_TIME + 2_000,
+        })
+      })
+
+      const freeQuotaBlocked = await t.mutation(internal.learnM3McpTools.internalManageSubject, {
+        ownerUserId: fx.ownerId,
+        grantId: grant.grantId,
+        lane: 'web_open_weight',
+        input: {
+          idempotencyKey: 'idem_b2_mcp_free_quota_01',
+          stage: 'propose',
+          action: 'enroll_proposal',
+          subjectTitle: 'Third Subject Exceeds Free Quota',
+        },
+      })
+      expect(freeQuotaBlocked).toMatchObject({
+        ok: false,
+        error: {
+          code: 'subject_quota_exceeded',
+        },
+      })
+    }
+    finally {
+      m3Flags.billingEnabled = false
+    }
   })
 })

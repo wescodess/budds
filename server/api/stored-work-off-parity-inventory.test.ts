@@ -14,7 +14,10 @@ import { LEARN_M2_TRANSCRIPT_VERSION } from '../../shared/learn-m2-transcript-ex
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION, LEARN_M2_EXPANDING_MAPS_POLICY_VERSION, LEARN_M2_TUTOR_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
-import { LEARN_M3_HARNESS_POLICY_VERSION } from '../../shared/learn-m3-capabilities'
+import {
+  LEARN_M3_HARNESS_POLICY_VERSION,
+  LEARN_M3_STARTER_TRACK_POLICY_VERSION,
+} from '../../shared/learn-m3-capabilities'
 import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
@@ -171,6 +174,15 @@ const m3RemoteMcpDisabledOutcome: Sample['outcome'] = {
     enabled: false,
     policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
     reason: 'm3_remote_mcp_disabled',
+  },
+}
+
+const m3StarterTrackEnrollmentDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M3_STARTER_TRACK_POLICY_VERSION,
+    reason: 'm3_starter_track_enrollment_disabled',
   },
 }
 
@@ -344,7 +356,11 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM2Tutor:getSessionTutorContext': m2TutorDisabledOutcome,
   'learnM2Tutor:recordTutorInteraction': m2TutorDisabledOutcome,
   'learnM2Tutor:requestFreshIndependentProblem': m2TutorDisabledOutcome,
+  'learnM3Billing:evaluateStudioCapabilityEntitlement': m3BillingDisabledOutcome,
+  'learnM3Billing:finalizeHostedTutorTurnReservation': m3BillingDisabledOutcome,
   'learnM3Billing:getEffectiveBillingEntitlement': m3BillingDisabledOutcome,
+  'learnM3Billing:getHostedTutorQuotaStatus': m3BillingDisabledOutcome,
+  'learnM3Billing:reserveHostedTutorTurn': m3BillingDisabledOutcome,
   'learnM3Billing:resolveAuthenticatedBillingActor': m3BillingDisabledOutcome,
   'learnM3Byok:getByokVaultSummary': m3ByokVaultDisabledOutcome,
   'learnM3Byok:resolveAuthenticatedByokActor': m3ByokVaultDisabledOutcome,
@@ -358,6 +374,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM3OAuth:getHarnessOAuthConsentContext': m3RemoteMcpDisabledOutcome,
   'learnM3OAuth:listHarnessOAuthGrants': m3RemoteMcpDisabledOutcome,
   'learnM3OAuth:revokeHarnessOAuthGrant': m3RemoteMcpDisabledOutcome,
+  'learnM3StarterTracks:enrollInStarterTrack': m3StarterTrackEnrollmentDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

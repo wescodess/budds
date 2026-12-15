@@ -5,6 +5,8 @@ import { requireLearnV2RootAccess, type LearnV2RootAccess } from './lib/learnV2T
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { LEGACY_TEACHING_REGISTRATION, resolveExistingTeaching, resolveRootTeaching, toStoredLearnTeachingExecutionRef, type LearnTeachingRegistrationMode } from './lib/learnV2TeachingExecution'
 import { getLiveFolder } from './lib/folderAncestry'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { assertSubjectEnrollmentQuotaInTx } from './learnM3Billing'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_LEGACY_SOURCE_ROWS = 100
@@ -120,6 +122,13 @@ export async function upgradeLegacyCourseInTx(
       seenDocumentIds.add(String(document._id))
       selectedDocuments.push(document)
     }
+  }
+
+  if (isLearnM3BillingEnabled()) {
+    await assertSubjectEnrollmentQuotaInTx(ctx, userId, {
+      owner: access.owner,
+      creatingNewSubject: true,
+    })
   }
 
   const teachingExecutionRef = decision.kind === 'treatment' ? toStoredLearnTeachingExecutionRef(decision.ref) : undefined

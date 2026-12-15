@@ -14,6 +14,7 @@ import {
 } from "../../utils/audio-overview-job-auth";
 import { readConfiguredRuntimeValue } from "../../utils/runtime-config";
 import { getScopedR2ObjectIdentity } from "../../utils/r2-folder";
+import { isLearnM3BillingEnabled } from "../../../shared/learn-m3-billing-capabilities";
 
 type WorkflowStarter = { fetch(request: Request): Promise<Response> };
 
@@ -101,6 +102,8 @@ function validateCommand(body: AudioOverviewRequestBody | null | undefined) {
 
 function reservationError(error: unknown): never {
   const message = error instanceof Error ? error.message : String(error);
+  if (/Studio subscription is required|studio_tier_required|entitlement_denied/i.test(message))
+    throw createError({ statusCode: 403, message });
   if (/already active|generation is not available/i.test(message))
     throw createError({ statusCode: 409, message });
   if (/daily audio overview quota/i.test(message))
@@ -328,6 +331,39 @@ export default definePilotRoute(async (event) => {
     });
 
   const legacyTaskId = body?.taskId?.trim();
+  if (!legacyTaskId || body?.folderId) {
+    validateCommand(body);
+  }
+  if (isLearnM3BillingEnabled()) {
+    let studioEntitlement: Awaited<ReturnType<typeof convexClient.query<typeof api.learnM3Billing.evaluateStudioCapabilityEntitlement>>>;
+    try {
+      studioEntitlement = await convexClient.query(
+        api.learnM3Billing.evaluateStudioCapabilityEntitlement,
+        { capability: "audio_overviews" },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/Learn V2 access denied|Account deletion|entitlement_denied|Studio subscription is required|studio_tier_required/i.test(message)) {
+        throw createError({ statusCode: 403, message });
+      }
+      throw createError({
+        statusCode: 503,
+        message: "Audio overview entitlement verification is temporarily unavailable",
+      });
+    }
+    if (!studioEntitlement || studioEntitlement.enabled !== true) {
+      throw createError({
+        statusCode: 503,
+        message: "Audio overview entitlement verification is temporarily unavailable",
+      });
+    }
+    if (!studioEntitlement.allowed) {
+      throw createError({
+        statusCode: 403,
+        message: "Studio subscription is required for managed Audio Overviews (studio_tier_required).",
+      });
+    }
+  }
   let idempotencyKey: string;
   let capability: string;
   let result: {
@@ -353,7 +389,6 @@ export default definePilotRoute(async (event) => {
       })
       .catch(reservationError);
   } else {
-    validateCommand(body);
     idempotencyKey = body!.idempotencyKey!;
     capability = await deriveAudioOverviewJobCapability(
       jobSecret,

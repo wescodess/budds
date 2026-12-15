@@ -21,6 +21,8 @@ import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundar
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
 import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, PILOT_SCOPE_READ_LIMIT, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { readAudioOverviewWorkflow } from './lib/audioOverviewWorkflow'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { assertStudioCapabilityEntitlementByTokenIdentifierInTx } from './learnM3Billing'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),
@@ -245,6 +247,9 @@ export const request = pilotMutation({
         if (pendingTask || runningTask) {
           throw new Error('An audio overview generation is already active')
         }
+        if (isLearnM3BillingEnabled()) {
+          await assertStudioCapabilityEntitlementByTokenIdentifierInTx(ctx, userId, 'audio_overviews')
+        }
         const now = Date.now()
         await ctx.db.patch(existing._id, {
           status: 'accepted',
@@ -280,6 +285,9 @@ export const request = pilotMutation({
       }
     }
 
+    if (isLearnM3BillingEnabled()) {
+      await assertStudioCapabilityEntitlementByTokenIdentifierInTx(ctx, userId, 'audio_overviews')
+    }
     const reservedMicrousd = reserveAudioOverviewBudgetMicrousd(args.preferences.lengthMinutes)
     if (reservedMicrousd > AUDIO_OVERVIEW_MAX_JOB_BUDGET_MICRO_USD) {
       throw new Error('Audio overview request exceeds the per-job budget')
@@ -373,6 +381,9 @@ export const adoptLegacyRequest = mutation({
       throw new Error('Legacy audio overview source has no authoritative immutable revision')
     }
     await teachingDocuments(ctx, userId, task.audioOverviewRequest.documents.map(document => String(document.documentId)))
+    if (isLearnM3BillingEnabled()) {
+      await assertStudioCapabilityEntitlementByTokenIdentifierInTx(ctx, userId, 'audio_overviews')
+    }
     const now = Date.now()
     const reservedMicrousd = reserveAudioOverviewBudgetMicrousd(task.audioOverviewRequest.preferences.lengthMinutes)
     if (reservedMicrousd > AUDIO_OVERVIEW_MAX_JOB_BUDGET_MICRO_USD) {

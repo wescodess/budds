@@ -20,6 +20,7 @@ import {
   type M2TutorApiRequest,
 } from '../../../shared/learn-m2-tutor'
 import { T2_REQUIRED_LABEL } from '../../../shared/learn-phase-g-discovery'
+import { isLearnM3BillingEnabled } from '../../../shared/learn-m3-billing-capabilities'
 import { classifyAiGatewayFailure, generateCompletion, type ChatMessage, type GenerateParams } from '../../utils/ai-gateway'
 import { makeConvexClient } from '../../utils/convex-client'
 import { tryExecuteByokTutorCompletion } from '../../utils/learn-m3-byok-tutor-router'
@@ -79,6 +80,12 @@ function isAbortError(error: unknown): boolean {
 
 function mapConvexErrorToHttpStatus(error: unknown): { statusCode: number, message: string } {
   const message = error instanceof Error ? error.message : 'Tutor request failed'
+  if (/Daily hosted tutor turn limit|quota_exceeded|reservation_missing_or_finalized/i.test(message)) {
+    return { statusCode: 429, message }
+  }
+  if (/entitlement_denied|requires Harness Pro|subscription is required|Account deletion|Billing resource access denied/i.test(message)) {
+    return { statusCode: 403, message }
+  }
   if (/Learn V2 access denied/i.test(message)) {
     return { statusCode: 403, message: 'Learn V2 access denied' }
   }
@@ -260,6 +267,27 @@ export default definePilotRoute(async (event) => {
   const maxTokens = route.maxOutputTokens ?? 1200
 
   let rawContent: string | undefined
+  let hostedReservationKey: string | undefined
+  let hostedReservationSettled = false
+
+  const settleHostedReservation = async (
+    outcome: 'consumed' | 'released',
+    reason: 'provider_output_rejected' | 'provider_failed' | 'provider_timeout' | 'record_rejected' | 'not_dispatched',
+  ) => {
+    if (!hostedReservationKey || hostedReservationSettled) return
+    hostedReservationSettled = true
+    try {
+      await client.mutation(api.learnM3Billing.finalizeHostedTutorTurnReservation, {
+        reservationKey: hostedReservationKey,
+        outcome,
+        reason,
+      })
+    }
+    catch {
+      // Best-effort finalization; an active 'reserved' row already counts against daily quota fail-closed.
+    }
+  }
+
   const byokOutcome = await tryExecuteByokTutorCompletion({
     event,
     client,
@@ -276,6 +304,38 @@ export default definePilotRoute(async (event) => {
     rawContent = byokOutcome.rawContent
   }
   else {
+    // Atomically reserve a hosted tutor turn slot in Convex OCC BEFORE invoking AI Gateway when billing is enabled.
+    // Requires an affirmative enabled + allowed + matching reservationKey response (fail-closed if disabled/absent).
+    // BYOK turns execute on learner-owned provider keys at $0 Budds LLM cost and bypass hosted tutor turn caps.
+    if (isLearnM3BillingEnabled()) {
+      const candidateKey = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `hosted-tutor:${crypto.randomUUID()}`
+        : `hosted-tutor:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+      let reservation: Awaited<ReturnType<typeof client.mutation<typeof api.learnM3Billing.reserveHostedTutorTurn>>>
+      try {
+        reservation = await client.mutation(api.learnM3Billing.reserveHostedTutorTurn, {
+          reservationKey: candidateKey,
+        })
+      }
+      catch (error) {
+        const mapped = mapConvexErrorToHttpStatus(error)
+        throw createError({ statusCode: mapped.statusCode, message: mapped.message })
+      }
+      if (!reservation || reservation.enabled !== true) {
+        throw createError({
+          statusCode: 503,
+          message: 'Hosted tutor quota service is unavailable. Please retry shortly.',
+        })
+      }
+      if (!reservation.allowed || reservation.reservationKey !== candidateKey) {
+        throw createError({
+          statusCode: 429,
+          message: `Daily hosted tutor turn limit reached (${reservation.turnsUsedToday}/${reservation.dailyLimit}) for ${reservation.effectiveTier} tier. Upgrade your plan or switch to BYOK to continue.`,
+        })
+      }
+      hostedReservationKey = reservation.reservationKey
+    }
+
     const abortController = new AbortController()
     const timeoutHandle = setTimeout(() => {
       abortController.abort(new DOMException('Aborted', 'AbortError'))
@@ -305,12 +365,15 @@ export default definePilotRoute(async (event) => {
     }
     catch (error) {
       if (isAbortError(error) || abortController.signal.aborted) {
+        await settleHostedReservation('consumed', 'provider_timeout')
         throw createError({ statusCode: 504, message: 'Tutor model request timed out' })
       }
       const failureKind = classifyAiGatewayFailure(error)
       if (failureKind === 'not_dispatched') {
+        await settleHostedReservation('released', 'not_dispatched')
         throw createError({ statusCode: 503, message: 'Tutor model service unavailable' })
       }
+      await settleHostedReservation('consumed', 'provider_failed')
       throw createError({ statusCode: 502, message: 'Tutor generation failed' })
     }
     finally {
@@ -321,81 +384,92 @@ export default definePilotRoute(async (event) => {
   }
 
   // 8. Parse, ground-verify, Mermaid-validate, and Learn #20 sanitize model output fail-closed.
-  if (typeof rawContent !== 'string' || !rawContent.trim()) {
-    throw createError({ statusCode: 502, message: 'Tutor model returned an empty response' })
-  }
-  let parsedJson: unknown
-  try {
-    parsedJson = JSON.parse(rawContent)
-  }
-  catch {
-    throw createError({ statusCode: 502, message: 'Tutor model returned invalid JSON' })
-  }
-  const parsedModelOutput = m2TutorModelOutputSchema.safeParse(parsedJson)
-  if (!parsedModelOutput.success) {
-    throw createError({ statusCode: 502, message: 'Tutor model output did not match contract schema' })
-  }
-  const output = parsedModelOutput.data
-
-  const tutorReply = assertSafeTutorText(output.reply, 'Tutor reply', M2_TUTOR_LIMITS.maxTutorResponseChars)
-  const resolvedProvenance = resolveGroundedTutorProvenance({
-    requestedTier: output.provenanceTier,
-    verifiedPinnedSources: context.pinnedSources.map(s => ({
-      sourceSnapshotId: String(s.sourceSnapshotId),
-      provenanceTier: s.provenanceTier,
-    })),
-    citedSourceSnapshotIds: output.citedSourceSnapshotIds,
-    t2TeachingUse: output.t2TeachingUse ?? undefined,
-  })
-
+  //    Any failure here happens AFTER hosted provider spend, so finalize the reservation as consumed.
+  let tutorReply: string
+  let resolvedProvenance: ReturnType<typeof resolveGroundedTutorProvenance>
   let mermaidSource: string | undefined
   let mermaidDescription: string | undefined
-  if (request.action === 'show_diagram' || (output.mermaidSource && output.mermaidSource.trim().length > 0)) {
-    const diagramCheck = validateM2TutorMermaidDiagram({
-      source: output.mermaidSource ?? '',
-      description: output.mermaidDescription ?? '',
-      provenanceTier: resolvedProvenance.provenanceTier,
-      t2TeachingUse: resolvedProvenance.t2TeachingUse,
+  let revisionCheckpoints: string[] | undefined
+
+  try {
+    if (typeof rawContent !== 'string' || !rawContent.trim()) {
+      throw createError({ statusCode: 502, message: 'Tutor model returned an empty response' })
+    }
+    let parsedJson: unknown
+    try {
+      parsedJson = JSON.parse(rawContent)
+    }
+    catch {
+      throw createError({ statusCode: 502, message: 'Tutor model returned invalid JSON' })
+    }
+    const parsedModelOutput = m2TutorModelOutputSchema.safeParse(parsedJson)
+    if (!parsedModelOutput.success) {
+      throw createError({ statusCode: 502, message: 'Tutor model output did not match contract schema' })
+    }
+    const output = parsedModelOutput.data
+
+    tutorReply = assertSafeTutorText(output.reply, 'Tutor reply', M2_TUTOR_LIMITS.maxTutorResponseChars)
+    resolvedProvenance = resolveGroundedTutorProvenance({
+      requestedTier: output.provenanceTier,
+      verifiedPinnedSources: context.pinnedSources.map(s => ({
+        sourceSnapshotId: String(s.sourceSnapshotId),
+        provenanceTier: s.provenanceTier,
+      })),
+      citedSourceSnapshotIds: output.citedSourceSnapshotIds,
+      t2TeachingUse: output.t2TeachingUse ?? undefined,
     })
-    if (!diagramCheck.ok) {
+
+    if (request.action === 'show_diagram' || (output.mermaidSource && output.mermaidSource.trim().length > 0)) {
+      const diagramCheck = validateM2TutorMermaidDiagram({
+        source: output.mermaidSource ?? '',
+        description: output.mermaidDescription ?? '',
+        provenanceTier: resolvedProvenance.provenanceTier,
+        t2TeachingUse: resolvedProvenance.t2TeachingUse,
+      })
+      if (!diagramCheck.ok) {
+        throw createError({
+          statusCode: 502,
+          message: `Tutor diagram failed safety validation (${diagramCheck.code})`,
+        })
+      }
+      mermaidSource = diagramCheck.source
+      mermaidDescription = diagramCheck.description
+    }
+
+    revisionCheckpoints = request.action === 'revise_before_answer' && output.revisionCheckpoints
+      ? output.revisionCheckpoints.map(item => assertSafeTutorText(item, 'Revision checkpoint', M2_TUTOR_LIMITS.maxRevisionCheckpointChars))
+      : undefined
+
+    const allPrecheckFragments = [
+      tutorReply,
+      ...(mermaidSource ? [mermaidSource] : []),
+      ...(mermaidDescription ? [mermaidDescription] : []),
+      ...(revisionCheckpoints ?? []),
+    ]
+    const leakCheck = detectLearnStandard20Leak({
+      texts: [
+        { label: 'tutor:reply', text: tutorReply },
+        ...(mermaidSource ? [{ label: 'tutor:mermaidSource', text: mermaidSource }] : []),
+        ...(mermaidDescription ? [{ label: 'tutor:mermaidDescription', text: mermaidDescription }] : []),
+        ...(revisionCheckpoints ?? []).map((item, idx) => ({ label: `tutor:checkpoint_${idx}`, text: item })),
+        ...(revisionCheckpoints && revisionCheckpoints.length > 1
+          ? [{ label: 'tutor:checkpoints_combined', text: revisionCheckpoints.join(' ') }]
+          : []),
+        ...(allPrecheckFragments.length > 1
+          ? [{ label: 'tutor:combined_payload', text: allPrecheckFragments.join(' ') }]
+          : []),
+      ],
+    })
+    if (leakCheck.leaked) {
       throw createError({
         statusCode: 502,
-        message: `Tutor diagram failed safety validation (${diagramCheck.code})`,
+        message: 'Tutor response blocked by Learn Standard #20 isolation policy',
       })
     }
-    mermaidSource = diagramCheck.source
-    mermaidDescription = diagramCheck.description
   }
-
-  const revisionCheckpoints = request.action === 'revise_before_answer' && output.revisionCheckpoints
-    ? output.revisionCheckpoints.map(item => assertSafeTutorText(item, 'Revision checkpoint', M2_TUTOR_LIMITS.maxRevisionCheckpointChars))
-    : undefined
-
-  const allPrecheckFragments = [
-    tutorReply,
-    ...(mermaidSource ? [mermaidSource] : []),
-    ...(mermaidDescription ? [mermaidDescription] : []),
-    ...(revisionCheckpoints ?? []),
-  ]
-  const leakCheck = detectLearnStandard20Leak({
-    texts: [
-      { label: 'tutor:reply', text: tutorReply },
-      ...(mermaidSource ? [{ label: 'tutor:mermaidSource', text: mermaidSource }] : []),
-      ...(mermaidDescription ? [{ label: 'tutor:mermaidDescription', text: mermaidDescription }] : []),
-      ...(revisionCheckpoints ?? []).map((item, idx) => ({ label: `tutor:checkpoint_${idx}`, text: item })),
-      ...(revisionCheckpoints && revisionCheckpoints.length > 1
-        ? [{ label: 'tutor:checkpoints_combined', text: revisionCheckpoints.join(' ') }]
-        : []),
-      ...(allPrecheckFragments.length > 1
-        ? [{ label: 'tutor:combined_payload', text: allPrecheckFragments.join(' ') }]
-        : []),
-    ],
-  })
-  if (leakCheck.leaked) {
-    throw createError({
-      statusCode: 502,
-      message: 'Tutor response blocked by Learn Standard #20 isolation policy',
-    })
+  catch (error) {
+    await settleHostedReservation('consumed', 'provider_output_rejected')
+    throw error
   }
 
   // 9. Persist interaction via registered Convex mutation (re-checks withdrawal, stored rubrics across all fragments, monotonicity, and owner marker).
@@ -424,16 +498,21 @@ export default definePilotRoute(async (event) => {
       citedSourceSnapshotIds: citedForMutation,
       ...(request.submissionId !== undefined ? { submissionId: request.submissionId as Id<'learnResponses'> } : {}),
       historicalTurnIds: suppliedHistoryTurns.map(turn => turn.turnId as Id<'learnSessionTutorTurns'>),
+      ...(byokOutcome.usedByok ? { billingLane: 'byok_openrouter' as const } : {}),
+      ...(hostedReservationKey !== undefined ? { hostedTurnReservationKey: hostedReservationKey } : {}),
     })
   }
   catch (error) {
+    await settleHostedReservation('consumed', 'record_rejected')
     const mapped = mapConvexErrorToHttpStatus(error)
     throw createError({ statusCode: mapped.statusCode, message: mapped.message })
   }
 
   if (!recorded || recorded.enabled !== true) {
+    await settleHostedReservation('consumed', 'record_rejected')
     throw createError({ statusCode: 404, message: 'Not found' })
   }
+  hostedReservationSettled = true
 
   // 10. Return strictly allowlisted learner-safe payload only from backend-validated outputs (G-03).
   return projectSafeTutorApiResponse({

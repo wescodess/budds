@@ -70,7 +70,7 @@ export interface ByokReadActiveEnvelopeBridgeResponse {
   readonly enabled: true
   readonly policyVersion: string
   readonly eligible: boolean
-  readonly reason?: 'access_denied' | 'no_active_credential'
+  readonly reason?: 'access_denied' | 'no_active_credential' | 'entitlement_required'
   readonly preferences?: ByokVaultPreferencesDto
   readonly envelope?: {
     readonly keyId: string

@@ -40,6 +40,7 @@ export function isLearnM3StripeWebhooksEnabled(): boolean {
  * independent of capability flags).
  */
 export const LEARN_M3_BILLING_OWNER_COLLECTIONS = Object.freeze([
+  'learnM3BillingHostedTutorReservations',
   'learnM3BillingWebhookEvents',
   'learnM3BillingSubscriptions',
   'learnM3BillingCustomers',

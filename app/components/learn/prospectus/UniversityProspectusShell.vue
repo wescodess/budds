@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowRight,
   Calendar,
@@ -20,8 +20,12 @@ import {
   PROSPECTUS_UNAVAILABLE_STARTER_TRACKS,
   buildProspectusPlanRoute,
   buildProspectusTopicRoute,
+  formatProspectusTierLabel,
   getProspectusTrackBySlug,
   normalizeProspectusTopic,
+  requestProspectusBillingPortalSession,
+  requestProspectusCheckoutSession,
+  type ProspectusBillingEntitlementState,
   type ProspectusCadencePreset,
   type ProspectusLearnAccessState,
   type ProspectusRouteTarget,
@@ -44,6 +48,10 @@ const props = withDefaults(defineProps<{
   initialBillingInterval?: M3BillingInterval
   initialTrackSlug?: string
   themeMode?: 'dark' | 'light'
+  billingEnabled?: boolean
+  checkingBilling?: boolean
+  billingEntitlement?: ProspectusBillingEntitlementState | null
+  externalRedirect?: ((url: string) => void) | null
 }>(), {
   learnAccessState: undefined,
   learnerLabel: null,
@@ -52,11 +60,16 @@ const props = withDefaults(defineProps<{
   initialBillingInterval: 'monthly',
   initialTrackSlug: 'linear-algebra',
   themeMode: 'dark',
+  billingEnabled: false,
+  checkingBilling: false,
+  billingEntitlement: null,
+  externalRedirect: null,
 })
 
 const emit = defineEmits<{
   navigate: [target: ProspectusRouteTarget]
   'toggle-theme': []
+  'external-redirect': [url: string]
 }>()
 
 const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
@@ -91,10 +104,13 @@ const activeHintIndex = ref<number>(0)
 const billingInterval = ref<M3BillingInterval>(props.initialBillingInterval)
 const topicInput = ref<string>('Linear Algebra — orthogonal projections & eigenvalues')
 const checkoutNotice = ref<string | null>(null)
+const billingActionPending = ref<'checkout' | 'portal' | null>(null)
+const billingActionError = ref<string | null>(null)
 const topicValidationError = ref<string | null>(null)
 
 // Monotonic interaction generation token to guard rapid clicks (G-08).
 let interactionGeneration = 0
+let billingActionGeneration = 0
 
 watch(
   () => props.initialBillingInterval,
@@ -115,21 +131,35 @@ watch(
 )
 
 watch(
-  resolvedLearnAccessState,
-  (state) => {
-    if (state !== 'allowed') {
+  [resolvedLearnAccessState, () => props.billingEnabled],
+  ([state, enabled]) => {
+    if (state !== 'allowed' || !enabled) {
+      billingActionGeneration += 1
       checkoutNotice.value = null
+      billingActionError.value = null
+      billingActionPending.value = null
     }
   },
 )
+
+onBeforeUnmount(() => {
+  interactionGeneration += 1
+  billingActionGeneration += 1
+})
 
 const activeTrack = computed<ProspectusTrackCardView>(() =>
   getProspectusTrackBySlug(selectedTrackSlug.value, catalog.value),
 )
 
+const activeTierLabel = computed(() => (
+  props.billingEnabled && isLearnAllowed.value && props.billingEntitlement
+    ? formatProspectusTierLabel(props.billingEntitlement.effectiveTier)
+    : 'Explorer'
+))
+
 const learnerBadgeText = computed(() => {
   const cleaned = props.learnerLabel ? normalizeProspectusTopic(props.learnerLabel) : ''
-  return cleaned.length > 0 ? `${cleaned} · Explorer` : 'Signed-in learner · Explorer'
+  return cleaned.length > 0 ? `${cleaned} · ${activeTierLabel.value}` : `Signed-in learner · ${activeTierLabel.value}`
 })
 
 const deniedLearnerBadgeText = computed(() => {
@@ -199,14 +229,57 @@ function handleStartTrack(track: ProspectusTrackCardView) {
   emit('navigate', target)
 }
 
-function handleSelectPlan(tier: M3BillingPlanTier) {
-  if (isCheckingAccess.value || isLearnDenied.value) return
+function dispatchExternalRedirect(url: string) {
+  emit('external-redirect', url)
+  if (props.externalRedirect) {
+    props.externalRedirect(url)
+    return
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    window.location.assign(url)
+  }
+}
+
+async function handleSelectPlan(tier: M3BillingPlanTier) {
+  if (isCheckingAccess.value || isLearnDenied.value || props.checkingBilling || billingActionPending.value !== null) return
   const currentGen = ++interactionGeneration
 
   if (isLearnAllowed.value) {
     if (tier === 'free') return
-    const tierLabel = tier === 'studio' ? 'Studio' : 'Harness Pro'
-    checkoutNotice.value = `${tierLabel} (${billingInterval.value}) self-serve billing activation is rolling out for beta accounts. Your Free Explorer tier ($0) and Personal University desk work normally—open your desk or continue on Explorer.`
+    if (!props.billingEnabled) {
+      const tierLabel = tier === 'studio' ? 'Studio' : 'Harness Pro'
+      checkoutNotice.value = `${tierLabel} (${billingInterval.value}) self-serve billing activation is rolling out for beta accounts. Your Free Explorer tier ($0) and Personal University desk work normally—open your desk or continue on Explorer.`
+      return
+    }
+    const hasActivePaidSubscription = Boolean(
+      props.billingEntitlement?.isPaidActive
+      || (props.billingEntitlement?.effectiveTier !== undefined && props.billingEntitlement.effectiveTier !== 'free'),
+    )
+    if (hasActivePaidSubscription) {
+      await handleOpenBillingPortal()
+      return
+    }
+    const actionToken = ++billingActionGeneration
+    billingActionPending.value = 'checkout'
+    billingActionError.value = null
+    checkoutNotice.value = null
+    try {
+      const result = await requestProspectusCheckoutSession({
+        planTier: tier,
+        billingInterval: billingInterval.value,
+      })
+      if (actionToken !== billingActionGeneration || !isLearnAllowed.value || !props.billingEnabled) return
+      if (!result.ok) {
+        billingActionError.value = result.message
+        return
+      }
+      dispatchExternalRedirect(result.redirectUrl)
+    }
+    finally {
+      if (actionToken === billingActionGeneration) {
+        billingActionPending.value = null
+      }
+    }
     return
   }
 
@@ -217,6 +290,37 @@ function handleSelectPlan(tier: M3BillingPlanTier) {
   })
   if (currentGen !== interactionGeneration) return
   emit('navigate', target)
+}
+
+async function handleOpenBillingPortal() {
+  if (
+    isCheckingAccess.value
+    || isLearnDenied.value
+    || !isLearnAllowed.value
+    || !props.billingEnabled
+    || props.checkingBilling
+    || billingActionPending.value !== null
+  ) {
+    return
+  }
+  const actionToken = ++billingActionGeneration
+  billingActionPending.value = 'portal'
+  billingActionError.value = null
+  checkoutNotice.value = null
+  try {
+    const result = await requestProspectusBillingPortalSession()
+    if (actionToken !== billingActionGeneration || !isLearnAllowed.value || !props.billingEnabled) return
+    if (!result.ok) {
+      billingActionError.value = result.message
+      return
+    }
+    dispatchExternalRedirect(result.redirectUrl)
+  }
+  finally {
+    if (actionToken === billingActionGeneration) {
+      billingActionPending.value = null
+    }
+  }
 }
 
 function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/learn/today') {
@@ -465,7 +569,7 @@ function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/lea
                     You can browse the prospectus, starter track index, and pricing below, or return to your workspace.
                   </template>
                   <template v-else-if="isLearnAllowed">
-                    Signed in on Free Explorer. Create a new subject plan above or jump straight back into your Personal University desk.
+                    Signed in on {{ activeTierLabel === 'Explorer' ? 'Free Explorer' : activeTierLabel }}. Create a new subject plan above or jump straight back into your Personal University desk.
                   </template>
                   <template v-else>
                     Free Explorer includes 2 active subjects, curated CC BY 4.0 OER, and built-in open-weight tutoring. No double-paying if you already subscribe to ChatGPT or Claude.
@@ -544,9 +648,16 @@ function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/lea
         :checking-access="isCheckingAccess"
         :learn-access-state="resolvedLearnAccessState"
         :checkout-notice="checkoutNotice"
+        :billing-enabled="billingEnabled"
+        :checking-billing="checkingBilling"
+        :billing-entitlement="billingEntitlement"
+        :billing-action-pending="billingActionPending"
+        :billing-action-error="billingActionError"
         @update:billing-interval="handleUpdateBillingInterval"
         @select-plan="handleSelectPlan"
+        @open-portal="handleOpenBillingPortal"
         @dismiss-checkout-notice="checkoutNotice = null"
+        @dismiss-billing-error="billingActionError = null"
       />
 
       <ProspectusFaqSection />

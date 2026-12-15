@@ -10,8 +10,11 @@ import {
   PROSPECTUS_CITE_PILL,
   PROSPECTUS_FOCUS_RING,
   buildProspectusPricingTiers,
+  formatProspectusTierLabel,
   getMaxAnnualSavingsDollars,
+  type ProspectusBillingEntitlementState,
   type ProspectusLearnAccessState,
+  type ProspectusPricingTierView,
 } from '~/utils/learn-m3-prospectus'
 
 const props = withDefaults(defineProps<{
@@ -20,14 +23,26 @@ const props = withDefaults(defineProps<{
   checkingAccess: boolean
   learnAccessState?: ProspectusLearnAccessState
   checkoutNotice: string | null
+  billingEnabled?: boolean
+  checkingBilling?: boolean
+  billingEntitlement?: ProspectusBillingEntitlementState | null
+  billingActionPending?: 'checkout' | 'portal' | null
+  billingActionError?: string | null
 }>(), {
   learnAccessState: undefined,
+  billingEnabled: false,
+  checkingBilling: false,
+  billingEntitlement: null,
+  billingActionPending: null,
+  billingActionError: null,
 })
 
 const emit = defineEmits<{
   'update:billingInterval': [interval: M3BillingInterval]
   'select-plan': [tier: M3BillingPlanTier]
+  'open-portal': []
   'dismiss-checkout-notice': []
+  'dismiss-billing-error': []
 }>()
 
 const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
@@ -39,13 +54,45 @@ const resolvedLearnAccessState = computed<ProspectusLearnAccessState>(() => {
 const isCheckingAccess = computed(() => resolvedLearnAccessState.value === 'checking')
 const isLearnAllowed = computed(() => resolvedLearnAccessState.value === 'allowed')
 const isLearnDenied = computed(() => resolvedLearnAccessState.value === 'denied')
+const isBillingBusy = computed(() => props.checkingBilling || props.billingActionPending !== null)
 
-const tiers = computed(() => buildProspectusPricingTiers(props.billingInterval, isLearnAllowed.value))
+const effectiveTier = computed<M3BillingPlanTier>(() => (
+  props.billingEnabled && isLearnAllowed.value && props.billingEntitlement
+    ? props.billingEntitlement.effectiveTier
+    : 'free'
+))
+
+const effectiveTierLabel = computed(() => formatProspectusTierLabel(effectiveTier.value))
+
+const showManageBillingBar = computed(() => (
+  props.billingEnabled
+  && isLearnAllowed.value
+  && !props.checkingBilling
+  && Boolean(props.billingEntitlement?.isPaidActive || props.billingEntitlement?.hasBillingProfile)
+))
+
+const tiers = computed(() => buildProspectusPricingTiers(props.billingInterval, isLearnAllowed.value, effectiveTier.value))
 const maxAnnualSavings = getMaxAnnualSavingsDollars()
 
-function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean) {
-  if (isCheckingAccess.value || isLearnDenied.value || isCurrentFreeDefault) return
-  emit('select-plan', tier)
+function isTierCtaDisabled(tier: ProspectusPricingTierView): boolean {
+  if (isCheckingAccess.value || isLearnDenied.value || isBillingBusy.value) return true
+  if (tier.isCurrentPlan) return true
+  if (tier.requiresPortalChange && !props.billingEnabled) return true
+  return false
+}
+
+function handleTierAction(tier: ProspectusPricingTierView) {
+  if (isTierCtaDisabled(tier)) return
+  if (tier.requiresPortalChange) {
+    emit('open-portal')
+    return
+  }
+  emit('select-plan', tier.plan.tier)
+}
+
+function handleOpenPortal() {
+  if (isCheckingAccess.value || isLearnDenied.value || isBillingBusy.value || !props.billingEnabled) return
+  emit('open-portal')
 }
 </script>
 
@@ -113,6 +160,63 @@ function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean
       </div>
 
       <div
+        v-if="showManageBillingBar"
+        data-testid="pricing-active-plan-bar"
+        class="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-card px-4 py-3.5"
+      >
+        <div class="min-w-0 space-y-0.5">
+          <p class="font-inter text-xs font-medium text-muted-foreground">
+            Active subscription status
+          </p>
+          <p class="break-words text-sm font-semibold text-foreground" data-testid="pricing-active-plan-summary">
+            Current plan: {{ effectiveTierLabel }}
+            <template v-if="billingEntitlement?.billingInterval">
+              ({{ billingEntitlement.billingInterval }})
+            </template>
+            <template v-if="billingEntitlement?.cancelAtPeriodEnd">
+              · Ends at current billing period
+            </template>
+          </p>
+        </div>
+        <button
+          type="button"
+          data-testid="pricing-manage-billing-btn"
+          :disabled="isCheckingAccess || isLearnDenied || isBillingBusy"
+          :class="PROSPECTUS_BTN_OUTLINE"
+          @click="handleOpenPortal"
+        >
+          {{ billingActionPending === 'portal' ? 'Opening billing portal…' : 'Manage billing' }}
+        </button>
+      </div>
+
+      <div
+        v-if="billingActionError && isLearnAllowed"
+        role="alert"
+        data-testid="pricing-billing-error"
+        class="mb-5 flex flex-wrap items-start justify-between gap-4 rounded-xl border border-destructive/40 bg-card p-4 text-foreground"
+      >
+        <div class="flex min-w-0 flex-1 basis-56 items-start gap-2.5">
+          <AlertTriangle class="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden="true" />
+          <div class="min-w-0 space-y-0.5">
+            <p class="font-semibold text-foreground">
+              Billing action could not be completed
+            </p>
+            <p class="break-words text-sm text-foreground">
+              {{ billingActionError }}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="billing-error-dismiss"
+          :class="PROSPECTUS_BTN_GHOST"
+          @click="emit('dismiss-billing-error')"
+        >
+          Dismiss
+        </button>
+      </div>
+
+      <div
         v-if="checkoutNotice && isLearnAllowed"
         role="alert"
         data-testid="pricing-checkout-notice"
@@ -160,7 +264,14 @@ function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean
             <h3 class="text-lg font-semibold text-foreground">
               {{ tier.plan.fullTitle }}
             </h3>
-            <span v-if="tier.recommended" :class="PROSPECTUS_CITE_PILL">
+            <span
+              v-if="tier.isCurrentPlan && billingEnabled"
+              data-testid="pricing-current-plan-pill"
+              :class="PROSPECTUS_CITE_PILL"
+            >
+              Active plan
+            </span>
+            <span v-else-if="tier.recommended" :class="PROSPECTUS_CITE_PILL">
               Recommended
             </span>
           </div>
@@ -196,15 +307,24 @@ function handleSelectPlan(tier: M3BillingPlanTier, isCurrentFreeDefault: boolean
           <button
             type="button"
             :data-testid="`pricing-cta-${tier.plan.tier}`"
-            :disabled="isCheckingAccess || isLearnDenied || tier.isCurrentFreeDefault"
+            :disabled="isTierCtaDisabled(tier)"
             :class="tier.recommended ? PROSPECTUS_BTN_PRIMARY : PROSPECTUS_BTN_OUTLINE"
-            @click="handleSelectPlan(tier.plan.tier, tier.isCurrentFreeDefault)"
+            @click="handleTierAction(tier)"
           >
             <template v-if="isCheckingAccess">
               Checking session…
             </template>
+            <template v-else-if="checkingBilling && isLearnAllowed">
+              Checking plan…
+            </template>
             <template v-else-if="isLearnDenied">
               Enrollment unavailable
+            </template>
+            <template v-else-if="billingActionPending === 'checkout' && !tier.isCurrentPlan && !tier.requiresPortalChange">
+              Opening checkout…
+            </template>
+            <template v-else-if="billingActionPending === 'portal' && tier.requiresPortalChange">
+              Opening billing portal…
             </template>
             <template v-else>
               {{ isLearnAllowed ? tier.signedInCtaLabel : tier.guestCtaLabel }}

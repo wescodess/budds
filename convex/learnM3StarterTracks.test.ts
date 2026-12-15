@@ -1,26 +1,95 @@
 // @vitest-environment node
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
+import { LEARN_M3_STARTER_TRACK_POLICY_VERSION } from '../shared/learn-m3-capabilities'
 import {
   FLAGSHIP_STARTER_TRACKS,
   STARTER_TRACK_FLAGSHIP_SLUGS,
   scanStarterTrackStandard20,
   type FlagshipStarterTrackSlug,
 } from '../shared/learn-m3-starter-tracks'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import {
   assertServerProspectusCatalogInvariants,
   buildServerProspectusTrackCatalog,
   getServerTrackSpecimen,
 } from './lib/learnM3StarterTrackProspectus'
 import {
+  commitVerifiedPublicAccess,
   sourceRepresentationRightsKey,
   sourceRightsKey,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
+import { encodeM3ExternalId } from './learnM3McpTools'
 import schema from './schema'
+
+const starterTrackTestFlags = vi.hoisted(() => ({
+  enrollmentEnabled: false,
+  billingEnabled: false,
+  tutorEnabled: false,
+  remoteMcpEnabled: false,
+}))
+
+vi.mock('../shared/learn-m2-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m2-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M2_DAILY_LOOP_CAPABILITIES() { return starterTrackTestFlags.tutorEnabled },
+    get LEARN_M2_CAPABILITIES() {
+      return {
+        ...actual.LEARN_M2_CAPABILITIES,
+        inSessionTutor: starterTrackTestFlags.tutorEnabled,
+      }
+    },
+    get LEARN_M2_DAILY_LOOP_CAPABILITIES() {
+      return {
+        ...actual.LEARN_M2_DAILY_LOOP_CAPABILITIES,
+        inSessionTutor: starterTrackTestFlags.tutorEnabled,
+      }
+    },
+  }
+})
+
+vi.mock('../shared/learn-m3-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_STARTER_TRACK_CAPABILITIES() { return starterTrackTestFlags.enrollmentEnabled },
+    get LEARN_M3_STARTER_TRACK_CAPABILITIES() {
+      return { starterTrackEnrollment: starterTrackTestFlags.enrollmentEnabled }
+    },
+    isLearnM3StarterTrackEnrollmentEnabled: () => starterTrackTestFlags.enrollmentEnabled,
+    get HAS_M3_HARNESS_CAPABILITIES() { return starterTrackTestFlags.remoteMcpEnabled },
+    get LEARN_M3_HARNESS_CAPABILITIES() {
+      return {
+        ...actual.LEARN_M3_HARNESS_CAPABILITIES,
+        remoteMcp: starterTrackTestFlags.remoteMcpEnabled,
+      }
+    },
+    isLearnM3RemoteMcpEnabled: () => starterTrackTestFlags.remoteMcpEnabled,
+  }
+})
+
+vi.mock('../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return starterTrackTestFlags.billingEnabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: starterTrackTestFlags.billingEnabled,
+        stripeCheckout: starterTrackTestFlags.billingEnabled,
+        stripeWebhooks: starterTrackTestFlags.billingEnabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => starterTrackTestFlags.billingEnabled,
+    isLearnM3StripeCheckoutEnabled: () => starterTrackTestFlags.billingEnabled,
+    isLearnM3StripeWebhooksEnabled: () => starterTrackTestFlags.billingEnabled,
+  }
+})
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 const BASE_TIME = Date.UTC(2026, 11, 15, 10, 0, 0)
@@ -267,5 +336,719 @@ describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
         )
       }
     }
+  })
+})
+
+const STARTER_LEARNER = {
+  tokenIdentifier: 'https://auth.example.com|starter_track_learner_a',
+  name: 'Ada Starter',
+  email: 'ada.starter@example.edu',
+}
+
+async function seedStarterLearner(
+  t: ReturnType<typeof convexTest>,
+  options: { entitled?: boolean, tombstoned?: boolean } = {},
+): Promise<Id<'users'>> {
+  return await t.run(async (ctx) => {
+    const userId = await ctx.db.insert('users', {
+      tokenIdentifier: STARTER_LEARNER.tokenIdentifier,
+      name: STARTER_LEARNER.name,
+      email: STARTER_LEARNER.email,
+      ...(options.entitled !== false ? { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } } : {}),
+    })
+    if (options.tombstoned) {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        status: 'active',
+        phase: 'learnV2',
+        startedAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    }
+    return userId
+  })
+}
+
+describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)', () => {
+  beforeEach(() => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    starterTrackTestFlags.enrollmentEnabled = true
+    starterTrackTestFlags.billingEnabled = false
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+    starterTrackTestFlags.enrollmentEnabled = false
+    starterTrackTestFlags.billingEnabled = false
+    starterTrackTestFlags.tutorEnabled = false
+    starterTrackTestFlags.remoteMcpEnabled = false
+  })
+
+  test('short-circuits fail-closed with ZERO DB writes when starterTrackEnrollment capability is false', async () => {
+    starterTrackTestFlags.enrollmentEnabled = false
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const result = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+    })
+    expect(result).toEqual({
+      enabled: false,
+      policyVersion: LEARN_M3_STARTER_TRACK_POLICY_VERSION,
+      reason: 'm3_starter_track_enrollment_disabled',
+    })
+
+    const voids = await t.run(ctx => ctx.db.query('learningVoids').collect())
+    const folders = await t.run(ctx => ctx.db.query('folders').collect())
+    expect(voids).toHaveLength(0)
+    expect(folders).toHaveLength(0)
+  })
+
+  test('enforces authentication, Learn V2 access, non-tombstoned owner, and unknown slug rejection with ZERO DB writes', async () => {
+    const t = convexTest(schema, modules)
+
+    // Anonymous caller rejected
+    await expect(
+      t.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Authentication|Learn V2/i)
+
+    // Unentitled learner rejected
+    await seedStarterLearner(t, { entitled: false })
+    const asUnentitled = t.withIdentity(STARTER_LEARNER)
+    await expect(
+      asUnentitled.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Learn V2 access denied/i)
+
+    // Tombstoned learner rejected
+    const tTomb = convexTest(schema, modules)
+    await seedStarterLearner(tTomb, { entitled: true, tombstoned: true })
+    await expect(
+      tTomb.withIdentity(STARTER_LEARNER).mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Account deletion|Learn V2 access denied/i)
+
+    // Entitled learner with unknown or malformed slug fails closed with ZERO DB writes
+    const tEnt = convexTest(schema, modules)
+    await seedStarterLearner(tEnt)
+    const asEnt = tEnt.withIdentity(STARTER_LEARNER)
+
+    expect(await asEnt.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'nonexistent-track',
+    })).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'unknown_starter_track',
+    })
+    expect(await asEnt.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: '../etc/passwd',
+    })).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'unknown_starter_track',
+    })
+    expect(await tEnt.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+  })
+
+  test('fails closed with ZERO DB writes when any track source is canonically withdrawn (path, representation, or withdrawObservedPublicAccess)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'cs-foundations')!
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    const distTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'distributed-systems-design')!
+
+    const csPathKey = await sourceRightsKey(csTrack.sources[0]!.canonicalUrl)
+    const linearReprKey = await sourceRepresentationRightsKey(linearTrack.sources[0]!.canonicalUrl)
+
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(csPathKey!, BASE_TIME))
+      await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(linearReprKey!, BASE_TIME))
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [distTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME,
+      })
+    })
+
+    for (const withdrawnSlug of ['cs-foundations', 'linear-algebra', 'distributed-systems-design']) {
+      const outcome = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: withdrawnSlug,
+      })
+      expect(outcome, withdrawnSlug).toMatchObject({
+        enabled: true,
+        enrolled: false,
+        reason: 'source_withdrawn_suppressed',
+        slug: withdrawnSlug,
+      })
+    }
+
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+    expect(await t.run(ctx => ctx.db.query('folders').collect())).toHaveLength(0)
+    expect(await t.run(ctx => ctx.db.query('learnSourceSnapshots').collect())).toHaveLength(0)
+  })
+
+  test('materializes curated starter track end-to-end (void, blueprint, milestones, objectives, prerequisite DAG, OER sources, portfolio profile), projects cleanly via getMission/listHub, enforces live post-enrollment withdrawal, and supports idempotent replay', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest(schema, modules)
+    const ownerId = await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const track = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'linear-algebra')!
+    const expectedObjectiveCount = track.objectives.length
+
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+      idempotencyKey: 'enroll-linear-algebra-001',
+    })
+
+    expect(enrolled).toMatchObject({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: false,
+      slug: 'linear-algebra',
+      title: track.title,
+      milestoneCount: track.milestones.length,
+      objectiveCount: expectedObjectiveCount,
+      sourceCount: track.sources.length,
+      prerequisiteEdgeCount: track.prerequisiteEdges.length,
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected enrollment to succeed')
+    expect(enrolled.route).toBe(`/app/learn/${String(enrolled.learningVoidId)}?section=map`)
+
+    // Atomic M2 owner deletion marker stamped (G-05)
+    const ownerDoc = await t.run(ctx => ctx.db.get(ownerId))
+    expect(ownerDoc?.hasM2DailyLoopRecords).toBe(true)
+
+    // Idempotent replay returns exact same void with zero duplicate rows
+    const replay = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+      idempotencyKey: 'enroll-linear-algebra-001',
+    })
+    expect(replay).toMatchObject({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: true,
+      learningVoidId: enrolled.learningVoidId,
+      route: enrolled.route,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(1)
+
+    // Conflicting slug on same idempotencyKey rejects
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'python-programming',
+        idempotencyKey: 'enroll-linear-algebra-001',
+      }),
+    ).rejects.toThrow(/Idempotency key was already used/i)
+
+    // Verified end-to-end through real registered Learn V2 journey projections:
+    // `pending_live_ingestion` sources MUST remain non-T0 pending candidate metadata (never user_accepted/permitted/clear).
+    expect(enrolled).toMatchObject({
+      verifiedSourceCount: 0,
+      pendingSourceCount: track.sources.length,
+      masteryAuthorityReady: false,
+    })
+    const mission = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(mission).not.toBeNull()
+    expect(mission!.learningVoid.title).toBe(track.title)
+    expect(mission!.learningVoid.status).toBe('map_review')
+    expect(mission!.nextAction).toBe('map_review')
+    expect(mission!.map?.milestones).toHaveLength(track.milestones.length)
+    expect(mission!.map?.objectives).toHaveLength(expectedObjectiveCount)
+    expect(mission!.sources.counts.accepted).toBe(0)
+    expect(mission!.sources.counts.pending).toBe(track.sources.length)
+    expect(mission!.sources.items[0]?.status).toBe('candidate')
+    expect(mission!.sources.items[0]?.effectiveStatus).toBe('candidate')
+    expect(mission!.sources.items[0]?.rightsStatus).toBe('unknown')
+    expect(mission!.sources.items[0]?.conflictStatus).toBeNull()
+    expect(mission!.sources.items[0]?.excerpt).toBeNull()
+    expect(scanStarterTrackStandard20(mission)).toEqual({ ok: true, violations: [] })
+
+    const hub = await asLearner.query(api.learnV2Journey.listHub, {})
+    expect(hub.items.some(item => item._id === enrolled.learningVoidId)).toBe(true)
+
+    // Learner can accept the materialized blueprint map cleanly (gap objectives remain truthful pending live ingestion)
+    const accepted = await asLearner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedVoidRevision: 1,
+      expectedRecordRevision: 1,
+      idempotencyKey: 'accept-starter-map-001',
+    })
+    expect(accepted.status).toBe('accepted')
+    const missionAfterAccept = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionAfterAccept!.learningVoid.status).toBe('calibration')
+
+    // Post-enrollment live canonical withdrawal immediately redacts the materialized pending source in getMission
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [track.sources[0]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 5_000,
+      })
+    })
+    const missionAfterWithdrawal = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    const withdrawnPendingSource = track.sources[0]!
+    const withdrawnPendingHost = new URL(withdrawnPendingSource.canonicalUrl).hostname.toLowerCase()
+    expect(missionAfterWithdrawal!.sources.counts.unavailable).toBeGreaterThanOrEqual(1)
+    expect(missionAfterWithdrawal!.sources.items[0]?.effectiveStatus).toBe('unavailable')
+    expect(missionAfterWithdrawal!.sources.items[0]?.publicLocator).toBeNull()
+    expect(missionAfterWithdrawal!.sources.items[0]?.title).toBeNull()
+    expect(missionAfterWithdrawal!.sources.items[0]?.excerpt).toBeNull()
+    expect(missionAfterWithdrawal!.sources.items[0]?.rightsStatus).toBe('prohibited')
+    const serializedMissionAfterWithdrawal = JSON.stringify(missionAfterWithdrawal!.sources.items[0])
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingSource.title)
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingSource.publisher)
+    expect(serializedMissionAfterWithdrawal).not.toContain(withdrawnPendingHost)
+
+    const reviewAfterPendingWithdrawal = await asLearner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      paginationOpts: { numItems: 10, cursor: null },
+    })
+    const withdrawnPendingReview = reviewAfterPendingWithdrawal.page[0]
+    expect(withdrawnPendingReview).toBeDefined()
+    expect(withdrawnPendingReview?.identity.title).toBeNull()
+    expect(withdrawnPendingReview?.identity.publisherDomain).toBeNull()
+    expect(withdrawnPendingReview?.publicLocator).toBeUndefined()
+    expect(withdrawnPendingReview?.excerpt).toBeNull()
+    expect(withdrawnPendingReview?.retrieval.status).toBe('unavailable')
+    expect(withdrawnPendingReview?.rights.status).toBe('prohibited')
+    expect(withdrawnPendingReview?.rights.access).toBe('evidence_unavailable')
+    const serializedPendingReview = JSON.stringify(withdrawnPendingReview)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingSource.title)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingSource.publisher)
+    expect(serializedPendingReview).not.toContain(withdrawnPendingHost)
+  })
+
+  test('preserves pending_live_ingestion starter sources as non-T0 across tutor and MCP, while binding verified canonical sources with real digest/excerpt/publicAccess and live withdrawal fail-closed (P1 #2)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    starterTrackTestFlags.tutorEnabled = true
+    starterTrackTestFlags.remoteMcpEnabled = true
+
+    const t = convexTest(schema, modules)
+    const ownerId = await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const seedSessionForEnrolledVoid = async (learningVoidId: Id<'learningVoids'>, blueprintRevisionId: Id<'learnBlueprintRevisions'>) => {
+      return await t.run(async (ctx) => {
+        const objectives = await ctx.db
+          .query('learnObjectives')
+          .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+            q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('blueprintRevisionId', blueprintRevisionId))
+          .take(4)
+        const primaryObjectiveId = objectives[0]!._id
+        const snapshots = await ctx.db
+          .query('learnSourceSnapshots')
+          .withIndex('by_userId_and_blueprintRevisionId', q =>
+            q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('blueprintRevisionId', blueprintRevisionId))
+          .take(8)
+        const studyPlanId = await ctx.db.insert('studyPlans', {
+          userId: STARTER_LEARNER.tokenIdentifier,
+          learningVoidId,
+          revision: 1,
+          createdAt: BASE_TIME,
+        })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+          userId: STARTER_LEARNER.tokenIdentifier,
+          studyPlanId,
+          learningVoidId,
+          blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'active',
+          createdAt: BASE_TIME,
+          updatedAt: BASE_TIME,
+        })
+        const studySessionId = await ctx.db.insert('studySessions', {
+          userId: STARTER_LEARNER.tokenIdentifier,
+          studyPlanRevisionId,
+          primaryObjectiveId,
+          placementKind: 'learning',
+          status: 'in_progress',
+          scheduledStartAt: BASE_TIME,
+          scheduledEndAt: BASE_TIME + 25 * 60_000,
+          timezone: 'UTC',
+          offsetMinutes: 0,
+          effectiveDurationMinutes: 25,
+          revision: 1,
+        })
+        await ctx.db.patch(learningVoidId, {
+          status: 'active',
+          activeBlueprintRevisionId: blueprintRevisionId,
+        })
+        await ctx.db.patch(blueprintRevisionId, {
+          status: 'accepted',
+        })
+        return { studySessionId, primaryObjectiveId, snapshots }
+      })
+    }
+
+    // --- PART A: `pending_live_ingestion` track (no canonical ingestion in phaseGSharedPublicSources) ---
+    const pendingEnrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+      idempotencyKey: 'p1-2-pending-track',
+    })
+    if (!('enrolled' in pendingEnrolled) || !pendingEnrolled.enrolled) throw new Error('Expected pending track enrollment')
+    expect(pendingEnrolled.verifiedSourceCount).toBe(0)
+    expect(pendingEnrolled.masteryAuthorityReady).toBe(false)
+
+    const pendingFixture = await seedSessionForEnrolledVoid(
+      pendingEnrolled.learningVoidId,
+      pendingEnrolled.blueprintRevisionId!,
+    )
+    const pendingSnapshot = pendingFixture.snapshots[0]!
+    expect(pendingSnapshot.status).toBe('candidate')
+    expect(pendingSnapshot.rightsStatus).toBe('unknown')
+    expect(pendingSnapshot.contentHash).toBeUndefined()
+    expect(pendingSnapshot.publicAccess).toBeUndefined()
+    expect(pendingSnapshot.conflictStatus).toBeUndefined()
+
+    const pendingExcerpts = await t.run(ctx =>
+      ctx.db
+        .query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q =>
+          q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('sourceSnapshotId', pendingSnapshot._id))
+        .collect(),
+    )
+    expect(pendingExcerpts).toHaveLength(0)
+
+    // 1. Tutor context MUST NOT classify pending source as T0 (0 pinned sources)
+    const pendingTutorCtx = await asLearner.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: pendingFixture.studySessionId,
+      includeGroundingExcerpts: true,
+    })
+    expect(pendingTutorCtx).toMatchObject({ enabled: true, pinnedSources: [] })
+
+    // 2. Tutor recordTutorInteraction claiming T0 with pending snapshot MUST FAIL CLOSED
+    await expect(
+      asLearner.mutation(api.learnM2Tutor.recordTutorInteraction, {
+        studySessionId: pendingFixture.studySessionId,
+        objectiveId: pendingFixture.primaryObjectiveId,
+        action: 'explain_simpler',
+        provenanceTier: 'T0',
+        tutorResponse: 'Attempting to cite unverified pending starter source as T0.',
+        pinnedSourceSnapshotIds: [pendingSnapshot._id],
+        citedSourceSnapshotIds: [pendingSnapshot._id],
+      }),
+    ).rejects.toThrow(/withdrawn or unavailable/i)
+
+    // 3. Registered MCP get_session_context MUST NOT promote pending starter source to T0
+    const mcpPendingCtx = await t.mutation(internal.learnM3McpTools.internalGetSessionContext, {
+      ownerUserId: ownerId,
+      grantId: 'grant_p1_2_test',
+      lane: 'remote_mcp',
+      input: {
+        studySessionId: encodeM3ExternalId(String(pendingFixture.studySessionId)),
+        idempotencyKey: 'mcp-p1-2-pending-ctx',
+      },
+    })
+    expect(mcpPendingCtx.ok).toBe(true)
+    if (mcpPendingCtx.ok) {
+      expect(mcpPendingCtx.data.permittedExcerpts).toEqual([])
+    }
+
+    // --- PART B: Verified live-ingested canonical starter source ---
+    const pythonTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'python-programming')!
+    const pythonSource = pythonTrack.sources[0]!
+    const realCanonicalDigest = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+    const realCanonicalExcerpt = 'Functions encapsulate reusable logic and bind parameters cleanly in local scope.'
+
+    await t.run(async (ctx) => {
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: pythonSource.canonicalUrl,
+        fetched: pythonSource.canonicalUrl,
+        hash: realCanonicalDigest,
+        rightsProvenance: 'link_license',
+        license: pythonSource.licenseId,
+        licenseUrl: pythonSource.licenseUrl,
+        rightsPolicyVersion: 'budds.oer-commercial-rights.v1',
+        now: BASE_TIME,
+        mode: 'admit',
+      })
+      if (committed.kind !== 'ok') throw new Error(`Expected canonical admit, got ${committed.kind}`)
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: pythonSource.canonicalUrl,
+        normalizedPathKey: committed.targetPathEntry.key,
+        publicLocator: pythonSource.publicLocator,
+        title: pythonSource.title,
+        publisher: pythonSource.publisher,
+        attribution: pythonSource.attribution,
+        license: pythonSource.licenseId,
+        licenseUrl: pythonSource.licenseUrl,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        rightsRevision: committed.primaryRightsRevision,
+        rightsMetadataHash: committed.rightsMetadataHash,
+        rightsGrants: committed.grants.map(({ key, revision, pathOnly }) => ({
+          key,
+          revision,
+          ...(pathOnly ? { pathOnly } : {}),
+        })),
+        contentHash: realCanonicalDigest,
+        contentType: 'text/html',
+        verifiedExcerpt: realCanonicalExcerpt,
+        topicTokens: ['python', 'functions'],
+        searchText: 'python functions',
+        verifiedAt: BASE_TIME,
+        expiresAt: BASE_TIME + 7 * 24 * 60 * 60 * 1000,
+      })
+    })
+
+    const verifiedEnrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'python-programming',
+      idempotencyKey: 'p1-2-verified-track',
+    })
+    if (!('enrolled' in verifiedEnrolled) || !verifiedEnrolled.enrolled) throw new Error('Expected verified track enrollment')
+    expect(verifiedEnrolled.verifiedSourceCount).toBe(1)
+    expect(verifiedEnrolled.pendingSourceCount).toBe(0)
+    expect(verifiedEnrolled.masteryAuthorityReady).toBe(true)
+
+    const verifiedFixture = await seedSessionForEnrolledVoid(
+      verifiedEnrolled.learningVoidId,
+      verifiedEnrolled.blueprintRevisionId!,
+    )
+    const verifiedSnapshot = verifiedFixture.snapshots[0]!
+    expect(verifiedSnapshot.status).toBe('user_accepted')
+    expect(verifiedSnapshot.rightsStatus).toBe('permitted')
+    expect(verifiedSnapshot.conflictStatus).toBe('clear')
+    expect(verifiedSnapshot.contentHash).toBe(realCanonicalDigest)
+    expect(verifiedSnapshot.publicAccess).toBeDefined()
+    expect(verifiedSnapshot.publicAccess?.backfilled).toBeUndefined()
+    expect(verifiedSnapshot.publicAccess?.hops?.length).toBeGreaterThanOrEqual(2)
+
+    // 1. Tutor classifies verified canonical source as T0 with REAL canonical excerpt (never attribution string)
+    const verifiedTutorCtx = await asLearner.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: verifiedFixture.studySessionId,
+      includeGroundingExcerpts: true,
+    })
+    expect(verifiedTutorCtx).toMatchObject({ enabled: true })
+    if (!verifiedTutorCtx || !verifiedTutorCtx.enabled) throw new Error('Expected enabled tutor context')
+    expect(verifiedTutorCtx.pinnedSources).toHaveLength(1)
+    expect(verifiedTutorCtx.pinnedSources[0]?.provenanceTier).toBe('T0')
+    expect(verifiedTutorCtx.pinnedSources[0]?.verifiedExcerpts?.[0]?.excerpt).toBe(realCanonicalExcerpt)
+
+    const t0Recorded = await asLearner.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: verifiedFixture.studySessionId,
+      objectiveId: verifiedFixture.primaryObjectiveId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'Functions bind parameters cleanly in local scope.',
+      pinnedSourceSnapshotIds: [verifiedSnapshot._id],
+      citedSourceSnapshotIds: [verifiedSnapshot._id],
+    })
+    expect(t0Recorded).toMatchObject({ enabled: true, turn: { provenanceTier: 'T0' } })
+
+    // 2. Registered MCP get_session_context classifies verified canonical source as T0 with real excerpt
+    const mcpVerifiedCtx = await t.mutation(internal.learnM3McpTools.internalGetSessionContext, {
+      ownerUserId: ownerId,
+      grantId: 'grant_p1_2_test',
+      lane: 'remote_mcp',
+      input: {
+        studySessionId: encodeM3ExternalId(String(verifiedFixture.studySessionId)),
+        idempotencyKey: 'mcp-p1-2-verified-ctx',
+      },
+    })
+    expect(mcpVerifiedCtx.ok).toBe(true)
+    if (mcpVerifiedCtx.ok) {
+      expect(mcpVerifiedCtx.data.permittedExcerpts).toHaveLength(1)
+      expect(mcpVerifiedCtx.data.permittedExcerpts[0]).toMatchObject({
+        provenanceTier: 'T0',
+        excerptText: realCanonicalExcerpt,
+      })
+    }
+
+    // 3. Live canonical withdrawal immediately invalidates T0 across Tutor AND MCP (Invariant #2 / G-01)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [pythonSource.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 10_000,
+      })
+    })
+
+    const tutorAfterWithdrawal = await asLearner.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: verifiedFixture.studySessionId,
+      includeGroundingExcerpts: true,
+    })
+    expect(tutorAfterWithdrawal).toMatchObject({
+      enabled: true,
+      pinnedSources: [],
+      omittedWithdrawnSourceCount: 1,
+    })
+    await expect(
+      asLearner.mutation(api.learnM2Tutor.recordTutorInteraction, {
+        studySessionId: verifiedFixture.studySessionId,
+        objectiveId: verifiedFixture.primaryObjectiveId,
+        action: 'explain_simpler',
+        provenanceTier: 'T0',
+        tutorResponse: 'Trying to cite withdrawn canonical source.',
+        pinnedSourceSnapshotIds: [verifiedSnapshot._id],
+        citedSourceSnapshotIds: [verifiedSnapshot._id],
+      }),
+    ).rejects.toThrow(/withdrawn or unavailable/i)
+
+    const mcpAfterWithdrawal = await t.mutation(internal.learnM3McpTools.internalGetSessionContext, {
+      ownerUserId: ownerId,
+      grantId: 'grant_p1_2_test',
+      lane: 'remote_mcp',
+      input: {
+        studySessionId: encodeM3ExternalId(String(verifiedFixture.studySessionId)),
+        idempotencyKey: 'mcp-p1-2-after-withdraw',
+      },
+    })
+    expect(mcpAfterWithdrawal.ok).toBe(true)
+    if (mcpAfterWithdrawal.ok) {
+      expect(mcpAfterWithdrawal.data.permittedExcerpts).toEqual([])
+    }
+
+    // Verified canonical starter source withdrawal also redacts identity title, publisher, and domain across Journey & Sources review
+    const withdrawnVerifiedHost = new URL(pythonSource.canonicalUrl).hostname.toLowerCase()
+    const verifiedMissionAfterWithdrawal = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: verifiedEnrolled.learningVoidId,
+    })
+    const withdrawnVerifiedMissionItem = verifiedMissionAfterWithdrawal?.sources.items[0]
+    expect(withdrawnVerifiedMissionItem).toBeDefined()
+    expect(withdrawnVerifiedMissionItem?.effectiveStatus).toBe('unavailable')
+    expect(withdrawnVerifiedMissionItem?.publicLocator).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.title).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.excerpt).toBeNull()
+    expect(withdrawnVerifiedMissionItem?.rightsStatus).toBe('prohibited')
+    const serializedVerifiedMission = JSON.stringify(withdrawnVerifiedMissionItem)
+    expect(serializedVerifiedMission).not.toContain(pythonSource.title)
+    expect(serializedVerifiedMission).not.toContain(pythonSource.publisher)
+    expect(serializedVerifiedMission).not.toContain(withdrawnVerifiedHost)
+
+    const verifiedReviewAfterWithdrawal = await asLearner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: verifiedEnrolled.blueprintRevisionId!,
+      paginationOpts: { numItems: 10, cursor: null },
+    })
+    const withdrawnVerifiedReview = verifiedReviewAfterWithdrawal.page[0]
+    expect(withdrawnVerifiedReview).toBeDefined()
+    expect(withdrawnVerifiedReview?.identity.title).toBeNull()
+    expect(withdrawnVerifiedReview?.identity.publisherDomain).toBeNull()
+    expect(withdrawnVerifiedReview?.publicLocator).toBeUndefined()
+    expect(withdrawnVerifiedReview?.excerpt).toBeNull()
+    expect(withdrawnVerifiedReview?.retrieval.status).toBe('unavailable')
+    expect(withdrawnVerifiedReview?.rights.status).toBe('prohibited')
+    expect(withdrawnVerifiedReview?.rights.access).toBe('evidence_unavailable')
+    const serializedVerifiedReview = JSON.stringify(withdrawnVerifiedReview)
+    expect(serializedVerifiedReview).not.toContain(pythonSource.title)
+    expect(serializedVerifiedReview).not.toContain(pythonSource.publisher)
+    expect(serializedVerifiedReview).not.toContain(withdrawnVerifiedHost)
+  })
+
+  test('enforces authoritative B2 active-subject admission quota when billing is enabled (Free 2 -> Pro 64 -> Revoked 2)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    starterTrackTestFlags.billingEnabled = true
+    const t = convexTest(schema, modules)
+    const ownerId = await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    // Free Explorer allows 2 active starter tracks
+    const first = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' })
+    const second = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'python-programming' })
+    expect(first).toMatchObject({ enabled: true, enrolled: true })
+    expect(second).toMatchObject({ enabled: true, enrolled: true })
+
+    // 3rd active starter track on Free Explorer fails closed with ZERO DB writes
+    const thirdBlocked = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'cs-foundations' })
+    expect(thirdBlocked).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      effectiveTier: 'free',
+      currentActiveSubjects: 2,
+      limit: 2,
+      upgradeRequired: true,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(2)
+
+    // Upgrading to Harness Pro via authoritative webhook immediately unlocks 3rd active track
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId: ownerId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_starter_quota_001',
+    })
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'b'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_starter_pro_active',
+        eventType: 'subscription.created',
+        occurredAt: BASE_TIME + 1_000,
+        customerRef: 'cus_starter_quota_001',
+        subscriptionRef: 'sub_starter_quota_001',
+        checkoutSessionRef: null,
+        chargeRef: null,
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+        cancelAtPeriodEnd: false,
+        revokedImmediately: false,
+        refundScope: 'none',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: null,
+      },
+    })
+
+    const thirdAllowed = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'cs-foundations' })
+    expect(thirdAllowed).toMatchObject({ enabled: true, enrolled: true, slug: 'cs-foundations' })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(3)
+
+    // Immediate revocation (refund) drops learner back to Free (2-subject limit) so 4th enrollment fails closed
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'c'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_starter_pro_refunded',
+        eventType: 'charge.refunded',
+        occurredAt: BASE_TIME + 2_000,
+        customerRef: 'cus_starter_quota_001',
+        subscriptionRef: 'sub_starter_quota_001',
+        checkoutSessionRef: null,
+        chargeRef: 'ch_starter_refund_001',
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'refunded',
+        currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+        cancelAtPeriodEnd: false,
+        revokedImmediately: true,
+        refundScope: 'full',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: 1000,
+      },
+    })
+
+    const fourthBlockedAfterRevoke = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'sql-data-modeling' })
+    expect(fourthBlockedAfterRevoke).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      effectiveTier: 'free',
+      currentActiveSubjects: 3,
+      limit: 2,
+      upgradeRequired: true,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(3)
   })
 })

@@ -28,6 +28,8 @@ import {
   isLearnM3ByokVaultEnabled,
   LEARN_M3_HARNESS_POLICY_VERSION,
 } from '../shared/learn-m3-capabilities'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { evaluateAuthoritativeHarnessLaneInTx } from './learnM3Billing'
 import {
   BYOK_ENVELOPE_VERSION,
   timingSafeEqualHex,
@@ -376,6 +378,16 @@ export const updateByokPreferences = mutation({
     const nextStrictZeroDataRetention = args.strictZeroDataRetention ?? existing?.strictZeroDataRetention ?? false
     const nextFallbackToOpenWeight = args.fallbackToOpenWeight ?? existing?.fallbackToOpenWeight ?? true
 
+    if (nextActiveLane !== 'web_open_weight' && isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, nextActiveLane)
+      if (!laneCheck.allowed) {
+        throw new M3HarnessAuthorityError(
+          'resource_access_denied',
+          `Harness Pro or Studio subscription is required for the ${nextActiveLane} lane`,
+        )
+      }
+    }
+
     if (nextActiveLane === 'byok_openrouter') {
       const credentialRows = await readOwnerCredentialsBounded(ctx, owner._id)
       const activeProviders = summarizeActiveProviders(credentialRows)
@@ -497,6 +509,15 @@ export const internalUpsertEncryptedByokCredential = internalMutation({
     const owner = await assertInternalNonTombstonedHarnessOwner(ctx, args.userId)
     if (!(await hasLearnV2Access(ctx, owner.tokenIdentifier))) {
       throw new M3HarnessAuthorityError('resource_access_denied', 'Learn V2 access denied')
+    }
+    if (args.activateLane === true && isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
+      if (!laneCheck.allowed) {
+        throw new M3HarnessAuthorityError(
+          'resource_access_denied',
+          'Harness Pro or Studio subscription is required for the byok_openrouter lane',
+        )
+      }
     }
 
     const existingSameKey = await ctx.db
@@ -660,6 +681,19 @@ export const internalReadActiveByokEnvelope = internalQuery({
     const prefRow = await readUniqueOwnerPreferenceRow(ctx, owner._id)
     const preferences = projectHarnessPreferencesDto(prefRow)
 
+    if (isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
+      if (!laneCheck.allowed) {
+        return {
+          enabled: true as const,
+          policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+          eligible: false as const,
+          reason: 'entitlement_required' as const,
+          preferences,
+        }
+      }
+    }
+
     let activeRow: Doc<'learnM3HarnessCredentials'> | null = null
     if (args.provider !== undefined) {
       const rows = await ctx.db
@@ -764,6 +798,15 @@ export const internalCreateOpenRouterPkceTransaction = internalMutation({
     const owner = await assertInternalNonTombstonedHarnessOwner(ctx, args.userId)
     if (!(await hasLearnV2Access(ctx, owner.tokenIdentifier))) {
       throw new M3HarnessAuthorityError('resource_access_denied', 'Learn V2 access denied')
+    }
+    if (isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
+      if (!laneCheck.allowed) {
+        throw new M3HarnessAuthorityError(
+          'resource_access_denied',
+          'Harness Pro or Studio subscription is required for the byok_openrouter lane',
+        )
+      }
     }
 
     const duplicateState = await ctx.db

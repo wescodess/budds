@@ -3535,4 +3535,22 @@ export default defineSchema({
     .index('by_provider_event_id', ['provider', 'providerEventId'])
     .index('by_user', ['userId'])
     .index('by_processed_at', ['processedAt']),
+
+  learnM3BillingHostedTutorReservations: defineTable({
+    userId: v.id('users'),
+    utcDayKey: v.string(),
+    reservationKey: v.string(),
+    status: v.union(
+      v.literal('reserved'),
+      v.literal('consumed'),
+      v.literal('released'),
+    ),
+    outcomeReason: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    finalizedAt: v.optional(v.number()),
+  })
+    .index('by_user', ['userId'])
+    .index('by_user_day_status', ['userId', 'utcDayKey', 'status'])
+    .index('by_user_reservation_key', ['userId', 'reservationKey']),
 })

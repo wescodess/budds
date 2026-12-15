@@ -1,3 +1,5 @@
+import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
+import { getFunctionName } from 'convex/server'
 import { nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
@@ -60,11 +62,61 @@ const catalogQueryState = {
   error: ref<unknown>(null),
 }
 
+const billingQueryState = {
+  data: ref<unknown>(null),
+  pending: ref(false),
+  error: ref<unknown>(null),
+}
+
+const billingFlags = vi.hoisted(() => ({
+  enabled: false,
+}))
+
+vi.mock('~~/shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~~/shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return billingFlags.enabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: billingFlags.enabled,
+        stripeCheckout: billingFlags.enabled,
+        stripeWebhooks: billingFlags.enabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => billingFlags.enabled,
+    isLearnM3StripeCheckoutEnabled: () => billingFlags.enabled,
+    isLearnM3StripeWebhooksEnabled: () => billingFlags.enabled,
+  }
+})
+
+const enrollStarterTrackSpy = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
+  enabled: true,
+  enrolled: true,
+  idempotentReplay: false,
+  slug: 'linear-algebra',
+  title: 'Linear Algebra for Engineers & ML',
+  learningVoidId: 'void_starter_1',
+  route: '/app/learn/void_starter_1?section=map',
+}))
+
 mockNuxtImport('useUserSession', () => () => authState)
 mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
 mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
-mockNuxtImport('useConvexQuery', () => () => catalogQueryState)
-mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useConvexQuery', () => (queryRef: unknown) => {
+  const refStr = typeof queryRef === 'string'
+    ? queryRef
+    : JSON.stringify(queryRef ?? '')
+  if (refStr.includes('getEffectiveBillingEntitlement')) {
+    return billingQueryState
+  }
+  return catalogQueryState
+})
+mockNuxtImport('useConvexMutation', () => () => ({
+  error: ref(null),
+  isLoading: ref(false),
+  mutate: enrollStarterTrackSpy,
+}))
 mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useLearnV2Journey', () => () => ({
   allowed: createAllowedState,
@@ -107,6 +159,20 @@ describe('M3-C Personal University Prospectus UI', () => {
     }
     catalogQueryState.pending.value = false
     catalogQueryState.error.value = null
+    billingFlags.enabled = false
+    billingQueryState.data.value = null
+    billingQueryState.pending.value = false
+    billingQueryState.error.value = null
+    enrollStarterTrackSpy.mockClear()
+    enrollStarterTrackSpy.mockResolvedValue({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: false,
+      slug: 'linear-algebra',
+      title: 'Linear Algebra for Engineers & ML',
+      learningVoidId: 'void_starter_1',
+      route: '/app/learn/void_starter_1?section=map',
+    })
   })
 
   afterEach(() => {
@@ -334,7 +400,12 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(guestWrapper.emitted('navigate')?.[1]).toEqual([{ path: '/login' }])
 
     await guestWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
-    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{ path: '/login' }])
+    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{
+      path: '/login',
+      query: {
+        redirect: '/app/learn/create?track=linear-algebra',
+      },
+    }])
 
     await guestWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
     expect(guestWrapper.emitted('navigate')?.[3]).toEqual([{ path: '/login' }])
@@ -367,13 +438,13 @@ describe('M3-C Personal University Prospectus UI', () => {
       },
     ])
 
-    // Signed-in starter track CTA forwards topic cleanly without dead track param
+    // Signed-in starter track CTA forwards the authoritative ?track=<slug> param
     await signedInWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
     expect(signedInWrapper.emitted('navigate')?.[1]).toEqual([
       {
         path: '/app/learn/create',
         query: {
-          topic: 'Linear Algebra for Engineers & ML',
+          track: 'linear-algebra',
         },
       },
     ])
@@ -791,5 +862,502 @@ describe('M3-C Personal University Prospectus UI', () => {
     })
     expect(absentWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('')
     absentWrapper.unmount()
+  })
+
+  it('wires billing-enabled reactive tier rendering, checkout POST + error recovery, billing portal POST, and revocation fallback to Explorer (B2)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const redirectSpy = vi.fn()
+
+    // 1. Default-off mode: clicking paid CTA shows calm rollout notice and NEVER calls checkout/portal fetch
+    const offWrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+        billingEnabled: false,
+        externalRedirect: redirectSpy,
+      },
+    })
+    await offWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    await nextTick()
+    expect(offWrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(true)
+    expect(offWrapper.find('[data-testid="pricing-manage-billing-btn"]').exists()).toBe(false)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    offWrapper.unmount()
+
+    // 2. Enabled mode on Free Explorer: checkingBilling disables paid CTAs cleanly
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+        billingEnabled: true,
+        checkingBilling: true,
+        billingEntitlement: {
+          effectiveTier: 'free',
+          isPaidActive: false,
+          hasBillingProfile: false,
+          billingInterval: null,
+          cancelAtPeriodEnd: false,
+          currentPeriodEndMs: null,
+        },
+        externalRedirect: redirectSpy,
+      },
+    })
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 3. Enabled mode settled on Free Explorer: checkout POST redirects to verified Stripe Checkout URL
+    await wrapper.setProps({ checkingBilling: false })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Explorer')
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        enabled: true,
+        checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_live_pro_monthly',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    await wrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(redirectSpy).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/cs_live_pro_monthly')
+    })
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/learn/m3/billing/checkout',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+      }),
+    )
+    const sentBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? '{}')) as Record<string, unknown>
+    expect(sentBody).toMatchObject({ planTier: 'harness_pro', billingInterval: 'monthly' })
+
+    // 4. Recoverable checkout error renders alert banner cleanly and can be dismissed
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: 'Stripe temporarily unavailable' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await wrapper.get('[data-testid="pricing-cta-studio"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="pricing-billing-error"]').exists()).toBe(true)
+    })
+    expect(wrapper.get('[data-testid="pricing-billing-error"]').text()).toContain('Stripe temporarily unavailable')
+    await wrapper.get('[data-testid="billing-error-dismiss"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="pricing-billing-error"]').exists()).toBe(false)
+
+    // 5. Active paid tier (Harness Pro): reactive header pill, active plan bar, and Manage billing portal POST
+    await wrapper.setProps({
+      billingEntitlement: {
+        effectiveTier: 'harness_pro',
+        isPaidActive: true,
+        hasBillingProfile: true,
+        billingInterval: 'annual',
+        cancelAtPeriodEnd: false,
+        currentPeriodEndMs: 1_900_000_000_000,
+      },
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Harness Pro')
+    expect(wrapper.get('[data-testid="pricing-active-plan-summary"]').text()).toContain('Current plan: Harness Pro')
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="pricing-cta-harness_pro"]').text()).toContain('Current plan · Harness Pro')
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        enabled: true,
+        portalUrl: 'https://billing.stripe.com/p/session/bps_test_portal_123',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    await wrapper.get('[data-testid="pricing-manage-billing-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(redirectSpy).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_test_portal_123')
+    })
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/learn/m3/billing/portal',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+      }),
+    )
+
+    // 6. Subscription revocation / expiry reactively reverts badge to Explorer & restores upgrade CTAs
+    await wrapper.setProps({
+      billingEntitlement: {
+        effectiveTier: 'free',
+        isPaidActive: false,
+        hasBillingProfile: false,
+        billingInterval: null,
+        cancelAtPeriodEnd: false,
+        currentPeriodEndMs: null,
+      },
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Explorer')
+    expect(wrapper.find('[data-testid="pricing-active-plan-bar"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(wrapper.get('[data-testid="pricing-cta-harness_pro"]').text()).toContain('Upgrade to Harness Pro')
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    wrapper.unmount()
+    fetchSpy.mockRestore()
+  })
+
+  it('hydrates /app/learn/create?track=<slug> server-side, submits enrollInStarterTrack -> journey route, and handles withdrawal, quota, disabled, and invalid slug states (B4)', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_1', name: 'Ada Lovelace' }
+    createAllowedState.value = true
+    createCheckingState.value = false
+
+    const OutcomeCanvasStub = {
+      name: 'LearnV2OutcomeCanvas',
+      props: ['draft'],
+      template: '<div data-testid="outcome-canvas-stub">{{ draft.outcome }}</div>',
+    }
+
+    // 1. Valid ?track=linear-algebra hydrates server track preview & enrolls directly into journey route
+    const wrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const router = wrapper.vm.$router
+    const pushSpy = vi.spyOn(router, 'push').mockImplementation(routerPushSpy as never)
+
+    expect(wrapper.find('[data-testid="starter-track-enrollment-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="starter-track-title"]').text()).toBe('Linear Algebra for Engineers & ML')
+    expect(wrapper.find('[data-testid="starter-track-sources-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="starter-track-milestones-list"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(enrollStarterTrackSpy).toHaveBeenCalledWith(expect.objectContaining({
+        slug: 'linear-algebra',
+        idempotencyKey: expect.stringMatching(/^starter-track:linear-algebra:/u),
+      }))
+    })
+    expect(pushSpy).toHaveBeenCalledWith('/app/learn/void_starter_1?section=map')
+
+    // 2. Quota denial surfaces recoverable quota alert with upgrade CTA
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      upgradeRequired: true,
+      message: 'Active subject limit reached (2/2) for your current plan.',
+    })
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="starter-track-quota-alert"]').exists()).toBe(true)
+    })
+    expect(wrapper.find('[data-testid="starter-track-quota-upgrade-link"]').exists()).toBe(true)
+
+    // 3. Disabled enrollment flag surfaces calm notice with custom subject fallback
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: false,
+      reason: 'm3_starter_track_enrollment_disabled',
+    })
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="starter-track-disabled-notice"]').exists()).toBe(true)
+    })
+    pushSpy.mockRestore()
+    wrapper.unmount()
+
+    // 4. Withdrawn starter track fails closed on /app/learn/create?track=... with enroll button disabled
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    catalogQueryState.data.value = {
+      tracks: buildServerProspectusTrackCatalog([linearTrack.sources[0]!.canonicalUrl]),
+      checkedAt: 1_800_000_002_000,
+    }
+    const withdrawnWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(withdrawnWrapper.find('[data-testid="starter-track-withdrawal-alert"]').exists()).toBe(true)
+    expect((withdrawnWrapper.get('[data-testid="starter-track-enroll-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    withdrawnWrapper.unmount()
+
+    // 5. Invalid track slug renders calm invalid alert without querying
+    const invalidWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=INVALID_SLUG!!',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(invalidWrapper.find('[data-testid="starter-track-invalid-alert"]').exists()).toBe(true)
+    invalidWrapper.unmount()
+  })
+
+  it('P1 #3: routes active Harness Pro -> Studio upgrade through billing portal (never duplicate checkout) and cancels late redirects on unmount', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const redirectSpy = vi.fn()
+
+    // 1. Active Harness Pro subscriber clicking Studio CTA routes strictly to /api/learn/m3/billing/portal
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+        billingEnabled: true,
+        checkingBilling: false,
+        billingEntitlement: {
+          effectiveTier: 'harness_pro',
+          isPaidActive: true,
+          hasBillingProfile: true,
+          billingInterval: 'monthly',
+          cancelAtPeriodEnd: false,
+          currentPeriodEndMs: 1_900_000_000_000,
+        },
+        externalRedirect: redirectSpy,
+      },
+    })
+
+    const studioCta = wrapper.get('[data-testid="pricing-cta-studio"]')
+    expect((studioCta.element as HTMLButtonElement).disabled).toBe(false)
+    expect(studioCta.text()).toContain('Upgrade to Studio in billing portal')
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        enabled: true,
+        portalUrl: 'https://billing.stripe.com/p/session/bps_pro_to_studio_upgrade',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    await studioCta.trigger('click')
+    await vi.waitFor(() => {
+      expect(redirectSpy).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_pro_to_studio_upgrade')
+    })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/learn/m3/billing/portal',
+      expect.objectContaining({ method: 'POST', credentials: 'same-origin' }),
+    )
+    // Must NEVER hit /api/learn/m3/billing/checkout for an existing paid-active subscriber!
+    expect(fetchSpy.mock.calls.some(call => call[0] === '/api/learn/m3/billing/checkout')).toBe(false)
+
+    // 2. Unmounting while a portal/checkout request is in flight suppresses any late externalRedirect
+    let resolveDeferred!: (response: Response) => void
+    const deferredPromise = new Promise<Response>((resolve) => {
+      resolveDeferred = resolve
+    })
+    fetchSpy.mockReturnValueOnce(deferredPromise)
+    redirectSpy.mockClear()
+
+    await studioCta.trigger('click')
+    wrapper.unmount()
+
+    resolveDeferred(new Response(JSON.stringify({
+      enabled: true,
+      portalUrl: 'https://billing.stripe.com/p/session/bps_late_after_unmount',
+    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(redirectSpy).not.toHaveBeenCalled()
+
+    fetchSpy.mockRestore()
+  })
+
+  it('P2 #6: exercises real useLearnDeepLinkQuery + CONVEX_INJECTION_KEY client watch subscriptions on /app/learn/create and /university (0 wasted subscriptions, clean disposal, clean error settling)', async () => {
+    interface CapturedSub {
+      fnName: string
+      args: unknown
+      onUpdate: (value: unknown) => void
+      onError: (err: Error) => void
+      unsubscribed: boolean
+      unsubscribe: ReturnType<typeof vi.fn>
+    }
+
+    const createFakeConvexClient = () => {
+      const subs: CapturedSub[] = []
+      const onUpdate = vi.fn((
+        queryRef: unknown,
+        args: unknown,
+        cb: (value: unknown) => void,
+        errCb: (err: Error) => void,
+      ) => {
+        const entry: CapturedSub = {
+          fnName: getFunctionName(queryRef as never),
+          args,
+          onUpdate: cb,
+          onError: errCb,
+          unsubscribed: false,
+          unsubscribe: vi.fn(),
+        }
+        entry.unsubscribe.mockImplementation(() => {
+          entry.unsubscribed = true
+        })
+        subs.push(entry)
+        return entry.unsubscribe
+      })
+      return { client: { onUpdate }, subs, onUpdate }
+    }
+
+    const OutcomeCanvasStub = {
+      name: 'LearnV2OutcomeCanvas',
+      props: ['draft'],
+      template: '<div data-testid="outcome-canvas-stub">{{ draft.outcome }}</div>',
+    }
+
+    // --- Part A: /app/learn/create ---
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_p2_6', name: 'Ada Lovelace' }
+    createAllowedState.value = true
+    createCheckingState.value = false
+
+    // 1. Ordinary /app/learn/create visit (no ?track=) -> ZERO subscriptions!
+    const ordinaryConvex = createFakeConvexClient()
+    const ordinaryWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?folderId=folder_1',
+      global: {
+        provide: { [CONVEX_INJECTION_KEY as symbol]: ordinaryConvex.client },
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(ordinaryConvex.onUpdate).not.toHaveBeenCalled()
+    ordinaryWrapper.unmount()
+
+    // 2. Denied learner even with valid ?track= -> ZERO subscriptions!
+    createAllowedState.value = false
+    const deniedConvex = createFakeConvexClient()
+    const deniedWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        provide: { [CONVEX_INJECTION_KEY as symbol]: deniedConvex.client },
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(deniedConvex.onUpdate).not.toHaveBeenCalled()
+    deniedWrapper.unmount()
+
+    // 3. Allowed learner with valid ?track=linear-algebra -> subscribes once, pending settles cleanly on onError, disposes cleanly on unmount!
+    createAllowedState.value = true
+    const createConvex = createFakeConvexClient()
+    const createWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        provide: { [CONVEX_INJECTION_KEY as symbol]: createConvex.client },
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(createConvex.subs).toHaveLength(1)
+    expect(createConvex.subs[0]!.fnName).toBe('learnM3StarterTracks:getPublicStarterTrackCatalog')
+    expect(createWrapper.find('[data-testid="starter-track-loading-status"]').exists()).toBe(true)
+
+    // Query error settles pending -> unavailable alert immediately!
+    createConvex.subs[0]!.onError(new Error('Catalog query transient failure'))
+    await nextTick()
+    expect(createWrapper.find('[data-testid="starter-track-loading-status"]').exists()).toBe(false)
+    expect(createWrapper.find('[data-testid="starter-track-unavailable-alert"]').exists()).toBe(true)
+
+    // Dropping access disposes the live subscription cleanly
+    createAllowedState.value = false
+    await nextTick()
+    expect(createConvex.subs[0]!.unsubscribed).toBe(true)
+    createWrapper.unmount()
+
+    // --- Part B: /university ---
+    billingFlags.enabled = true
+    authState.ready.value = true
+    authState.loggedIn.value = false
+    authState.user.value = null
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = false
+
+    const uniConvex = createFakeConvexClient()
+    const uniWrapper = await mountSuspended(UniversityPage, {
+      global: {
+        provide: { [CONVEX_INJECTION_KEY as symbol]: uniConvex.client },
+      },
+    })
+    await nextTick()
+
+    // Guest visitor: subscribes ONLY to public starter catalog; ZERO subscriptions to authenticated billing entitlement!
+    const billingSubsForGuest = uniConvex.subs.filter(s => s.fnName === 'learnM3Billing:getEffectiveBillingEntitlement')
+    const catalogSubs = uniConvex.subs.filter(s => s.fnName === 'learnM3StarterTracks:getPublicStarterTrackCatalog')
+    expect(catalogSubs).toHaveLength(1)
+    expect(billingSubsForGuest).toHaveLength(0)
+
+    // Catalog error settles pending -> 'unavailable' (fail-closed)
+    catalogSubs[0]!.onError(new Error('Public catalog offline'))
+    await nextTick()
+    expect(uniWrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('alert')
+    expect(uniWrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE)
+
+    // Catalog update restores resolved state
+    catalogSubs[0]!.onUpdate({ tracks: CLEAN_SERVER_TRACKS, checkedAt: 1_800_000_005_000 })
+    await nextTick()
+    expect(uniWrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(true)
+
+    // Signed-in DENIED learner STILL creates ZERO billing subscriptions!
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_denied_p2_6', name: 'Grace Hopper' }
+    learnAccessState.allowed.value = false
+    await nextTick()
+    expect(uniConvex.subs.filter(s => s.fnName === 'learnM3Billing:getEffectiveBillingEntitlement')).toHaveLength(0)
+
+    // Signed-in ALLOWED learner subscribes once to billing entitlement; pending locks CTAs until resolved or errored!
+    learnAccessState.allowed.value = true
+    await nextTick()
+    const billingSubs = uniConvex.subs.filter(s => s.fnName === 'learnM3Billing:getEffectiveBillingEntitlement')
+    expect(billingSubs).toHaveLength(1)
+    expect((uniWrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Billing query failure settles checkingBilling -> false (no infinite spinner/lock!)
+    billingSubs[0]!.onError(new Error('Billing query unavailable'))
+    await nextTick()
+    expect((uniWrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Billing query update hydrates Harness Pro tier
+    billingSubs[0]!.onUpdate({
+      enabled: true,
+      hasBillingProfile: true,
+      entitlement: {
+        effectiveTier: 'harness_pro',
+        isPaidActive: true,
+        billingInterval: 'monthly',
+        cancelAtPeriodEnd: false,
+      },
+      subscriptionSummary: { currentPeriodEndMs: 1_900_000_000_000 },
+    })
+    await nextTick()
+    expect(uniWrapper.get('[data-testid="header-learner-pill"]').text()).toBe('Grace Hopper · Harness Pro')
+
+    // Access drop disposes billing subscription cleanly; unmount disposes catalog subscription cleanly
+    learnAccessState.allowed.value = false
+    await nextTick()
+    expect(billingSubs[0]!.unsubscribed).toBe(true)
+
+    uniWrapper.unmount()
+    expect(catalogSubs[0]!.unsubscribed).toBe(true)
   })
 })

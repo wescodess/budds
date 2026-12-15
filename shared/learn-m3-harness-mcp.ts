@@ -282,6 +282,8 @@ export const M3_HARNESS_ERROR_CODES = Object.freeze([
   'revision_conflict',
   'preview_revision_mismatch',
   'local_lab_lane_unsupported',
+  'entitlement_required',
+  'subject_quota_exceeded',
   'capability_disabled',
   'not_found',
 ] as const)

@@ -232,4 +232,29 @@ describe('signed-out Void links', () => {
     await signIn(`/login?redirect=${encodeURIComponent('/api/mcp/oauth/token?client_id=m3cl_1')}`)
     expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
   })
+
+  it('preserves validated /app/learn/create?track=<slug> starter track redirects through /login and rejects malformed/extra-param redirects', async () => {
+    const validTrackRedirect = '/app/learn/create?track=linear-algebra'
+    const encodedLogin = `/login?redirect=${encodeURIComponent(validTrackRedirect)}`
+
+    await signIn(encodedLogin)
+    expect(execute).toHaveBeenCalledWith({
+      provider: 'google',
+      callbackURL: validTrackRedirect,
+      errorCallbackURL: `/login?${new URLSearchParams({ redirect: validTrackRedirect })}`,
+    })
+
+    // Rejects extra query params, malformed uppercase slugs, or bare /app/learn/create back to /app
+    for (const invalidTarget of [
+      '/app/learn/create',
+      '/app/learn/create?track=Linear_Algebra',
+      '/app/learn/create?track=linear-algebra&extra=1',
+      '/app/learn/create?track=linear-algebra#frag',
+      'https://evil.example/app/learn/create?track=linear-algebra',
+    ]) {
+      execute.mockReset()
+      await signIn(`/login?redirect=${encodeURIComponent(invalidTarget)}`)
+      expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
+    }
+  })
 })

@@ -85,6 +85,23 @@ export default definePilotRoute(async (event) => {
     })
   }
 
+  // Fail closed against duplicate subscription checkout when the learner already holds an active paid subscription.
+  // Upgrades (e.g., Harness Pro -> Studio), downgrades, and cancellations must flow through the billing portal.
+  const hasActivePaidSubscription = bridgeResult.data.isPaidActive
+    || bridgeResult.data.subscriptionStatus === 'active'
+    || bridgeResult.data.subscriptionStatus === 'trialing'
+    || (
+      bridgeResult.data.subscriptionStatus === 'canceled_at_period_end'
+      && bridgeResult.data.effectiveTier !== 'free'
+    )
+  if (hasActivePaidSubscription) {
+    throw createError({
+      statusCode: 409,
+      statusMessage: 'An active paid subscription already exists. Use the billing portal to upgrade, downgrade, or manage your plan.',
+      message: 'An active paid subscription already exists. Use the billing portal to upgrade, downgrade, or manage your plan.',
+    })
+  }
+
   // 6. Create Stripe Checkout Session bound to verified ownerUserId + existing customer (if any).
   const checkoutResult = await adapter.createCheckoutSession({
     ownerUserRef: String(ownerUserId),

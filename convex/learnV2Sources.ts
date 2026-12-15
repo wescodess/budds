@@ -7,6 +7,7 @@ import {
   hasSnapshotRightsKeys,
   hasStoredPublicSourceProvenance,
   isPhaseGSnapshotWithdrawn,
+  isTrackedCandidateSnapshotWithdrawn,
   latestObservation,
   loadPendingRightsSweeps,
   pinRollbackTransitionPublicAccess,
@@ -490,7 +491,7 @@ async function sourcePublicAccessAllowed(
   source: Doc<'learnSourceSnapshots'>,
   identity?: Doc<'learnSourceIdentities'> | null,
 ) {
-  if (source.status === 'candidate') return true
+  if (source.status === 'candidate') return !(await isTrackedCandidateSnapshotWithdrawn(ctx, source))
   if (identity?.origin === 'folder_document') return !source.publicAccess
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
   if (source.rightsStatus === 'prohibited') return false
@@ -641,10 +642,10 @@ const listSourceReviewRead = defineTeachingRead({
     }
     const page = []
     for (const { source, identity, reviewedObjectives } of metadata) {
-      const title = await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
+      const phaseGAccessAllowed = await sourcePublicAccessAllowed(ctx, source, identity)
+      const title = phaseGAccessAllowed ? await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed) : null
       const baseAvailable = !LEARN_MEASUREMENT_CAPABILITIES.responses ? await sourceBodyAvailable(ctx, userId, source._id, { allowUnaccepted: true }) : await privacyRead(ctx, userId, ['source-review-available', source._id], false,
         async scoped => teachingAllowed && await sourceBodyAvailable(scoped, userId, source._id, { allowUnaccepted: true }))
-      const phaseGAccessAllowed = await sourcePublicAccessAllowed(ctx, source, identity)
       const available = baseAvailable && phaseGAccessAllowed
       const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id, { allowUnaccepted: true }) : null
       const hasContent = available && source.rightsStatus === 'permitted' && excerpt?.rightsStatus === 'permitted'
@@ -656,16 +657,16 @@ const listSourceReviewRead = defineTeachingRead({
         ...sourceView(source, available, phaseGAccessAllowed),
         identity: {
           origin: identity.origin,
-          title: reviewTitle(title ?? undefined),
-          publisherDomain: !LEARN_MEASUREMENT_CAPABILITIES.responses || available ? reviewDomain(identity.publicLocator, source.publicLocator, identity.canonicalUrl) : null,
+          title: phaseGAccessAllowed ? reviewTitle(title ?? undefined) : null,
+          publisherDomain: phaseGAccessAllowed && (!LEARN_MEASUREMENT_CAPABILITIES.responses || available) ? reviewDomain(identity.publicLocator, source.publicLocator, identity.canonicalUrl) : null,
         },
         retrieval: {
-          status: effectiveStatus(source),
+          status: phaseGAccessAllowed ? effectiveStatus(source) : 'unavailable',
           fetchedAt: source.fetchedAt ?? null,
           evaluatedAt: source.evaluatedAt ?? null,
         },
         rights: {
-          status: source.rightsStatus ?? 'unknown',
+          status: phaseGAccessAllowed ? (source.rightsStatus ?? 'unknown') : 'prohibited',
           provenance: source.rightsProvenance ?? 'none',
           policyVersion: source.rightsPolicyVersion ?? null,
           access: !available

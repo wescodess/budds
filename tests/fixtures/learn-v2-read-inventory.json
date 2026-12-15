@@ -377,7 +377,15 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM3Billing.evaluateStudioCapabilityEntitlement",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM3Billing.getEffectiveBillingEntitlement",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM3Billing.getHostedTutorQuotaStatus",
     "handling": "summary_or_own_work"
   },
   {

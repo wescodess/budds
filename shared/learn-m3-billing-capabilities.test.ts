@@ -40,11 +40,12 @@ describe('shared/learn-m3-billing-capabilities (default-off parity lock)', () =>
 
     expect(Object.isFrozen(LEARN_M3_BILLING_OWNER_COLLECTIONS)).toBe(true)
     expect(LEARN_M3_BILLING_OWNER_COLLECTIONS).toEqual([
+      'learnM3BillingHostedTutorReservations',
       'learnM3BillingWebhookEvents',
       'learnM3BillingSubscriptions',
       'learnM3BillingCustomers',
     ])
-    expect(LEARN_M3_BILLING_COLLECTIONS).toHaveLength(3)
+    expect(LEARN_M3_BILLING_COLLECTIONS).toHaveLength(4)
 
     for (const table of LEARN_M3_BILLING_OWNER_COLLECTIONS) {
       expect(isLearnM3BillingOwnerCollection(table)).toBe(true)

@@ -492,7 +492,7 @@ export default definePilotRoute(async (event) => {
     }
 
     if (!consentContext.valid) {
-      setResponseStatus(event, 400)
+      setResponseStatus(event, consentContext.error === 'access_denied' ? 403 : 400)
       return {
         error: consentContext.error,
         error_description: sanitizeOAuthLogOrError(consentContext.errorDescription),

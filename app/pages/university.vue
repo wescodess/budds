@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '#convex/api'
-import type { M3BillingInterval } from '~~/shared/learn-m3-billing'
+import type { M3BillingInterval, M3BillingPlanTier } from '~~/shared/learn-m3-billing'
+import {
+  isLearnM3BillingEnabled,
+  isLearnM3StripeCheckoutEnabled,
+} from '~~/shared/learn-m3-billing-capabilities'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 import {
   PROSPECTUS_FLAGSHIP_SLUGS,
   formatLearnerDisplayLabel,
+  type ProspectusBillingEntitlementState,
   type ProspectusLearnAccessState,
   type ProspectusRouteTarget,
   type ProspectusTrackCardView,
@@ -32,6 +38,25 @@ type PublicStarterTrackCatalogResponse = {
   checkedAt: number
 }
 
+type EffectiveBillingEntitlementResponse =
+  | {
+    enabled: false
+    reason: 'm3_billing_disabled'
+  }
+  | {
+    enabled: true
+    hasBillingProfile: boolean
+    entitlement: {
+      effectiveTier: M3BillingPlanTier
+      isPaidActive: boolean
+      billingInterval: M3BillingInterval | null
+      cancelAtPeriodEnd: boolean
+    }
+    subscriptionSummary: {
+      currentPeriodEndMs: number | null
+    }
+  }
+
 function isValidTrackCardView(value: unknown): value is ProspectusTrackCardView {
   if (!value || typeof value !== 'object') return false
   const card = value as Record<string, unknown>
@@ -57,6 +82,17 @@ function isValidCatalogResponse(value: unknown): value is PublicStarterTrackCata
     && candidate.tracks.every(isValidTrackCardView)
 }
 
+function isValidBillingEntitlementResponse(value: unknown): value is Extract<EffectiveBillingEntitlementResponse, { enabled: true }> {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  if (candidate.enabled !== true || !candidate.entitlement || typeof candidate.entitlement !== 'object') return false
+  const entitlement = candidate.entitlement as Record<string, unknown>
+  return (
+    (entitlement.effectiveTier === 'free' || entitlement.effectiveTier === 'harness_pro' || entitlement.effectiveTier === 'studio')
+    && typeof entitlement.isPaidActive === 'boolean'
+  )
+}
+
 function createStarterTrackCatalogQuery() {
   if (!import.meta.client) {
     return {
@@ -66,7 +102,7 @@ function createStarterTrackCatalogQuery() {
     }
   }
   try {
-    return useConvexQuery(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {}, { ssr: false })
+    return useLearnDeepLinkQuery(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {}, { enabled: true })
   }
   catch (error) {
     return {
@@ -102,6 +138,64 @@ const learnAccessState = computed<ProspectusLearnAccessState>(() => {
 
 const isSignedIn = computed(() => learnAccessState.value === 'allowed')
 const checkingAccess = computed(() => learnAccessState.value === 'checking')
+
+const billingEnabled = computed(() => isLearnM3BillingEnabled() && isLearnM3StripeCheckoutEnabled())
+const billingQueryEnabled = computed(() => isLearnM3BillingEnabled() && learnAccessState.value === 'allowed')
+
+function createBillingEntitlementQuery() {
+  if (!import.meta.client || !isLearnM3BillingEnabled()) {
+    return {
+      data: ref<EffectiveBillingEntitlementResponse | null>(null),
+      pending: ref(false),
+      error: ref<unknown>(null),
+    }
+  }
+  try {
+    return useLearnDeepLinkQuery(
+      api.learnM3Billing.getEffectiveBillingEntitlement,
+      {},
+      { enabled: billingQueryEnabled },
+    )
+  }
+  catch (error) {
+    return {
+      data: ref<EffectiveBillingEntitlementResponse | null>(null),
+      pending: ref(false),
+      error: ref<unknown>(error),
+    }
+  }
+}
+
+const billingQuery = createBillingEntitlementQuery()
+
+const checkingBilling = computed(() => (
+  billingQueryEnabled.value
+  && !billingQuery.error?.value
+  && (billingQuery.pending?.value === true || billingQuery.data?.value === undefined)
+))
+
+const billingEntitlement = computed<ProspectusBillingEntitlementState | null>(() => {
+  if (!billingQueryEnabled.value) return null
+  const raw = billingQuery.data?.value
+  if (!isValidBillingEntitlementResponse(raw)) {
+    return {
+      effectiveTier: 'free',
+      isPaidActive: false,
+      hasBillingProfile: false,
+      billingInterval: null,
+      cancelAtPeriodEnd: false,
+      currentPeriodEndMs: null,
+    }
+  }
+  return {
+    effectiveTier: raw.entitlement.effectiveTier,
+    isPaidActive: raw.entitlement.isPaidActive,
+    hasBillingProfile: raw.hasBillingProfile === true,
+    billingInterval: raw.entitlement.billingInterval ?? null,
+    cancelAtPeriodEnd: raw.entitlement.cancelAtPeriodEnd === true,
+    currentPeriodEndMs: raw.subscriptionSummary?.currentPeriodEndMs ?? null,
+  }
+})
 
 const learnerLabel = computed(() =>
   ready.value === true && loggedIn.value === true ? formatLearnerDisplayLabel(user.value) : null,
@@ -161,6 +255,9 @@ async function handleNavigate(target: ProspectusRouteTarget) {
     :initial-billing-interval="initialBillingInterval"
     :initial-track-slug="initialTrackSlug"
     :theme-mode="renderedThemeMode"
+    :billing-enabled="billingEnabled"
+    :checking-billing="checkingBilling"
+    :billing-entitlement="billingEntitlement"
     @navigate="handleNavigate"
     @toggle-theme="toggleTheme"
   />

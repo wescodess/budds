@@ -157,7 +157,7 @@ export default definePilotRoute(async (event) => {
     const rawMessage = error instanceof Error ? error.message : 'Authorization consent failed'
     const sanitized = sanitizeOAuthLogOrError(rawMessage)
     const isConsentAccountMismatch = /OAuth consent account mismatch/i.test(sanitized)
-    const status = isConsentAccountMismatch || /Learn V2 access denied|Account deletion/i.test(sanitized)
+    const status = isConsentAccountMismatch || /Learn V2 access denied|Account deletion|subscription is required/i.test(sanitized)
       ? 403
       : /Unknown or inactive|Redirect URI|scopes|state|PKCE|Invalid/i.test(sanitized)
         ? 400
