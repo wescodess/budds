@@ -79,6 +79,12 @@ function isHarnessPreferencesEnabled(): boolean {
   return HAS_M3_HARNESS_CAPABILITIES && LEARN_M3_HARNESS_CAPABILITIES.harnessPreferences
 }
 
+function isCredentialMetadataEnabled(): boolean {
+  return HAS_M3_HARNESS_CAPABILITIES && (
+    LEARN_M3_HARNESS_CAPABILITIES.harnessPreferences || LEARN_M3_HARNESS_CAPABILITIES.byokVault
+  )
+}
+
 function disabledResponse() {
   return {
     enabled: false as const,
@@ -313,7 +319,10 @@ export async function drainM3HarnessForAccountDeletion(
   userId: Id<'users'>,
   batchSize: number = LEARN_M3_HARNESS_CLEANUP_BATCH_SIZE,
 ): Promise<{ deleted: number, hasMore: boolean }> {
-  const limit = Math.max(1, Math.min(M3_HARNESS_BOUNDED_LIMITS.maxCleanupBatchSize, Math.floor(batchSize)))
+  const normalizedBatchSize = Number.isFinite(batchSize)
+    ? Math.floor(batchSize)
+    : LEARN_M3_HARNESS_CLEANUP_BATCH_SIZE
+  const limit = Math.max(1, Math.min(M3_HARNESS_BOUNDED_LIMITS.maxCleanupBatchSize, normalizedBatchSize))
   let deleted = 0
   let hasMore = false
 
@@ -431,7 +440,7 @@ export const updateHarnessPreferences = mutation({
 export const listHarnessCredentialMetadata = query({
   args: {},
   handler: async (ctx) => {
-    if (!isHarnessPreferencesEnabled()) return disabledResponse()
+    if (!isCredentialMetadataEnabled()) return disabledResponse()
     await requireLearnV2QueryAccess(ctx)
     const owner = await assertNonTombstonedHarnessOwner(ctx)
     const rows = await readBoundedRows(
@@ -455,7 +464,7 @@ export const getHarnessCredentialMetadata = query({
     credentialId: v.id('learnM3HarnessCredentials'),
   },
   handler: async (ctx, args) => {
-    if (!isHarnessPreferencesEnabled()) return disabledResponse()
+    if (!isCredentialMetadataEnabled()) return disabledResponse()
     await requireLearnV2QueryAccess(ctx)
     const owner = await assertNonTombstonedHarnessOwner(ctx)
     const row = assertOwnedM3Record(owner._id, await ctx.db.get(args.credentialId))

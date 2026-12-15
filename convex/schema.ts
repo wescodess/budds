@@ -3408,7 +3408,12 @@ export default defineSchema({
     ),
     approvalDigest: v.string(),
     previewRevision: v.optional(v.number()),
-    lane: v.string(),
+    lane: v.union(
+      v.literal('web_open_weight'),
+      v.literal('budds_bridge'),
+      v.literal('remote_mcp'),
+      v.literal('byok_openrouter'),
+    ),
     action: v.string(),
     canonicalPayloadDigest: v.string(),
     status: v.union(
