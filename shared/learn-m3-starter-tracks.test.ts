@@ -135,7 +135,7 @@ describe('M3-8A flagship 10 starter tracks catalog integrity', () => {
   })
 })
 
-describe('Commercial license clearance fail-closed guards (Astra Spec Audit #2 Test #7)', () => {
+describe('Commercial license clearance fail-closed guards', () => {
   test.each([
     'CC-BY-NC',
     'CC-BY-NC-4.0',
@@ -209,10 +209,16 @@ describe('Commercial license clearance fail-closed guards (Astra Spec Audit #2 T
     const summaryContaminated = cloneTrack('python-programming')
     summaryContaminated.summary = 'Learn Python idioms from a by-sa textbook with noncommercial reuse rules for classroom learners.'
     expect(() => validateStarterTrackManifest(summaryContaminated)).toThrow(LearnInputValidationError)
+
+    for (const badEdition of ['CC BY-NC 4.0', 'AI training prohibited', '2nd ed. — no AI training permitted']) {
+      const editionContaminated = cloneTrack('python-programming')
+      ;((editionContaminated.sources as Array<Record<string, unknown>>)[0]!).edition = badEdition
+      expect(() => validateStarterTrackManifest(editionContaminated)).toThrow(LearnInputValidationError)
+    }
   })
 })
 
-describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed guards (Astra Spec Audit #2 Test #8)', () => {
+describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed guards', () => {
   test('rejects cyclic prerequisiteEdges, self-loops, duplicate edges, and dangling objective refs', () => {
     const directCycle = cloneTrack('python-programming')
     ;(directCycle.prerequisiteEdges as Array<Record<string, string>>).push({
@@ -383,7 +389,7 @@ describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed gu
   })
 })
 
-describe('Learn Standard #20 structural isolation guards (Astra Spec Audit #2 Test #9)', () => {
+describe('Learn Standard #20 structural isolation guards', () => {
   test.each([
     'rubric',
     'answerKey',
@@ -408,6 +414,26 @@ describe('Learn Standard #20 structural isolation guards (Astra Spec Audit #2 Te
     jsonEncodedLeaked.summary = `Overview payload: {"${forbiddenKey}": "hidden-check"} for study orientation.`
     expect(() => assertStarterTrackStandard20Clean(jsonEncodedLeaked)).toThrow(LearnInputValidationError)
     expect(() => validateStarterTrackManifest(jsonEncodedLeaked)).toThrow(LearnInputValidationError)
+  })
+
+  test('rejects multiword Learn #20 answer-key, grading-criteria, and correct-answer prose in public preview while preserving benign instructional prose', () => {
+    for (const leakingProse of [
+      'Answer key: B for the first question.',
+      'Grading criteria: award 5 points for recursion.',
+      'The correct answer is B.',
+      'Model answer: return memo[n] once base cases are computed.',
+    ]) {
+      const contaminated = cloneTrack('python-programming')
+      ;(contaminated.publicDemonstration as Record<string, unknown>).guidedPreviewNote = leakingProse
+      expect(() => validateStarterTrackManifest(contaminated)).toThrow(LearnInputValidationError)
+      expect(() => projectPublicStarterTrackPreview(contaminated as never)).toThrow(LearnInputValidationError)
+    }
+
+    const benign = cloneTrack('python-programming')
+    ;(benign.publicDemonstration as Record<string, unknown>).guidedPreviewNote = 'Compare two candidate approaches using clear evaluation criteria: clarity, edge-case coverage, and runtime.'
+    const validated = validateStarterTrackManifest(benign)
+    const preview = projectPublicStarterTrackPreview(validated)
+    expect(preview.publicDemonstration?.guidedPreviewNote).toContain('evaluation criteria:')
   })
 
   test('rejects Learn #20 leakage in publicPreview objects, circular references, and excessive nesting', () => {

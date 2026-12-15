@@ -285,7 +285,7 @@ const FORBIDDEN_LICENSE_OR_NC_METADATA_PATTERNS: ReadonlyArray<{ readonly label:
   { label: 'OpenStax-NC-SA-AI-Restricted', pattern: /\bopenstax\b/iu },
   {
     label: 'AI-LLM-Restriction',
-    pattern: /\b(?:no[\s-]*ai|no[\s-]*llm|llm[\s-]+restriction|ai[\s/-]*llm[\s-]+restriction|no[\s-]+generative[\s-]+ai|no[\s-]+llm[\s-]+ingestion|prohibit(?:s|ed)?\s+(?:ai|llm|generative\s+ai))\b/iu,
+    pattern: /\b(?:no[\s-]*ai|no[\s-]*llm|no[\s-]+ai[\s-]+training|not[\s-]+for[\s-]+ai[\s-]+training|ai[\s-]+training[\s-]+prohibited|llm[\s-]+restriction|ai[\s/-]*llm[\s-]+restriction|no[\s-]+generative[\s-]+ai|no[\s-]+llm[\s-]+ingestion|prohibit(?:s|ed)?\s+(?:ai(?:\s+training)?|llm|generative\s+ai))\b/iu,
   },
 ]
 
@@ -418,8 +418,8 @@ const UNQUOTED_COLON_PROSE_ALLOWLIST: ReadonlySet<string> = new Set(['criteria']
 // or unquoted `key: value` / `key=value` snippets inside string values.
 const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
-// Explicit Learn #20 grading/scoring schema identifiers that must never appear in public track prose.
-const FORBIDDEN_SCHEMA_IDENTIFIER_PROSE_RE = /\b(?:rubrics?|assessment[_.:-]?(?:rubric(?:[_.:-]?snapshot)?|contract|items?)|criterion[_.:-]?(?:results|weights)|criteria[_.:-]?keys|essential[_.:-]?criterion[_.:-]?keys|passing[_.:-]?score[_.:-]?percent|scoring[_.:-]?(?:thresholds?|binding|spec|prompt)|scorer[_.:-]?notes|held[_.:-]?out[_.:-]?(?:items?|prompts?|questions?|assessments?)|answer[_.:-]?keys?|rubric[_.:-]?(?:snapshot|criteria)|h4[_.:-]?worked[_.:-]?solution|weight[_.:-]?percent|all[_.:-]?essential[_.:-]?criteria[_.:-]?met)\b/iu
+// Explicit Learn #20 grading/scoring schema identifiers and answer-disclosure prose that must never appear in public track copy.
+const FORBIDDEN_SCHEMA_IDENTIFIER_PROSE_RE = /\b(?:rubrics?|assessment[_.:-]?(?:rubric(?:[_.:-]?snapshot)?|contract|items?)|criterion[\s_.:-]?(?:results|weights)|criteria[_.:-]?keys|essential[_.:-]?criterion[_.:-]?keys|passing[\s_.:-]?score[\s_.:-]?percent|(?:grading|scoring|rubric)[\s_.:-]+criteria|scoring[\s_.:-]?(?:thresholds?|binding|spec|prompt)|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|answer[\s_.:-]?keys?|solution[\s_.:-]+keys?|model[\s_.:-]+answers?|(?:the\s+)?correct\s+answers?\s+(?:is|are)|rubric[_.:-]?(?:snapshot|criteria)|h4[_.:-]?worked[_.:-]?solution|weight[_.:-]?percent|all[_.:-]?essential[_.:-]?criteria[_.:-]?met)\b/iu
 
 export interface StarterTrackStandard20Violation {
   readonly path: string
@@ -652,7 +652,7 @@ export const starterTrackSourceSchema = z.object({
     })
   }
 
-  for (const field of ['title', 'creator', 'publisher', 'publicLocator', 'attribution', 'copyrightNotice', 'modificationNotice'] as const) {
+  for (const field of ['title', 'creator', 'publisher', 'edition', 'publicLocator', 'attribution', 'copyrightNotice', 'modificationNotice'] as const) {
     const contradiction = detectForbiddenLicenseContradiction(source[field])
     if (contradiction) {
       ctx.addIssue({
