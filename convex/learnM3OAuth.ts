@@ -419,8 +419,8 @@ async function pruneOwnerStaleOAuthTokens(
 }
 
 /**
- * Bounded pruning of expired or revoked grants that have zero remaining tokens
- * so disconnected/expired connectors never permanently exhaust `maxOwnerGrants`.
+ * Prune tokenless revoked or expired grants. At capacity also reclaim tokenless
+ * grants whose refresh lifetime ended before their absolute grant expiry.
  */
 async function pruneOwnerStaleOAuthGrants(
   ctx: MutationCtx,
@@ -434,9 +434,10 @@ async function pruneOwnerStaleOAuthGrants(
   }
 
   const remainingGrants: Doc<'learnM3OAuthGrants'>[] = []
+  const atCapacity = ownerGrants.length >= M3_OAUTH_LIMITS.maxOwnerGrants
   for (const grant of ownerGrants) {
     const isInactiveGrant = grant.status === 'revoked' || grant.expiresAt <= now
-    if (isInactiveGrant && !grantIdsWithTokens.has(grant.grantId)) {
+    if ((isInactiveGrant || atCapacity) && !grantIdsWithTokens.has(grant.grantId)) {
       const leftover = await ctx.db
         .query('learnM3OAuthTokens')
         .withIndex('by_grant_id', q => q.eq('grantId', grant.grantId))
@@ -1017,7 +1018,7 @@ export const internalExchangeAuthorizationCode = internalMutation({
       }
     }
 
-    // Bounded pruning of stale tokens and tokenless expired/revoked grants BEFORE cap checks.
+    // Prune stale tokens before deciding which grants still occupy a slot.
     const { ownerGrants, remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now, {
       ensureNewTokenSlots: 2,
     })

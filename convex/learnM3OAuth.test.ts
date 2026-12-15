@@ -173,6 +173,7 @@ async function issueGrantPair(
   t: TestConvex<typeof schema>,
   identity: typeof USER_A,
   options: {
+    client?: Extract<Awaited<ReturnType<typeof registerClient>>, { ok: true }>
     profile?: 'chatgpt' | 'claude' | 'budds_bridge'
     redirectUri?: string
     scopes?: string[]
@@ -182,7 +183,7 @@ async function issueGrantPair(
   } = {},
 ) {
   const profile = options.profile ?? 'claude'
-  const registered = await registerClient(t, {
+  const registered = options.client ?? await registerClient(t, {
     profile,
     ...(options.scopes ? { allowedScopes: options.scopes } : {}),
   })
@@ -229,6 +230,34 @@ async function issueGrantPair(
     state,
     redirectUri,
   }
+}
+
+async function ownerCapacityFixture() {
+  const t = convexTest(schema, modules)
+  const ownerId = await seedOwner(t, USER_A)
+  const client = await registerClient(t)
+  if (!client.ok) throw new Error('Expected client registration')
+  let sequence = 0
+  const issue = async () => (await issueGrantPair(t, USER_A, { client, state: `capacity-state-${++sequence}` })).tokens
+  const rotate = async (refreshToken: string) => t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+    refreshTokenDigest: await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, refreshToken),
+    clientId: client.clientId,
+    resource: M3_OAUTH_CANONICAL_RESOURCE,
+  })
+  const tokens = () => t.run(ctx => ctx.db.query('learnM3OAuthTokens')
+    .withIndex('by_user', q => q.eq('userId', ownerId)).take(M3_OAUTH_LIMITS.maxOwnerTokens + 1))
+  const grants = () => t.run(ctx => ctx.db.query('learnM3OAuthGrants')
+    .withIndex('by_user', q => q.eq('userId', ownerId)).take(M3_OAUTH_LIMITS.maxOwnerGrants + 1))
+  const issueRotated = async (count: number) => {
+    for (let i = 0; i < count; i++) {
+      const pair = await issue()
+      expect((await rotate(pair.refreshToken)).ok).toBe(true)
+    }
+    const rows = await tokens()
+    expect(rows).toHaveLength(count * 3)
+    expect(new Set(rows.filter(row => row.status === 'rotated').map(row => row.grantId)).size).toBe(count)
+  }
+  return { issue, rotate, issueRotated, tokens, grants }
 }
 
 describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridge', () => {
@@ -1429,12 +1458,69 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     expect(await depth21Res.json()).toMatchObject({ error: 'max_nesting_depth_exceeded' })
   })
 
+  test('owner capacity protects one consumed refresh per grant plus a new token pair', () => {
+    const { maxOwnerGrants, maxOwnerTokens, maxRetainedConsumedRefreshTokensPerGrant } = M3_OAUTH_LIMITS
+    expect(maxRetainedConsumedRefreshTokensPerGrant).toBeGreaterThanOrEqual(1)
+    expect(maxOwnerTokens).toBeGreaterThanOrEqual(maxOwnerGrants * 3 + 2)
+  })
+
+  test('owner capacity admits the final exchange with every prior grant rotated once', async () => {
+    const { issue, issueRotated, grants, tokens } = await ownerCapacityFixture()
+    const prior = M3_OAUTH_LIMITS.maxOwnerGrants - 1
+    await issueRotated(prior)
+    const last = await issue()
+    expect(await grants()).toHaveLength(M3_OAUTH_LIMITS.maxOwnerGrants)
+    const rows = await tokens()
+    expect(rows).toHaveLength(prior * 3 + 2)
+    expect(rows.filter(row => row.grantId === last.grantId && row.status === 'active')).toHaveLength(2)
+    await expect(issue()).rejects.toThrow('Token exchange failed: invalid_grant')
+  })
+
+  test('owner capacity permits both first rotations at the grant limit and revokes only the replayed family', async () => {
+    const { issue, issueRotated, rotate, grants, tokens } = await ownerCapacityFixture()
+    const count = M3_OAUTH_LIMITS.maxOwnerGrants
+    await issueRotated(count - 2)
+    const first = await issue()
+    const second = await issue()
+    expect(await tokens()).toHaveLength((count - 2) * 3 + 4)
+    expect((await rotate(first.refreshToken)).ok).toBe(true)
+    expect((await rotate(second.refreshToken)).ok).toBe(true)
+    expect(await tokens()).toHaveLength(count * 3)
+    expect(await rotate(first.refreshToken)).toMatchObject({ ok: false, error: 'invalid_grant', familyRevoked: true })
+    const revoked = (await tokens()).filter(row => row.status === 'revoked')
+    expect(revoked).toHaveLength(3)
+    expect(revoked.every(row => row.grantId === first.grantId)).toBe(true)
+    expect((await grants()).filter(row => row.status === 'revoked').map(row => row.grantId)).toEqual([first.grantId])
+
+    await issue()
+    expect(await grants()).toHaveLength(count)
+    expect((await tokens()).some(row => row.grantId === first.grantId)).toBe(false)
+  })
+
+  test('owner capacity reclaims expired token families before the absolute grant expiry', async () => {
+    const { issue, rotate, grants, tokens } = await ownerCapacityFixture()
+    const stale = await issue()
+    vi.advanceTimersByTime(60_000)
+    for (let i = 1; i < M3_OAUTH_LIMITS.maxOwnerGrants; i++) await issue()
+    vi.advanceTimersByTime(M3_OAUTH_LIFETIMES_MS.refreshTokenTtlMs - 60_000)
+    const replacement = await issue()
+    const remaining = await grants()
+    expect(remaining).toHaveLength(M3_OAUTH_LIMITS.maxOwnerGrants)
+    expect(remaining.some(grant => grant.grantId === stale.grantId)).toBe(false)
+    expect((await rotate(replacement.refreshToken)).ok).toBe(true)
+
+    vi.advanceTimersByTime(M3_OAUTH_LIFETIMES_MS.grantAbsoluteTtlMs)
+    await issue()
+    expect(await grants()).toHaveLength(1)
+    expect(await tokens()).toHaveLength(2)
+  })
+
   test('[Tier 1 P1 #3] bounded rolling refresh history allows 70 consecutive rotations with <=6 rows, reuse detection intact, and guaranteed fresh re-authorization recovery', async () => {
     const t = convexTest(schema, modules)
     const userAId = await seedOwner(t, USER_A)
     const asA = t.withIdentity(USER_A)
 
-    // 1. Rotate one grant 70 consecutive times (well past the 64-row maxOwnerTokens boundary) -> ALL 70 succeed!
+    // 1. Rotate one grant 70 consecutive times, well beyond the per-grant history window.
     const issued = await issueGrantPair(t, USER_A, { profile: 'claude', deviceLabel: 'Long Study Session' })
     let currentRefresh = issued.tokens.refreshToken
     let currentAccess = issued.tokens.accessToken
@@ -1587,16 +1673,16 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     expect(finalCounts.tokens).toBeLessThanOrEqual(4)
     expect(finalCounts.transactions).toBeLessThanOrEqual(2)
 
-    // 3. Cap-pressure headroom fallback: even when 11 concurrent active grants fill all 64 owner token rows
-    // with consumed refresh tokens (10*6 + 1*4 = 64), fresh authorization + code exchange STILL succeeds cleanly
-    // by pruning oldest excess consumed refresh tokens down to >= 1 per active grant!
+    // Fill the owner cap with rolling history, forcing eviction during rotation and exchange.
+    const { maxOwnerTokens, maxRetainedConsumedRefreshTokensPerGrant } = M3_OAUTH_LIMITS
+    const pressureGrants = Math.ceil(maxOwnerTokens / (2 + maxRetainedConsumedRefreshTokensPerGrant))
     const userBId = await seedOwner(t, USER_B)
     const asB = t.withIdentity(USER_B)
     const capClient = await registerClient(t, { profile: 'claude', displayName: 'Cap Pressure Client' })
     if (!capClient.ok) throw new Error('Expected cap client registration')
     const grantLastRotatedDigests: Array<{ grantId: string, lastRotatedDigest: string }> = []
 
-    for (let g = 1; g <= 11; g++) {
+    for (let g = 1; g <= pressureGrants; g++) {
       vi.advanceTimersByTime(1000)
       const auth = await asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
         responseType: 'code',
@@ -1622,7 +1708,7 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
 
       let refresh = exchanged.refreshToken
       let lastRotatedDigest = ''
-      const rotations = g <= 10 ? 4 : 2
+      const rotations = maxRetainedConsumedRefreshTokensPerGrant
       for (let r = 1; r <= rotations; r++) {
         vi.advanceTimersByTime(1000)
         const digest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, refresh)
@@ -1639,35 +1725,39 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     }
 
     const beforeCapExchangeCount = await t.run(async ctx =>
-      (await ctx.db.query('learnM3OAuthTokens').withIndex('by_user', q => q.eq('userId', userBId)).take(100)).length,
+      (await ctx.db.query('learnM3OAuthTokens').withIndex('by_user', q => q.eq('userId', userBId)).take(maxOwnerTokens + 1)).length,
     )
     expect(beforeCapExchangeCount).toBe(M3_OAUTH_LIMITS.maxOwnerTokens)
 
-    // Fresh 12th authorization + code exchange right at the 64-row cap MUST succeed without deadlock!
+    // A new exchange needs two slots at the owner cap.
     vi.advanceTimersByTime(1000)
-    const auth12 = await asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+    const freshAuth = await asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
       responseType: 'code',
       clientId: capClient.clientId,
       redirectUri: capClient.redirectUris[0]!,
       resource: M3_OAUTH_CANONICAL_RESOURCE,
       codeChallenge: challenge,
       codeChallengeMethod: 'S256',
-      state: 'cap-pressure-grant-12-recovery',
+      state: 'cap-pressure-recovery',
       requestedScopes: ['budds.learn.read'],
-      sessionBinding: 'session-bind-cap-12',
+      sessionBinding: 'session-bind-cap-recovery',
     })
-    if (!auth12.enabled) throw new Error('Expected enabled auth #12')
-    const code12Digest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, auth12.authorizationCode)
-    const exchange12 = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
-      codeDigest: code12Digest,
+    if (!freshAuth.enabled) throw new Error('Expected enabled recovery auth')
+    const freshCodeDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, freshAuth.authorizationCode)
+    const freshExchange = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
+      codeDigest: freshCodeDigest,
       codeVerifier: TEST_PKCE_VERIFIER_A,
       clientId: capClient.clientId,
       redirectUri: capClient.redirectUris[0]!,
       resource: M3_OAUTH_CANONICAL_RESOURCE,
     })
-    expect(exchange12.ok, 'Fresh code exchange at 64-row cap must succeed').toBe(true)
+    expect(freshExchange.ok, 'Fresh code exchange at the owner cap must succeed').toBe(true)
 
-    // Every prior active grant still retains its newest consumed refresh token so reuse detection stays active!
+    const afterExchange = await t.run(ctx => ctx.db.query('learnM3OAuthTokens')
+      .withIndex('by_user', q => q.eq('userId', userBId)).take(maxOwnerTokens + 1))
+    expect(afterExchange).toHaveLength(maxOwnerTokens)
+    const retained = new Set(afterExchange.filter(row => row.status === 'rotated').map(row => row.tokenDigest))
+    expect(grantLastRotatedDigests.every(row => retained.has(row.lastRotatedDigest))).toBe(true)
     const grant1Reuse = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
       refreshTokenDigest: grantLastRotatedDigests[0]!.lastRotatedDigest,
       clientId: capClient.clientId,
