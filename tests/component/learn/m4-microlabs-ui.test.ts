@@ -527,6 +527,74 @@ describe('M4-03 Declarative Tier 2 Micro-Labs UI (Quiet Void Sheet)', () => {
       expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('ready')
       expect(liveRegion.text()).toBe('')
     })
+
+    it('keeps exposed controller state opaque and free of withdrawn, rejected, or disabled content (Invariants 1 & 2)', async () => {
+      const template = buildRightsDependentTemplate('T1', 'bfs-queue-traversal')
+      const fp = computeMicroLabTemplateFingerprint(template)
+      expect(fp).toMatch(/^mlfp_[0-9a-f]{32}$/)
+      expect(fp).not.toContain('Pop A from the front')
+      expect(fp).not.toContain('open-algorithms.example.org')
+
+      const wrapper = mountSheet({
+        template,
+        subjectTitle: 'Custom Algorithms Track',
+        checkingAccess: false,
+        withdrawnCanonicalUrls: [],
+      })
+
+      // 1. Rights withdrawal clears templateFingerprint and retains zero withdrawn captions/URLs in exposed controller
+      await wrapper.setProps({ checkingAccess: true })
+      await wrapper.setProps({
+        withdrawnCanonicalUrls: [template.sourceDependencies[0]!.canonicalUrl],
+      })
+      expect(wrapper.vm.controller.lifecycle.value).toBe('suppressed')
+      expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
+      const suppressedSnapshot = JSON.stringify({
+        fp: wrapper.vm.controller.templateFingerprint.value,
+        tpl: wrapper.vm.controller.projectedTemplate.value,
+        spec: wrapper.vm.controller.hydratedSpec.value,
+        evalState: wrapper.vm.controller.evaluation.value,
+        fallback: wrapper.vm.controller.accessibleFallback.value,
+        announcement: wrapper.vm.controller.liveAnnouncement.value,
+      })
+      expect(suppressedSnapshot).not.toContain('Pop A from the front')
+      expect(suppressedSnapshot).not.toContain('Open Algorithms Collective')
+      expect(suppressedSnapshot).not.toContain('open-algorithms.example.org')
+
+      // 2. Disable clears templateFingerprint AND resets safeSubjectTitle
+      await wrapper.setProps({ enabled: false })
+      expect(wrapper.vm.controller.lifecycle.value).toBe('disabled')
+      expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
+      expect(wrapper.vm.controller.safeSubjectTitle.value).not.toContain('Custom Algorithms Track')
+
+      // 3. Rejected #20 envelope leaves zero forbidden material in templateFingerprint or exposed controller
+      const tainted = cloneTemplate('quadratic-vertex-explorer')
+      tainted.summary = 'Internal rubricCriteria: SENTINEL_SECRET_RUBRIC_9931'
+      await wrapper.setProps({ enabled: true, checkingAccess: false, withdrawnCanonicalUrls: [], template: tainted })
+      expect(wrapper.vm.controller.lifecycle.value).toBe('unavailable')
+      expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
+      expect(JSON.stringify({
+        fp: wrapper.vm.controller.templateFingerprint.value,
+        tpl: wrapper.vm.controller.projectedTemplate.value,
+        spec: wrapper.vm.controller.hydratedSpec.value,
+        msg: wrapper.vm.controller.unavailableMessage.value,
+      })).not.toContain('SENTINEL_SECRET_RUBRIC_9931')
+    })
+
+    it('rejects split Learn Standard #20 disclosure across the subjectTitle-to-title display boundary', () => {
+      const splitAcrossSubject = cloneTemplate('quadratic-vertex-explorer')
+      splitAcrossSubject.title = 'is B for this exercise'
+      const wrapper = mountSheet({
+        template: splitAcrossSubject,
+        subjectTitle: 'The correct answer',
+        showBackAction: false,
+      })
+      expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wrapper.get('[data-testid="microlab-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wrapper.text()).not.toContain('The correct answer')
+      expect(wrapper.text()).not.toContain('is B for this exercise')
+      expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
+    })
   })
 
   describe('Learn Standard #20 Structural Isolation across primary, secondary, and split fields (G-03)', () => {

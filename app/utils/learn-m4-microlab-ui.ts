@@ -195,10 +195,33 @@ export function validateSecondaryDisplayText(
   return { ok: true, text: trimmed }
 }
 
+function computeOpaqueDigestHex(canonical: string): string {
+  // Deterministic 128-bit (4 x 32-bit) FNV/Avalanche digest: strictly opaque,
+  // zero raw input substrings retained, module-load-pure (no Node crypto).
+  let h1 = 0x811C9DC5
+  let h2 = 0x9E3779B9
+  let h3 = 0x243F6A88
+  let h4 = 0xB7E15162
+  for (let i = 0; i < canonical.length; i++) {
+    const code = canonical.charCodeAt(i)
+    h1 = Math.imul(h1 ^ code, 0x01000193)
+    h2 = Math.imul(h2 ^ (code + ((i & 0xFF) << 1)), 0x85EBCA6B)
+    h3 = Math.imul((h3 + code) ^ (h1 >>> 13), 0xC2B2AE35)
+    h4 = Math.imul(h4 ^ ((code << 7) ^ (h2 >>> 11) ^ i), 0x27D4EB2D)
+  }
+  const len = canonical.length
+  h1 = Math.imul(h1 ^ len, 0x85EBCA6B) >>> 0
+  h2 = Math.imul(h2 ^ (len << 3), 0xC2B2AE35) >>> 0
+  h3 = Math.imul(h3 ^ (h1 >>> 16), 0x01000193) >>> 0
+  h4 = Math.imul(h4 ^ (h2 >>> 15), 0x27D4EB2D) >>> 0
+  return `mlfp_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}${h3.toString(16).padStart(8, '0')}${h4.toString(16).padStart(8, '0')}`
+}
+
 /**
- * Produces a canonical, deterministic fingerprint over the FULL execution-relevant
- * template content (not just `labId`), so same-`labId` revisions trigger epoch
- * invalidation and clean rehydration while identical content preserves UI state.
+ * Produces a canonical, deterministic opaque content digest over the FULL
+ * execution-relevant template content (not just `labId`), so same-`labId`
+ * revisions trigger epoch invalidation and clean rehydration while retaining
+ * ZERO raw template strings, captions, or source attribution.
  */
 export function computeMicroLabTemplateFingerprint(input: unknown): string {
   const activeAncestors = new WeakSet<object>()
@@ -231,7 +254,7 @@ export function computeMicroLabTemplateFingerprint(input: unknown): string {
     }
   }
 
-  return canonicalize(input, 0)
+  return computeOpaqueDigestHex(canonicalize(input, 0))
 }
 
 export function normalizeWithdrawnUrlList(

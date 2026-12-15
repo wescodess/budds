@@ -23,6 +23,7 @@ import {
 } from '#shared/learn-m4-microlabs'
 import {
   MICROLAB_DEFAULT_SUBJECT_TITLE,
+  assertCombinedMicroLabStandard20Clean,
   clampMonteCarloSeed,
   clampMonteCarloTrials,
   computeMicroLabTemplateFingerprint,
@@ -208,6 +209,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
         controllerEpoch.value += 1
       }
       wipeAllClientState()
+      safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
       templateFingerprint.value = ''
       lastAppliedFingerprint = ''
       lifecycle.value = 'disabled'
@@ -224,6 +226,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
     if (!subjectCheck.ok) {
       controllerEpoch.value += 1
       wipeAllClientState()
+      safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
       templateFingerprint.value = ''
       lastAppliedFingerprint = ''
       lifecycle.value = 'unavailable'
@@ -241,7 +244,7 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
 
     // 2. Rights-withdrawal suppression ALWAYS fails closed immediately (even during pending access)
     if (projection.status === 'suppressed' && projection.template) {
-      const transitioning = lastLifecycle !== 'suppressed' || lastAppliedFingerprint !== nextFingerprint
+      const transitioning = lastLifecycle !== 'suppressed' || lastAppliedFingerprint !== ''
       if (transitioning) {
         controllerEpoch.value += 1
       }
@@ -251,8 +254,8 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
       withdrawnSourceCount.value = Math.max(1, projection.template.withdrawnSourceCount)
       unavailableReason.value = null
       unavailableMessage.value = null
-      templateFingerprint.value = nextFingerprint
-      lastAppliedFingerprint = nextFingerprint
+      templateFingerprint.value = ''
+      lastAppliedFingerprint = ''
       lifecycle.value = 'suppressed'
       if (transitioning && (lastLifecycle === 'ready' || lastLifecycle === 'pending_access')) {
         liveAnnouncement.value = MICROLAB_WITHDRAWN_SUPPRESSION_NOTICE
@@ -263,12 +266,13 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
 
     // 3. Rejected (#20 violation or malformed envelope) fails closed immediately
     if (projection.status === 'rejected') {
-      if (lastLifecycle !== 'unavailable' || lastAppliedFingerprint !== nextFingerprint) {
+      if (lastLifecycle !== 'unavailable' || lastAppliedFingerprint !== '') {
         controllerEpoch.value += 1
       }
       wipeAllClientState()
-      templateFingerprint.value = nextFingerprint
-      lastAppliedFingerprint = nextFingerprint
+      safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
+      templateFingerprint.value = ''
+      lastAppliedFingerprint = ''
       lifecycle.value = 'unavailable'
       unavailableReason.value = projection.unavailableReason ?? 'invalid_envelope'
       unavailableMessage.value = projection.message ?? 'This interactive lab could not be verified and has been withheld.'
@@ -286,6 +290,26 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
       lastAppliedFingerprint = ''
       lifecycle.value = checkingAccess ? 'pending_access' : 'empty'
       lastLifecycle = lifecycle.value
+      return
+    }
+
+    // 4b. Display-order combined #20 boundary check across subjectTitle -> title -> summary
+    try {
+      assertCombinedMicroLabStandard20Clean(
+        [safeSubjectTitle.value, projection.template.title, projection.template.summary],
+        'Micro-lab display heading boundary',
+      )
+    }
+    catch {
+      controllerEpoch.value += 1
+      wipeAllClientState()
+      safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
+      templateFingerprint.value = ''
+      lastAppliedFingerprint = ''
+      lifecycle.value = 'unavailable'
+      unavailableReason.value = 'disclosure_rejected'
+      unavailableMessage.value = 'This interactive lab could not be verified for safe display and has been withheld.'
+      lastLifecycle = 'unavailable'
       return
     }
 
@@ -335,8 +359,16 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
           ? '__empty__'
           : computeMicroLabTemplateFingerprint(rawTemplate)
       },
-      () => normalizeWithdrawnUrlList(options.withdrawnCanonicalUrls ? toValue(options.withdrawnCanonicalUrls) : undefined).join('\n'),
-      () => (options.subjectTitle ? toValue(options.subjectTitle) : undefined),
+      () => {
+        if (!toValue(options.enabled)) return '__disabled__'
+        const urls = normalizeWithdrawnUrlList(options.withdrawnCanonicalUrls ? toValue(options.withdrawnCanonicalUrls) : undefined)
+        return urls.length === 0 ? '' : computeMicroLabTemplateFingerprint(urls)
+      },
+      () => {
+        if (!toValue(options.enabled)) return '__disabled__'
+        const rawSubject = options.subjectTitle ? toValue(options.subjectTitle) : undefined
+        return rawSubject === undefined ? '' : computeMicroLabTemplateFingerprint(rawSubject)
+      },
     ],
     () => {
       syncControllerState()
