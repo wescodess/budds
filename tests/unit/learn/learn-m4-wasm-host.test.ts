@@ -3507,6 +3507,37 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
         },
         forbiddenSentinels: ['The correct', 'SENTINEL_SPLIT_8842'],
       },
+      {
+        label: 'split disclosure with preceding value sentinel when stderr falls past maxOutputBytes truncation budget',
+        outcome: {
+          status: 'completed',
+          stdout: `SENTINEL_PRE_TRUNC_VALUE_6193 ${'x'.repeat(20_000)} The correct`,
+          stderr: 'answer is B SENTINEL_POST_TRUNC_STDERR_4029',
+          tables: [],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['SENTINEL_PRE_TRUNC_VALUE_6193', 'SENTINEL_POST_TRUNC_STDERR_4029', 'The correct'],
+      },
+      {
+        label: 'tight-joined split disclosure across adjacent table cells dropped past maxTableRows truncation budget',
+        outcome: {
+          status: 'completed',
+          stdout: 'SENTINEL_TIGHT_SPLIT_7310',
+          stderr: '',
+          tables: [
+            {
+              name: 'res',
+              columns: ['a', 'b'],
+              rows: [
+                ...Array.from({ length: 105 }, (_, i) => [`row-${i}`, `val-${i}`]),
+                ['answer', 'Key: "choice-beta-two"'],
+              ],
+            },
+          ],
+          elapsedMs: 4,
+        },
+        forbiddenSentinels: ['SENTINEL_TIGHT_SPLIT_7310', 'choice-beta-two'],
+      },
     ]
 
     const defaultRegistry = createDefaultWasmSandboxDriverRegistry()
