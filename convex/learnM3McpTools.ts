@@ -2315,7 +2315,7 @@ async function loadSubmitAttemptAuthorityState(
   learningVoid: Doc<'learningVoids'>,
   objective: Doc<'learnObjectives'>,
   requestedProvenanceBasis: M3HarnessProvenanceTier | undefined,
-  includePromptAndEvidence: boolean,
+  includeEvidence: boolean,
 ) {
   const [
     objectiveSources,
@@ -2450,54 +2450,52 @@ async function loadSubmitAttemptAuthorityState(
   let promptText = objective.capability || objective.title
   const evidence: Array<{ readonly alias: string, readonly claim: string, readonly excerpt?: string }> = []
 
-  if (includePromptAndEvidence) {
-    if (pinnedContent) {
-      const blocks = await readBoundedRows(
-        takeCount => ctx.db
-          .query('sessionContentBlocks')
-          .withIndex('by_userId_and_sessionContentId_and_order', q =>
-            q.eq('userId', userId).eq('sessionContentId', pinnedContent._id))
-          .take(takeCount),
-        M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
-        'sessionContentBlocks',
-      )
-      const promptBlock = blocks.find(block =>
-        !hasStoredPilotScope(block)
-        && (
-          block.kind === 'independent_application_prompt'
-          || block.kind === 'independent_application'
-          || block.kind === 'assessment_prompt'
-          || block.caseRole === 'independent_application_b'
-        ),
-      )
-      if (promptBlock && typeof promptBlock.content === 'string' && promptBlock.content.trim().length > 0) {
-        promptText = promptBlock.content.trim().slice(0, 1_000)
-      }
+  if (pinnedContent) {
+    const blocks = await readBoundedRows(
+      takeCount => ctx.db
+        .query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', userId).eq('sessionContentId', pinnedContent._id))
+        .take(takeCount),
+      M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
+      'sessionContentBlocks',
+    )
+    const promptBlock = blocks.find(block =>
+      !hasStoredPilotScope(block)
+      && (
+        block.kind === 'independent_application_prompt'
+        || block.kind === 'independent_application'
+        || block.kind === 'assessment_prompt'
+        || block.caseRole === 'independent_application_b'
+      ),
+    )
+    if (promptBlock && typeof promptBlock.content === 'string' && promptBlock.content.trim().length > 0) {
+      promptText = promptBlock.content.trim().slice(0, 1_000)
     }
+  }
 
-    if (pinnedContentPublicAuthorityOk && liveCleanT0SnapshotIds.length > 0) {
-      for (const snapshotId of liveCleanT0SnapshotIds.slice(0, 4)) {
+  if (includeEvidence && pinnedContentPublicAuthorityOk && liveCleanT0SnapshotIds.length > 0) {
+    for (const snapshotId of liveCleanT0SnapshotIds.slice(0, 4)) {
+      if (evidence.length >= 6) break
+      const excerpts = await readBoundedRows(
+        takeCount => ctx.db
+          .query('learnSourceExcerpts')
+          .withIndex('by_userId_and_sourceSnapshotId', q =>
+            q.eq('userId', userId).eq('sourceSnapshotId', snapshotId))
+          .take(takeCount),
+        M3_MCP_TOOL_BOUNDED_LIMITS.maxExcerptsPerSnapshot,
+        'learnSourceExcerpts',
+      )
+      for (const row of excerpts) {
         if (evidence.length >= 6) break
-        const excerpts = await readBoundedRows(
-          takeCount => ctx.db
-            .query('learnSourceExcerpts')
-            .withIndex('by_userId_and_sourceSnapshotId', q =>
-              q.eq('userId', userId).eq('sourceSnapshotId', snapshotId))
-            .take(takeCount),
-          M3_MCP_TOOL_BOUNDED_LIMITS.maxExcerptsPerSnapshot,
-          'learnSourceExcerpts',
-        )
-        for (const row of excerpts) {
-          if (evidence.length >= 6) break
-          if (hasStoredPilotScope(row) || row.rightsStatus !== 'permitted') continue
-          const snippet = (row.excerpt ?? '').trim().slice(0, 600)
-          if (snippet.length === 0) continue
-          evidence.push({
-            alias: `S${evidence.length + 1}`,
-            claim: objective.capability || objective.title,
-            excerpt: snippet,
-          })
-        }
+        if (hasStoredPilotScope(row) || row.rightsStatus !== 'permitted') continue
+        const snippet = (row.excerpt ?? '').trim().slice(0, 600)
+        if (snippet.length === 0) continue
+        evidence.push({
+          alias: `S${evidence.length + 1}`,
+          claim: objective.capability || objective.title,
+          excerpt: snippet,
+        })
       }
     }
   }
@@ -2774,18 +2772,26 @@ export const internalSubmitAttempt = internalMutation({
       ? rubricEvaluation.serverScorePercent
       : Math.min(rubricEvaluation.serverScorePercent, LEARN_V2_MASTERY_THRESHOLD - 40)
     const allEssentialCriteriaMet = passedCheck && rubricEvaluation.allEssentialCriteriaMet
-    const awardsMastery = effectiveProvenance === 'T0'
+    const eligibleForT0MasteryCheck = effectiveProvenance === 'T0'
       && pinnedContentPublicAuthorityOk
       && attemptMode === 'independent'
-      && passedCheck
+    const awardsMastery = eligibleForT0MasteryCheck && passedCheck
     const satisfiesT0Mastery = awardsMastery
+    const hasVerifiedLearnerFailure = !labPassed
+      || rubricEvaluation.isNonAnswer
+      || (rubricEvaluation.hasVerifiedScorerVerdict && !rubricEvaluation.passed)
+    const scorerOrRubricUnavailable = !hasVerifiedLearnerFailure
+      && (
+        !rubricEvaluation.hasAuthoritativeRubric
+        || (!rubricEvaluation.isNonAnswer && labPassed && !rubricEvaluation.hasVerifiedScorerVerdict)
+      )
 
     const existingState: MasteryState = scopedMastery.record?.state ?? 'unseen'
     let nextMasteryState: MasteryState = existingState
     if (awardsMastery) {
       nextMasteryState = existingState === 'retained' ? 'retained' : 'independent'
     }
-    else if (effectiveProvenance === 'T0' && attemptMode === 'independent' && !passedCheck) {
+    else if (eligibleForT0MasteryCheck && hasVerifiedLearnerFailure) {
       nextMasteryState = 'needs_review'
     }
     else if (existingState === 'unseen') {
@@ -2793,19 +2799,34 @@ export const internalSubmitAttempt = internalMutation({
     }
 
     const timezone = session.timezone ?? budget.timezone ?? 'UTC'
-    const fsrsGrade: Fsrs7Grade = awardsMastery
-      ? FSRS7_GRADES.Good
-      : passedCheck
-        ? FSRS7_GRADES.Hard
-        : FSRS7_GRADES.Again
-    const { nextReviewAt, nextFsrs7ReviewDate } = await computeFsrs7NextReviewForObjective(
-      ctx,
-      userId,
-      objective._id,
-      fsrsGrade,
-      now,
-      timezone,
-    )
+    let nextReviewAt: number
+    let nextFsrs7ReviewDate: string
+    if (
+      !awardsMastery
+      && !hasVerifiedLearnerFailure
+      && scorerOrRubricUnavailable
+      && scopedMastery.record?.nextReviewAt !== undefined
+    ) {
+      nextReviewAt = scopedMastery.record.nextReviewAt
+      nextFsrs7ReviewDate = localDateAtInstant(nextReviewAt, timezone)
+    }
+    else {
+      const fsrsGrade: Fsrs7Grade = awardsMastery
+        ? FSRS7_GRADES.Good
+        : hasVerifiedLearnerFailure
+          ? FSRS7_GRADES.Again
+          : FSRS7_GRADES.Hard
+      const computedReview = await computeFsrs7NextReviewForObjective(
+        ctx,
+        userId,
+        objective._id,
+        fsrsGrade,
+        now,
+        timezone,
+      )
+      nextReviewAt = computedReview.nextReviewAt
+      nextFsrs7ReviewDate = computedReview.nextFsrs7ReviewDate
+    }
     const attemptLocalDate = localDateAtInstant(now, timezone)
 
     const nextSessionRevision = currentSessionRevision + 1
@@ -2817,24 +2838,24 @@ export const internalSubmitAttempt = internalMutation({
     })
 
     const misconceptionTags: string[] = []
-    if (!passedCheck) {
-      if (args.input.localLabSummary && args.input.localLabSummary.failedCount > 0) {
-        misconceptionTags.push('failing_local_lab_checks')
-      }
-      else if (!rubricEvaluation.hasAuthoritativeRubric) {
+    if (!labPassed) {
+      misconceptionTags.push('failing_local_lab_checks')
+    }
+    else if (rubricEvaluation.isNonAnswer) {
+      misconceptionTags.push('incomplete_explanation')
+    }
+    else if (rubricEvaluation.hasVerifiedScorerVerdict && !rubricEvaluation.passed) {
+      misconceptionTags.push('missing_essential_concepts')
+    }
+    else if (eligibleForT0MasteryCheck) {
+      if (!rubricEvaluation.hasAuthoritativeRubric) {
         misconceptionTags.push('assessment_rubric_unavailable')
-      }
-      else if (rubricEvaluation.isNonAnswer) {
-        misconceptionTags.push('incomplete_explanation')
       }
       else if (!rubricEvaluation.hasVerifiedScorerVerdict) {
         misconceptionTags.push('authoritative_scorer_unavailable')
       }
-      else {
-        misconceptionTags.push('missing_essential_concepts')
-      }
     }
-    else if (attemptMode === 'guided') {
+    if (attemptMode === 'guided') {
       misconceptionTags.push('requires_unassisted_check')
     }
 
@@ -2882,7 +2903,7 @@ export const internalSubmitAttempt = internalMutation({
                 }
               : {}),
           }
-        : (!nextStateQualifies && scopedMastery.record.readinessAttemptId !== undefined)
+        : (hasVerifiedLearnerFailure && !nextStateQualifies && scopedMastery.record.readinessAttemptId !== undefined)
             ? { readinessAttemptId: undefined }
             : {}
 
@@ -2903,7 +2924,7 @@ export const internalSubmitAttempt = internalMutation({
         objectiveId: objective._id,
         scopeKey: scopedMastery.scopeKey,
         state: nextMasteryState,
-        schedulingPriority: awardsMastery ? 'standard' : 'remediation',
+        schedulingPriority: awardsMastery ? 'standard' : hasVerifiedLearnerFailure ? 'remediation' : 'standard',
         recordRevision: 1,
         ...(awardsMastery
           ? {

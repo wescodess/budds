@@ -2,7 +2,12 @@ import type { ActionCtx } from '../_generated/server'
 import { internal } from '../_generated/api'
 import type { Id } from '../_generated/dataModel'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
-import { resolveCertifiedOpenWeightR5Pair } from '../../shared/learn-model-routing'
+import {
+  getLearnModelSlotPolicy,
+  isObservedLearnModelCompatibleWithRequested,
+  isReasoningCapableLearnModel,
+  resolveCertifiedOpenWeightR5Pair,
+} from '../../shared/learn-model-routing'
 import { isLearnM3RemoteMcpEnabled } from '../../shared/learn-m3-capabilities'
 import { serializeCompletionRequest } from '../../server/utils/ai-gateway'
 import {
@@ -339,10 +344,16 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
   }, timeoutMs)
 
   try {
+    const policy = getLearnModelSlotPolicy('R5_mastery_scorer')
     const requestParams = buildOpenWeightMasteryScoringRequest(
       certifiedPair.primaryModel,
       providerPayloadJson,
       controller.signal,
+      {
+        providerOrder: policy.providerOrder,
+        disableReasoning: policy.disableReasoning && isReasoningCapableLearnModel(certifiedPair.primaryModel),
+        maxPrice: policy.maxPricePer1M,
+      },
     )
     const requestBody = serializeCompletionRequest(requestParams)
     const maxRequestBytes = requestParams.maxRequestBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes
@@ -379,6 +390,12 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
       return undefined
     }
     const root = envelope as Record<string, unknown>
+    if (
+      typeof root.model !== 'string'
+      || !isObservedLearnModelCompatibleWithRequested(certifiedPair.primaryModel, root.model)
+    ) {
+      return undefined
+    }
     if (root.error !== undefined || !Array.isArray(root.choices) || root.choices.length !== 1) {
       return undefined
     }
