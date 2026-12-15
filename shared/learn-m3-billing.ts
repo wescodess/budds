@@ -227,7 +227,7 @@ export const M3_BILLING_PLAN_CATALOG: Readonly<Record<M3BillingPlanTier, M3Billi
     features: Object.freeze([
       `Unlimited active subjects (up to ${MAX_PORTFOLIO_SUBJECTS}-subject portfolio ceiling)`,
       '150 hosted open-weight tutor turns per day',
-      'All 4 BYO-AI lanes at $0 Budds LLM cost: Open-Weight Default, Local Companion / ACP Bridge, Remote MCP, and BYOK / OpenRouter OAuth',
+      'All 4 harness lanes: built-in Open-Weight Default plus Local Companion / ACP Bridge, Remote MCP, and BYOK / OpenRouter OAuth at $0 Budds LLM cost',
       'Unified cross-subject weekly scheduler, auto-reflow, and live Google Calendar 2-way sync',
       'Full Misconception Register, Weekly Reviews, and shareable Verified Academic Transcript',
     ]),

@@ -1063,5 +1063,103 @@ describe('server/utils/learn-m3-billing-stripe', () => {
         code: 'upstream_invalid_response',
       })
     })
+
+    it('rejects active/trialing subscription webhooks with invalid legacy or Basil item-level period timestamps (and falls back on empty invoice subscription)', () => {
+      const cfg = buildValidConfig()
+      const baseCreated = 1797300000
+
+      // 1. Legacy top-level negative current_period_end fails closed
+      const legacyInvalid = normalizeStripeWebhookEvent({
+        id: 'evt_sub_invalid_top',
+        type: 'customer.subscription.updated',
+        created: baseCreated,
+        data: {
+          object: {
+            id: 'sub_invalid_top',
+            customer: 'cus_invalid_top',
+            status: 'active',
+            cancel_at_period_end: false,
+            current_period_end: -1,
+            items: { data: [{ price: { id: TEST_PRICE_IDS.studioMonthly } }] },
+          },
+        },
+      }, cfg)
+      expect(legacyInvalid).toMatchObject({
+        ok: false,
+        code: 'webhook_payload_invalid',
+      })
+
+      // 2. Stripe Basil 2025-03-31 item-level negative current_period_end fails closed (never becomes open-ended paid entitlement)
+      const basilInvalid = normalizeStripeWebhookEvent({
+        id: 'evt_sub_invalid_basil',
+        type: 'customer.subscription.updated',
+        created: baseCreated,
+        data: {
+          object: {
+            id: 'sub_invalid_basil',
+            customer: 'cus_invalid_basil',
+            status: 'active',
+            cancel_at_period_end: false,
+            items: { data: [{ current_period_end: -1, price: { id: TEST_PRICE_IDS.studioMonthly } }] },
+          },
+        },
+      }, cfg)
+      expect(basilInvalid).toMatchObject({
+        ok: false,
+        code: 'webhook_payload_invalid',
+      })
+
+      // 3. Valid Basil item-level current_period_end succeeds and expires cleanly to Free at boundary
+      const basilValid = normalizeStripeWebhookEvent({
+        id: 'evt_sub_valid_basil',
+        type: 'customer.subscription.updated',
+        created: baseCreated,
+        data: {
+          object: {
+            id: 'sub_valid_basil',
+            customer: 'cus_valid_basil',
+            status: 'active',
+            cancel_at_period_end: false,
+            items: { data: [{ current_period_end: 1797386400, price: { id: TEST_PRICE_IDS.studioMonthly } }] },
+          },
+        },
+      }, cfg)
+      expect(basilValid.ok).toBe(true)
+      if (basilValid.ok) {
+        expect(basilValid.event.currentPeriodEndAt).toBe(1797386400 * 1000)
+        const expired = resolveEffectiveEntitlement({
+          nowMs: 1797386400 * 1000,
+          record: {
+            provider: basilValid.event.provider,
+            planTier: basilValid.event.planTier!,
+            billingInterval: basilValid.event.billingInterval,
+            status: basilValid.event.subscriptionStatus,
+            currentPeriodEndAt: basilValid.event.currentPeriodEndAt,
+          },
+        })
+        expect(expired.effectiveTier).toBe('free')
+        expect(expired.dailyHostedTutorTurns).toBe(25)
+      }
+
+      // 4. Empty string top-level invoice.subscription falls back to parent.subscription_details.subscription
+      const emptySubInvoice = normalizeStripeWebhookEvent({
+        id: 'evt_inv_empty_sub',
+        type: 'invoice.payment_failed',
+        created: baseCreated,
+        data: {
+          object: {
+            id: 'in_empty_sub',
+            customer: 'cus_inv_parent',
+            subscription: '',
+            parent: { subscription_details: { subscription: 'sub_from_parent_01' } },
+            lines: { data: [{ pricing: { price_details: { price: TEST_PRICE_IDS.harnessProMonthly } } }] },
+          },
+        },
+      }, cfg)
+      expect(emptySubInvoice.ok).toBe(true)
+      if (emptySubInvoice.ok) {
+        expect(emptySubInvoice.event.subscriptionRef).toBe('sub_from_parent_01')
+      }
+    })
   })
 })

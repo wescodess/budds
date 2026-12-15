@@ -1368,8 +1368,10 @@ export function normalizeStripeWebhookEvent(
 
       const stripeStatus = typeof obj.status === 'string' ? obj.status : ''
       const cancelAtPeriodEndRaw = obj.cancel_at_period_end === true
-      const currentPeriodEndAt = extractUnixSecondsToMs(obj.current_period_end)
-        ?? extractFirstItemPeriodEndMs(obj.items)
+      const hasRawTopPeriodEnd = obj.current_period_end !== undefined && obj.current_period_end !== null
+      const currentPeriodEndAt = hasRawTopPeriodEnd
+        ? extractUnixSecondsToMs(obj.current_period_end)
+        : extractFirstItemPeriodEndMs(obj.items)
 
       let subscriptionStatus: M3BillingSubscriptionStatus
       let cancelAtPeriodEnd = false
@@ -1392,6 +1394,14 @@ export function normalizeStripeWebhookEvent(
         revokedImmediately = false
       }
       else if (stripeStatus === 'active' || stripeStatus === 'trialing') {
+        if (currentPeriodEndAt === null) {
+          return makeWebhookFailure({
+            code: 'webhook_payload_invalid',
+            message: 'Stripe active or trialing subscription event requires a valid current_period_end timestamp',
+            eventId,
+            rawEventType,
+          })
+        }
         if (cancelAtPeriodEndRaw) {
           subscriptionStatus = 'canceled_at_period_end'
           cancelAtPeriodEnd = true
@@ -1655,7 +1665,8 @@ export function normalizeStripeWebhookEvent(
         eventType: 'invoice.payment_failed',
         occurredAt,
         customerRef: extractStripeId(obj.customer, STRIPE_CUSTOMER_ID_REGEX),
-        subscriptionRef: extractStripeId(obj.subscription ?? parentSub, STRIPE_SUBSCRIPTION_ID_REGEX),
+        subscriptionRef: extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
+          ?? extractStripeId(parentSub, STRIPE_SUBSCRIPTION_ID_REGEX),
         checkoutSessionRef: null,
         chargeRef: extractStripeId(obj.charge, STRIPE_CHARGE_ID_REGEX),
         paymentIntentRef: extractStripeId(obj.payment_intent, STRIPE_PAYMENT_INTENT_ID_REGEX),
