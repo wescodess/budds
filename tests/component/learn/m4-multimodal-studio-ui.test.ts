@@ -471,6 +471,11 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       const enabledRef = ref(true)
       const checkingRef = ref(false)
       const lectureRef = ref<unknown>(buildSampleAudioLecture('T0'))
+      let adapterSrc: string | null = null
+      const pauseMock = vi.fn()
+      const loadMock = vi.fn()
+      const playMock = vi.fn(() => Promise.resolve())
+
       const ctrl = useLearnM4MultimodalStudio({
         enabled: enabledRef,
         checkingAccess: checkingRef,
@@ -482,18 +487,30 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
         subjectTitle: 'Custom Probability Track',
         milestoneTitle: 'Custom Milestone Heading',
         nowMs: BASE_NOW_MS,
-        playbackTickMs: 100,
+        mediaAdapter: {
+          getSrc: () => adapterSrc,
+          setSrc: (src) => { adapterSrc = src },
+          setCurrentTime: vi.fn(),
+          setPlaybackRate: vi.fn(),
+          play: playMock,
+          pause: pauseMock,
+          load: loadMock,
+        },
       })
 
       ctrl.togglePlayback()
+      expect(playMock).toHaveBeenCalledTimes(1)
       expect(ctrl.isPlaying.value).toBe(true)
       expect(ctrl.templateFingerprint.value).toMatch(/^msfp_[0-9a-f]{32}$/)
       const epochBefore = ctrl.controllerEpoch.value
 
-      // Synchronous true -> false flip stops playback and wipes all hydrated state
+      // Synchronous true -> false flip stops playback, clears media source, and wipes all hydrated state
       enabledRef.value = false
       expect(ctrl.lifecycle.value).toBe('disabled')
       expect(ctrl.isPlaying.value).toBe(false)
+      expect(pauseMock).toHaveBeenCalled()
+      expect(loadMock).toHaveBeenCalled()
+      expect(adapterSrc).toBeNull()
       expect(ctrl.projectedLecture.value).toBeNull()
       expect(ctrl.projectedSlideGuide.value).toBeNull()
       expect(ctrl.projectedDrillDeck.value).toBeNull()
@@ -771,6 +788,45 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(swapAudioEl.getAttribute('src')).toBeNull()
       expect(swapWrapper.html()).not.toContain('media.budds.example.org')
       expect(swapWrapper.get('[data-testid="multimodal-audio-play"]').attributes('disabled')).toBeDefined()
+    })
+
+    it('disables playback without synthetic timer simulation when audioUrl is null while keeping synced transcript and chapters accessible (Invariant 4)', async () => {
+      vi.useFakeTimers()
+      const nullUrlLecture = buildSampleAudioLecture('T0')
+      nullUrlLecture.audioUrl = null
+
+      const wrapper = mountFolio({
+        audioLecture: nullUrlLecture,
+        audioChapters: buildSampleChapters(),
+        quotaInput: buildQuotaInput(),
+      })
+
+      expect(wrapper.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('ready')
+      expect(wrapper.vm.controller.quotaView.value.canPlayAudio).toBe(true)
+      expect(wrapper.vm.controller.authorizedAudioUrl.value).toBeNull()
+      expect(wrapper.vm.controller.audioPlaybackDisabled.value).toBe(true)
+
+      const audioEl = wrapper.get('[data-testid="multimodal-audio-element"]').element as HTMLAudioElement
+      expect(audioEl.getAttribute('src')).toBeNull()
+
+      const playBtn = wrapper.get('[data-testid="multimodal-audio-play"]')
+      expect(playBtn.attributes('disabled')).toBeDefined()
+      expect(playBtn.attributes('aria-disabled')).toBe('true')
+
+      // Attempting playback via click or controller does NOT start simulated playback or advance time
+      await playBtn.trigger('click')
+      wrapper.vm.controller.togglePlayback()
+      vi.advanceTimersByTime(5_000)
+
+      expect(wrapper.vm.controller.isPlaying.value).toBe(false)
+      expect(wrapper.vm.controller.currentSeconds.value).toBe(0)
+      expect(wrapper.vm.controller.liveAnnouncement.value).not.toContain('Playing audio brief')
+
+      // Synced transcript cues & chapter navigation remain fully accessible
+      await wrapper.get('[data-testid="multimodal-audio-cue-btn-2"]').trigger('click')
+      expect(wrapper.get('[data-testid="multimodal-audio-cue-2"]').attributes('data-active')).toBe('true')
+      expect(wrapper.get('[data-testid="multimodal-audio-time-readout"]').text()).toContain('01:45')
+      expect(wrapper.vm.controller.isPlaying.value).toBe(false)
     })
 
     it('synchronously pauses, strips src, and calls load() on <audio> across withdrawal, enabled=false, quota exceeded, mode switch, and rejected play() (Invariant 4)', async () => {

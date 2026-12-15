@@ -114,8 +114,6 @@ function isValidPlaybackRate(value: number): value is MultimodalPlaybackRate {
 }
 
 export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOptions) {
-  const playbackTickMs = Math.max(25, options.playbackTickMs ?? 1000)
-
   const controllerEpoch = ref(0)
   const templateFingerprint = ref<string>('')
   const lifecycle = ref<MultimodalStudioLifecycle>('disabled')
@@ -165,7 +163,6 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   const ratedCards = ref<Record<string, MultimodalDrillRatedEvent>>({})
   const lastRatingNote = ref('')
 
-  let playbackTimer: ReturnType<typeof setInterval> | null = null
   let boundAudioElement: HTMLAudioElement | null = null
   let boundElementAdapter: MultimodalAudioMediaAdapter | null = null
   let lastSyncedAudioSrc: string | null = null
@@ -271,10 +268,6 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
   function stopPlayback(stopOptions?: { readonly clearSrc?: boolean }): void {
     const wasPlaying = isPlaying.value
-    if (playbackTimer !== null) {
-      clearInterval(playbackTimer)
-      playbackTimer = null
-    }
     isPlaying.value = false
     teardownMedia(stopOptions?.clearSrc === true, wasPlaying)
   }
@@ -843,13 +836,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   // ---- Derived computed views ----
   const isEnabled = computed(() => lifecycle.value !== 'disabled')
   const controlsDisabled = computed(() => lifecycle.value !== 'ready')
-  const audioPlaybackDisabled = computed(() =>
-    lifecycle.value !== 'ready'
-    || activeMode.value !== 'audio'
-    || projectedLecture.value === null
-    || projectedLecture.value.availability !== 'available'
-    || !quotaView.value.canPlayAudio,
-  )
+  const audioPlaybackDisabled = computed(() => resolveAuthorizedAudioUrl() === null)
   const authorizedAudioUrl = computed<string | null>(() => resolveAuthorizedAudioUrl())
 
   const activeProvenanceMeta = computed<MultimodalProvenanceBadgeMeta>(() => {
@@ -939,58 +926,36 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     const capturedEpoch = controllerEpoch.value
     const src = resolveAuthorizedAudioUrl()
     const adapter = getActiveMediaAdapter()
+    if (!src || !adapter) return
 
     isPlaying.value = true
     liveAnnouncement.value = `Playing audio brief at ${playbackRate.value === 1 ? '1.0' : playbackRate.value}x speed.`
 
-    if (src && adapter) {
-      try {
-        adapter.setSrc(src)
-        lastSyncedAudioSrc = src
-        adapter.setPlaybackRate(playbackRate.value)
-        adapter.setCurrentTime(currentSeconds.value)
-        const playResult = adapter.play()
-        if (playResult && typeof (playResult as Promise<void>).then === 'function') {
-          void (playResult as Promise<void>).catch(() => {
-            if (
-              controllerEpoch.value !== capturedEpoch
-              || lifecycle.value !== 'ready'
-              || activeMode.value !== 'audio'
-              || !isPlaying.value
-            ) {
-              return
-            }
-            stopPlayback()
-            liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
-          })
-        }
+    try {
+      adapter.setSrc(src)
+      lastSyncedAudioSrc = src
+      adapter.setPlaybackRate(playbackRate.value)
+      adapter.setCurrentTime(currentSeconds.value)
+      const playResult = adapter.play()
+      if (playResult && typeof (playResult as Promise<void>).then === 'function') {
+        void (playResult as Promise<void>).catch(() => {
+          if (
+            controllerEpoch.value !== capturedEpoch
+            || lifecycle.value !== 'ready'
+            || activeMode.value !== 'audio'
+            || !isPlaying.value
+          ) {
+            return
+          }
+          stopPlayback()
+          liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
+        })
       }
-      catch {
-        stopPlayback()
-        liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
-      }
-      return
     }
-
-    playbackTimer = setInterval(() => {
-      if (
-        controllerEpoch.value !== capturedEpoch
-        || lifecycle.value !== 'ready'
-        || activeMode.value !== 'audio'
-        || audioPlaybackDisabled.value
-        || !projectedLecture.value
-      ) {
-        stopPlayback()
-        return
-      }
-      const maxSec = lectureDurationSeconds.value
-      const nextSec = Math.min(maxSec, currentSeconds.value + playbackRate.value)
-      currentSeconds.value = nextSec
-      if (nextSec >= maxSec) {
-        stopPlayback()
-        liveAnnouncement.value = 'Audio brief playback completed.'
-      }
-    }, playbackTickMs)
+    catch {
+      stopPlayback()
+      liveAnnouncement.value = 'Audio playback could not start in this browser. The synced transcript remains ready.'
+    }
   }
 
   function handleMediaTimeUpdate(rawSeconds: number): void {
