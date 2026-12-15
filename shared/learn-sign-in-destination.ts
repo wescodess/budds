@@ -48,3 +48,61 @@ export function validateLearnSignInDestination(value: unknown, inheritedHash = '
 
   return destination
 }
+
+const MCP_OAUTH_AUTHORIZE_PATH = '/api/mcp/oauth/authorize'
+const MCP_OAUTH_AUTHORIZE_ALLOWED_KEYS = new Set([
+  'client_id',
+  'redirect_uri',
+  'response_type',
+  'scope',
+  'code_challenge',
+  'code_challenge_method',
+  'state',
+  'resource',
+])
+const MCP_OAUTH_AUTHORIZE_REQUIRED_KEYS = [
+  'client_id',
+  'redirect_uri',
+  'response_type',
+  'scope',
+  'code_challenge',
+  'code_challenge_method',
+  'state',
+] as const
+
+export function validateMcpOAuthAuthorizeSignInDestination(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > MAX_DESTINATION_LENGTH) return
+  if (value.includes('#') || UNSAFE_RAW_CHARACTERS.test(value)) return
+
+  const queryStart = value.indexOf('?')
+  if (queryStart === -1) return
+
+  const path = value.slice(0, queryStart)
+  if (path !== MCP_OAUTH_AUTHORIZE_PATH || ENCODED_SLASH.test(path)) return
+
+  const suffix = value.slice(queryStart)
+  try {
+    if (!isSafeSuffix(suffix)) return
+  } catch {
+    return
+  }
+
+  const params = new URLSearchParams(suffix.slice(1))
+  const seenKeys = new Set<string>()
+  for (const [key, paramValue] of params.entries()) {
+    if (!MCP_OAUTH_AUTHORIZE_ALLOWED_KEYS.has(key) || seenKeys.has(key) || paramValue.length === 0) {
+      return
+    }
+    seenKeys.add(key)
+  }
+
+  for (const requiredKey of MCP_OAUTH_AUTHORIZE_REQUIRED_KEYS) {
+    if (!seenKeys.has(requiredKey)) return
+  }
+
+  if (params.get('response_type') !== 'code' || params.get('code_challenge_method') !== 'S256') {
+    return
+  }
+
+  return value
+}

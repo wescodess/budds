@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 const WORKER_MODULE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs'])
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*(['"])(\.\.?\/[^'"\r\n]+?\.(?:mjs|js|cjs))\1\s*\)/gu
-const STATIC_IMPORT_RE = /\b(?:from|import)\s+(['"])(\.\.?\/[^'"\r\n]+?\.(?:mjs|js|cjs))\1/gu
+const STATIC_IMPORT_RE = /\b(?:from|import)\s*(['"])(\.\.?\/[^'"\r\n]+?\.(?:mjs|js|cjs))\1/gu
 
 export const REQUIRED_DISCOVERY_CHUNK_SUFFIXES = Object.freeze([
   '.well-known/oauth-authorization-server.get.mjs',

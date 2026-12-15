@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { validateLearnSignInDestination } from './learn-sign-in-destination'
+import {
+  validateLearnSignInDestination,
+  validateMcpOAuthAuthorizeSignInDestination,
+} from './learn-sign-in-destination'
 
 describe('Learn sign-in destination validation', () => {
   it.each([
@@ -82,5 +85,33 @@ describe('Learn sign-in destination validation', () => {
     const maxLength = `${path}#${'x'.repeat(2048 - path.length - 1)}`
     expect(validateLearnSignInDestination(maxLength)).toBe(maxLength)
     expect(validateLearnSignInDestination(path, `#${'x'.repeat(2048)}`)).toBeUndefined()
+  })
+})
+
+describe('MCP OAuth authorize sign-in destination validation', () => {
+  const validAuthorizePath = '/api/mcp/oauth/authorize?client_id=m3cl_client_1234567890abcdef&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&response_type=code&scope=learn%3Aread&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_12345678&resource=https%3A%2F%2Fmcp.budds.app%2Fv1'
+
+  it('preserves canonical /api/mcp/oauth/authorize query destinations', () => {
+    expect(validateMcpOAuthAuthorizeSignInDestination(validAuthorizePath)).toBe(validAuthorizePath)
+  })
+
+  it.each([
+    undefined,
+    null,
+    '/api/mcp/oauth/authorize',
+    '/api/mcp/oauth/authorize?',
+    `${validAuthorizePath}#frag`,
+    `${validAuthorizePath}&extra=1`,
+    `${validAuthorizePath}&state=duplicate`,
+    validAuthorizePath.replace('response_type=code', 'response_type=token'),
+    validAuthorizePath.replace('code_challenge_method=S256', 'code_challenge_method=plain'),
+    validAuthorizePath.replace('&state=state_12345678', ''),
+    '/api/mcp/oauth/token?client_id=m3cl_1',
+    '/api/app/learn',
+    '//example.com/api/mcp/oauth/authorize?client_id=1',
+    '/api/mcp/oauth/authorize?client_id=1&redirect_uri=https%3A%2F%2Fclaude.ai%0A',
+    `/api/mcp/oauth/authorize?${'a=1&'.repeat(600)}`,
+  ])('rejects invalid or non-authorize destination %j', (candidate) => {
+    expect(validateMcpOAuthAuthorizeSignInDestination(candidate)).toBeUndefined()
   })
 })

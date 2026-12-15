@@ -29,6 +29,7 @@ function shouldRewriteRedirectPathname(pathname: string) {
     || pathname.startsWith('/login')
     || pathname.startsWith('/terms')
     || pathname.startsWith('/privacy')
+    || pathname === '/api/mcp/oauth/authorize'
 }
 
 function maybeRewriteLocation(location: string, {
