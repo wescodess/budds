@@ -4,11 +4,14 @@ import {
   buildCanonicalRelativeOAuthAuthorizePath,
   buildOAuthErrorRedirectUrl,
   computePkceS256Challenge,
+  decodeBase64Url,
+  encodeBase64Url,
   M3_MCP_SUPPORTED_METHODS,
   M3_OAUTH_CANONICAL_ISSUER,
   M3_OAUTH_CANONICAL_RESOURCE,
   m3McpJsonRpcRequestSchema,
   m3OAuthAuthorizeQuerySchema,
+  m3OAuthAuthorizeRequestSchema,
 } from './learn-m3-oauth-mcp'
 
 describe('M3 OAuth 2.1 GET query contract & MCP JSON-RPC notification contract', () => {
@@ -69,6 +72,37 @@ describe('M3 OAuth 2.1 GET query contract & MCP JSON-RPC notification contract',
     expect(m3OAuthAuthorizeQuerySchema.safeParse({ ...base, scope: 'budds.admin' }).success).toBe(false)
     expect(m3OAuthAuthorizeQuerySchema.safeParse({ ...base, response_type: 'token' }).success).toBe(false)
     expect(m3OAuthAuthorizeQuerySchema.safeParse({ ...base, unexpected: 'x' }).success).toBe(false)
+  })
+
+  test('requires a well-formed server-issued consent_token on POST authorize requests and round-trips base64url', async () => {
+    const challenge = await computePkceS256Challenge('shared-unit-pkce-verifier-22222222222222222222')
+    const validConsentToken = `m3ct_v1.${encodeBase64Url(new TextEncoder().encode('{"v":1,"ok":true}'))}.hmacv1_${'a'.repeat(64)}`
+    const basePost = {
+      response_type: 'code' as const,
+      client_id: 'm3cl_testclient00000000000000',
+      redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      code_challenge: challenge,
+      code_challenge_method: 'S256' as const,
+      state: 'state_token_0003',
+      scope: 'budds.learn.read',
+      consent_approved: true as const,
+      consent_token: validConsentToken,
+    }
+
+    expect(m3OAuthAuthorizeRequestSchema.safeParse(basePost).success).toBe(true)
+    const { consent_token: _missing, ...withoutToken } = basePost
+    expect(m3OAuthAuthorizeRequestSchema.safeParse(withoutToken).success).toBe(false)
+    expect(m3OAuthAuthorizeRequestSchema.safeParse({ ...basePost, consent_token: '' }).success).toBe(false)
+    expect(m3OAuthAuthorizeRequestSchema.safeParse({ ...basePost, consent_token: 'invalid-token' }).success).toBe(false)
+
+    const sampleBytes = new TextEncoder().encode('budds-oauth-consent-utf8-✓')
+    const encoded = encodeBase64Url(sampleBytes)
+    const decoded = decodeBase64Url(encoded)
+    expect(decoded).not.toBeNull()
+    expect(new TextDecoder().decode(decoded!)).toBe('budds-oauth-consent-utf8-✓')
+    expect(decodeBase64Url('not!valid+base64url')).toBeNull()
   })
 
   test('permits omitted id ONLY for MCP notifications/initialized while requiring id for all request methods', () => {

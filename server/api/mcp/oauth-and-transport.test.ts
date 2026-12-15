@@ -13,8 +13,10 @@ import {
 } from '../../../shared/learn-m3-harness-mcp'
 import {
   computePkceS256Challenge,
+  decodeBase64Url,
   M3_OAUTH_CANONICAL_ISSUER,
   M3_OAUTH_CANONICAL_RESOURCE,
+  M3_OAUTH_LIFETIMES_MS,
   M3_OAUTH_LIMITS,
 } from '../../../shared/learn-m3-oauth-mcp'
 import {
@@ -72,6 +74,35 @@ const USER_A = {
   tokenIdentifier: 'https://auth.example.com|nitro_m3_owner_a',
   name: 'Alice Nitro',
   email: 'alice.nitro@example.com',
+}
+
+const USER_B = {
+  tokenIdentifier: 'https://auth.example.com|nitro_m3_owner_b',
+  name: 'Bob Nitro',
+  email: 'bob.nitro@example.com',
+}
+
+interface ExtractedApprovePayload {
+  response_type: 'code'
+  client_id: string
+  redirect_uri: string
+  resource: string
+  issuer: string
+  code_challenge: string
+  code_challenge_method: 'S256'
+  state: string
+  scope: string
+  consent_approved: true
+  consent_token: string
+  device_label?: string
+}
+
+function extractApprovePayloadFromConsentHtml(html: string): ExtractedApprovePayload {
+  const match = /const cfg = (\{.*?\});/u.exec(html)
+  expect(match, 'Consent HTML must embed client cfg payload').not.toBeNull()
+  const parsed = JSON.parse(match![1]!) as { approvePayload: ExtractedApprovePayload }
+  expect(parsed.approvePayload.consent_token).toMatch(/^m3ct_v1\./u)
+  return parsed.approvePayload
 }
 
 function installH3Globals() {
@@ -302,21 +333,26 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
     const client = await regRes.json() as { client_id: string, redirect_uris: string[] }
     expect(client.client_id).toMatch(/^m3cl_/u)
 
-    // 3. Explicit authenticated browser consent (`POST /api/mcp/oauth/authorize`) with S256 PKCE.
+    // 3. Explicit authenticated browser consent (`GET` -> `POST /api/mcp/oauth/authorize`) with S256 PKCE.
     // First-party CSRF check: third-party connector origin & cross-site fetch must be rejected (403).
     const challenge = await computePkceS256Challenge(VERIFIER_A)
     const state = 'nitro-consent-state-0001'
+    const authorizeGetRes = await web(new Request(
+      `${SITE_URL}/api/mcp/oauth/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: client.redirect_uris[0]!,
+        scope: 'budds.learn.read budds.learn.write',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      }).toString()}`,
+      { method: 'GET', headers: { 'cf-connecting-ip': '198.51.100.2' } },
+    ))
+    expect(authorizeGetRes.status).toBe(200)
     const authorizePayload = JSON.stringify({
-      response_type: 'code',
-      client_id: client.client_id,
-      redirect_uri: client.redirect_uris[0]!,
-      resource: M3_OAUTH_CANONICAL_RESOURCE,
-      issuer: M3_OAUTH_CANONICAL_ISSUER,
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state,
-      scope: 'budds.learn.read budds.learn.write',
-      consent_approved: true,
+      ...extractApprovePayloadFromConsentHtml(await authorizeGetRes.text()),
       device_label: 'Claude Web',
     })
     const thirdPartyOriginAuth = await web(new Request(`${SITE_URL}/api/mcp/oauth/authorize`, {
@@ -812,18 +848,23 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
     const client = await regRes.json() as { client_id: string, redirect_uris: string[] }
 
     const challenge = await computePkceS256Challenge(VERIFIER_A)
-    const validAuthorizeBody = JSON.stringify({
-      response_type: 'code',
-      client_id: client.client_id,
-      redirect_uri: client.redirect_uris[0]!,
-      resource: M3_OAUTH_CANONICAL_RESOURCE,
-      issuer: M3_OAUTH_CANONICAL_ISSUER,
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 'hardening-csrf-state-0001',
-      scope: 'budds.learn.read budds.learn.write',
-      consent_approved: true,
-    })
+    const hardeningGetRes = await web(new Request(
+      `${SITE_URL}/api/mcp/oauth/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: client.redirect_uris[0]!,
+        scope: 'budds.learn.read budds.learn.write',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'hardening-csrf-state-0001',
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      }).toString()}`,
+      { method: 'GET', headers: { 'cf-connecting-ip': '198.51.100.43' } },
+    ))
+    expect(hardeningGetRes.status).toBe(200)
+    const validAuthorizeBody = JSON.stringify(
+      extractApprovePayloadFromConsentHtml(await hardeningGetRes.text()),
+    )
 
     // 4. Tier 1 P1 #2: Strict `firstPartyOnly` CSRF & Content-Type enforcement on `/api/mcp/oauth/authorize`.
     // 4a. Missing Origin -> 403, zero CORS header.
@@ -1142,7 +1183,8 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
     expect(nonceMatch2?.[1]).toBeTruthy()
     expect(nonceMatch2![1]).not.toBe(nonce1)
 
-    // 5. POST /api/mcp/oauth/authorize with `consent_approved: true`.
+    // 5. POST /api/mcp/oauth/authorize using the exact server-issued approvePayload from GET HTML.
+    const approvePayloadFromHtml = extractApprovePayloadFromConsentHtml(consentHtml1)
     const postAuthRes = await authWeb(new Request(asm.authorization_endpoint, {
       method: 'POST',
       headers: {
@@ -1151,18 +1193,7 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
         'sec-fetch-site': 'same-origin',
         'cf-connecting-ip': '198.51.100.83',
       },
-      body: JSON.stringify({
-        response_type: 'code',
-        client_id: registeredClient.client_id,
-        redirect_uri: registeredClient.redirect_uris[0]!,
-        resource: M3_OAUTH_CANONICAL_RESOURCE,
-        issuer: M3_OAUTH_CANONICAL_ISSUER,
-        code_challenge: challenge,
-        code_challenge_method: 'S256',
-        state,
-        scope: 'budds.learn.read budds.learn.write',
-        consent_approved: true,
-      }),
+      body: JSON.stringify(approvePayloadFromHtml),
     }))
     expect(postAuthRes.status).toBe(200)
     const authData = await postAuthRes.json() as { code: string, redirect_url: string }
@@ -1331,5 +1362,176 @@ describe('M3 PR 2: Nitro OAuth 2.1 Discovery/Endpoints & Authenticated Remote MC
     }))
     expect(revokedNotifRes.status).toBe(401)
     expect(revokedNotifRes.headers.get('www-authenticate')).toContain('invalid_token')
+  })
+
+  test('[PR #926 P1] OAuth consent account continuity & signed consent_token enforcement (cross-account 403, tampered/expired/missing/mismatched 400 with 0 Convex calls, same-learner 200)', async () => {
+    const t = convexTest(schema, convexModules)
+    const userAId = await seedUser(t, USER_A)
+    await seedUser(t, USER_B)
+    wireBridgeToConvex(t)
+
+    const unauthWeb = await mountAllHandlers()
+    const learnerAWeb = await mountAllHandlers(`synthetic-better-auth-session-a-${'0'.repeat(128)}`)
+    const learnerBWeb = await mountAllHandlers(`synthetic-better-auth-session-b-${'1'.repeat(128)}`)
+
+    const regRes = await unauthWeb(new Request(`${SITE_URL}/api/mcp/oauth/register`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'origin': 'https://claude.ai',
+        'cf-connecting-ip': '198.51.100.90',
+      },
+      body: JSON.stringify({
+        profile: 'claude',
+        client_name: 'Continuity Guard Client',
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+        scope: 'budds.learn.read budds.learn.write',
+      }),
+    }))
+    expect(regRes.status).toBe(201)
+    const registeredClient = await regRes.json() as { client_id: string, redirect_uris: string[] }
+
+    const challenge = await computePkceS256Challenge(VERIFIER_A)
+    const state = 'consent-continuity-state-0001'
+    const authorizeQuery = new URLSearchParams({
+      response_type: 'code',
+      client_id: registeredClient.client_id,
+      redirect_uri: registeredClient.redirect_uris[0]!,
+      scope: 'budds.learn.read',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+
+    // 1. Learner A renders GET /api/mcp/oauth/authorize and receives HTML with signed consent_token.
+    mockConvexOwner.client = t.withIdentity(USER_A)
+    const getConsentRes = await learnerAWeb(new Request(
+      `${SITE_URL}/api/mcp/oauth/authorize?${authorizeQuery.toString()}`,
+      { method: 'GET', headers: { 'cf-connecting-ip': '198.51.100.91' } },
+    ))
+    expect(getConsentRes.status).toBe(200)
+    const consentHtml = await getConsentRes.text()
+    expect(consentHtml).not.toContain(String(userAId))
+
+    const approvePayloadA = extractApprovePayloadFromConsentHtml(consentHtml)
+    const tokenParts = approvePayloadA.consent_token.split('.')
+    expect(tokenParts).toHaveLength(3)
+    const decodedPayloadBytes = decodeBase64Url(tokenParts[1]!)
+    expect(decodedPayloadBytes).not.toBeNull()
+    const decodedPayloadText = new TextDecoder().decode(decodedPayloadBytes!)
+    expect(decodedPayloadText).not.toContain(String(userAId))
+
+    // 2. Account-change continuity regression: browser switches to Learner B (entitled!) and submits Learner A's approvePayload -> 403 access_denied & 0 transactions!
+    mockConvexOwner.client = t.withIdentity(USER_B)
+    const crossAccountRes = await learnerBWeb(new Request(`${SITE_URL}/api/mcp/oauth/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'origin': SITE_URL,
+        'sec-fetch-site': 'same-origin',
+        'cf-connecting-ip': '198.51.100.92',
+      },
+      body: JSON.stringify(approvePayloadA),
+    }))
+    expect(crossAccountRes.status).toBe(403)
+    expect(crossAccountRes.headers.get('cache-control')).toBe('no-store')
+    const crossAccountBody = await crossAccountRes.json() as { error: string, error_description: string }
+    expect(crossAccountBody.error).toBe('access_denied')
+    expect(crossAccountBody.error_description).not.toContain(approvePayloadA.consent_token)
+    expect(crossAccountBody.error_description).not.toContain(String(userAId))
+
+    const txAfterCrossAccount = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
+    expect(txAfterCrossAccount).toHaveLength(0)
+
+    // 3. Missing, malformed, tampered, request-mismatched, and expired consent_token all fail closed (400) BEFORE Convex!
+    const learnerAClient = t.withIdentity(USER_A)
+    const mutationSpy = vi.spyOn(learnerAClient, 'mutation')
+    mockConvexOwner.client = learnerAClient
+
+    const postAsA = async (body: Record<string, unknown>, ip = '198.51.100.93') => {
+      return await learnerAWeb(new Request(`${SITE_URL}/api/mcp/oauth/authorize`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'origin': SITE_URL,
+          'sec-fetch-site': 'same-origin',
+          'cf-connecting-ip': ip,
+        },
+        body: JSON.stringify(body),
+      }))
+    }
+
+    // 3a. Missing consent_token
+    const { consent_token: _omitted, ...withoutConsentToken } = approvePayloadA
+    const missingTokenRes = await postAsA(withoutConsentToken)
+    expect(missingTokenRes.status).toBe(400)
+    expect(await missingTokenRes.json()).toMatchObject({ error: 'invalid_request' })
+
+    // 3b. Malformed consent_token
+    const malformedTokenRes = await postAsA({ ...approvePayloadA, consent_token: 'malformed-token-value' })
+    expect(malformedTokenRes.status).toBe(400)
+    expect(await malformedTokenRes.json()).toMatchObject({ error: 'invalid_request' })
+
+    // 3c. Tampered signature (flip last hex char)
+    const lastChar = approvePayloadA.consent_token.slice(-1)
+    const flippedLastChar = lastChar === '0' ? '1' : '0'
+    const tamperedSigToken = `${approvePayloadA.consent_token.slice(0, -1)}${flippedLastChar}`
+    const tamperedSigRes = await postAsA({ ...approvePayloadA, consent_token: tamperedSigToken })
+    expect(tamperedSigRes.status).toBe(400)
+    expect(await tamperedSigRes.json()).toMatchObject({ error: 'invalid_request' })
+
+    // 3d. Tampered payload (re-encoded payload with original signature)
+    const tamperedPayloadObj = {
+      ...JSON.parse(decodedPayloadText) as Record<string, unknown>,
+      ownerDigest: 'f'.repeat(64),
+    }
+    const tamperedEncodedPayload = Buffer.from(JSON.stringify(tamperedPayloadObj)).toString('base64url')
+    const tamperedPayloadToken = `${tokenParts[0]}.${tamperedEncodedPayload}.${tokenParts[2]}`
+    const tamperedPayloadRes = await postAsA({ ...approvePayloadA, consent_token: tamperedPayloadToken })
+    expect(tamperedPayloadRes.status).toBe(400)
+    expect(await tamperedPayloadRes.json()).toMatchObject({ error: 'invalid_request' })
+
+    // 3e. Request-mismatched parameters (escalated scope, altered state, altered PKCE challenge, altered redirect_uri)
+    const altChallenge = await computePkceS256Challenge(VERIFIER_WRONG)
+    for (const mutated of [
+      { ...approvePayloadA, scope: 'budds.learn.read budds.learn.write' },
+      { ...approvePayloadA, state: 'different-state-9999' },
+      { ...approvePayloadA, code_challenge: altChallenge },
+      { ...approvePayloadA, redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect' },
+    ]) {
+      const mismatchRes = await postAsA(mutated, '198.51.100.94')
+      expect(mismatchRes.status).toBe(400)
+      expect(await mismatchRes.json()).toMatchObject({ error: 'invalid_request' })
+    }
+
+    // 3f. Expired consent_token (advance past 10-minute TTL)
+    vi.setSystemTime(BASE_TIME + M3_OAUTH_LIFETIMES_MS.consentTokenTtlMs + 1)
+    const expiredRes = await postAsA(approvePayloadA, '198.51.100.95')
+    expect(expiredRes.status).toBe(400)
+    expect(await expiredRes.json()).toMatchObject({ error: 'invalid_request' })
+
+    expect(mutationSpy).not.toHaveBeenCalled()
+    const txAfterInvalid = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
+    expect(txAfterInvalid).toHaveLength(0)
+
+    // 4. Same-learner happy path: fresh GET as Learner A -> POST as Learner A succeeds (200) & persists 1 tx for Learner A!
+    const freshGetRes = await learnerAWeb(new Request(
+      `${SITE_URL}/api/mcp/oauth/authorize?${authorizeQuery.toString()}`,
+      { method: 'GET', headers: { 'cf-connecting-ip': '198.51.100.96' } },
+    ))
+    expect(freshGetRes.status).toBe(200)
+    const freshApprovePayloadA = extractApprovePayloadFromConsentHtml(await freshGetRes.text())
+
+    const sameLearnerPostRes = await postAsA(freshApprovePayloadA, '198.51.100.96')
+    expect(sameLearnerPostRes.status).toBe(200)
+    const sameLearnerBody = await sameLearnerPostRes.json() as { code: string, redirect_url: string, state: string }
+    expect(sameLearnerBody.code).toMatch(/^m3c_/u)
+    expect(sameLearnerBody.state).toBe(state)
+    expect(sameLearnerBody.redirect_url).toContain(`code=${encodeURIComponent(sameLearnerBody.code)}`)
+
+    const txAfterSuccess = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
+    expect(txAfterSuccess).toHaveLength(1)
+    expect(txAfterSuccess[0]!.userId).toBe(userAId)
   })
 })

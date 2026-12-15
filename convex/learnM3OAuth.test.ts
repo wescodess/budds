@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { ActionCtx } from './_generated/server'
+import { computeHarnessOAuthConsentOwnerDigest } from './learnM3OAuth'
 import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
 import schema from './schema'
 import { measuredModules, observeParityCase } from '../tests/fixtures/c4-off-parity/registration-parity'
@@ -1898,10 +1899,13 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
 
   test('[B1 Launch Gate] getHarnessOAuthConsentContext enforces off-mode +0 reads, Learn V2 access, client/redirect/scope authority, and bridge handles notifications/initialized as HTTP 202', async () => {
     const t = convexTest(schema, modules)
-    await seedOwner(t, USER_A, { entitled: true })
+    const userAId = await seedOwner(t, USER_A, { entitled: true })
     await seedOwner(t, USER_B, { entitled: false })
     const asA = t.withIdentity(USER_A)
     const asB = t.withIdentity(USER_B)
+    const expectedOwnerADigest = await computeHarnessOAuthConsentOwnerDigest(userAId)
+    expect(expectedOwnerADigest).toMatch(/^[a-f0-9]{64}$/u)
+    expect(expectedOwnerADigest).not.toContain(String(userAId))
 
     const regClient = await registerClient(t, {
       profile: 'claude',
@@ -1934,6 +1938,7 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       resource: M3_OAUTH_CANONICAL_RESOURCE,
       issuer: M3_OAUTH_CANONICAL_ISSUER,
       scopes: ['budds.learn.read'],
+      consentOwnerDigest: expectedOwnerADigest,
     })
 
     // 2. Unregistered client, mismatched redirect URI, and disallowed scope fail closed (`valid: false`).
@@ -2045,5 +2050,87 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     )
     expect(offObserved.cost.documents).toBe(0)
     expect(offObserved.cost.writes).toBe(0)
+  })
+
+  test('[PR #926 P1] createHarnessOAuthAuthorization enforces expectedConsentOwnerDigest fail-closed with zero transactions on mismatch', async () => {
+    const t = convexTest(schema, modules)
+    const userAId = await seedOwner(t, USER_A, { entitled: true })
+    await seedOwner(t, USER_B, { entitled: true })
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+
+    const regClient = await registerClient(t, {
+      profile: 'claude',
+      displayName: 'Claude Owner Continuity Client',
+      redirectUris: ['https://claude.ai/api/mcp/auth_callback'],
+      allowedScopes: ['budds.learn.read'],
+    })
+    if (!regClient.ok) throw new Error('Expected client registration')
+
+    const consentContextA = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+      clientId: regClient.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      requestedScopes: ['budds.learn.read'],
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(consentContextA.enabled && consentContextA.valid).toBe(true)
+    if (!consentContextA.enabled || !consentContextA.valid) {
+      throw new Error('Expected valid consent context for Learner A')
+    }
+
+    const challenge = await computePkceS256Challenge('convex-consent-continuity-verifier-0000000000000')
+
+    // 1. Learner B submitting Learner A's expectedConsentOwnerDigest throws & creates 0 rows!
+    await expect(asB.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+      responseType: 'code',
+      clientId: regClient.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'convex-owner-mismatch-0001',
+      requestedScopes: ['budds.learn.read'],
+      sessionBinding: 'session-binding-learner-b',
+      expectedConsentOwnerDigest: consentContextA.consentOwnerDigest,
+    })).rejects.toThrow(/OAuth consent account mismatch/i)
+
+    // 2. Malformed expectedConsentOwnerDigest throws & creates 0 rows!
+    await expect(asA.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+      responseType: 'code',
+      clientId: regClient.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'convex-owner-malformed-0001',
+      requestedScopes: ['budds.learn.read'],
+      sessionBinding: 'session-binding-learner-a',
+      expectedConsentOwnerDigest: 'not-a-sha256-digest',
+    })).rejects.toThrow(/Invalid expectedConsentOwnerDigest/i)
+
+    const txAfterRejections = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
+    expect(txAfterRejections).toHaveLength(0)
+
+    // 3. Learner A submitting Learner A's expectedConsentOwnerDigest succeeds and binds to userAId.
+    const okAuth = await asA.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+      responseType: 'code',
+      clientId: regClient.clientId,
+      redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'convex-owner-match-0001',
+      requestedScopes: ['budds.learn.read'],
+      sessionBinding: 'session-binding-learner-a',
+      expectedConsentOwnerDigest: consentContextA.consentOwnerDigest,
+    })
+    expect(okAuth.enabled).toBe(true)
+
+    const txAfterSuccess = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
+    expect(txAfterSuccess).toHaveLength(1)
+    expect(txAfterSuccess[0]!.userId).toBe(userAId)
   })
 })

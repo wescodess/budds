@@ -19,6 +19,7 @@ import {
   applyM3NoStoreHeaders,
   enforceM3RateLimit,
   extractClientIpKey,
+  issueM3OAuthConsentToken,
 } from '../../../utils/m3-mcp-transport'
 import { definePilotRoute } from '../../../utils/pilot-space-route'
 
@@ -125,6 +126,7 @@ function renderOAuthConsentHtml(input: {
     readonly state: string
     readonly scope: string
     readonly consent_approved: true
+    readonly consent_token: string
   }
   readonly denyRedirectUrl: string
 }): string {
@@ -497,6 +499,22 @@ export default definePilotRoute(async (event) => {
       }
     }
 
+    const issuedConsentToken = await issueM3OAuthConsentToken({
+      ownerDigest: consentContext.consentOwnerDigest,
+      clientId: consentContext.clientId,
+      redirectUri: consentContext.redirectUri,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      codeChallenge: parsed.data.code_challenge,
+      codeChallengeMethod: 'S256',
+      state: parsed.data.state,
+      scopes: consentContext.scopes,
+    })
+    if (!issuedConsentToken.ok) {
+      setResponseStatus(event, issuedConsentToken.status)
+      return issuedConsentToken.body
+    }
+
     const nonce = generateCspNonce()
     applyAuthorizeSecurityHeaders(
       event,
@@ -524,6 +542,7 @@ export default definePilotRoute(async (event) => {
         state: parsed.data.state,
         scope: consentContext.scopes.join(' '),
         consent_approved: true,
+        consent_token: issuedConsentToken.token,
       },
       denyRedirectUrl: buildOAuthErrorRedirectUrl(
         consentContext.redirectUri,

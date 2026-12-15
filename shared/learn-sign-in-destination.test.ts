@@ -89,7 +89,7 @@ describe('Learn sign-in destination validation', () => {
 })
 
 describe('MCP OAuth authorize sign-in destination validation', () => {
-  const validAuthorizePath = '/api/mcp/oauth/authorize?client_id=m3cl_client_1234567890abcdef&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&response_type=code&scope=learn%3Aread&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_12345678&resource=https%3A%2F%2Fmcp.budds.app%2Fv1'
+  const validAuthorizePath = '/api/mcp/oauth/authorize?client_id=m3cl_client_1234567890abcdef&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&response_type=code&scope=budds.learn.read&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_12345678&resource=https%3A%2F%2Fmcp.budds.app%2Fv1'
 
   it('preserves canonical /api/mcp/oauth/authorize query destinations', () => {
     expect(validateMcpOAuthAuthorizeSignInDestination(validAuthorizePath)).toBe(validAuthorizePath)
