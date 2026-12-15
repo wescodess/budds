@@ -14,11 +14,13 @@ import {
   buildMcpInitializeResult,
   buildMcpToolsList,
   buildWwwAuthenticateHeader,
+  hasValidInternalBridgeHeaders,
   M3_OAUTH_BRIDGE_PATH,
   M3_OAUTH_BRIDGE_SIGNATURE_HEADER,
   M3_OAUTH_BRIDGE_TIMESTAMP_HEADER,
   M3_OAUTH_LIMITS,
   m3InternalBridgePayloadSchema,
+  measureJsonNestingDepth,
   parseBoundedJsonBody,
   requiredScopeForMcpTool,
   sanitizeOAuthLogOrError,
@@ -94,6 +96,47 @@ function dispatchM3McpToolAdapter<T extends BuddsHarnessMcpToolName>(
   }
 }
 
+async function readBoundedWebRequestBytes(
+  request: Request,
+  maxBytes: number,
+): Promise<{ readonly ok: true, readonly bytes: Uint8Array } | { readonly ok: false }> {
+  if (!request.body) {
+    const buffer = await request.arrayBuffer()
+    if (buffer.byteLength > maxBytes) {
+      return { ok: false }
+    }
+    return { ok: true, bytes: new Uint8Array(buffer) }
+  }
+
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return { ok: false }
+      }
+      chunks.push(value)
+    }
+  }
+  finally {
+    reader.releaseLock()
+  }
+
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { ok: true, bytes: combined }
+}
+
 export async function handleM3McpBridgeHttpRequest(
   ctx: ActionCtx,
   request: Request,
@@ -103,27 +146,52 @@ export async function handleM3McpBridgeHttpRequest(
     return noStoreJsonResponse(404, { error: 'not_found', error_description: 'Not found' })
   }
 
-  // 2. Bounded body read before signature check & JSON parsing.
-  const rawBytes = new Uint8Array(await request.arrayBuffer())
-  if (rawBytes.byteLength > M3_OAUTH_LIMITS.maxRequestBytes) {
-    return noStoreJsonResponse(413, {
-      error: 'payload_too_large',
-      error_description: `Request exceeds maximum size of ${M3_OAUTH_LIMITS.maxRequestBytes} bytes`,
-    })
-  }
-  const rawBody = new TextDecoder().decode(rawBytes)
-
-  // 3. Dedicated internal bridge HMAC verification (prevents direct external calls).
+  // 2. Pre-body internal bridge header validation BEFORE reading any request body bytes.
   const bridgeSecret = process.env.M3_MCP_INTERNAL_BRIDGE_SECRET
   const timestamp = request.headers.get(M3_OAUTH_BRIDGE_TIMESTAMP_HEADER)
   const signature = request.headers.get(M3_OAUTH_BRIDGE_SIGNATURE_HEADER)
+  const now = Date.now()
+  if (!hasValidInternalBridgeHeaders(bridgeSecret, { timestamp, signature, now })) {
+    return noStoreJsonResponse(401, {
+      error: 'unauthorized_bridge',
+      error_description: 'Internal bridge authentication failed',
+    })
+  }
+
+  // 3. Reject declared Content-Length exceeding bridge byte cap BEFORE reading any body bytes.
+  const maxBridgeBytes = M3_OAUTH_LIMITS.maxBridgeRequestBytes
+  const contentLengthRaw = request.headers.get('content-length')
+  if (contentLengthRaw !== null) {
+    const trimmedLength = contentLengthRaw.trim()
+    if (trimmedLength.length > 0) {
+      const parsedLength = Number(trimmedLength)
+      if (Number.isFinite(parsedLength) && parsedLength > maxBridgeBytes) {
+        return noStoreJsonResponse(413, {
+          error: 'payload_too_large',
+          error_description: `Request exceeds maximum size of ${maxBridgeBytes} bytes`,
+        })
+      }
+    }
+  }
+
+  // 4. Streaming incremental body read capped at maxBridgeRequestBytes (cancels immediately on overflow).
+  const streamed = await readBoundedWebRequestBytes(request, maxBridgeBytes)
+  if (!streamed.ok) {
+    return noStoreJsonResponse(413, {
+      error: 'payload_too_large',
+      error_description: `Request exceeds maximum size of ${maxBridgeBytes} bytes`,
+    })
+  }
+  const rawBody = new TextDecoder().decode(streamed.bytes)
+
+  // 5. Dedicated internal bridge HMAC verification over canonical method/path/timestamp/body.
   const verifiedBridge = await verifyInternalBridgeRequest(bridgeSecret, {
     method: request.method,
     path: M3_OAUTH_BRIDGE_PATH,
     timestamp,
     signature,
     rawBody,
-    now: Date.now(),
+    now,
   })
   if (!verifiedBridge) {
     return noStoreJsonResponse(401, {
@@ -132,11 +200,11 @@ export async function handleM3McpBridgeHttpRequest(
     })
   }
 
-  // 4. Bounded JSON parse & nesting-depth verification.
+  // 6. Bounded JSON parse & nesting-depth verification (includes modest bridge envelope headroom).
   const parsedJson = parseBoundedJsonBody(
     rawBody,
-    M3_OAUTH_LIMITS.maxRequestBytes,
-    M3_OAUTH_LIMITS.maxJsonNestingDepth,
+    maxBridgeBytes,
+    M3_OAUTH_LIMITS.maxBridgeJsonNestingDepth,
   )
   if (!parsedJson.ok) {
     return noStoreJsonResponse(parsedJson.code === 'payload_too_large' ? 413 : 400, {
@@ -249,8 +317,15 @@ export async function handleM3McpBridgeHttpRequest(
       return noStoreJsonResponse(200, { revoked: revoked.revoked })
     }
 
-    // Operation: `mcp_rpc` — live, zero-cache bearer token verification on EVERY request.
+    // Operation: `mcp_rpc` — enforce inner RPC nesting depth and live, zero-cache bearer verification on EVERY request.
     const rpc = envelope.rpc
+    const innerDepthCheck = measureJsonNestingDepth(rpc, M3_OAUTH_LIMITS.maxJsonNestingDepth)
+    if (!innerDepthCheck.ok) {
+      return noStoreJsonResponse(400, {
+        error: 'max_nesting_depth_exceeded',
+        error_description: `JSON nesting depth exceeds maximum allowed depth of ${M3_OAUTH_LIMITS.maxJsonNestingDepth}`,
+      })
+    }
     const rpcId = rpc.id ?? null
     const rawToolName = rpc.method === 'tools/call' ? rpc.params?.name : undefined
     const rawToolArgs = rpc.method === 'tools/call' ? (rpc.params?.arguments ?? {}) : undefined
@@ -299,6 +374,22 @@ export async function handleM3McpBridgeHttpRequest(
       )
     }
 
+    // Learn Standard #12: scan the full `rpc.params` wrapper (including nested `arguments`) for forbidden caller-identity keys.
+    if (rpc.params !== undefined) {
+      const paramsIdentityViolations = detectForbiddenCallerIdentityKeys(rpc.params)
+      if (paramsIdentityViolations.length > 0) {
+        return noStoreJsonResponse(200, {
+          jsonrpc: '2.0',
+          id: rpcId,
+          error: {
+            code: -32602,
+            message: `Caller-supplied identity field rejected at ${paramsIdentityViolations[0]!.path} (Learn Standard #12)`,
+            data: { code: 'forbidden_identity_field' },
+          },
+        })
+      }
+    }
+
     if (rpc.method === 'initialize') {
       return noStoreJsonResponse(200, {
         jsonrpc: '2.0',
@@ -325,7 +416,7 @@ export async function handleM3McpBridgeHttpRequest(
       })
     }
 
-    // `tools/call`: strict tool manifest check -> Learn #12 identity rejection -> Zod schema check -> scope check -> PR 3 dispatch hook.
+    // `tools/call`: strict tool manifest check -> Zod schema check -> scope check -> PR 3 dispatch hook.
     if (!isBuddsMcpToolName(rawToolName)) {
       return noStoreJsonResponse(200, {
         jsonrpc: '2.0',
@@ -334,19 +425,6 @@ export async function handleM3McpBridgeHttpRequest(
           code: -32602,
           message: 'Unknown MCP tool name',
           data: { code: 'invalid_tool' },
-        },
-      })
-    }
-
-    const identityViolations = detectForbiddenCallerIdentityKeys(rawToolArgs)
-    if (identityViolations.length > 0) {
-      return noStoreJsonResponse(200, {
-        jsonrpc: '2.0',
-        id: rpcId,
-        error: {
-          code: -32602,
-          message: `Caller-supplied identity field rejected at ${identityViolations[0]!.path} (Learn Standard #12)`,
-          data: { code: 'forbidden_identity_field' },
         },
       })
     }

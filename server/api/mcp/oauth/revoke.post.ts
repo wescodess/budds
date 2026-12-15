@@ -26,8 +26,10 @@ export default definePilotRoute(async (event) => {
 
   applyM3NoStoreHeaders(event)
 
-  const originCheck = enforceM3OriginPolicy(event, { allowSiteOrigin: true })
-  if (!originCheck.ok) return originCheck.body
+  // Pre-screen unapproved origins BEFORE rate-limit & body read, but defer emitting
+  // `Access-Control-Allow-Origin` until Path 1 (first-party grant_id) vs Path 2 (RFC 7009 token) is resolved.
+  const originPreCheck = enforceM3OriginPolicy(event, { allowSiteOrigin: true, setCorsHeader: false })
+  if (!originPreCheck.ok) return originPreCheck.body
 
   const rateCheck = enforceM3RateLimit(event, 'oauth_revoke')
   if (!rateCheck.ok) return rateCheck.body
@@ -81,6 +83,9 @@ export default definePilotRoute(async (event) => {
     }
 
     // Path 2: RFC 7009 OAuth token revocation (`token` + `client_id`), digest-only over internal bridge.
+    const tokenOriginCheck = enforceM3OriginPolicy(event, { allowSiteOrigin: true })
+    if (!tokenOriginCheck.ok) return tokenOriginCheck.body
+
     const parsedToken = m3OAuthRevokeTokenRequestSchema.safeParse(bodyCheck.data)
     if (!parsedToken.success) {
       setResponseStatus(event, 400)
@@ -90,22 +95,19 @@ export default definePilotRoute(async (event) => {
       }
     }
 
+    // RFC 7009 §2.1: honor `token_type_hint` first, then extend lookup to the fallback token type.
+    const digestPurposes = parsedToken.data.token_type_hint === 'refresh_token'
+      ? [M3_OAUTH_DIGEST_PURPOSES.refreshToken, M3_OAUTH_DIGEST_PURPOSES.accessToken] as const
+      : [M3_OAUTH_DIGEST_PURPOSES.accessToken, M3_OAUTH_DIGEST_PURPOSES.refreshToken] as const
+
     const tokenDigests: string[] = []
-    if (parsedToken.data.token_type_hint !== 'refresh_token') {
-      const accessDigest = await computeM3TokenDigestFromEnv(M3_OAUTH_DIGEST_PURPOSES.accessToken, parsedToken.data.token)
-      if (!accessDigest.ok) {
-        setResponseStatus(event, accessDigest.status)
-        return accessDigest.body
+    for (const purpose of digestPurposes) {
+      const digestResult = await computeM3TokenDigestFromEnv(purpose, parsedToken.data.token)
+      if (!digestResult.ok) {
+        setResponseStatus(event, digestResult.status)
+        return digestResult.body
       }
-      tokenDigests.push(accessDigest.digest)
-    }
-    if (parsedToken.data.token_type_hint !== 'access_token') {
-      const refreshDigest = await computeM3TokenDigestFromEnv(M3_OAUTH_DIGEST_PURPOSES.refreshToken, parsedToken.data.token)
-      if (!refreshDigest.ok) {
-        setResponseStatus(event, refreshDigest.status)
-        return refreshDigest.body
-      }
-      tokenDigests.push(refreshDigest.digest)
+      tokenDigests.push(digestResult.digest)
     }
 
     const bridgeResult = await invokeConvexM3Bridge(event, {

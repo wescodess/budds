@@ -201,6 +201,152 @@ async function revokeGrantAndTokenFamilyAtomic(
   }
 }
 
+/**
+ * Bounded pruning of expired or terminal OAuth transactions for an owner so
+ * completed/expired authorization flows never permanently exhaust `maxOwnerTransactions`.
+ * Unexpired `pending` rows are never pruned.
+ */
+async function pruneOwnerExpiredOrTerminalTransactions(
+  ctx: MutationCtx,
+  ownerId: Id<'users'>,
+  now: number,
+): Promise<Doc<'learnM3OAuthTransactions'>[]> {
+  const rows = await readBoundedRows(
+    takeCount => ctx.db
+      .query('learnM3OAuthTransactions')
+      .withIndex('by_user', q => q.eq('userId', ownerId))
+      .take(takeCount),
+    M3_OAUTH_LIMITS.maxOwnerTransactions,
+    'learnM3OAuthTransactions',
+  )
+
+  const remaining: Doc<'learnM3OAuthTransactions'>[] = []
+  for (const tx of rows) {
+    if (tx.expiresAt <= now || tx.status === 'expired') {
+      await ctx.db.delete(tx._id)
+    }
+    else {
+      remaining.push(tx)
+    }
+  }
+
+  if (remaining.length >= M3_OAUTH_LIMITS.maxOwnerTransactions) {
+    const oldestTerminal = remaining
+      .filter(tx => tx.kind === 'mcp_authorize' && (tx.status === 'consumed' || tx.status === 'cancelled'))
+      .sort((a, b) => a.createdAt - b.createdAt)
+    const overflowCount = remaining.length - (M3_OAUTH_LIMITS.maxOwnerTransactions - 1)
+    const toDelete = new Set<Id<'learnM3OAuthTransactions'>>()
+    for (let i = 0; i < Math.min(overflowCount, oldestTerminal.length); i++) {
+      const victim = oldestTerminal[i]!
+      await ctx.db.delete(victim._id)
+      toDelete.add(victim._id)
+    }
+    if (toDelete.size > 0) {
+      return remaining.filter(tx => !toDelete.has(tx._id))
+    }
+  }
+
+  return remaining
+}
+
+/**
+ * Bounded pruning of stale owner OAuth tokens before checking `maxOwnerTokens`:
+ * - Deletes revoked, expired, or superseded `access` tokens (missing access
+ *   digest always fails closed with `401 invalid_token`; access tokens do not
+ *   require reuse lineage).
+ * - Deletes `refresh` tokens that are expired OR whose owning grant is revoked,
+ *   expired, or absent.
+ * - Retains unexpired consumed/rotated `refresh` tokens of *active* grants so
+ *   refresh-token reuse detection continues to revoke the entire family.
+ */
+async function pruneOwnerStaleOAuthTokens(
+  ctx: MutationCtx,
+  ownerId: Id<'users'>,
+  now: number,
+): Promise<{
+  readonly ownerGrants: Doc<'learnM3OAuthGrants'>[]
+  readonly remainingTokens: Doc<'learnM3OAuthTokens'>[]
+}> {
+  const ownerGrants = await readBoundedRows(
+    takeCount => ctx.db
+      .query('learnM3OAuthGrants')
+      .withIndex('by_user', q => q.eq('userId', ownerId))
+      .take(takeCount),
+    M3_OAUTH_LIMITS.maxOwnerGrants,
+    'learnM3OAuthGrants',
+  )
+  const grantById = new Map<string, Doc<'learnM3OAuthGrants'>>()
+  for (const grant of ownerGrants) {
+    grantById.set(grant.grantId, grant)
+  }
+
+  const ownerTokens = await readBoundedRows(
+    takeCount => ctx.db
+      .query('learnM3OAuthTokens')
+      .withIndex('by_user', q => q.eq('userId', ownerId))
+      .take(takeCount),
+    M3_OAUTH_LIMITS.maxOwnerTokens,
+    'learnM3OAuthTokens',
+  )
+
+  const remainingTokens: Doc<'learnM3OAuthTokens'>[] = []
+  for (const tok of ownerTokens) {
+    const owningGrant = grantById.get(tok.grantId)
+    const owningGrantInactive = !owningGrant || owningGrant.status !== 'active' || owningGrant.expiresAt <= now
+    const shouldPruneAccess = tok.tokenKind === 'access' && (
+      tok.status === 'revoked'
+      || tok.expiresAt <= now
+      || owningGrantInactive
+      || tok.generation !== owningGrant.generation
+    )
+    const shouldPruneRefresh = tok.tokenKind === 'refresh' && (
+      tok.expiresAt <= now
+      || owningGrantInactive
+    )
+    if (shouldPruneAccess || shouldPruneRefresh) {
+      await ctx.db.delete(tok._id)
+    }
+    else {
+      remainingTokens.push(tok)
+    }
+  }
+
+  return { ownerGrants, remainingTokens }
+}
+
+/**
+ * Bounded pruning of expired or revoked grants that have zero remaining tokens
+ * so disconnected/expired connectors never permanently exhaust `maxOwnerGrants`.
+ */
+async function pruneOwnerStaleOAuthGrants(
+  ctx: MutationCtx,
+  ownerGrants: readonly Doc<'learnM3OAuthGrants'>[],
+  remainingTokens: readonly Doc<'learnM3OAuthTokens'>[],
+  now: number,
+): Promise<Doc<'learnM3OAuthGrants'>[]> {
+  const grantIdsWithTokens = new Set<string>()
+  for (const tok of remainingTokens) {
+    grantIdsWithTokens.add(tok.grantId)
+  }
+
+  const remainingGrants: Doc<'learnM3OAuthGrants'>[] = []
+  for (const grant of ownerGrants) {
+    const isInactiveGrant = grant.status === 'revoked' || grant.expiresAt <= now
+    if (isInactiveGrant && !grantIdsWithTokens.has(grant.grantId)) {
+      const leftover = await ctx.db
+        .query('learnM3OAuthTokens')
+        .withIndex('by_grant_id', q => q.eq('grantId', grant.grantId))
+        .take(1)
+      if (leftover.length === 0) {
+        await ctx.db.delete(grant._id)
+        continue
+      }
+    }
+    remainingGrants.push(grant)
+  }
+  return remainingGrants
+}
+
 // ============================================================================
 // Public Authenticated Browser Consent, Grant Listing & Rollback-Safe Revocation
 // ============================================================================
@@ -287,14 +433,8 @@ export const createHarnessOAuthAuthorization = mutation({
       throw new M3HarnessAuthorityError('invalid_input', 'OAuth state has already been used')
     }
 
-    const existingOwnerTransactions = await readBoundedRows(
-      takeCount => ctx.db
-        .query('learnM3OAuthTransactions')
-        .withIndex('by_user', q => q.eq('userId', owner._id))
-        .take(takeCount),
-      M3_OAUTH_LIMITS.maxOwnerTransactions,
-      'learnM3OAuthTransactions',
-    )
+    const now = Date.now()
+    const existingOwnerTransactions = await pruneOwnerExpiredOrTerminalTransactions(ctx, owner._id, now)
     if (existingOwnerTransactions.length >= M3_OAUTH_LIMITS.maxOwnerTransactions) {
       throw new M3HarnessAuthorityError(
         'bounded_query_overflow',
@@ -321,7 +461,6 @@ export const createHarnessOAuthAuthorization = mutation({
     // Atomically mark owner BEFORE writing any M3 owner-scoped row (G-05).
     await markUserHasM3HarnessRecords(ctx, owner._id)
 
-    const now = Date.now()
     const expiresAt = now + M3_OAUTH_LIFETIMES_MS.authCodeTtlMs
     await ctx.db.insert('learnM3OAuthTransactions', {
       userId: owner._id,
@@ -392,14 +531,22 @@ export const revokeHarnessOAuthGrant = mutation({
     reason: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireLearnV2MutationAccess(ctx)
-    const owner = await assertNonTombstonedHarnessOwner(ctx)
+    let observedOwner: Doc<'users'> | null = null
+    await requireLearnV2MutationAccess(ctx, (user) => {
+      observedOwner = user
+    })
 
     const remoteMcpEnabled = isLearnM3RemoteMcpEnabled()
-    if (owner.hasM3HarnessRecords !== true) {
+    const callerRow = observedOwner as Doc<'users'> | null
+    if (!callerRow || callerRow.hasM3HarnessRecords !== true) {
+      // Off-mode short-circuit BEFORE `assertNonTombstonedHarnessOwner` so ordinary
+      // accounts incur zero `learnM3*` reads (including `learnM3HarnessPreferences`).
       if (!remoteMcpEnabled) return remoteMcpDisabledResponse()
+      await assertNonTombstonedHarnessOwner(ctx)
       throw new M3HarnessAuthorityError('resource_access_denied', NON_DISCLOSING_DENIAL)
     }
+
+    const owner = await assertNonTombstonedHarnessOwner(ctx, callerRow._id)
 
     if (!isValidGrantId(args.grantId)) {
       throw new M3HarnessAuthorityError('resource_access_denied', NON_DISCLOSING_DENIAL)
@@ -766,15 +913,9 @@ export const internalExchangeAuthorizationCode = internalMutation({
       }
     }
 
-    // Bounded owner grant and token caps.
-    const existingGrants = await readBoundedRows(
-      takeCount => ctx.db
-        .query('learnM3OAuthGrants')
-        .withIndex('by_user', q => q.eq('userId', owner._id))
-        .take(takeCount),
-      M3_OAUTH_LIMITS.maxOwnerGrants,
-      'learnM3OAuthGrants',
-    )
+    // Bounded pruning of stale tokens and tokenless expired/revoked grants BEFORE cap checks.
+    const { ownerGrants, remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now)
+    const existingGrants = await pruneOwnerStaleOAuthGrants(ctx, ownerGrants, remainingTokens, now)
     if (existingGrants.length >= M3_OAUTH_LIMITS.maxOwnerGrants) {
       return {
         ok: false as const,
@@ -783,15 +924,7 @@ export const internalExchangeAuthorizationCode = internalMutation({
       }
     }
 
-    const existingTokens = await readBoundedRows(
-      takeCount => ctx.db
-        .query('learnM3OAuthTokens')
-        .withIndex('by_user', q => q.eq('userId', owner._id))
-        .take(takeCount),
-      M3_OAUTH_LIMITS.maxOwnerTokens,
-      'learnM3OAuthTokens',
-    )
-    if (existingTokens.length + 2 > M3_OAUTH_LIMITS.maxOwnerTokens) {
+    if (remainingTokens.length + 2 > M3_OAUTH_LIMITS.maxOwnerTokens) {
       return {
         ok: false as const,
         error: 'invalid_grant' as const,
@@ -1063,29 +1196,9 @@ export const internalRotateRefreshToken = internalMutation({
       }
     }
 
-    const existingTokens = await readBoundedRows(
-      takeCount => ctx.db
-        .query('learnM3OAuthTokens')
-        .withIndex('by_user', q => q.eq('userId', owner._id))
-        .take(takeCount),
-      M3_OAUTH_LIMITS.maxOwnerTokens,
-      'learnM3OAuthTokens',
-    )
-    if (existingTokens.length + 2 > M3_OAUTH_LIMITS.maxOwnerTokens) {
-      return {
-        ok: false as const,
-        error: 'invalid_grant' as const,
-        errorDescription: 'Token rotation lineage cap reached; re-authorization required',
-        familyRevoked: false as const,
-      }
-    }
-
-    // Atomically mark old refresh token rotated (retained through family expiry for reuse detection),
-    // revoke prior active access tokens in the same grant, bump generation, and mint successor pair.
-    await ctx.db.patch(token._id, {
-      status: 'rotated',
-      consumedAt: now,
-    })
+    // Bounded pruning of expired/revoked tokens BEFORE checking `maxOwnerTokens`.
+    // Unexpired consumed refresh tokens of active grants stay retained for reuse detection.
+    const { remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now)
 
     const grantTokens = await readBoundedRows(
       takeCount => ctx.db
@@ -1095,13 +1208,27 @@ export const internalRotateRefreshToken = internalMutation({
       M3_OAUTH_LIMITS.maxTokensPerRevocationScan,
       'learnM3OAuthTokens.by_grant_id',
     )
-    for (const prior of grantTokens) {
-      if (prior.tokenKind === 'access' && prior.status === 'active') {
-        await ctx.db.patch(prior._id, {
-          status: 'revoked',
-          revokedAt: now,
-        })
+    const supersededAccessTokens = grantTokens.filter(prior => prior.tokenKind === 'access')
+
+    if (remainingTokens.length - supersededAccessTokens.length + 2 > M3_OAUTH_LIMITS.maxOwnerTokens) {
+      return {
+        ok: false as const,
+        error: 'invalid_grant' as const,
+        errorDescription: 'Token rotation lineage cap reached; re-authorization required',
+        familyRevoked: false as const,
       }
+    }
+
+    // Atomically mark old refresh token rotated (retained through family expiry for reuse detection),
+    // delete superseded access tokens in the same grant (missing access digest fails closed with 401),
+    // bump generation, and mint successor pair.
+    await ctx.db.patch(token._id, {
+      status: 'rotated',
+      consumedAt: now,
+    })
+
+    for (const prior of supersededAccessTokens) {
+      await ctx.db.delete(prior._id)
     }
 
     const nextGeneration = grant.generation + 1
@@ -1207,6 +1334,7 @@ export const internalRevokeByTokenDigest = internalMutation({
           reason: 'oauth_token_revoked',
         })
         revokedCount += outcome.revokedTokenCount + (outcome.grantRevoked ? 1 : 0)
+        break
       }
       else if (token.status !== 'revoked') {
         await ctx.db.patch(token._id, {
@@ -1214,7 +1342,9 @@ export const internalRevokeByTokenDigest = internalMutation({
           revokedAt: now,
         })
         revokedCount += 1
+        break
       }
+      break
     }
 
     return {
@@ -1330,6 +1460,7 @@ export const internalVerifyBearerAccessToken = internalQuery({
         error: 'OAuth client is suspended or unavailable',
       }
     }
+    const client = clientRows[0]!
 
     let owner: Doc<'users'>
     try {
@@ -1354,7 +1485,10 @@ export const internalVerifyBearerAccessToken = internalQuery({
     }
 
     if (args.requiredScopes && args.requiredScopes.length > 0) {
-      if (!areScopesSubset(args.requiredScopes, grant.scopes)) {
+      if (
+        !areScopesSubset(args.requiredScopes, grant.scopes)
+        || !areScopesSubset(args.requiredScopes, client.allowedScopes)
+      ) {
         return {
           ok: false as const,
           code: 'insufficient_scope' as const,
@@ -1365,6 +1499,8 @@ export const internalVerifyBearerAccessToken = internalQuery({
       }
     }
 
+    const effectiveScopes = grant.scopes.filter(scope => client.allowedScopes.includes(scope))
+
     return {
       ok: true as const,
       ownerUserId: owner._id,
@@ -1372,7 +1508,7 @@ export const internalVerifyBearerAccessToken = internalQuery({
       clientId: grant.clientId,
       lane: grant.lane,
       audience: grant.audience,
-      scopes: [...grant.scopes],
+      scopes: effectiveScopes,
       generation: grant.generation,
     }
   },

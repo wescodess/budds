@@ -30,6 +30,17 @@ export default definePilotRoute(async (event) => {
   const originCheck = enforceM3OriginPolicy(event, { allowSiteOrigin: true, firstPartyOnly: true })
   if (!originCheck.ok) return originCheck.body
 
+  // Require application/json Content-Type to block CORS-simple form/text CSRF submissions.
+  const rawContentType = getRequestHeader(event, 'content-type') ?? ''
+  const mediaType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (mediaType !== 'application/json') {
+    setResponseStatus(event, 415)
+    return {
+      error: 'unsupported_media_type',
+      error_description: 'Content-Type must be application/json',
+    }
+  }
+
   // Browser consent requires an authenticated Better Auth Convex session token.
   const convexToken = event.context.convexToken as string | undefined
   if (!convexToken) {

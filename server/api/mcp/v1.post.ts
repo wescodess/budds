@@ -2,7 +2,7 @@ import { isLearnM3RemoteMcpEnabled } from '../../../shared/learn-m3-capabilities
 import {
   buildWwwAuthenticateHeader,
   isCanonicalOAuthResource,
-  isValidOpaqueBearerSyntax,
+  isValidOpaqueAccessTokenSyntax,
   M3_OAUTH_CANONICAL_RESOURCE,
   M3_OAUTH_DIGEST_PURPOSES,
   m3McpJsonRpcRequestSchema,
@@ -51,9 +51,9 @@ export default definePilotRoute(async (event) => {
     }
   }
 
-  // 5. Mandatory `Authorization: Bearer <opaque_token>` on EVERY request (zero cache).
+  // 5. Mandatory `Authorization: Bearer <m3a_...>` on EVERY request (zero cache; short-circuit non-access prefixes).
   const bearerToken = extractBearerToken(getRequestHeader(event, 'authorization'))
-  if (!bearerToken || !isValidOpaqueBearerSyntax(bearerToken)) {
+  if (!bearerToken || !isValidOpaqueAccessTokenSyntax(bearerToken)) {
     setResponseHeader(
       event,
       'WWW-Authenticate',

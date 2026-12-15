@@ -73,7 +73,10 @@ export const M3_OAUTH_LIMITS = Object.freeze({
   codeChallengeExactChars: 43,
   minSigningSecretChars: 16,
   maxRequestBytes: 256 * 1024,
+  maxBridgeEnvelopeOverheadBytes: 4096,
+  maxBridgeRequestBytes: 256 * 1024 + 4096,
   maxJsonNestingDepth: 20,
+  maxBridgeJsonNestingDepth: 20 + 2,
   maxConcurrentRequestsGlobal: 64,
   maxConcurrentRequestsPerGrant: 8,
   maxOwnerGrants: 32,
@@ -117,6 +120,7 @@ const CLIENT_ID_RE = /^m3cl_[A-Za-z0-9_-]{16,96}$/u
 const GRANT_ID_RE = /^m3g_[A-Za-z0-9_-]{16,96}$/u
 const DIGEST_RE = /^hmacv1_[a-f0-9]{64}$/u
 const OPAQUE_TOKEN_PREFIX_RE = /^(?:m3a|m3r|m3c|m3s)_[A-Za-z0-9_-]{16,128}$/u
+const ACCESS_TOKEN_PREFIX_RE = /^m3a_[A-Za-z0-9_-]{16,128}$/u
 
 function safeBoundedString(min: number, max: number) {
   return z
@@ -196,6 +200,10 @@ export function isValidOpaqueBearerSyntax(value: string): boolean {
   return OPAQUE_TOKEN_PREFIX_RE.test(value)
 }
 
+export function isValidOpaqueAccessTokenSyntax(value: string): boolean {
+  return ACCESS_TOKEN_PREFIX_RE.test(value)
+}
+
 /**
  * Computes a purpose-separated HMAC-SHA256 keyed digest (`hmacv1_<64-hex>`).
  * Prevents raw token persistence and prevents cross-purpose digest collisions
@@ -243,18 +251,15 @@ export async function signInternalBridgeRequest(
   return await computeKeyedPurposeDigest(validSecret, M3_OAUTH_DIGEST_PURPOSES.bridgeSignature, canonical)
 }
 
-export async function verifyInternalBridgeRequest(
+export function hasValidInternalBridgeHeaders(
   bridgeSecret: string | undefined,
   input: {
-    readonly method: string
-    readonly path: string
     readonly timestamp: string | null | undefined
     readonly signature: string | null | undefined
-    readonly rawBody: string
     readonly now: number
     readonly maxSkewMs?: number
   },
-): Promise<boolean> {
+): boolean {
   if (!bridgeSecret || bridgeSecret.trim().length < M3_OAUTH_LIMITS.minSigningSecretChars) {
     return false
   }
@@ -269,13 +274,31 @@ export async function verifyInternalBridgeRequest(
   if (!Number.isSafeInteger(parsedTs) || Math.abs(input.now - parsedTs) > skew) {
     return false
   }
-  const expected = await signInternalBridgeRequest(bridgeSecret, {
+  return true
+}
+
+export async function verifyInternalBridgeRequest(
+  bridgeSecret: string | undefined,
+  input: {
+    readonly method: string
+    readonly path: string
+    readonly timestamp: string | null | undefined
+    readonly signature: string | null | undefined
+    readonly rawBody: string
+    readonly now: number
+    readonly maxSkewMs?: number
+  },
+): Promise<boolean> {
+  if (!hasValidInternalBridgeHeaders(bridgeSecret, input)) {
+    return false
+  }
+  const expected = await signInternalBridgeRequest(bridgeSecret!, {
     method: input.method,
     path: input.path,
-    timestamp: input.timestamp,
+    timestamp: input.timestamp!,
     rawBody: input.rawBody,
   })
-  return timingSafeEqualStrings(expected, input.signature)
+  return timingSafeEqualStrings(expected, input.signature!)
 }
 
 // ============================================================================

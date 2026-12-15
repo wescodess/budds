@@ -41,6 +41,16 @@ const DEFAULT_TRANSPORT_LIMITS: M3TransportRuntimeLimits = Object.freeze({
 })
 
 const MAX_TRACKED_BUCKETS = 4_096
+const FORBIDDEN_FORM_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+
+function clearCorsOriginHeader(event: H3Event): void {
+  if (typeof removeResponseHeader === 'function') {
+    removeResponseHeader(event, 'Access-Control-Allow-Origin')
+  }
+  else {
+    event.node?.res?.removeHeader?.('Access-Control-Allow-Origin')
+  }
+}
 
 interface RateBucket {
   count: number
@@ -84,18 +94,23 @@ export function extractClientIpKey(event: H3Event): string {
 
 export function enforceM3OriginPolicy(
   event: H3Event,
-  options: { readonly allowSiteOrigin?: boolean, readonly firstPartyOnly?: boolean } = {},
+  options: {
+    readonly allowSiteOrigin?: boolean
+    readonly firstPartyOnly?: boolean
+    readonly setCorsHeader?: boolean
+  } = {},
 ): { readonly ok: true } | { readonly ok: false, readonly status: 403, readonly body: Record<string, string> } {
   if (options.firstPartyOnly) {
-    const secFetchSite = getRequestHeader(event, 'sec-fetch-site')?.trim().toLowerCase()
-    if (secFetchSite === 'cross-site') {
+    const rawSecFetchSite = getRequestHeader(event, 'sec-fetch-site')
+    if (rawSecFetchSite !== undefined && rawSecFetchSite.trim().toLowerCase() !== 'same-origin') {
+      clearCorsOriginHeader(event)
       setResponseStatus(event, 403)
       return {
         ok: false,
         status: 403,
         body: {
           error: 'invalid_origin',
-          error_description: 'Cross-site requests are not permitted for Budds OAuth browser actions',
+          error_description: 'Only same-origin browser requests are permitted for Budds OAuth browser actions',
         },
       }
     }
@@ -103,6 +118,18 @@ export function enforceM3OriginPolicy(
 
   const origin = getRequestHeader(event, 'origin')?.trim()
   if (!origin) {
+    if (options.firstPartyOnly) {
+      clearCorsOriginHeader(event)
+      setResponseStatus(event, 403)
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          error: 'invalid_origin',
+          error_description: 'First-party Origin header is required for Budds OAuth browser actions',
+        },
+      }
+    }
     return { ok: true }
   }
 
@@ -127,6 +154,7 @@ export function enforceM3OriginPolicy(
   }
 
   if (!allowed) {
+    clearCorsOriginHeader(event)
     setResponseStatus(event, 403)
     return {
       ok: false,
@@ -138,7 +166,9 @@ export function enforceM3OriginPolicy(
     }
   }
 
-  setResponseHeader(event, 'Access-Control-Allow-Origin', origin)
+  if (options.setCorsHeader !== false) {
+    setResponseHeader(event, 'Access-Control-Allow-Origin', origin)
+  }
   return { ok: true }
 }
 
@@ -179,7 +209,7 @@ export function enforceM3KeyRateLimit(
     : limits.rateLimitPerKey
   const keyCheck = consumeRateBucket(`${scope}:key:${secondaryKey}`, keyLimit, now, limits.rateWindowMs)
   if (!keyCheck.allowed) {
-    setResponseHeader(event, 'Retry-After', String(keyCheck.retryAfterSeconds))
+    setResponseHeader(event, 'Retry-After', keyCheck.retryAfterSeconds)
     setResponseStatus(event, 429)
     return {
       ok: false,
@@ -212,7 +242,7 @@ export function enforceM3RateLimit(
 
   const ipCheck = consumeRateBucket(`${scope}:${ipKey}`, ipLimit, now, limits.rateWindowMs)
   if (!ipCheck.allowed) {
-    setResponseHeader(event, 'Retry-After', String(ipCheck.retryAfterSeconds))
+    setResponseHeader(event, 'Retry-After', ipCheck.retryAfterSeconds)
     setResponseStatus(event, 429)
     return {
       ok: false,
@@ -238,7 +268,7 @@ export function acquireM3ConcurrencySlot(
   const limits = activeLimits
   const currentForKey = activeKeyConcurrency.get(concurrencyKey) ?? 0
   if (activeGlobalConcurrency >= limits.maxConcurrentGlobal || currentForKey >= limits.maxConcurrentPerKey) {
-    setResponseHeader(event, 'Retry-After', '1')
+    setResponseHeader(event, 'Retry-After', 1)
     setResponseStatus(event, 429)
     return {
       ok: false,
@@ -266,6 +296,24 @@ export function acquireM3ConcurrencySlot(
   }
 }
 
+function toUint8ArrayChunk(chunk: unknown): Uint8Array {
+  if (chunk instanceof Uint8Array) return chunk
+  if (typeof chunk === 'string') return new TextEncoder().encode(chunk)
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk)
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+  return new Uint8Array(0)
+}
+
+function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return combined
+}
+
 export async function readBoundedRawRequestText(
   event: H3Event,
   maxBytes: number = activeLimits.maxRequestBytes,
@@ -289,6 +337,62 @@ export async function readBoundedRawRequestText(
     }
   }
 
+  const webStream = event.web?.request?.body
+    ?? (typeof getRequestWebStream === 'function' ? getRequestWebStream(event) : undefined)
+
+  if (webStream && typeof (webStream as ReadableStream<unknown>).getReader === 'function') {
+    const reader = (webStream as ReadableStream<unknown>).getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const bytes = toUint8ArrayChunk(value)
+        if (bytes.byteLength === 0) continue
+        totalBytes += bytes.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          if (!event.web?.request?.body && typeof event.node?.req?.destroy === 'function') {
+            event.node.req.destroy()
+          }
+          setResponseStatus(event, 413)
+          return {
+            ok: false,
+            status: 413,
+            body: {
+              error: 'payload_too_large',
+              error_description: `Request exceeds maximum size of ${maxBytes} bytes`,
+            },
+          }
+        }
+        chunks.push(bytes)
+      }
+    }
+    finally {
+      reader.releaseLock()
+    }
+
+    if (totalBytes === 0) {
+      setResponseStatus(event, 400)
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: 'invalid_request',
+          error_description: 'Request body is required',
+        },
+      }
+    }
+    const combined = concatUint8Arrays(chunks, totalBytes)
+    return {
+      ok: true,
+      rawText: new TextDecoder().decode(combined),
+      byteLength: totalBytes,
+    }
+  }
+
+  // Fallback for synthetic H3Event test mocks without a Web ReadableStream.
   const rawBuffer = await readRawBody(event, false)
   if (!rawBuffer || rawBuffer.byteLength === 0) {
     setResponseStatus(event, 400)
@@ -359,7 +463,7 @@ export async function readBoundedOAuthFormOrJsonBody(
   const contentType = (getRequestHeader(event, 'content-type') ?? '').toLowerCase()
   if (contentType.includes('application/x-www-form-urlencoded')) {
     const params = new URLSearchParams(raw.rawText)
-    const obj: Record<string, string> = {}
+    const obj: Record<string, string> = Object.create(null) as Record<string, string>
     let entryCount = 0
     for (const [key, value] of params.entries()) {
       entryCount += 1
@@ -371,6 +475,17 @@ export async function readBoundedOAuthFormOrJsonBody(
           body: {
             error: 'invalid_request',
             error_description: 'Too many form parameters',
+          },
+        }
+      }
+      if (FORBIDDEN_FORM_KEYS.has(key)) {
+        setResponseStatus(event, 400)
+        return {
+          ok: false,
+          status: 400,
+          body: {
+            error: 'invalid_request',
+            error_description: 'Forbidden form parameter name',
           },
         }
       }

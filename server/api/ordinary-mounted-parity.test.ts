@@ -289,6 +289,15 @@ test.each([
 })
 
 test(`${ORDINARY_PARITY_TEST} mounted M3 Convex MCP bridge fails closed with zero reads and writes while remoteMcp is off`, async () => {
+  const hasM3ConvexBridge = '../../convex/lib/learnM3McpBridge.ts' in modules
+  if (recordingOrdinaryParity && !hasM3ConvexBridge) {
+    recordOrdinaryParityCase('mounted:m3.convexBridge', null)
+    recordOrdinaryParityCase('effects:mounted:m3.convexBridge', null)
+    return
+  }
+  if (!hasM3ConvexBridge) {
+    throw new Error('Missing Convex HTTP bridge module ../../convex/lib/learnM3McpBridge.ts')
+  }
   const fixture = setup()
   await compare('m3.convexBridge', fixture, async () => {
     const reply = await fixture.t.fetch('/learn-m3/mcp/bridge', {

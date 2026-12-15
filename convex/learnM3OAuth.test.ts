@@ -4,6 +4,8 @@ import { convexTest, type TestConvex } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import type { ActionCtx } from './_generated/server'
+import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
 import schema from './schema'
 import { measuredModules, observeParityCase } from '../tests/fixtures/c4-off-parity/registration-parity'
 import {
@@ -797,7 +799,8 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
       familyRevoked: true,
     })
 
-    // Inspect DB state directly: Grant 1 is revoked and ALL 4 tokens in Grant 1 are revoked.
+    // Inspect DB state directly: Grant 1 is revoked, superseded A1 was deleted on rotation,
+    // and ALL 3 remaining tokens in Grant 1 (R1, A2, R2) are revoked.
     const dbState = await t.run(async (ctx) => {
       const g1 = await ctx.db.query('learnM3OAuthGrants').withIndex('by_grant_id', q => q.eq('grantId', grant1.tokens.grantId)).unique()
       const g1Tokens = await ctx.db.query('learnM3OAuthTokens').withIndex('by_grant_id', q => q.eq('grantId', grant1.tokens.grantId)).take(20)
@@ -806,8 +809,16 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     })
     expect(dbState.g1?.status).toBe('revoked')
     expect(dbState.g1?.revocationReason).toBe('refresh_token_reuse_detected')
-    expect(dbState.g1Tokens).toHaveLength(4)
+    expect(dbState.g1Tokens).toHaveLength(3)
     expect(dbState.g1Tokens.every(tok => tok.status === 'revoked')).toBe(true)
+
+    // Superseded access token A1 also fails closed immediately (deleted on rotation).
+    const a1Digest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, grant1.tokens.accessToken)
+    const a1After = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: a1Digest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(a1After.ok).toBe(false)
 
     // Subsequent MCP request with A2 AND refresh with R2 immediately fail.
     const a2After = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
@@ -971,8 +982,8 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     const staleRes = await callSignedBridge(t, { operation: 'oauth_register' }, { timestamp: staleTs })
     expect(staleRes.status).toBe(401)
 
-    // 3. Oversized (>256 KiB) payload -> 413.
-    const hugeBody = JSON.stringify({ operation: 'oauth_register', pad: 'x'.repeat(M3_OAUTH_LIMITS.maxRequestBytes + 64) })
+    // 3. Oversized (> maxBridgeRequestBytes) payload -> 413.
+    const hugeBody = JSON.stringify({ operation: 'oauth_register', pad: 'x'.repeat(M3_OAUTH_LIMITS.maxBridgeRequestBytes + 64) })
     const oversizedRes = await callSignedBridge(t, {}, { rawBodyOverride: hugeBody })
     expect(oversizedRes.status).toBe(413)
 
@@ -1271,5 +1282,386 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     })
     expect(othersWhileByokOnly.cost.documents).toBe(0)
     expect(othersWhileByokOnly.cost.writes).toBe(0)
+  })
+
+  test('[Tier 1 P1 #1 & Tier 2 #4] bridge rejects unauthenticated/stale/oversized-Content-Length BEFORE reading body, cancels oversized chunked streams incrementally, and permits valid 256 KiB / depth-20 payloads after bridge wrapping', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, USER_A)
+    const issued = await issueGrantPair(t, USER_A, { profile: 'claude' })
+    const accessDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, issued.tokens.accessToken)
+
+    const unusedCtx = {
+      runQuery: vi.fn(),
+      runMutation: vi.fn(),
+    } as unknown as ActionCtx
+
+    function createCountingChunkedStream(totalChunks: number, chunkBytes: number) {
+      let chunksPulled = 0
+      let cancelled = false
+      const payloadChunk = new Uint8Array(chunkBytes).fill(0x78)
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunksPulled >= totalChunks) {
+            controller.close()
+            return
+          }
+          chunksPulled += 1
+          controller.enqueue(payloadChunk)
+        },
+        cancel() {
+          cancelled = true
+        },
+      }, { highWaterMark: 0 })
+      return {
+        stream,
+        getChunksPulled: () => chunksPulled,
+        wasCancelled: () => cancelled,
+      }
+    }
+
+    // 1. Unauthenticated oversized request -> 401 with ZERO body chunks read.
+    const unauthStream = createCountingChunkedStream(32, 64 * 1024)
+    const unauthReq = new Request(`https://convex.test${M3_OAUTH_BRIDGE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(2 * 1024 * 1024),
+      },
+      body: unauthStream.stream,
+      duplex: 'half',
+    } as RequestInit)
+    const unauthGetReaderSpy = vi.spyOn(unauthReq.body!, 'getReader')
+    const unauthArrayBufferSpy = vi.spyOn(unauthReq, 'arrayBuffer')
+    const unauthRes = await handleM3McpBridgeHttpRequest(unusedCtx, unauthReq)
+    expect(unauthRes.status).toBe(401)
+    expect(unauthStream.getChunksPulled()).toBe(0)
+    expect(unauthGetReaderSpy).not.toHaveBeenCalled()
+    expect(unauthArrayBufferSpy).not.toHaveBeenCalled()
+
+    // 2. Stale-timestamp oversized request -> 401 with ZERO body chunks read.
+    const staleStream = createCountingChunkedStream(32, 64 * 1024)
+    const staleReq = new Request(`https://convex.test${M3_OAUTH_BRIDGE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [M3_OAUTH_BRIDGE_TIMESTAMP_HEADER]: String(BASE_TIME - 120_000),
+        [M3_OAUTH_BRIDGE_SIGNATURE_HEADER]: `hmacv1_${'a'.repeat(64)}`,
+      },
+      body: staleStream.stream,
+      duplex: 'half',
+    } as RequestInit)
+    const staleGetReaderSpy = vi.spyOn(staleReq.body!, 'getReader')
+    const staleRes = await handleM3McpBridgeHttpRequest(unusedCtx, staleReq)
+    expect(staleRes.status).toBe(401)
+    expect(staleStream.getChunksPulled()).toBe(0)
+    expect(staleGetReaderSpy).not.toHaveBeenCalled()
+
+    // 3. Valid bridge headers + oversized declared Content-Length -> 413 with ZERO body chunks read.
+    const bigHeaderStream = createCountingChunkedStream(32, 64 * 1024)
+    const bigHeaderReq = new Request(`https://convex.test${M3_OAUTH_BRIDGE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(M3_OAUTH_LIMITS.maxBridgeRequestBytes + 1),
+        [M3_OAUTH_BRIDGE_TIMESTAMP_HEADER]: String(BASE_TIME),
+        [M3_OAUTH_BRIDGE_SIGNATURE_HEADER]: `hmacv1_${'b'.repeat(64)}`,
+      },
+      body: bigHeaderStream.stream,
+      duplex: 'half',
+    } as RequestInit)
+    const bigHeaderGetReaderSpy = vi.spyOn(bigHeaderReq.body!, 'getReader')
+    const bigHeaderRes = await handleM3McpBridgeHttpRequest(unusedCtx, bigHeaderReq)
+    expect(bigHeaderRes.status).toBe(413)
+    expect(bigHeaderStream.getChunksPulled()).toBe(0)
+    expect(bigHeaderGetReaderSpy).not.toHaveBeenCalled()
+
+    // 4. Valid bridge headers + chunked streaming body > maxBridgeRequestBytes (NO Content-Length) -> 413 & early cancel!
+    const chunkedStream = createCountingChunkedStream(32, 64 * 1024)
+    const chunkedReq = new Request(`https://convex.test${M3_OAUTH_BRIDGE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [M3_OAUTH_BRIDGE_TIMESTAMP_HEADER]: String(BASE_TIME),
+        [M3_OAUTH_BRIDGE_SIGNATURE_HEADER]: `hmacv1_${'c'.repeat(64)}`,
+      },
+      body: chunkedStream.stream,
+      duplex: 'half',
+    } as RequestInit)
+    const chunkedRes = await handleM3McpBridgeHttpRequest(unusedCtx, chunkedReq)
+    expect(chunkedRes.status).toBe(413)
+    expect(chunkedStream.wasCancelled()).toBe(true)
+    expect(chunkedStream.getChunksPulled()).toBeLessThanOrEqual(6)
+
+    // 5. Bridge headroom (Tier 2 #4): valid client RPC right at 256 KiB succeeds after bridge wrapping!
+    const baseRpc = { jsonrpc: '2.0' as const, id: 77, method: 'ping' as const, params: { pad: '' } }
+    const padLen = M3_OAUTH_LIMITS.maxRequestBytes - JSON.stringify(baseRpc).length
+    const boundaryRpc = { ...baseRpc, params: { pad: 'z'.repeat(padLen) } }
+    expect(new TextEncoder().encode(JSON.stringify(boundaryRpc)).byteLength).toBe(M3_OAUTH_LIMITS.maxRequestBytes)
+    const boundaryBridgePayload = {
+      operation: 'mcp_rpc' as const,
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: boundaryRpc,
+    }
+    expect(new TextEncoder().encode(JSON.stringify(boundaryBridgePayload)).byteLength).toBeGreaterThan(M3_OAUTH_LIMITS.maxRequestBytes)
+    const boundaryRes = await callSignedBridge(t, boundaryBridgePayload)
+    expect(boundaryRes.status).toBe(200)
+    expect(await boundaryRes.json()).toEqual({ jsonrpc: '2.0', id: 77, result: {} })
+
+    // 6. Bridge headroom (Tier 2 #4): valid client RPC right at depth 20 succeeds; depth 21 fails closed!
+    let depth20Params: Record<string, unknown> = { ok: true }
+    for (let i = 0; i < 19; i++) depth20Params = { n: depth20Params }
+    const depth20Res = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: { jsonrpc: '2.0', id: 78, method: 'ping', params: depth20Params },
+    })
+    expect(depth20Res.status).toBe(200)
+
+    const depth21Res = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: { jsonrpc: '2.0', id: 79, method: 'ping', params: { extra: depth20Params } },
+    })
+    expect(depth21Res.status).toBe(400)
+    expect(await depth21Res.json()).toMatchObject({ error: 'max_nesting_depth_exceeded' })
+  })
+
+  test('[Tier 1 P1 #3] bounded pruning allows >35 rotations with reuse detection intact, and >35 revoke+re-authorize cycles without permanent lockout', async () => {
+    const t = convexTest(schema, modules)
+    const userAId = await seedOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    // 1. Rotate one grant 38 times (>35, well past prior 31-refresh lockout) -> all succeed!
+    const issued = await issueGrantPair(t, USER_A, { profile: 'claude', deviceLabel: 'Long Study Session' })
+    let currentRefresh = issued.tokens.refreshToken
+    let currentAccess = issued.tokens.accessToken
+    let savedEarlierRefresh = ''
+
+    for (let i = 1; i <= 38; i++) {
+      vi.advanceTimersByTime(60_000)
+      const refreshDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, currentRefresh)
+      const rotated = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+        refreshTokenDigest: refreshDigest,
+        clientId: issued.client.clientId,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      })
+      expect(rotated.ok, `rotation #${i} should succeed`).toBe(true)
+      if (!rotated.ok) throw new Error(`Rotation #${i} failed: ${rotated.errorDescription}`)
+      if (i === 10) savedEarlierRefresh = currentRefresh
+      currentRefresh = rotated.refreshToken
+      currentAccess = rotated.accessToken
+    }
+
+    // Latest access token works; superseded access tokens were deleted (only 1 access token row exists for grant).
+    const latestAccessDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, currentAccess)
+    expect((await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: latestAccessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })).ok).toBe(true)
+
+    const tokenBreakdown = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query('learnM3OAuthTokens')
+        .withIndex('by_grant_id', q => q.eq('grantId', issued.tokens.grantId))
+        .take(100)
+      return {
+        accessCount: rows.filter(r => r.tokenKind === 'access').length,
+        refreshCount: rows.filter(r => r.tokenKind === 'refresh').length,
+      }
+    })
+    expect(tokenBreakdown).toEqual({ accessCount: 1, refreshCount: 39 })
+
+    // Replaying earlier consumed refresh token #10 STILL atomically revokes the ENTIRE grant family!
+    const earlierDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, savedEarlierRefresh)
+    const reuseRes = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+      refreshTokenDigest: earlierDigest,
+      clientId: issued.client.clientId,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })
+    expect(reuseRes.ok).toBe(false)
+    if (!reuseRes.ok) expect(reuseRes.familyRevoked).toBe(true)
+
+    expect((await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: latestAccessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+    })).ok).toBe(false)
+
+    // 2. Revoke and re-authorize 36 consecutive times (> maxOwnerTransactions=32 & > maxOwnerGrants=32) cleanly!
+    const sharedClient = await registerClient(t, { profile: 'claude', displayName: 'Reconnect Client' })
+    if (!sharedClient.ok) throw new Error('Expected client registration')
+    const challenge = await computePkceS256Challenge(TEST_PKCE_VERIFIER_A)
+
+    for (let i = 1; i <= 36; i++) {
+      vi.advanceTimersByTime(M3_OAUTH_LIFETIMES_MS.authCodeTtlMs + 1000)
+      const auth = await asA.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+        responseType: 'code',
+        clientId: sharedClient.clientId,
+        redirectUri: sharedClient.redirectUris[0]!,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        codeChallenge: challenge,
+        codeChallengeMethod: 'S256',
+        state: `reconnect-cycle-state-${i}`,
+        requestedScopes: ['budds.learn.read'],
+        sessionBinding: `session-bind-reconnect-${i}`,
+      })
+      expect(auth.enabled).toBe(true)
+      if (!auth.enabled) throw new Error('Expected enabled auth')
+
+      const codeDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, auth.authorizationCode)
+      const exchanged = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
+        codeDigest,
+        codeVerifier: TEST_PKCE_VERIFIER_A,
+        clientId: sharedClient.clientId,
+        redirectUri: sharedClient.redirectUris[0]!,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      })
+      expect(exchanged.ok, `re-authorize #${i} should succeed`).toBe(true)
+      if (!exchanged.ok) throw new Error(`Exchange #${i} failed: ${exchanged.errorDescription}`)
+
+      const revoked = await asA.mutation(api.learnM3OAuth.revokeHarnessOAuthGrant, {
+        grantId: exchanged.grantId,
+        reason: `disconnect_cycle_${i}`,
+      })
+      expect(revoked).toMatchObject({ enabled: true, revoked: true })
+    }
+
+    // Owner row counts stay strictly bounded after 36 disconnect/reconnect cycles.
+    const finalCounts = await t.run(async ctx => ({
+      grants: (await ctx.db.query('learnM3OAuthGrants').withIndex('by_user', q => q.eq('userId', userAId)).take(100)).length,
+      tokens: (await ctx.db.query('learnM3OAuthTokens').withIndex('by_user', q => q.eq('userId', userAId)).take(100)).length,
+      transactions: (await ctx.db.query('learnM3OAuthTransactions').withIndex('by_user', q => q.eq('userId', userAId)).take(100)).length,
+    }))
+    expect(finalCounts.grants).toBeLessThanOrEqual(2)
+    expect(finalCounts.tokens).toBeLessThanOrEqual(4)
+    expect(finalCounts.transactions).toBeLessThanOrEqual(2)
+  })
+
+  test('[Tier 2 #1, #3, #6] revokeHarnessOAuthGrant off-mode incurs zero M3 table reads, rpc.params wrapper enforces Learn #12, and live client.allowedScopes narrowing takes immediate effect', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, USER_A)
+    await seedOwner(t, USER_B)
+    const asB = t.withIdentity(USER_B)
+
+    // Tier 2 #1: ordinary user (hasM3HarnessRecords !== true) calling revokeHarnessOAuthGrant off-mode -> 0 learnM3* reads/writes!
+    m3Flags.hasAny = false
+    m3Flags.remoteMcp = false
+    const offRevokeObserved = await observeParityCase(
+      t,
+      [...LEARN_M3_HARNESS_COLLECTIONS],
+      false,
+      async () => {
+        const res = await asB.mutation(api.learnM3OAuth.revokeHarnessOAuthGrant, {
+          grantId: 'm3g_ordinary_off_000000000000',
+        })
+        expect(res).toEqual({
+          enabled: false,
+          policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+          reason: 'm3_remote_mcp_disabled',
+        })
+        return null
+      },
+    )
+    // Zero M3 table index reads (no `learnM3HarnessPreferences` or `learnM3OAuth*` reads) and zero writes;
+    // only `requireLearnV2MutationAccess`'s single `users` + `accountDeletionJobs` lookup executes.
+    expect(Object.keys(offRevokeObserved.cost.indexes).filter(key => key.startsWith('learnM3'))).toEqual([])
+    expect(offRevokeObserved.cost.indexes).toEqual({
+      'accountDeletionJobs.by_userId': 1,
+      'users.by_tokenIdentifier': 1,
+    })
+    expect(offRevokeObserved.cost.documents).toBe(1)
+    expect(offRevokeObserved.cost.writes).toBe(0)
+
+    // Re-enable remoteMcp for Tier 2 #3 and #6 checks.
+    m3Flags.hasAny = true
+    m3Flags.remoteMcp = true
+    const issued = await issueGrantPair(t, USER_A, {
+      profile: 'claude',
+      scopes: ['budds.learn.read', 'budds.learn.write'],
+    })
+    const accessDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, issued.tokens.accessToken)
+
+    // Tier 2 #3: forbidden caller-identity key on rpc.params wrapper (outside `arguments`) AND on `ping` -> rejected!
+    const wrapperIdentityRes = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: {
+        jsonrpc: '2.0',
+        id: 88,
+        method: 'tools/call',
+        params: {
+          name: 'budds_start_day',
+          userId: 'spoofed_wrapper_user',
+          arguments: { energyMode: 'standard_25' },
+        },
+      },
+    })
+    expect(wrapperIdentityRes.status).toBe(200)
+    expect(await wrapperIdentityRes.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 88,
+      error: {
+        code: -32602,
+        data: { code: 'forbidden_identity_field' },
+      },
+    })
+
+    const pingIdentityRes = await callSignedBridge(t, {
+      operation: 'mcp_rpc',
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      rpc: {
+        jsonrpc: '2.0',
+        id: 89,
+        method: 'ping',
+        params: { ownerId: 'spoofed_ping_owner' },
+      },
+    })
+    expect(pingIdentityRes.status).toBe(200)
+    expect(await pingIdentityRes.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 89,
+      error: {
+        code: -32602,
+        data: { code: 'forbidden_identity_field' },
+      },
+    })
+
+    // Tier 2 #6: narrowing client.allowedScopes live immediately blocks write scope on active access token!
+    await t.run(async (ctx) => {
+      const clientRow = await ctx.db
+        .query('learnM3OAuthClients')
+        .withIndex('by_client_id', q => q.eq('clientId', issued.client.clientId))
+        .unique()
+      if (!clientRow) throw new Error('Expected client row')
+      await ctx.db.patch(clientRow._id, {
+        allowedScopes: ['budds.learn.read'],
+        updatedAt: BASE_TIME + 500,
+      })
+    })
+
+    const verifyWrite = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      requiredScopes: ['budds.learn.write'],
+    })
+    expect(verifyWrite.ok).toBe(false)
+    if (!verifyWrite.ok) {
+      expect(verifyWrite.code).toBe('insufficient_scope')
+      expect(verifyWrite.httpStatus).toBe(403)
+    }
+
+    const verifyRead = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+      tokenDigest: accessDigest,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      requiredScopes: ['budds.learn.read'],
+    })
+    expect(verifyRead.ok).toBe(true)
+    if (verifyRead.ok) {
+      expect(verifyRead.scopes).toEqual(['budds.learn.read'])
+    }
   })
 })
