@@ -145,7 +145,7 @@ export interface WasmSandboxGuestWorkerBootstrap {
  * Builds the deterministic guest bootstrap HTML document template for the
  * credential-free `<iframe sandbox="allow-scripts">` execution host.
  *
- * - Zero inline `<script>` or `<style>` (strictly complies with `script-src 'self' 'wasm-unsafe-eval'`).
+ * - Zero inline script or style blocks (strictly complies with `script-src 'self' 'wasm-unsafe-eval'` and `style-src 'none'`).
  * - Zero cookies, JWTs, storage APIs, or external network references (`connect-src 'none'`).
  * - Emits exact HTTP security headers including `Content-Security-Policy` with
  *   `frame-ancestors <appOrigin>` and `Cache-Control: no-store`.
@@ -389,6 +389,7 @@ export interface WasmSandboxTransportSpawnRequest {
   readonly maxEnvelopeBytes: number
   readonly hostPort: MessagePort
   readonly guestPort: MessagePort
+  readonly signal?: AbortSignal
 }
 
 export interface WasmSandboxTransportHandle {
@@ -412,6 +413,9 @@ export function createInProcessWasmSandboxTransportFactory(
   driverRegistry: WasmSandboxDriverRegistry = createDefaultWasmSandboxDriverRegistry(),
 ): WasmSandboxTransportFactory {
   return (request: WasmSandboxTransportSpawnRequest): WasmSandboxTransportHandle => {
+    if (request.signal?.aborted) {
+      throw createWasmSandboxAbortError()
+    }
     const guestHandle = attachInProcessWasmGuestProtocolHarness({
       port: request.guestPort,
       expectedChannelToken: request.channelToken,
@@ -445,6 +449,9 @@ export function createBrowserIframeWasmSandboxTransportFactory(options: {
   readonly bootstrapPath?: string
 } = {}): WasmSandboxTransportFactory {
   return (request: WasmSandboxTransportSpawnRequest): Promise<WasmSandboxTransportHandle> => {
+    if (request.signal?.aborted) {
+      return Promise.reject(createWasmSandboxAbortError())
+    }
     if (typeof document === 'undefined' || typeof window === 'undefined') {
       throw new LearnInputValidationError('Browser DOM is unavailable for iframe WASM sandbox transport')
     }
@@ -459,28 +466,48 @@ export function createBrowserIframeWasmSandboxTransportFactory(options: {
     container.appendChild(iframe)
 
     let terminated = false
+    let settled = false
 
     return new Promise<WasmSandboxTransportHandle>((resolve, reject) => {
       const cleanupLoadListeners = () => {
         iframe.removeEventListener('load', onLoad)
         iframe.removeEventListener('error', onError)
+        if (request.signal) {
+          request.signal.removeEventListener('abort', onAbort)
+        }
+      }
+
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        terminated = true
+        cleanupLoadListeners()
+        iframe.remove()
+        reject(createWasmSandboxAbortError())
       }
 
       const onError = () => {
+        if (settled) return
+        settled = true
+        terminated = true
         cleanupLoadListeners()
         iframe.remove()
         reject(new LearnInputValidationError('Failed to load credential-free WASM sandbox iframe document'))
       }
 
       const onLoad = () => {
+        if (settled) return
+        settled = true
         cleanupLoadListeners()
-        if (terminated) {
+        if (terminated || request.signal?.aborted) {
+          terminated = true
           iframe.remove()
-          reject(createWasmSandboxAbortError('Sandbox iframe terminated during load'))
+          reject(createWasmSandboxAbortError())
           return
         }
         const contentWindow = iframe.contentWindow
         if (!contentWindow) {
+          terminated = true
           iframe.remove()
           reject(new LearnInputValidationError('Sandboxed iframe contentWindow is unavailable'))
           return
@@ -511,6 +538,13 @@ export function createBrowserIframeWasmSandboxTransportFactory(options: {
         })
       }
 
+      if (request.signal?.aborted) {
+        onAbort()
+        return
+      }
+      if (request.signal) {
+        request.signal.addEventListener('abort', onAbort, { once: true })
+      }
       iframe.addEventListener('load', onLoad, { once: true })
       iframe.addEventListener('error', onError, { once: true })
     })
@@ -590,6 +624,31 @@ interface ActiveWorkerInstance {
   closed: boolean
 }
 
+const MAX_HANDSHAKE_IDENTIFIER_CHARS = 256
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function readBoundedOwnDataString(
+  obj: Record<string, unknown>,
+  key: string,
+  maxChars: number = MAX_HANDSHAKE_IDENTIFIER_CHARS,
+): string | null {
+  const descriptor = Object.getOwnPropertyDescriptor(obj, key)
+  if (!descriptor || 'get' in descriptor || 'set' in descriptor) {
+    return null
+  }
+  if (typeof descriptor.value !== 'string' || descriptor.value.length === 0 || descriptor.value.length > maxChars) {
+    return null
+  }
+  return descriptor.value
+}
+
 function assertEnvelopeWithinByteCap(envelope: unknown, maxEnvelopeBytes: number, label: string): void {
   const bytes = utf8ByteLength(JSON.stringify(envelope))
   if (bytes > maxEnvelopeBytes) {
@@ -638,9 +697,10 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
 
   const seenRunIds = new Set<string>()
   const retiredChannelTokens = new Set<string>()
+  const pendingSpawnTokens = new Set<string>()
 
   let activeWorker: ActiveWorkerInstance | null = null
-  let activeCancelPending: ((error: Error) => void) | null = null
+  let activeCancelPending: ((error: Error, reason: WasmSandboxTerminateReason) => void) | null = null
   let workerSeq = 0
   let totalWorkersSpawned = 0
   let totalWorkersRecycled = 0
@@ -660,11 +720,26 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
   function issueFreshChannelToken(): string {
     for (let attempt = 0; attempt < 4; attempt++) {
       const candidate = generateWasmChannelToken()
-      if (!retiredChannelTokens.has(candidate) && activeWorker?.channelToken !== candidate) {
+      if (
+        !retiredChannelTokens.has(candidate)
+        && !pendingSpawnTokens.has(candidate)
+        && activeWorker?.channelToken !== candidate
+      ) {
         return candidate
       }
     }
     throw new LearnInputValidationError('Unable to allocate unique cryptographic channelToken')
+  }
+
+  function canReuseActiveWorker(
+    runtime: WasmSandboxRuntime,
+    limits: WasmSandboxResourceLimits,
+  ): boolean {
+    return activeWorker !== null
+      && !activeWorker.closed
+      && activeWorker.runtime === runtime
+      && limits.workerLifetime === 'recycle_on_fault'
+      && activeWorker.faultCountInWorker < limits.maxFaultsBeforeRecycle
   }
 
   function closeWorker(worker: ActiveWorkerInstance, reason: WasmSandboxTerminateReason, countAsRecycled: boolean): void {
@@ -721,12 +796,12 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
   function terminateActiveWorker(reason: WasmSandboxTerminateReason = 'user_cancelled'): void {
     const cancel = activeCancelPending
     activeCancelPending = null
+    if (cancel) {
+      cancel(createWasmSandboxAbortError(`WASM sandbox terminated (${reason})`), reason)
+    }
     if (activeWorker) {
       const worker = activeWorker
       closeWorker(worker, reason, true)
-    }
-    if (cancel) {
-      cancel(createWasmSandboxAbortError(`WASM sandbox terminated (${reason})`))
     }
   }
 
@@ -739,22 +814,60 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
   async function ensureWorkerForRun(
     runtime: WasmSandboxRuntime,
     limits: WasmSandboxResourceLimits,
+    channelToken: string,
+    spawnSignal: AbortSignal,
+    getAbortReason: () => WasmSandboxTerminateReason,
+    onWorkerAllocated: (workerId: number) => void,
   ): Promise<ActiveWorkerInstance> {
+    if (disposed || spawnSignal.aborted) {
+      retiredChannelTokens.add(channelToken)
+      throw createWasmSandboxAbortError(
+        disposed
+          ? 'WASM sandbox host disposed during worker spawn'
+          : 'WASM sandbox worker spawn aborted',
+      )
+    }
+
     if (activeWorker && !activeWorker.closed) {
-      const canReuse = activeWorker.runtime === runtime
-        && limits.workerLifetime === 'recycle_on_fault'
-        && activeWorker.faultCountInWorker < limits.maxFaultsBeforeRecycle
-      if (canReuse) {
+      if (canReuseActiveWorker(runtime, limits) && activeWorker.channelToken === channelToken) {
+        onWorkerAllocated(activeWorker.workerId)
         return activeWorker
       }
       closeWorker(activeWorker, 'host_unmount', true)
     }
 
     const workerId = ++workerSeq
-    const channelToken = issueFreshChannelToken()
+    onWorkerAllocated(workerId)
+    pendingSpawnTokens.add(channelToken)
+
     const channel = new MessageChannel()
     const hostPort = channel.port1
     const guestPort = channel.port2
+    let portsClosed = false
+
+    const closeSpawnPorts = () => {
+      if (portsClosed) return
+      portsClosed = true
+      try {
+        hostPort.close()
+      }
+      catch {
+        // ignore
+      }
+      try {
+        guestPort.close()
+      }
+      catch {
+        // ignore
+      }
+    }
+
+    const onSpawnAbort = () => {
+      pendingSpawnTokens.delete(channelToken)
+      retiredChannelTokens.add(channelToken)
+      closeSpawnPorts()
+    }
+    spawnSignal.addEventListener('abort', onSpawnAbort, { once: true })
 
     try {
       const transport = await transportFactory({
@@ -765,13 +878,27 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         maxEnvelopeBytes,
         hostPort,
         guestPort,
+        signal: spawnSignal,
       })
 
-      if (disposed) {
-        hostPort.close()
-        guestPort.close()
-        transport.terminate('host_unmount')
-        throw createWasmSandboxAbortError('WASM sandbox host disposed during worker spawn')
+      spawnSignal.removeEventListener('abort', onSpawnAbort)
+      pendingSpawnTokens.delete(channelToken)
+
+      if (disposed || spawnSignal.aborted) {
+        const abortReason = disposed ? 'host_unmount' : getAbortReason()
+        retiredChannelTokens.add(channelToken)
+        try {
+          transport.terminate(abortReason)
+        }
+        catch {
+          // Best-effort transport teardown for late-resolving aborted spawn
+        }
+        closeSpawnPorts()
+        throw createWasmSandboxAbortError(
+          disposed
+            ? 'WASM sandbox host disposed during worker spawn'
+            : 'WASM sandbox worker spawn aborted',
+        )
       }
 
       const instance: ActiveWorkerInstance = {
@@ -789,19 +916,10 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
       return instance
     }
     catch (error) {
+      spawnSignal.removeEventListener('abort', onSpawnAbort)
+      pendingSpawnTokens.delete(channelToken)
       retiredChannelTokens.add(channelToken)
-      try {
-        hostPort.close()
-      }
-      catch {
-        // ignore
-      }
-      try {
-        guestPort.close()
-      }
-      catch {
-        // ignore
-      }
+      closeSpawnPorts()
       throw error
     }
   }
@@ -838,26 +956,20 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
     assertWasmSandboxStandard20Clean(input.code, 'WASM execution code')
     const validatedFixture = validateAndCloneWasmSeedFixture(input.runtime, input.seedFixture, effectiveLimits)
 
-    // Cancel any superseded in-flight execution immediately so timers/listeners never overlap.
-    if (activeCancelPending !== null) {
-      terminateActiveWorker('user_cancelled')
-    }
-
-    // Fail-closed pre-check of execute_code envelope size before booting worker.
+    // Pre-issue runId & channelToken (or reuse existing reusable worker token) and validate BOTH
+    // outbound envelopes against maxEnvelopeBytes BEFORE canceling/booting any worker (G-02).
     const runId = issueFreshRunId()
-    const worker = await ensureWorkerForRun(input.runtime, effectiveLimits)
-
-    if (input.signal?.aborted) {
-      closeWorker(worker, 'user_cancelled', true)
-      throw createWasmSandboxAbortError()
-    }
+    const willReuseWorker = activeCancelPending === null && canReuseActiveWorker(input.runtime, effectiveLimits)
+    const plannedChannelToken = willReuseWorker && activeWorker
+      ? activeWorker.channelToken
+      : issueFreshChannelToken()
 
     const initEnvelope: HostInitSessionMessage = {
       contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
       direction: 'host_to_sandbox',
       type: 'init_session',
       runId,
-      channelToken: worker.channelToken,
+      channelToken: plannedChannelToken,
       runtime: input.runtime,
       resourceLimits: effectiveLimits,
     }
@@ -867,19 +979,28 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
       direction: 'host_to_sandbox',
       type: 'execute_code',
       runId,
-      channelToken: worker.channelToken,
+      channelToken: plannedChannelToken,
       code: input.code,
       ...(validatedFixture !== undefined ? { seedFixture: validatedFixture } : {}),
     }
 
-    // Validate outbound envelope sizes & schemas fail-closed BEFORE posting.
+    // Validate outbound envelope sizes fail-closed BEFORE spawning any worker/iframe.
     assertEnvelopeWithinByteCap(initEnvelope, maxEnvelopeBytes, 'Outbound init_session')
     assertEnvelopeWithinByteCap(executeEnvelope, maxEnvelopeBytes, 'Outbound execute_code')
+
+    // Cancel any superseded in-flight spawn OR active execution BEFORE starting a new spawn/run.
+    if (activeCancelPending !== null) {
+      terminateActiveWorker('user_cancelled')
+    }
 
     return await new Promise<WasmSandboxHostExecutionOutcome>((resolve, reject) => {
       let settled = false
       let handshakeCompleted = false
       let watchdogTimer: ReturnType<typeof setTimeout> | null = null
+      let boundWorker: ActiveWorkerInstance | null = null
+      let allocatedWorkerId = workerSeq + 1
+      let terminationReason: WasmSandboxTerminateReason | null = null
+      const spawnAbortController = new AbortController()
       const startedAt = now()
 
       const cleanup = () => {
@@ -887,7 +1008,9 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
           clearTimeout(watchdogTimer)
           watchdogTimer = null
         }
-        worker.hostPort.onmessage = null
+        if (boundWorker) {
+          boundWorker.hostPort.onmessage = null
+        }
         if (input.signal) {
           input.signal.removeEventListener('abort', onAbort)
         }
@@ -899,9 +1022,18 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
       const failAndRecycle = (error: Error, reason: WasmSandboxTerminateReason) => {
         if (settled) return
         settled = true
+        terminationReason = reason
         cleanup()
-        worker.faultCountInWorker += 1
-        closeWorker(worker, reason, true)
+        if (!spawnAbortController.signal.aborted) {
+          spawnAbortController.abort(error)
+        }
+        if (boundWorker) {
+          boundWorker.faultCountInWorker += 1
+          closeWorker(boundWorker, reason, true)
+        }
+        else {
+          retiredChannelTokens.add(plannedChannelToken)
+        }
         reject(error)
       }
 
@@ -912,7 +1044,7 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         resolve(outcome)
       }
 
-      const sendBestEffortTerminate = (reason: WasmSandboxTerminateReason) => {
+      const sendBestEffortTerminate = (worker: ActiveWorkerInstance, reason: WasmSandboxTerminateReason) => {
         if (worker.closed) return
         try {
           const termEnvelope: HostTerminateRunMessage = {
@@ -930,13 +1062,18 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         }
       }
 
-      const cancelExternally = (error: Error) => {
-        failAndRecycle(error, 'user_cancelled')
+      const cancelExternally = (error: Error, reason: WasmSandboxTerminateReason) => {
+        if (boundWorker) {
+          sendBestEffortTerminate(boundWorker, reason)
+        }
+        failAndRecycle(error, reason)
       }
       activeCancelPending = cancelExternally
 
       const onAbort = () => {
-        sendBestEffortTerminate('user_cancelled')
+        if (boundWorker) {
+          sendBestEffortTerminate(boundWorker, 'user_cancelled')
+        }
         failAndRecycle(createWasmSandboxAbortError(), 'user_cancelled')
       }
 
@@ -944,29 +1081,59 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         input.signal.addEventListener('abort', onAbort, { once: true })
       }
 
-      // Hard wall-clock execution watchdog: immediately kills hung workers/iframes.
+      // Hard wall-clock execution watchdog: covers BOTH async iframe/worker spawn AND execution.
       watchdogTimer = setTimeout(() => {
         if (settled) return
-        sendBestEffortTerminate('timeout')
-        worker.faultCountInWorker += 1
-        const recycle = shouldRecycleSandboxWorker({
-          workerLifetime: effectiveLimits.workerLifetime,
-          outcome: 'timeout',
-          faultCountInWorker: worker.faultCountInWorker,
-        })
-        if (recycle) {
-          closeWorker(worker, 'timeout', true)
-        }
+        terminationReason = 'timeout'
         const elapsedMs = Math.min(Math.max(0, Math.trunc(now() - startedAt)), effectiveLimits.timeoutMs)
+
+        if (boundWorker) {
+          sendBestEffortTerminate(boundWorker, 'timeout')
+          boundWorker.faultCountInWorker += 1
+          const recycle = shouldRecycleSandboxWorker({
+            workerLifetime: effectiveLimits.workerLifetime,
+            outcome: 'timeout',
+            faultCountInWorker: boundWorker.faultCountInWorker,
+          })
+          if (recycle) {
+            closeWorker(boundWorker, 'timeout', true)
+          }
+          const fault: SandboxExecutionFaultMessage = {
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'sandbox_to_host',
+            type: 'execution_fault',
+            runId,
+            channelToken: boundWorker.channelToken,
+            faultCode: 'timeout',
+            message: `Execution exceeded wall-clock timeout (${effectiveLimits.timeoutMs}ms, elapsed ${elapsedMs}ms) and worker was terminated.`,
+            workerRecycled: recycle,
+            awardsMastery: false,
+            graded: false,
+            provenanceTier: 'T2',
+          }
+          resolveWithOutcome({
+            kind: 'fault',
+            fault,
+            workerId: boundWorker.workerId,
+            workerRecycled: recycle,
+          })
+          return
+        }
+
+        // Watchdog fired while worker/iframe spawn was still stalled: abort spawn cleanly.
+        retiredChannelTokens.add(plannedChannelToken)
+        if (!spawnAbortController.signal.aborted) {
+          spawnAbortController.abort(createWasmSandboxAbortError('WASM sandbox worker spawn timed out'))
+        }
         const fault: SandboxExecutionFaultMessage = {
           contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
           direction: 'sandbox_to_host',
           type: 'execution_fault',
           runId,
-          channelToken: worker.channelToken,
+          channelToken: plannedChannelToken,
           faultCode: 'timeout',
-          message: `Execution exceeded wall-clock timeout (${effectiveLimits.timeoutMs}ms, elapsed ${elapsedMs}ms) and worker was terminated.`,
-          workerRecycled: recycle,
+          message: `Execution exceeded wall-clock timeout (${effectiveLimits.timeoutMs}ms, elapsed ${elapsedMs}ms) during worker spawn and spawn was terminated.`,
+          workerRecycled: true,
           awardsMastery: false,
           graded: false,
           provenanceTier: 'T2',
@@ -974,227 +1141,262 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
         resolveWithOutcome({
           kind: 'fault',
           fault,
-          workerId: worker.workerId,
-          workerRecycled: recycle,
+          workerId: allocatedWorkerId,
+          workerRecycled: true,
         })
       }, effectiveLimits.timeoutMs)
 
-      worker.hostPort.onmessage = (event: MessageEvent) => {
-        if (settled) return
-
-        // Strict port binding: reject messages from unexpected targets or with unexpected transferred ports.
-        if (event.currentTarget !== null && event.currentTarget !== undefined && event.currentTarget !== worker.hostPort) {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected sandbox message from unexpected MessagePort target'),
-            'protocol_violation',
-          )
-          return
-        }
-        if (Array.isArray(event.ports) && event.ports.length > 0) {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected sandbox message containing unexpected transferred ports'),
-            'protocol_violation',
-          )
-          return
-        }
-
-        // Reject replayed/retired channel tokens before schema parse.
-        const rawData = event.data as Record<string, unknown> | null
-        const rawToken = rawData && typeof rawData === 'object' ? rawData.channelToken : undefined
-        const rawRunId = rawData && typeof rawData === 'object' ? rawData.runId : undefined
-        if (typeof rawToken !== 'string' || typeof rawRunId !== 'string') {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected sandbox message missing string runId or channelToken'),
-            'protocol_violation',
-          )
-          return
-        }
-        if (retiredChannelTokens.has(rawToken)) {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected sandbox message with replayed retired channelToken'),
-            'protocol_violation',
-          )
-          return
-        }
-        if (!timingSafeEqualWasmTokens(rawToken, worker.channelToken) || !timingSafeEqualWasmTokens(rawRunId, runId)) {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected sandbox message failing constant-time handshake token verification'),
-            'protocol_violation',
-          )
-          return
-        }
-
-        let verified: SandboxToHostMessage
-        try {
-          verified = verifySandboxMessageEnvelope({
-            direction: 'sandbox_to_host',
-            transport: 'message_port',
-            eventOrigin: event.origin ?? '',
-            expectedRunId: runId,
-            expectedChannelToken: worker.channelToken,
-            maxPayloadBytes: maxEnvelopeBytes,
-            resourceLimits: effectiveLimits,
-            payload: event.data,
-          })
-        }
-        catch (error) {
-          const err = error instanceof Error ? error : new LearnInputValidationError('Invalid sandbox_to_host envelope')
-          failAndRecycle(err, 'protocol_violation')
-          return
-        }
-
-        if (verified.type === 'sandbox_ready') {
-          if (handshakeCompleted) {
-            failAndRecycle(
-              new LearnInputValidationError('Rejected duplicate/replayed sandbox_ready handshake message'),
-              'protocol_violation',
-            )
-            return
-          }
-          if (verified.runtime !== input.runtime) {
-            failAndRecycle(
-              new LearnInputValidationError(`Sandbox ready runtime mismatch: expected "${input.runtime}", received "${verified.runtime}"`),
-              'protocol_violation',
-            )
-            return
-          }
-          handshakeCompleted = true
-          try {
-            sendOutboundValidated(worker, executeEnvelope, runId, effectiveLimits)
-          }
-          catch (error) {
-            const err = error instanceof Error ? error : new LearnInputValidationError('Failed to dispatch execute_code')
-            failAndRecycle(err, 'protocol_violation')
-          }
-          return
-        }
-
-        if (!handshakeCompleted && verified.type === 'execution_result') {
-          failAndRecycle(
-            new LearnInputValidationError('Rejected execution_result received before sandbox_ready handshake'),
-            'protocol_violation',
-          )
-          return
-        }
-
-        if (verified.type === 'execution_result') {
-          // Enforce deterministic UTF-8 stream bounds & Learn Standard #20 cleanliness on every output.
-          const boundedStreams = truncateSandboxOutputStreams(
-            verified.stdout,
-            verified.stderr,
-            effectiveLimits.maxOutputBytes,
-          )
-          const normalizedResult: SandboxExecutionResultMessage = {
-            ...verified,
-            stdout: boundedStreams.stdout,
-            stderr: boundedStreams.stderr,
-            truncated: verified.truncated || boundedStreams.truncated,
-            status: boundedStreams.truncated && verified.status === 'completed'
-              ? 'output_truncated'
-              : verified.status,
-          }
-
-          try {
-            assertEnvelopeWithinByteCap(normalizedResult, maxEnvelopeBytes, 'Inbound execution_result')
-            assertMicroLabStandard20Clean(
-              {
-                stdout: normalizedResult.stdout,
-                stderr: normalizedResult.stderr,
-                tables: normalizedResult.tables,
-              },
-              'WASM sandbox execution output',
-            )
-            assertWasmSandboxStandard20Clean(
-              {
-                stdout: normalizedResult.stdout,
-                stderr: normalizedResult.stderr,
-                tables: normalizedResult.tables,
-              },
-              'WASM sandbox execution output',
-            )
-          }
-          catch (error) {
-            const err = error instanceof Error ? error : new LearnInputValidationError('WASM output failed Learn #20 isolation check')
-            failAndRecycle(err, 'protocol_violation')
-            return
-          }
-
-          if (normalizedResult.status !== 'completed') {
-            worker.faultCountInWorker += 1
-          }
-          const recycle = shouldRecycleSandboxWorker({
-            workerLifetime: effectiveLimits.workerLifetime,
-            outcome: normalizedResult.status,
-            faultCountInWorker: worker.faultCountInWorker,
-          })
-          if (recycle) {
-            const reason: WasmSandboxTerminateReason = normalizedResult.status === 'timeout'
-              ? 'timeout'
-              : normalizedResult.status === 'memory_limit_exceeded'
-                ? 'memory_limit_exceeded'
-                : 'host_unmount'
+      ensureWorkerForRun(
+        input.runtime,
+        effectiveLimits,
+        plannedChannelToken,
+        spawnAbortController.signal,
+        () => terminationReason ?? 'user_cancelled',
+        (id) => {
+          allocatedWorkerId = id
+        },
+      )
+        .then((worker) => {
+          if (settled || disposed || input.signal?.aborted || spawnAbortController.signal.aborted) {
+            const reason: WasmSandboxTerminateReason = terminationReason ?? (disposed ? 'host_unmount' : 'user_cancelled')
             closeWorker(worker, reason, true)
-          }
-
-          resolveWithOutcome({
-            kind: 'result',
-            result: normalizedResult,
-            workerId: worker.workerId,
-            workerRecycled: recycle,
-          })
-          return
-        }
-
-        if (verified.type === 'execution_fault') {
-          try {
-            assertMicroLabStandard20Clean({ message: verified.message }, 'WASM sandbox execution fault')
-            assertWasmSandboxStandard20Clean({ message: verified.message }, 'WASM sandbox execution fault')
-          }
-          catch (error) {
-            const err = error instanceof Error ? error : new LearnInputValidationError('WASM fault failed Learn #20 isolation check')
-            failAndRecycle(err, 'protocol_violation')
+            if (!settled) {
+              failAndRecycle(createWasmSandboxAbortError(), reason)
+            }
             return
           }
 
-          worker.faultCountInWorker += 1
-          const recycle = shouldRecycleSandboxWorker({
-            workerLifetime: effectiveLimits.workerLifetime,
-            outcome: 'execution_fault',
-            faultCountInWorker: worker.faultCountInWorker,
-          })
-          if (recycle) {
-            const reason: WasmSandboxTerminateReason = verified.faultCode === 'timeout'
-              ? 'timeout'
-              : verified.faultCode === 'memory_limit_exceeded'
-                ? 'memory_limit_exceeded'
-                : 'protocol_violation'
-            closeWorker(worker, reason, true)
+          boundWorker = worker
+
+          worker.hostPort.onmessage = (event: MessageEvent) => {
+            if (settled) return
+
+            // Strict port binding: reject messages from unexpected targets or with unexpected transferred ports.
+            if (event.currentTarget !== null && event.currentTarget !== undefined && event.currentTarget !== worker.hostPort) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message from unexpected MessagePort target'),
+                'protocol_violation',
+              )
+              return
+            }
+            if (Array.isArray(event.ports) && event.ports.length > 0) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message containing unexpected transferred ports'),
+                'protocol_violation',
+              )
+              return
+            }
+
+            // Safely read bounded plain own string properties (rejecting getters & oversized tokens)
+            // before invoking constant-time token comparison or schema parse.
+            if (!isPlainRecord(event.data)) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message with non-plain object payload'),
+                'protocol_violation',
+              )
+              return
+            }
+            const rawToken = readBoundedOwnDataString(event.data, 'channelToken')
+            const rawRunId = readBoundedOwnDataString(event.data, 'runId')
+            if (rawToken === null || rawRunId === null) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message missing bounded plain string runId or channelToken'),
+                'protocol_violation',
+              )
+              return
+            }
+            if (retiredChannelTokens.has(rawToken)) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message with replayed retired channelToken'),
+                'protocol_violation',
+              )
+              return
+            }
+            if (!timingSafeEqualWasmTokens(rawToken, worker.channelToken) || !timingSafeEqualWasmTokens(rawRunId, runId)) {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected sandbox message failing constant-time handshake token verification'),
+                'protocol_violation',
+              )
+              return
+            }
+
+            let verified: SandboxToHostMessage
+            try {
+              verified = verifySandboxMessageEnvelope({
+                direction: 'sandbox_to_host',
+                transport: 'message_port',
+                eventOrigin: event.origin ?? '',
+                expectedRunId: runId,
+                expectedChannelToken: worker.channelToken,
+                maxPayloadBytes: maxEnvelopeBytes,
+                resourceLimits: effectiveLimits,
+                payload: event.data,
+              })
+            }
+            catch (error) {
+              const err = error instanceof Error ? error : new LearnInputValidationError('Invalid sandbox_to_host envelope')
+              failAndRecycle(err, 'protocol_violation')
+              return
+            }
+
+            if (verified.type === 'sandbox_ready') {
+              if (handshakeCompleted) {
+                failAndRecycle(
+                  new LearnInputValidationError('Rejected duplicate/replayed sandbox_ready handshake message'),
+                  'protocol_violation',
+                )
+                return
+              }
+              if (verified.runtime !== input.runtime) {
+                failAndRecycle(
+                  new LearnInputValidationError(`Sandbox ready runtime mismatch: expected "${input.runtime}", received "${verified.runtime}"`),
+                  'protocol_violation',
+                )
+                return
+              }
+              handshakeCompleted = true
+              try {
+                sendOutboundValidated(worker, executeEnvelope, runId, effectiveLimits)
+              }
+              catch (error) {
+                const err = error instanceof Error ? error : new LearnInputValidationError('Failed to dispatch execute_code')
+                failAndRecycle(err, 'protocol_violation')
+              }
+              return
+            }
+
+            if (!handshakeCompleted && verified.type === 'execution_result') {
+              failAndRecycle(
+                new LearnInputValidationError('Rejected execution_result received before sandbox_ready handshake'),
+                'protocol_violation',
+              )
+              return
+            }
+
+            if (verified.type === 'execution_result') {
+              // Enforce deterministic UTF-8 stream bounds & Learn Standard #20 cleanliness on every output.
+              const boundedStreams = truncateSandboxOutputStreams(
+                verified.stdout,
+                verified.stderr,
+                effectiveLimits.maxOutputBytes,
+              )
+              const normalizedResult: SandboxExecutionResultMessage = {
+                ...verified,
+                stdout: boundedStreams.stdout,
+                stderr: boundedStreams.stderr,
+                truncated: verified.truncated || boundedStreams.truncated,
+                status: boundedStreams.truncated && verified.status === 'completed'
+                  ? 'output_truncated'
+                  : verified.status,
+              }
+
+              try {
+                assertEnvelopeWithinByteCap(normalizedResult, maxEnvelopeBytes, 'Inbound execution_result')
+                assertMicroLabStandard20Clean(
+                  {
+                    stdout: normalizedResult.stdout,
+                    stderr: normalizedResult.stderr,
+                    tables: normalizedResult.tables,
+                  },
+                  'WASM sandbox execution output',
+                )
+                assertWasmSandboxStandard20Clean(
+                  {
+                    stdout: normalizedResult.stdout,
+                    stderr: normalizedResult.stderr,
+                    tables: normalizedResult.tables,
+                  },
+                  'WASM sandbox execution output',
+                )
+              }
+              catch (error) {
+                const err = error instanceof Error ? error : new LearnInputValidationError('WASM output failed Learn #20 isolation check')
+                failAndRecycle(err, 'protocol_violation')
+                return
+              }
+
+              if (normalizedResult.status !== 'completed') {
+                worker.faultCountInWorker += 1
+              }
+              const recycle = shouldRecycleSandboxWorker({
+                workerLifetime: effectiveLimits.workerLifetime,
+                outcome: normalizedResult.status,
+                faultCountInWorker: worker.faultCountInWorker,
+              })
+              if (recycle) {
+                const reason: WasmSandboxTerminateReason = normalizedResult.status === 'timeout'
+                  ? 'timeout'
+                  : normalizedResult.status === 'memory_limit_exceeded'
+                    ? 'memory_limit_exceeded'
+                    : 'host_unmount'
+                closeWorker(worker, reason, true)
+              }
+
+              resolveWithOutcome({
+                kind: 'result',
+                result: normalizedResult,
+                workerId: worker.workerId,
+                workerRecycled: recycle,
+              })
+              return
+            }
+
+            if (verified.type === 'execution_fault') {
+              try {
+                assertMicroLabStandard20Clean({ message: verified.message }, 'WASM sandbox execution fault')
+                assertWasmSandboxStandard20Clean({ message: verified.message }, 'WASM sandbox execution fault')
+              }
+              catch (error) {
+                const err = error instanceof Error ? error : new LearnInputValidationError('WASM fault failed Learn #20 isolation check')
+                failAndRecycle(err, 'protocol_violation')
+                return
+              }
+
+              worker.faultCountInWorker += 1
+              const recycle = shouldRecycleSandboxWorker({
+                workerLifetime: effectiveLimits.workerLifetime,
+                outcome: 'execution_fault',
+                faultCountInWorker: worker.faultCountInWorker,
+              })
+              if (recycle) {
+                const reason: WasmSandboxTerminateReason = verified.faultCode === 'timeout'
+                  ? 'timeout'
+                  : verified.faultCode === 'memory_limit_exceeded'
+                    ? 'memory_limit_exceeded'
+                    : 'protocol_violation'
+                closeWorker(worker, reason, true)
+              }
+
+              resolveWithOutcome({
+                kind: 'fault',
+                fault: {
+                  ...verified,
+                  workerRecycled: verified.workerRecycled || recycle,
+                },
+                workerId: worker.workerId,
+                workerRecycled: recycle,
+              })
+            }
           }
 
-          resolveWithOutcome({
-            kind: 'fault',
-            fault: {
-              ...verified,
-              workerRecycled: verified.workerRecycled || recycle,
-            },
-            workerId: worker.workerId,
-            workerRecycled: recycle,
-          })
-        }
-      }
+          if (typeof worker.hostPort.start === 'function') {
+            worker.hostPort.start()
+          }
 
-      if (typeof worker.hostPort.start === 'function') {
-        worker.hostPort.start()
-      }
-
-      // Kick off the authenticated init_session handshake.
-      try {
-        sendOutboundValidated(worker, initEnvelope, runId, effectiveLimits)
-      }
-      catch (error) {
-        const err = error instanceof Error ? error : new LearnInputValidationError('Failed to dispatch init_session')
-        failAndRecycle(err, 'protocol_violation')
-      }
+          // Kick off the authenticated init_session handshake.
+          try {
+            sendOutboundValidated(worker, initEnvelope, runId, effectiveLimits)
+          }
+          catch (error) {
+            const err = error instanceof Error ? error : new LearnInputValidationError('Failed to dispatch init_session')
+            failAndRecycle(err, 'protocol_violation')
+          }
+        })
+        .catch((error) => {
+          if (settled) return
+          const err = error instanceof Error ? error : new LearnInputValidationError('Failed to spawn WASM sandbox worker')
+          failAndRecycle(err, 'host_unmount')
+        })
     })
   }
 

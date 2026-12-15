@@ -29,12 +29,15 @@ import {
   WASM_SANDBOX_DENIED_GUEST_APIS,
   buildWasmSandboxGuestBootstrapDocument,
   buildWasmSandboxGuestWorkerBootstrapSource,
+  createBrowserIframeWasmSandboxTransportFactory,
   createInProcessWasmSandboxTransportFactory,
   createWasmSandboxHost,
   createWasmSandboxIframeElement,
   generateWasmSandboxSessionCredentials,
   verifyOpaqueIframeBootstrapMessage,
   type WasmSandboxTransportFactory,
+  type WasmSandboxTransportHandle,
+  type WasmSandboxTransportSpawnRequest,
 } from '../../../app/utils/learn-m4-wasm-host'
 import { useLearnM4WasmSandbox } from '../../../app/composables/useLearnM4WasmSandbox'
 
@@ -417,13 +420,24 @@ describe('M4-04B negative security boundaries: iframe sandbox, CSP, origins, boo
   })
 
   test('enforces maxEnvelopeBytes on both outbound and inbound envelopes fail-closed', async () => {
-    // 1. Outbound envelope cap rejection before posting
-    const smallCapHost = createTestHost({ maxEnvelopeBytes: 512 })
+    // 1. Outbound envelope cap rejection BEFORE booting any worker/iframe (G-02 pre-resource short-circuit)
+    let outboundSpawnAttempts = 0
+    const countingTransport: WasmSandboxTransportFactory = (req) => {
+      outboundSpawnAttempts += 1
+      return createInProcessWasmSandboxTransportFactory()(req)
+    }
+    const smallCapHost = createTestHost({
+      maxEnvelopeBytes: 512,
+      transportFactory: countingTransport,
+    })
     try {
       await expect(smallCapHost.execute({
         runtime: 'python_pyodide',
         code: `print("${'x'.repeat(600)}")`,
       })).rejects.toThrow(/maxEnvelopeBytes/i)
+      expect(smallCapHost.getDiagnostics().totalWorkersSpawned).toBe(0)
+      expect(smallCapHost.getDiagnostics().activeWorkerId).toBeNull()
+      expect(outboundSpawnAttempts).toBe(0)
     }
     finally {
       smallCapHost.dispose()
@@ -633,6 +647,80 @@ describe('M4-04B negative security boundaries: iframe sandbox, CSP, origins, boo
       expectedChannelToken: creds1.channelToken,
       retiredTokens: new Set([creds1.channelToken]),
     })).toThrow(/retired channelToken/i)
+
+    // 5. Oversized inbound handshake strings (>256 chars) and getter accessors on event.data fail closed immediately
+    const oversizedTokenTransport: WasmSandboxTransportFactory = (req) => {
+      req.guestPort.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Record<string, unknown>
+        if (msg.type === 'init_session') {
+          req.guestPort.postMessage({
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'sandbox_to_host',
+            type: 'sandbox_ready',
+            runId: msg.runId,
+            channelToken: 't'.repeat(300),
+            runtime: req.runtime,
+          })
+        }
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+    const oversizedTokenHost = createTestHost({ transportFactory: oversizedTokenTransport })
+    try {
+      await expect(oversizedTokenHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log(1);',
+      })).rejects.toThrow(/bounded plain string runId or channelToken/i)
+      expect(oversizedTokenHost.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      oversizedTokenHost.dispose()
+    }
+
+    let getterInvoked = false
+    const getterPayloadTransport: WasmSandboxTransportFactory = (req) => {
+      req.guestPort.onmessage = () => {
+        const rogueData: Record<string, unknown> = {
+          runId: 'run_valid_id',
+        }
+        Object.defineProperty(rogueData, 'channelToken', {
+          enumerable: true,
+          get() {
+            getterInvoked = true
+            return req.channelToken
+          },
+        })
+        req.hostPort.onmessage?.({
+          data: rogueData,
+          origin: '',
+          ports: [],
+          currentTarget: req.hostPort,
+        } as unknown as MessageEvent)
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+    const getterHost = createTestHost({ transportFactory: getterPayloadTransport })
+    try {
+      await expect(getterHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log(1);',
+      })).rejects.toThrow(/bounded plain string runId or channelToken/i)
+      expect(getterInvoked).toBe(false)
+      expect(getterHost.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      getterHost.dispose()
+    }
   })
 })
 
@@ -753,6 +841,261 @@ describe('M4-04B watchdog, AbortError cancellation, worker recycling, UTF-8 trun
     }
     finally {
       host.dispose()
+    }
+  })
+
+  test('aborts stalled async iframe/worker spawns on wall-clock watchdog, AbortSignal, cancel, dispose, and concurrent execute without leaking workers or iframes', async () => {
+    // 1. Wall-clock watchdog aborts a stalled spawn AND terminates a late-resolving transport without leaking
+    let spawnSignalObserved: AbortSignal | undefined
+    let lateResolveTransport: ((handle: WasmSandboxTransportHandle) => void) | null = null
+    const terminatedReasons: string[] = []
+    const stalledWatchdogTransport: WasmSandboxTransportFactory = (req) => {
+      spawnSignalObserved = req.signal
+      return new Promise<WasmSandboxTransportHandle>((resolve) => {
+        lateResolveTransport = resolve
+      })
+    }
+
+    const watchdogHost = createTestHost({
+      transportFactory: stalledWatchdogTransport,
+      resourceLimits: { timeoutMs: 110 },
+    })
+    try {
+      const outcome = await watchdogHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("stalled spawn");',
+      })
+      expect(outcome.kind).toBe('fault')
+      if (outcome.kind === 'fault') {
+        expect(outcome.fault.faultCode).toBe('timeout')
+        expect(outcome.fault.workerRecycled).toBe(true)
+        expect(outcome.fault.graded).toBe(false)
+        expect(outcome.fault.awardsMastery).toBe(false)
+        expect(outcome.fault.provenanceTier).toBe('T2')
+      }
+      expect(spawnSignalObserved?.aborted).toBe(true)
+      expect(watchdogHost.getDiagnostics().activeWorkerId).toBeNull()
+
+      // Even if the stalled transport resolves late after timeout, it must be terminated immediately and never become activeWorker
+      expect(lateResolveTransport).not.toBeNull()
+      lateResolveTransport!({
+        workerId: 1,
+        runtime: 'js_sandbox',
+        terminate(reason) {
+          terminatedReasons.push(reason)
+        },
+      })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(terminatedReasons).toEqual(['timeout'])
+      expect(watchdogHost.getDiagnostics().activeWorkerId).toBeNull()
+    }
+    finally {
+      watchdogHost.dispose()
+    }
+
+    // 2. Mid-boot input.signal.abort() and host.dispose() abort pending spawns cleanly
+    let abortableSpawnSignal: AbortSignal | undefined
+    let abortableRejectCount = 0
+    const abortableStalledTransport: WasmSandboxTransportFactory = (req) => {
+      abortableSpawnSignal = req.signal
+      return new Promise<WasmSandboxTransportHandle>((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => {
+          abortableRejectCount += 1
+          reject(createWasmSandboxAbortError())
+        }, { once: true })
+      })
+    }
+
+    const abortHost = createTestHost({
+      transportFactory: abortableStalledTransport,
+      resourceLimits: { timeoutMs: 5_000 },
+    })
+    try {
+      const externalAbort = new AbortController()
+      const pending = abortHost.execute({
+        runtime: 'python_pyodide',
+        code: 'print(1)',
+        signal: externalAbort.signal,
+      })
+      setTimeout(() => externalAbort.abort(), 20)
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(abortableSpawnSignal?.aborted).toBe(true)
+      expect(abortableRejectCount).toBe(1)
+      expect(abortHost.getDiagnostics().activeWorkerId).toBeNull()
+
+      // Mid-boot dispose() aborts pending spawn cleanly
+      const pendingBeforeDispose = abortHost.execute({
+        runtime: 'python_pyodide',
+        code: 'print(2)',
+      })
+      setTimeout(() => abortHost.dispose(), 20)
+      await expect(pendingBeforeDispose).rejects.toMatchObject({ name: 'AbortError' })
+      expect(abortableSpawnSignal?.aborted).toBe(true)
+      expect(abortableRejectCount).toBe(2)
+      expect(abortHost.getDiagnostics().disposed).toBe(true)
+      expect(abortHost.getDiagnostics().activeWorkerId).toBeNull()
+    }
+    finally {
+      abortHost.dispose()
+    }
+
+    // 3. Concurrent execute() during an in-flight spawn cancels worker #1 cleanly and runs worker #2 without leaking worker #1
+    const inProcessFactory = createInProcessWasmSandboxTransportFactory()
+    let worker1Signal: AbortSignal | undefined
+    let resolveWorker1Late: ((handle: WasmSandboxTransportHandle) => void) | null = null
+    let worker1Terminated = false
+    let spawnCount = 0
+
+    const concurrentTransport: WasmSandboxTransportFactory = (req) => {
+      spawnCount += 1
+      if (spawnCount === 1) {
+        worker1Signal = req.signal
+        return new Promise<WasmSandboxTransportHandle>((resolve) => {
+          resolveWorker1Late = resolve
+        })
+      }
+      return inProcessFactory(req)
+    }
+
+    const concurrentHost = createTestHost({
+      transportFactory: concurrentTransport,
+      resourceLimits: { timeoutMs: 2_000, workerLifetime: 'recycle_on_fault' },
+    })
+    try {
+      const run1 = concurrentHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("first");',
+      })
+      // Immediately issue concurrent execute() #2 while worker #1 is still spawning
+      const run2 = concurrentHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("second");',
+      })
+
+      await expect(run1).rejects.toMatchObject({ name: 'AbortError' })
+      expect(worker1Signal?.aborted).toBe(true)
+
+      const run2Outcome = await run2
+      expect(run2Outcome.kind).toBe('result')
+      if (run2Outcome.kind === 'result') {
+        expect(run2Outcome.result.stdout).toBe('second\n')
+        expect(run2Outcome.workerId).toBe(2)
+      }
+      expect(concurrentHost.getDiagnostics().activeWorkerId).toBe(2)
+
+      // Late resolution of superseded worker #1 must immediately terminate worker #1 without touching worker #2
+      expect(resolveWorker1Late).not.toBeNull()
+      resolveWorker1Late!({
+        workerId: 1,
+        runtime: 'js_sandbox',
+        terminate() {
+          worker1Terminated = true
+        },
+      })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(worker1Terminated).toBe(true)
+      expect(concurrentHost.getDiagnostics().activeWorkerId).toBe(2)
+    }
+    finally {
+      concurrentHost.dispose()
+    }
+
+    // 4. Browser iframe transport factory removes load/error listeners and DOM iframe on signal abort
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>()
+    let iframeRemoved = false
+    let iframeAppended = false
+    let postMessageCalls = 0
+    const attrs = new Map<string, string>()
+    const fakeIframe = {
+      style: { display: '' },
+      src: '',
+      contentWindow: {
+        postMessage() {
+          postMessageCalls += 1
+        },
+      },
+      setAttribute(name: string, value: string) {
+        attrs.set(name, value)
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null
+      },
+      addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        let set = listeners.get(type)
+        if (!set) {
+          set = new Set()
+          listeners.set(type, set)
+        }
+        set.add(listener)
+      },
+      removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        listeners.get(type)?.delete(listener)
+      },
+      remove() {
+        iframeRemoved = true
+      },
+    }
+    const fakeMountTarget = {
+      appendChild() {
+        iframeAppended = true
+      },
+    } as unknown as HTMLElement
+
+    const prevDocument = globalThis.document
+    const prevWindow = globalThis.window
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        body: fakeMountTarget,
+        createElement(tag: string) {
+          expect(tag).toBe('iframe')
+          return fakeIframe
+        },
+      },
+    })
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {},
+    })
+
+    try {
+      const factory = createBrowserIframeWasmSandboxTransportFactory({ mountTarget: fakeMountTarget })
+      const policyHost = createTestHost()
+      const spawnAbort = new AbortController()
+      const channel = new MessageChannel()
+      try {
+        const req: WasmSandboxTransportSpawnRequest = {
+          workerId: 1,
+          policy: policyHost.policy,
+          runtime: 'js_sandbox',
+          channelToken: generateWasmSandboxSessionCredentials().channelToken,
+          maxEnvelopeBytes: policyHost.maxEnvelopeBytes,
+          hostPort: channel.port1,
+          guestPort: channel.port2,
+          signal: spawnAbort.signal,
+        }
+        const spawnPromise = Promise.resolve(factory(req))
+        expect(iframeAppended).toBe(true)
+        expect(listeners.get('load')?.size).toBe(1)
+        expect(listeners.get('error')?.size).toBe(1)
+
+        spawnAbort.abort()
+
+        await expect(spawnPromise).rejects.toMatchObject({ name: 'AbortError' })
+        expect(iframeRemoved).toBe(true)
+        expect(listeners.get('load')?.size).toBe(0)
+        expect(listeners.get('error')?.size).toBe(0)
+        expect(postMessageCalls).toBe(0)
+      }
+      finally {
+        channel.port1.close()
+        channel.port2.close()
+        policyHost.dispose()
+      }
+    }
+    finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument })
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow })
     }
   })
 
@@ -1181,5 +1524,95 @@ describe('M4-04B reactive controller composable (useLearnM4WasmSandbox)', () => 
     expect(guestAborted).toBe(true)
 
     scope.stop()
+  })
+
+  test('aborts pending async spawn cleanly on mid-boot rights withdrawal, cancel(), and dispose()', async () => {
+    // 1. Mid-boot rights withdrawal aborts stalled spawn, wipes state, and terminates late transport
+    let withdrawalSpawnSignal: AbortSignal | undefined
+    let resolveStalledWithdrawalSpawn: ((handle: WasmSandboxTransportHandle) => void) | null = null
+    let lateTerminatedOnWithdrawal = false
+    const stalledWithdrawalTransport: WasmSandboxTransportFactory = (req) => {
+      withdrawalSpawnSignal = req.signal
+      return new Promise<WasmSandboxTransportHandle>((resolve) => {
+        resolveStalledWithdrawalSpawn = resolve
+      })
+    }
+
+    const scope1 = effectScope()
+    const template1 = ref(buildRightsDependentSqlTemplate())
+    const withdrawnCanonicalUrls = ref<readonly string[]>([])
+
+    const sandbox1 = scope1.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template: template1,
+      withdrawnCanonicalUrls,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        transportFactory: stalledWithdrawalTransport,
+      },
+    }))!
+
+    const pendingWithdrawalRun = sandbox1.run()
+    expect(sandbox1.status.value).toBe('running')
+
+    // Withdraw source mid-boot BEFORE iframe/worker finishes spawning
+    withdrawnCanonicalUrls.value = ['https://open-sql.example.org/chapters/group-by']
+
+    await expect(pendingWithdrawalRun).rejects.toMatchObject({ name: 'AbortError' })
+    expect(withdrawalSpawnSignal?.aborted).toBe(true)
+    expect(sandbox1.status.value).toBe('suppressed')
+    expect(sandbox1.suppressionNotice.value).toBe(WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(sandbox1.code.value).toBe('')
+    expect(sandbox1.seedFixture.value).toBeNull()
+    expect(sandbox1.getHostDiagnostics()?.activeWorkerId).toBeNull()
+
+    expect(resolveStalledWithdrawalSpawn).not.toBeNull()
+    resolveStalledWithdrawalSpawn!({
+      workerId: 1,
+      runtime: 'sqlite_wasm',
+      terminate() {
+        lateTerminatedOnWithdrawal = true
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(lateTerminatedOnWithdrawal).toBe(true)
+    expect(sandbox1.getHostDiagnostics()?.activeWorkerId).toBeNull()
+    scope1.stop()
+
+    // 2. Mid-boot cancel() and dispose() abort stalled spawns cleanly
+    let lastSignal: AbortSignal | undefined
+    const stalledCancelTransport: WasmSandboxTransportFactory = (req) => {
+      lastSignal = req.signal
+      return new Promise<WasmSandboxTransportHandle>((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => reject(createWasmSandboxAbortError()), { once: true })
+      })
+    }
+
+    const scope2 = effectScope()
+    const template2 = ref(cloneTemplate('wasm-js-recursion-trace'))
+    const sandbox2 = scope2.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template: template2,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        transportFactory: stalledCancelTransport,
+      },
+    }))!
+
+    const pendingCancelRun = sandbox2.run()
+    sandbox2.cancel('user_cancelled')
+    await expect(pendingCancelRun).rejects.toMatchObject({ name: 'AbortError' })
+    expect(lastSignal?.aborted).toBe(true)
+    expect(sandbox2.status.value).toBe('terminated')
+
+    const pendingDisposeRun = sandbox2.run()
+    sandbox2.dispose()
+    await expect(pendingDisposeRun).rejects.toMatchObject({ name: 'AbortError' })
+    expect(lastSignal?.aborted).toBe(true)
+    expect(sandbox2.status.value).toBe('terminated')
+    expect(sandbox2.getHostDiagnostics()).toBeNull()
+    scope2.stop()
   })
 })
