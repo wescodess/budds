@@ -280,6 +280,39 @@ describe('useOfflineCache rights-dependent IndexedDB and CacheStorage exclusion'
     expect(cache.cacheStatus.value.get('s1')).toBe(false)
   })
 
+  it('deletes section, previously stored audio A, and caller-supplied incoming audio B via removeCachedSection', async () => {
+    const audioUrlA = 'https://audio.test/remove-stored-a.wav'
+    const audioUrlB = 'https://audio.test/remove-incoming-b.wav'
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(`bytes:${url}`, { status: 200 })))
+
+    const cache = useOfflineCache()
+    await cache.cacheSectionContent(
+      's_seed_b',
+      'c_seed',
+      'Seed B',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlB] }],
+      [audioUrlB],
+      baseSection.scope,
+    )
+    await cache.cacheSectionContent(
+      's1',
+      'c1',
+      'Ordinary lesson',
+      [{ type: 'audio', order: 0, audioUrls: [audioUrlA] }],
+      [audioUrlA],
+      baseSection.scope,
+    )
+    expect(await cache.getCachedSection('s1')).not.toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeDefined()
+    expect(await cache.getAudioFromCache(audioUrlB)).toBeDefined()
+
+    await cache.removeCachedSection('s1', [audioUrlB])
+    expect(await cache.getCachedSection('s1')).toBeNull()
+    expect(await cache.getAudioFromCache(audioUrlA)).toBeUndefined()
+    expect(await cache.getAudioFromCache(audioUrlB)).toBeUndefined()
+    expect(cache.cacheStatus.value.get('s1')).toBe(false)
+  })
+
   it('deletes section, previously stored audio URL A, and incoming audio URL B on rightsDependent exclusion', async () => {
     const audioUrlA = 'https://audio.test/stored-a.wav'
     const audioUrlB = 'https://audio.test/incoming-b.wav'

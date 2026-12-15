@@ -653,8 +653,8 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     return result
   }
 
-  async function removeCachedSection(sectionId: string): Promise<void> {
-    await excludeOrRemoveSection(sectionId)
+  async function removeCachedSection(sectionId: string, incomingAudioUrls: string[] = []): Promise<void> {
+    await excludeOrRemoveSection(sectionId, incomingAudioUrls)
     cacheStatus.value.set(sectionId, false)
   }
 

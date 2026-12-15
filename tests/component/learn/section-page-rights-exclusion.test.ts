@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { IDBFactory } from 'fake-indexeddb'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import { flushPromises } from '@vue/test-utils'
@@ -172,7 +173,73 @@ describe('section page rights-dependent offline exclusion', () => {
     })
     expect(cacheSectionContent).not.toHaveBeenCalled()
     expect(setOffline).not.toHaveBeenCalled()
-    expect(removeCachedSection).toHaveBeenCalledWith('section_1')
+    expect(removeCachedSection).toHaveBeenCalledWith('section_1', [])
+  })
+
+  it('forwards incoming payload audio URLs on rights-dependent exclusion and removes both stored audio A and incoming audio B', async () => {
+    const audioUrlA = 'https://audio.test/page-stored-a.wav'
+    const audioUrlB = 'https://audio.test/page-incoming-b.wav'
+    const originalIndexedDB = globalThis.indexedDB
+    const originalFetch = globalThis.fetch
+    const {
+      clearOfflineData,
+      useOfflineCache: useRealOfflineCache,
+    } = await vi.importActual<typeof import('~/composables/useOfflineCache')>('~/composables/useOfflineCache')
+    vi.stubGlobal('indexedDB', new IDBFactory())
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(`bytes:${url}`, { status: 200 })))
+    await clearOfflineData()
+    try {
+      const realCache = useRealOfflineCache()
+      await realCache.cacheSectionContent(
+        'section_seed_b',
+        'course_seed',
+        'Seed B',
+        [{ type: 'audio', order: 0, audioUrls: [audioUrlB] }],
+        [audioUrlB],
+        { folderId: 'folder_1', kind: 'ordinary' },
+      )
+      await realCache.cacheSectionContent(
+        'section_1',
+        'course_1',
+        'Ordinary lesson A',
+        [{ type: 'audio', order: 0, audioUrls: [audioUrlA] }],
+        [audioUrlA],
+        { folderId: 'folder_1', kind: 'ordinary' },
+      )
+      expect(await realCache.getCachedSection('section_1')).not.toBeNull()
+      expect(await realCache.getAudioFromCache(audioUrlA)).toBeDefined()
+      expect(await realCache.getAudioFromCache(audioUrlB)).toBeDefined()
+
+      removeCachedSection.mockImplementation((id: string, urls?: string[]) =>
+        realCache.removeCachedSection(id, urls))
+
+      fetchRawPayload.mockResolvedValue({
+        _data: {
+          sectionId: 'section_1',
+          courseId: 'course_1',
+          scope: { folderId: 'folder_1', kind: 'ordinary' as const },
+          rightsDependent: true,
+          title: 'Rights-dependent replacement B',
+          contentBlocks: [{ type: 'audio' as const, order: 0, audioUrls: [audioUrlB] }],
+        },
+        headers: new Headers({ 'Cache-Control': 'private, no-store' }),
+      })
+
+      const wrapper = await mountPage()
+      await wrapper.get('[data-testid="complete-section-button"]').trigger('click')
+      await flushPromises()
+
+      expect(cacheSectionContent).not.toHaveBeenCalled()
+      expect(setOffline).not.toHaveBeenCalled()
+      expect(removeCachedSection).toHaveBeenCalledWith('section_1', [audioUrlB])
+      expect(await realCache.getCachedSection('section_1')).toBeNull()
+      expect(await realCache.getAudioFromCache(audioUrlA)).toBeUndefined()
+      expect(await realCache.getAudioFromCache(audioUrlB)).toBeUndefined()
+    } finally {
+      await clearOfflineData()
+      vi.stubGlobal('indexedDB', originalIndexedDB)
+      vi.stubGlobal('fetch', originalFetch)
+    }
   })
 
   it('allows encrypted IndexedDB caching for verified ordinary non-rights-dependent folder sections even when HTTP response carries private, no-store', async () => {

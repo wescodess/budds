@@ -200,19 +200,19 @@ async function cacheForOffline() {
       })
     }
     if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId) return
+    const audioUrls: string[] = []
+    for (const block of payload.contentBlocks ?? []) {
+      if (block.audioUrls) audioUrls.push(...block.audioUrls)
+    }
+
     const isOrdinaryScoped = payload.scope?.folderId === requestedFolderId && payload.scope.kind === 'ordinary'
     const isRightsDependent = isRightsDependentSectionScope(payload.scope, payload.rightsDependent)
     const refusedByNoStore = hasNoStoreCacheControl(cacheControl) && (!isOrdinaryScoped || isRightsDependent)
     if (isRightsDependent || refusedByNoStore) {
-      await removeCachedSection?.(requestedSectionId)
+      await removeCachedSection?.(requestedSectionId, audioUrls)
       return
     }
     if (payload.scope ? !isOrdinaryScoped : enforceTeachingAuthority) return
-
-    const audioUrls: string[] = []
-    for (const block of payload.contentBlocks) {
-      if (block.audioUrls) audioUrls.push(...block.audioUrls)
-    }
 
     await cacheSectionContent(
       payload.sectionId,
