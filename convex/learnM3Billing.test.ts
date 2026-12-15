@@ -3,6 +3,7 @@ import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
+import { handleM3BillingBridgeHttpRequest } from './lib/learnM3BillingBridge'
 import schema from './schema'
 import {
   M3_BILLING_POLICY_VERSION,
@@ -1049,4 +1050,99 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
     expect(restDrain).toEqual({ deleted: 2, hasMore: false })
     expect((await t.run(ctx => ctx.db.get(userIdB)))?.hasM3BillingRecords).toBeUndefined()
   }, 20_000)
+
+  test('Stage 0 regressions: ignores superseded subscription.updated & null-ref checkout.completed, and maps serialized bridge conflicts/validation errors to 409/400', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    billingTestFlags.hasAny = true
+    billingTestFlags.billingVault = true
+    billingTestFlags.stripeCheckout = true
+    billingTestFlags.stripeWebhooks = true
+    vi.stubEnv('BUDDS_M3_BILLING_BRIDGE_SECRET', BRIDGE_SECRET)
+
+    const t = convexTest(schema, modules)
+    const userIdA = await seedUser(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    // 1. Activate authoritative Studio subscription `sub_new_auth`.
+    const created = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'a'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_stage0_active_new',
+        eventType: 'subscription.created',
+        occurredAt: BASE_TIME + 1_000,
+        customerRef: 'cus_stage0_001',
+        subscriptionRef: 'sub_new_auth',
+        ownerUserRef: String(userIdA),
+        planTier: 'studio',
+        billingInterval: 'annual',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: PERIOD_END_30D,
+      }),
+    })
+    expect(created).toMatchObject({ applied: true, outcome: 'applied', generation: 1 })
+
+    // 2. Superseded `sub_old_superseded` `subscription.updated` (canceled_at_period_end or active) must be ignored_unmatched.
+    const supersededUpdate = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'b'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_stage0_superseded_update',
+        eventType: 'subscription.updated',
+        occurredAt: BASE_TIME + 2_000,
+        customerRef: 'cus_stage0_001',
+        subscriptionRef: 'sub_old_superseded',
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'canceled_at_period_end',
+        currentPeriodEndAt: PERIOD_END_30D,
+        cancelAtPeriodEnd: true,
+      }),
+    })
+    expect(supersededUpdate).toMatchObject({ applied: false, outcome: 'ignored_unmatched' })
+
+    // 3. `checkout.completed` with `subscriptionRef: null` (e.g. unpaid async checkout) must NOT revoke `sub_new_auth`.
+    const nullRefCheckout = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'c'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_stage0_null_ref_checkout',
+        eventType: 'checkout.completed',
+        occurredAt: BASE_TIME + 3_000,
+        customerRef: 'cus_stage0_001',
+        subscriptionRef: null,
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'unpaid',
+        revokedImmediately: true,
+      }),
+    })
+    expect(nullRefCheckout).toMatchObject({ applied: false, outcome: 'ignored_unmatched' })
+
+    // Authoritative `sub_new_auth` Studio subscription remains untouched at generation 1!
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: { effectiveTier: 'studio', isPaidActive: true },
+      subscriptionSummary: { generation: 1, planTier: 'studio', status: 'active' },
+    })
+
+    // 4. Serialized plain Error messages crossing Convex isolate boundary map cleanly to 409/400 (never 500).
+    const serializedCases: Array<{ message: string, expectedStatus: number }> = [
+      { message: 'Webhook customer and subscription bindings refer to different accounts', expectedStatus: 409 },
+      { message: 'Account already has an authoritative subscription on another billing provider', expectedStatus: 409 },
+      { message: 'Normalized webhook event failed validation', expectedStatus: 400 },
+    ]
+    for (const tc of serializedCases) {
+      const fakeCtx = {
+        runQuery: vi.fn(),
+        runMutation: vi.fn().mockRejectedValue(new Error(tc.message)),
+      } as unknown as Parameters<typeof handleM3BillingBridgeHttpRequest>[0]
+      const init = await makeSignedBridgeRequest({
+        operation: 'record_customer',
+        userId: String(userIdA),
+        provider: 'stripe',
+        providerCustomerId: 'cus_serialized_test',
+      })
+      const req = new Request(`https://example.convex.site${M3_BILLING_BRIDGE_PATH}`, init)
+      const res = await handleM3BillingBridgeHttpRequest(fakeCtx, req)
+      expect(res.status).toBe(tc.expectedStatus)
+    }
+  })
 })

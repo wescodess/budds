@@ -145,13 +145,13 @@ function mapBillingAuthorityErrorToResponse(error: unknown): Response {
       error_description: 'Billing vault access denied',
     })
   }
-  if (/conflicts|already bound|Duplicate|bounded_query_overflow/i.test(rawMessage)) {
+  if (/conflicts|already bound|Duplicate|bounded_query_overflow|different accounts|another billing provider/i.test(rawMessage)) {
     return noStoreJsonResponse(409, {
       error: 'conflict',
       error_description: 'Billing vault state conflict',
     })
   }
-  if (/Invalid |ArgumentValidationError|Validator/i.test(rawMessage)) {
+  if (/Invalid |ArgumentValidationError|Validator|failed validation/i.test(rawMessage)) {
     return noStoreJsonResponse(400, {
       error: 'invalid_request',
       error_description: 'Invalid billing vault request',

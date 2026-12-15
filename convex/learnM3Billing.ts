@@ -782,18 +782,11 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
     const incomingIsRevocation = isImmediateRevocationStatus(event.subscriptionStatus) || event.revokedImmediately
 
     if (existingSub) {
-      // Never apply a revocation/failure event from a DIFFERENT (superseded) subscription ID.
-      if (
-        event.subscriptionRef !== null
-        && event.subscriptionRef !== existingSub.providerSubscriptionId
-        && (
-          event.eventType === 'subscription.deleted'
-          || event.eventType === 'invoice.payment_failed'
-          || event.eventType === 'charge.refunded'
-          || event.eventType === 'charge.disputed'
-          || incomingIsRevocation
-        )
-      ) {
+      const requiresExplicitSubscriptionRef = event.eventType === 'checkout.completed'
+        || event.eventType === 'subscription.created'
+        || event.eventType === 'subscription.updated'
+        || event.eventType === 'subscription.deleted'
+      if (requiresExplicitSubscriptionRef && event.subscriptionRef === null) {
         await recordWebhookAudit(ownerRow._id, 'ignored_unmatched')
         return {
           enabled: true as const,
@@ -802,6 +795,32 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
           applied: false as const,
           outcome: 'ignored_unmatched' as const,
           eventId: event.eventId,
+        }
+      }
+
+      // Never let a superseded/different subscription ID overwrite or revoke an active authoritative
+      // subscription. Only checkout.completed / subscription.created (non-revocation) or a non-revoked
+      // subscription.updated replacing an already-revoked subscription may switch providerSubscriptionId.
+      if (
+        event.subscriptionRef !== null
+        && event.subscriptionRef !== existingSub.providerSubscriptionId
+      ) {
+        const existingIsRevoked = isImmediateRevocationStatus(existingSub.status)
+        const maySwitchSubscriptionId = !incomingIsRevocation && (
+          event.eventType === 'checkout.completed'
+          || event.eventType === 'subscription.created'
+          || (event.eventType === 'subscription.updated' && existingIsRevoked)
+        )
+        if (!maySwitchSubscriptionId) {
+          await recordWebhookAudit(ownerRow._id, 'ignored_unmatched')
+          return {
+            enabled: true as const,
+            policyVersion: M3_BILLING_POLICY_VERSION,
+            duplicate: false as const,
+            applied: false as const,
+            outcome: 'ignored_unmatched' as const,
+            eventId: event.eventId,
+          }
         }
       }
 
