@@ -7,6 +7,7 @@ import {
   STARTER_TRACK_FLAGSHIP_SLUGS,
   scanStarterTrackStandard20,
 } from '~~/shared/learn-m3-starter-tracks'
+import { buildServerProspectusTrackCatalog } from '~~/convex/lib/learnM3StarterTrackProspectus'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
 import LearnCreatePage from '~/pages/app/learn/create.vue'
 import UniversityPage from '~/pages/university.vue'
@@ -14,11 +15,13 @@ import {
   PROSPECTUS_ACCESS_DENIED_NOTICE,
   PROSPECTUS_AUTHORITY_PENDING_NOTICE,
   PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
-  buildProspectusTrackCatalog,
   findForbiddenProspectusNcMatches,
   findForbiddenProspectusScopeMatches,
   getProspectusTrackBySlug,
+  type ProspectusTrackCardView,
 } from '~/utils/learn-m3-prospectus'
+
+const CLEAN_SERVER_TRACKS = buildServerProspectusTrackCatalog()
 
 const authState = {
   loggedIn: ref(false),
@@ -48,9 +51,9 @@ const createMissionState = ref<{
 const createAllowedState = ref(true)
 const createCheckingState = ref(false)
 
-const withdrawalQueryState = {
-  data: ref<{ withdrawnCanonicalUrls: string[], checkedAt: number } | null>({
-    withdrawnCanonicalUrls: [],
+const catalogQueryState = {
+  data: ref<{ tracks: readonly ProspectusTrackCardView[], checkedAt: number } | null>({
+    tracks: CLEAN_SERVER_TRACKS,
     checkedAt: 1_800_000_000_001,
   }),
   pending: ref(false),
@@ -60,7 +63,7 @@ const withdrawalQueryState = {
 mockNuxtImport('useUserSession', () => () => authState)
 mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
 mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
-mockNuxtImport('useConvexQuery', () => () => withdrawalQueryState)
+mockNuxtImport('useConvexQuery', () => () => catalogQueryState)
 mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useLearnV2Journey', () => () => ({
@@ -98,23 +101,24 @@ describe('M3-C Personal University Prospectus UI', () => {
     createMissionState.value = null
     createAllowedState.value = true
     createCheckingState.value = false
-    withdrawalQueryState.data.value = {
-      withdrawnCanonicalUrls: [],
+    catalogQueryState.data.value = {
+      tracks: CLEAN_SERVER_TRACKS,
       checkedAt: 1_800_000_000_001,
     }
-    withdrawalQueryState.pending.value = false
-    withdrawalQueryState.error.value = null
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = null
   })
 
   afterEach(() => {
     document.body.innerHTML = ''
   })
 
-  it('renders all 10 commercially cleared starter tracks, 3 pricing tiers, and zero Void Lab / NC / Standard #20 leakage', async () => {
+  it('renders all 10 commercially cleared server-projected starter tracks, 3 pricing tiers, and zero Void Lab / NC / Standard #20 leakage', async () => {
     const wrapper = await mountSuspended(UniversityProspectusShell, {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -138,7 +142,7 @@ describe('M3-C Personal University Prospectus UI', () => {
     // Learn Standard #20 structural cleanliness across full rendered text
     expect(scanStarterTrackStandard20(text)).toEqual({ ok: true, violations: [] })
 
-    // Exact 10 starter tracks rendered from shared/learn-m3-starter-tracks.ts
+    // Exact 10 starter tracks rendered from server projection
     const trackRows = wrapper.findAll('[data-testid^="prospectus-track-row-"]')
     expect(trackRows).toHaveLength(10)
     for (const slug of STARTER_TRACK_FLAGSHIP_SLUGS) {
@@ -168,12 +172,31 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.get('[data-testid="prospectus-authority-bar"]').text()).toContain('Convex remains the sole server authority')
   })
 
+  it('fails closed to unavailable placeholders if withdrawalAuthorityStatus is resolved without serverTracks', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: null,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
   it('switches Monthly <-> Annual pricing accurately and preserves keyboard focus across toggles', async () => {
     const wrapper = await mountSuspended(UniversityProspectusShell, {
       attachTo: document.body,
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -211,6 +234,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -268,6 +292,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: true,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -292,6 +317,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: false,
         checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -319,6 +345,7 @@ describe('M3-C Personal University Prospectus UI', () => {
         isSignedIn: true,
         checkingAccess: false,
         learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -375,8 +402,9 @@ describe('M3-C Personal University Prospectus UI', () => {
   it('suppresses withdrawn starter tracks fail-closed across BOTH the hero specimen and the dossier UI (G-01 / Invariant #2)', async () => {
     const csTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'cs-foundations')!
     const withdrawnUrl = csTrack.sources[0]!.canonicalUrl
-    const baselineSpecimen = getProspectusTrackBySlug('cs-foundations').specimen!
-    const suppressedCard = getProspectusTrackBySlug('cs-foundations', buildProspectusTrackCatalog([withdrawnUrl]))
+    const baselineSpecimen = getProspectusTrackBySlug('cs-foundations', CLEAN_SERVER_TRACKS).specimen!
+    const serverTracksWithWithdrawal = buildServerProspectusTrackCatalog([withdrawnUrl])
+    const suppressedCard = getProspectusTrackBySlug('cs-foundations', serverTracksWithWithdrawal)
     expect(suppressedCard.specimen).toBeNull()
 
     const wrapper = await mountSuspended(UniversityProspectusShell, {
@@ -384,7 +412,7 @@ describe('M3-C Personal University Prospectus UI', () => {
         isSignedIn: false,
         checkingAccess: false,
         initialTrackSlug: 'cs-foundations',
-        withdrawnCanonicalUrls: [withdrawnUrl],
+        serverTracks: serverTracksWithWithdrawal,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -441,6 +469,7 @@ describe('M3-C Personal University Prospectus UI', () => {
       props: {
         isSignedIn: true,
         checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
         withdrawalAuthorityStatus: 'resolved',
       },
     })
@@ -529,16 +558,16 @@ describe('M3-C Personal University Prospectus UI', () => {
     pushSpy.mockRestore()
   })
 
-  it('fails closed on /university while canonical withdrawal authority is pending or unavailable, then unlocks on clean resolution (G-01 / Invariant #2)', async () => {
-    const baselineLinear = getProspectusTrackBySlug('linear-algebra')
+  it('fails closed on /university while server catalog authority is pending or unavailable, then unlocks on clean resolution (G-01 / Invariant #2)', async () => {
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra', CLEAN_SERVER_TRACKS)
     const baselineSpecimen = baselineLinear.specimen!
     const baselineSource = baselineLinear.preview.sourceAttributionBadges[0]!
     const baselineDemo = baselineLinear.preview.publicDemonstration!
 
-    // 1. Pending state suppresses specimen, attributions, public demo, and enrollment CTA while overview/pricing stay readable
-    withdrawalQueryState.pending.value = true
-    withdrawalQueryState.data.value = null
-    withdrawalQueryState.error.value = null
+    // 1. Pending state renders lightweight placeholders only; zero OER passages, attributions, or demos
+    catalogQueryState.pending.value = true
+    catalogQueryState.data.value = null
+    catalogQueryState.error.value = null
 
     const wrapper = await mountSuspended(UniversityPage)
     const pendingHtml = wrapper.html()
@@ -550,6 +579,7 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-milestones-list"]').exists()).toBe(false)
     expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
     expect(pendingText).not.toContain(baselineSpecimen.passageExcerpt)
@@ -565,8 +595,8 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.find('[data-testid="prospectus-faq-section"]').exists()).toBe(true)
 
     // 2. Query error transitions to 'unavailable' and remains fail-closed
-    withdrawalQueryState.pending.value = false
-    withdrawalQueryState.error.value = new Error('Convex network unreachable')
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = new Error('Convex network unreachable')
     await nextTick()
 
     const errorHtml = wrapper.html()
@@ -579,10 +609,10 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(errorHtml).not.toContain(baselineSpecimen.passageExcerpt)
     expect(errorHtml).not.toContain(baselineDemo.prompt)
 
-    // 3. Clean authority resolution restores specimen, attributions, public demo, and enrollment CTA
-    withdrawalQueryState.error.value = null
-    withdrawalQueryState.data.value = {
-      withdrawnCanonicalUrls: [],
+    // 3. Clean server catalog resolution restores specimen, attributions, milestones, public demo, and enrollment CTA
+    catalogQueryState.error.value = null
+    catalogQueryState.data.value = {
+      tracks: CLEAN_SERVER_TRACKS,
       checkedAt: 1_800_000_000_500,
     }
     await nextTick()
@@ -590,21 +620,22 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.find('[data-testid="specimen-authority-notice"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="specimen-passage-excerpt"]').text()).toContain(baselineSpecimen.passageExcerpt)
     expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-milestones-list"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(true)
     expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('projects live canonical withdrawals through /university and suppresses both hero specimen and track dossier with zero leaked strings (G-01 / Invariant #2)', async () => {
+  it('projects server-redacted canonical withdrawals through /university and suppresses both hero specimen and track dossier with zero leaked strings (G-01 / Invariant #2)', async () => {
     const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
     const withdrawnUrl = linearTrack.sources[0]!.canonicalUrl
-    const baselineLinear = getProspectusTrackBySlug('linear-algebra')
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra', CLEAN_SERVER_TRACKS)
     const baselineSpecimen = baselineLinear.specimen!
     const baselineDemo = baselineLinear.preview.publicDemonstration!
 
-    withdrawalQueryState.pending.value = false
-    withdrawalQueryState.error.value = null
-    withdrawalQueryState.data.value = {
-      withdrawnCanonicalUrls: [withdrawnUrl],
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = null
+    catalogQueryState.data.value = {
+      tracks: buildServerProspectusTrackCatalog([withdrawnUrl]),
       checkedAt: 1_800_000_001_000,
     }
 

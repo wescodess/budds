@@ -231,9 +231,18 @@ function handleStartTrack() {
 
           <div class="space-y-2 border-t border-border pt-3">
             <p class="font-inter text-xs font-medium text-muted-foreground">
-              Capability map preview ({{ activeTrack.preview.syllabusOutline.length }} milestones · {{ activeTrack.totalObjectives }} objectives · 7d → 14d → 30d gates)
+              <template v-if="activeTrack.preview.syllabusOutline.length > 0">
+                Capability map preview ({{ activeTrack.preview.syllabusOutline.length }} milestones · {{ activeTrack.totalObjectives }} objectives · 7d → 14d → 30d gates)
+              </template>
+              <template v-else>
+                Capability map preview (7d → 14d → 30d gates)
+              </template>
             </p>
-            <ul class="space-y-2" data-testid="dossier-milestones-list">
+            <ul
+              v-if="activeTrack.preview.syllabusOutline.length > 0"
+              class="space-y-2"
+              data-testid="dossier-milestones-list"
+            >
               <li
                 v-for="milestone in activeTrack.preview.syllabusOutline"
                 :key="milestone.key"
@@ -248,6 +257,14 @@ function handleStartTrack() {
                 </div>
               </li>
             </ul>
+            <p v-else class="text-sm text-muted-foreground">
+              <template v-if="withdrawalAuthorityStatus === 'pending'">
+                {{ PROSPECTUS_AUTHORITY_PENDING_NOTICE }}
+              </template>
+              <template v-else>
+                {{ PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE }}
+              </template>
+            </p>
           </div>
 
           <div

@@ -11,32 +11,30 @@ import {
   type M3BillingPlanDefinition,
   type M3BillingPlanTier,
 } from '~~/shared/learn-m3-billing'
-import {
-  FLAGSHIP_STARTER_TRACKS,
-  assertStarterTrackStandard20Clean,
-  listPublicStarterTrackPreviews,
-  scanStarterTrackStandard20,
-  type FlagshipStarterTrackSlug,
-  type PublicStarterTrackPreview,
-  type StarterTrackDiscipline,
-  type StarterTrackLicenseId,
+import type {
+  FlagshipStarterTrackSlug,
+  PublicStarterTrackPreview,
+  StarterTrackDiscipline,
+  StarterTrackLicenseId,
 } from '~~/shared/learn-m3-starter-tracks'
 
 /**
- * Pure M3-C Personal University Prospectus view-model, catalog binder,
- * static Learn Standard #20-disjoint syllabus specimen definitions, and
- * route/copy guardrails.
+ * Client-safe M3-C Personal University Prospectus shell view-model,
+ * non-withdrawable placeholder tracks, pricing ledger binder, and route/copy
+ * guardrails.
  *
- * Governing invariants:
- * - Single source of truth for the 10 commercially-cleared flagship tracks
- *   (`shared/learn-m3-starter-tracks.ts`, CC-BY-4.0 / Public-Domain ONLY).
- * - Single source of truth for 3-tier pricing (`M3_BILLING_PLAN_CATALOG` &
- *   `MAX_PORTFOLIO_SUBJECTS = 64` in `shared/learn-m3-billing.ts`).
- * - Owner Option 1 scope truthfulness: zero Void Lab / `sandbox.budds.app`
- *   / Tier 3 sandbox mentions anywhere.
- * - Astra Audit #2 + Learn Standard #20: all interactive specimen content is
- *   strictly static, non-scoring, and structurally disjoint from scored
- *   assessment items, private rubrics, answer keys, and delayed checks.
+ * CRITICAL INVARIANT (#2 — Zero Withdrawable OER Content in Client Bundle):
+ * - This module MUST NEVER import runtime starter-track manifests or OER
+ *   catalog projections (type-only imports ONLY).
+ * - All withdrawable OER passages, H1-H4 hint steps, source URLs, attributions,
+ *   and public demonstrations live strictly server-side in Convex and are
+ *   projected per-request by `getPublicStarterTrackCatalog` after checking live
+ *   canonical withdrawal authority.
+ * - Client placeholders contain ONLY non-withdrawable shell metadata (slug,
+ *   discipline, title, catalog number, short generic tagline) with
+ *   `availability: 'source_withdrawn_suppressed'`, `specimen: null`,
+ *   `sourceAttributionBadges: []`, `publicDemonstration: null`, and enrollment
+ *   disabled until server authority resolves.
  */
 
 export const MAX_PROSPECTUS_TOPIC_LENGTH = 160 as const
@@ -48,6 +46,19 @@ export type ProspectusLearnAccessState = 'guest' | 'checking' | 'allowed' | 'den
 export const PROSPECTUS_AUTHORITY_PENDING_NOTICE = 'Verifying OER source availability…' as const
 export const PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE = 'Source availability verification is temporarily unavailable. Track excerpts and enrollment are paused.' as const
 export const PROSPECTUS_ACCESS_DENIED_NOTICE = 'Personal University enrollment is not enabled for this account yet.' as const
+
+export const PROSPECTUS_FLAGSHIP_SLUGS: readonly FlagshipStarterTrackSlug[] = Object.freeze([
+  'cs-foundations',
+  'python-programming',
+  'sql-data-modeling',
+  'web-engineering',
+  'principles-of-economics',
+  'introductory-statistics',
+  'linear-algebra',
+  'technical-writing',
+  'critical-thinking-logic',
+  'distributed-systems-design',
+] as const)
 
 export const PROSPECTUS_CADENCE_PRESETS = Object.freeze([
   '45m',
@@ -102,12 +113,7 @@ export interface ProspectusTrackSpecimen {
   readonly provenanceDisclosure: string
   readonly disjointFromScoredAssessments: true
   readonly awardsMastery: false
-  readonly hintSteps: readonly [
-    ProspectusHintStep,
-    ProspectusHintStep,
-    ProspectusHintStep,
-    ProspectusHintStep,
-  ]
+  readonly hintSteps: readonly ProspectusHintStep[]
 }
 
 export interface ProspectusModalityItem {
@@ -131,6 +137,14 @@ export interface ProspectusFaqItem {
   readonly question: string
   readonly answer: string
   readonly defaultOpen: boolean
+}
+
+export interface ProspectusTrackPlaceholder {
+  readonly slug: FlagshipStarterTrackSlug
+  readonly catalogOrder: number
+  readonly discipline: StarterTrackDiscipline
+  readonly title: string
+  readonly tagline: string
 }
 
 export interface ProspectusTrackCardView {
@@ -190,7 +204,7 @@ export const PROSPECTUS_MODALITIES: readonly ProspectusModalityItem[] = Object.f
     id: 'evidence-vault',
     eyebrow: 'Verified inputs',
     title: 'Folders & OER Evidence Vault',
-    description: 'CC BY 4.0 and Public Domain texts from PALNI Press, BCcampus, Systems Approach, web.dev, and Open Logic Project alongside your own PDFs—every claim tagged T0, T1, or T2.',
+    description: 'CC BY 4.0 and Public Domain open textbooks alongside your own PDFs—every claim tagged T0, T1, or T2.',
   }),
   Object.freeze({
     id: 'socratic-tutor',
@@ -286,367 +300,84 @@ export const PROSPECTUS_FAQ_ITEMS: readonly ProspectusFaqItem[] = Object.freeze(
 ])
 
 // ============================================================================
-// Static Interactive Prospectus Specimens (100% Disjoint from Scored Checks)
+// Lightweight Client-Only Track Shell Placeholders (ZERO Withdrawable OER Data)
 // ============================================================================
 
-const SPECIMEN_PROVENANCE_DISCLOSURE = 'Illustrative syllabus specimen · Disjoint from scored checks · Awards no mastery'
-
-function freezeHintTuple(
-  steps: readonly [ProspectusHintStep, ProspectusHintStep, ProspectusHintStep, ProspectusHintStep],
-): readonly [ProspectusHintStep, ProspectusHintStep, ProspectusHintStep, ProspectusHintStep] {
-  return Object.freeze(steps) as readonly [
-    ProspectusHintStep,
-    ProspectusHintStep,
-    ProspectusHintStep,
-    ProspectusHintStep,
-  ]
-}
-
-const TRACK_SPECIMENS: Readonly<Record<FlagshipStarterTrackSlug, ProspectusTrackSpecimen>> = Object.freeze({
-  'cs-foundations': Object.freeze({
-    trackSlug: 'cs-foundations',
-    passageReference: 'PALNI Press · An Open Guide to DSA · Ch. 7',
-    passageExcerpt: 'A hash table sustains O(1) expected lookup only while load factor stays bounded and collision chains remain short across buckets.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'How does the expected number of comparisons change when n items share m buckets versus scanning an unsorted array?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Track load factor alpha = n / m and identify what happens to bucket chain lengths if m stays fixed while n grows.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'With uniform hashing, average chain length tracks alpha; doubling m whenever alpha crosses a threshold keeps average probes constant.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Resizing on load threshold keeps expected lookup near O(1), while poor hash distribution collapses chains toward O(n). Live sessions then move to a fresh prompt.',
-      }),
-    ]),
+export const PROSPECTUS_TRACK_PLACEHOLDERS: readonly ProspectusTrackPlaceholder[] = Object.freeze([
+  Object.freeze({
+    slug: 'cs-foundations',
+    catalogOrder: 1,
+    discipline: 'computer_science',
+    title: 'Computer Science Foundations',
+    tagline: 'Core data structures, algorithmic analysis, and problem-solving foundations.',
   }),
-  'python-programming': Object.freeze({
-    trackSlug: 'python-programming',
-    passageReference: 'Sundnes · Scientific Programming with Python · Ch. 3',
-    passageExcerpt: 'In Python, assigning or passing a list binds another reference to the same mutable object rather than duplicating its contents.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Does list.append mutate the existing heap object in place or construct a new list binding for the caller?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Trace the caller variable and function parameter as two arrows pointing to the same list identity before and after mutation.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Creating result = list(items) or returning [*items, extra] isolates the caller list from downstream appends.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Because both names alias one list, in-place appends remain visible outside the call; returning a fresh copy preserves immutability for callers.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'python-programming',
+    catalogOrder: 2,
+    discipline: 'computer_science',
+    title: 'Python Programming',
+    tagline: 'Structured programming, state models, and practical software design in Python.',
   }),
-  'sql-data-modeling': Object.freeze({
-    trackSlug: 'sql-data-modeling',
-    passageReference: 'BCcampus · Database Design 2e · Ch. 15',
-    passageExcerpt: 'In SQL query evaluation, JOIN predicates pair rows before WHERE filters discard unmatched rows whose right-hand columns evaluate to NULL.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'For a customer with zero matching orders, what value sits in orders.status right after the LEFT JOIN completes?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Compare SQL evaluation order: FROM and JOIN run first, then WHERE rejects any row where the predicate evaluates to UNKNOWN.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Moving orders.status = \'paid\' into the ON clause restricts which order rows match without dropping unmatched customer rows.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Filtering right-table columns in WHERE eliminates NULL-extended rows; placing that condition in ON preserves zero-order customers cleanly.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'sql-data-modeling',
+    catalogOrder: 3,
+    discipline: 'data_and_math',
+    title: 'SQL & Relational Data Modeling',
+    tagline: 'Relational schema design, declarative queries, and analytical data modeling.',
   }),
-  'web-engineering': Object.freeze({
-    trackSlug: 'web-engineering',
-    passageReference: 'web.dev Learn · & Systems Approach · Ch. 9',
-    passageExcerpt: 'HTTP freshness directives determine whether a browser reuses a cached response locally or issues a conditional validator request to the origin.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Within the 60-second max-age window, does the browser need to contact the origin server at all?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Separate fresh reuse (age < max-age) from stale conditional revalidation using If-None-Match against the stored ETag.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'At 30s the cache serves directly; at 90s the browser sends If-None-Match and receives 304 Not Modified if unchanged.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Fresh hits avoid network round trips; post-expiry ETag revalidation skips resending the full JSON body when the representation hash still matches.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'web-engineering',
+    catalogOrder: 4,
+    discipline: 'software_engineering',
+    title: 'Web Development & HTTP Architecture',
+    tagline: 'Browser fundamentals, HTTP semantics, caching, and resilient web architecture.',
   }),
-  'principles-of-economics': Object.freeze({
-    trackSlug: 'principles-of-economics',
-    passageReference: 'Friberg · Microeconomics · Supply & Demand',
-    passageExcerpt: 'A shock to production inputs shifts the supply curve and moves buyers along an unchanged demand curve to a new price-quantity equilibrium.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Did the harvest freeze alter household preferences for coffee, or did it alter how much coffee producers can supply at each price?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Shift the supply curve leftward first, then read off the higher equilibrium price and lower quantity along the existing demand curve.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Because only the good’s own price changed from the buyers’ side, quantity demanded decreases along the fixed demand curve.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'The supply curve shifts left while the demand curve stays fixed; households buy fewer bags due to movement up along demand at the higher price.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'principles-of-economics',
+    catalogOrder: 5,
+    discipline: 'economics',
+    title: 'Principles of Economics',
+    tagline: 'Supply, demand, market incentives, and equilibrium decision frameworks.',
   }),
-  'introductory-statistics': Object.freeze({
-    trackSlug: 'introductory-statistics',
-    passageReference: 'OnlineStatBook · Rice Univ. · Public Domain',
-    passageExcerpt: 'When a condition has low prevalence, even a small false-positive rate applied to the large unaffected group can outnumber true positives.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Out of 10,000 screened individuals at 0.2% prevalence, roughly how many actually have the condition versus do not?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Convert percentages into natural counts: apply 99% sensitivity to the 20 affected people and 1% false positives to the 9,980 unaffected people.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'You observe about 20 true positives alongside roughly 100 false positives, giving roughly 20 / 120 total positives.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'About 16.5% of positive screens are true cases—far below 99% because rare base rates magnify false positives across the unaffected majority.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'introductory-statistics',
+    catalogOrder: 6,
+    discipline: 'data_and_math',
+    title: 'Introductory Statistics & Probability',
+    tagline: 'Probability reasoning, statistical inference, and quantitative uncertainty.',
   }),
-  'linear-algebra': Object.freeze({
-    trackSlug: 'linear-algebra',
-    passageReference: 'Austin · Understanding Linear Algebra · Ch. 6',
-    passageExcerpt: 'The orthogonal projection of b onto the column space of A minimizes distance precisely when the residual b - Ax is perpendicular to every column of A.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'What dot-product condition holds when the error vector e = b - Ax is orthogonal to every column of A?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Express orthogonality to all columns compactly as A^T(b - Ax) = 0, then rearrange into the normal equations A^T A x = A^T b.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Any perturbation inside Col(A) adds a perpendicular component to e, which by the Pythagorean theorem strictly increases ||b - y||^2.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Orthogonality turns the closest-point geometry into A^T A x = A^T b, guaranteeing a unique minimum-norm residual whenever A has independent columns.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'linear-algebra',
+    catalogOrder: 7,
+    discipline: 'data_and_math',
+    title: 'Linear Algebra for Engineers & ML',
+    tagline: 'Vector spaces, linear transformations, orthogonality, and matrix decompositions.',
   }),
-  'technical-writing': Object.freeze({
-    trackSlug: 'technical-writing',
-    passageReference: 'Google Technical Writing One · Active Voice',
-    passageExcerpt: 'Active voice names the acting subsystem up front, shortening the sentence and surfacing responsibility that passive phrasing obscures.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Which component detects the retry limit, and which component actually pauses the queue?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Replace passive verbs ("is entered", "is paused") with explicit actor-verb-object clauses so an on-call engineer knows where to inspect.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Try starting with the actor: "When the worker exceeds its retry limit, the scheduler marks the job failed and pauses the queue."',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Naming both actors removes operational guesswork and cuts auxiliary verbs while preserving every state transition.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'technical-writing',
+    catalogOrder: 8,
+    discipline: 'communication_and_reasoning',
+    title: 'Technical Writing for Engineers',
+    tagline: 'Clear specifications, architecture docs, and concise engineering communication.',
   }),
-  'critical-thinking-logic': Object.freeze({
-    trackSlug: 'critical-thinking-logic',
-    passageReference: 'Open Logic Project · forall x: Calgary · Part II',
-    passageExcerpt: 'Saying P only if Q states that Q is a necessary condition for P: P cannot hold while Q is false, symbolized as P -> Q.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'Under "reachable only if the database responds", can the service stay reachable while the database does not respond?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Test the truth-table row where P (reachable) is true and Q (database responds) is false versus P false and Q true.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'P = true, Q = false falsifies P -> Q, whereas P = false, Q = true is consistent with the database responding while another outage blocks reachability.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Because P = true with Q = false is the ruled-out case, "P only if Q" maps to P -> Q rather than Q -> P.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'critical-thinking-logic',
+    catalogOrder: 9,
+    discipline: 'communication_and_reasoning',
+    title: 'Critical Thinking & Formal Logic',
+    tagline: 'Deductive reasoning, formal validity, and structured argument analysis.',
   }),
-  'distributed-systems-design': Object.freeze({
-    trackSlug: 'distributed-systems-design',
-    passageReference: 'Systems Approach · Computer Networks · Ch. 6',
-    passageExcerpt: 'When queues saturate near capacity, unthrottled retries multiply offered load and drive latency upward into congestion collapse.',
-    provenanceDisclosure: SPECIMEN_PROVENANCE_DISCLOSURE,
-    disjointFromScoredAssessments: true,
-    awardsMastery: false,
-    hintSteps: freezeHintTuple([
-      Object.freeze({
-        levelCode: 'H1',
-        buttonLabel: 'H1 Question',
-        stepHeading: 'H1 · Guiding question',
-        guidanceText: 'If 25% of requests time out and each immediately sends three retries, what multiplier applies to incoming traffic on the next wave?',
-      }),
-      Object.freeze({
-        levelCode: 'H2',
-        buttonLabel: 'H2 Strategy',
-        stepHeading: 'H2 · Reasoning strategy',
-        guidanceText: 'Trace the feedback loop: higher offered load lengthens service queues, which pushes even more requests past the 2-second timeout.',
-      }),
-      Object.freeze({
-        levelCode: 'H3',
-        buttonLabel: 'H3 Partial',
-        stepHeading: 'H3 · Partial scaffold',
-        guidanceText: 'Immediate retries add +75% traffic on the first round alone; jittered exponential backoff and retry budgets cap amplification.',
-      }),
-      Object.freeze({
-        levelCode: 'H4',
-        buttonLabel: 'H4 Worked',
-        stepHeading: 'H4 · Illustrative walkthrough',
-        guidanceText: 'Unbounded synchronous retries turn a partial slowdown into cascading overload; bounding retry ratio plus randomized backoff lets queues drain.',
-      }),
-    ]),
+  Object.freeze({
+    slug: 'distributed-systems-design',
+    catalogOrder: 10,
+    discipline: 'software_engineering',
+    title: 'Systems & Distributed Architecture',
+    tagline: 'Networking, reliability, congestion control, and distributed coordination.',
   }),
-})
+])
 
 // ============================================================================
-// Pure Formatting, Catalog Builders & Route Helpers
+// Pure Formatting, Placeholder Builders & Route Helpers
 // ============================================================================
 
 const DISCIPLINE_LABELS: Readonly<Record<StarterTrackDiscipline, string>> = Object.freeze({
@@ -720,97 +451,74 @@ export function formatEffectiveMonthlyFromAnnual(plan: M3BillingPlanDefinition):
   return `$${(plan.annualPriceCents / 1200).toFixed(2)}/mo`
 }
 
-const ALL_FLAGSHIP_STARTER_TRACK_CANONICAL_URLS: readonly string[] = Object.freeze(
-  [...new Set(FLAGSHIP_STARTER_TRACKS.flatMap(track => track.sources.map(source => source.canonicalUrl)))].sort(),
-)
-
-export function buildProspectusTrackCatalog(
-  withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string>,
-  authorityStatus: ProspectusWithdrawalAuthorityStatus = 'resolved',
+export function buildProspectusPlaceholderCatalog(
+  status: 'pending' | 'unavailable',
 ): readonly ProspectusTrackCardView[] {
-  const effectiveWithdrawn = authorityStatus === 'resolved'
-    ? withdrawnCanonicalUrls
-    : ALL_FLAGSHIP_STARTER_TRACK_CANONICAL_URLS
-  const previews = listPublicStarterTrackPreviews(effectiveWithdrawn)
-  return Object.freeze(previews.map((rawPreview) => {
-    const slug = rawPreview.slug as FlagshipStarterTrackSlug
-    const preview: PublicStarterTrackPreview = authorityStatus === 'resolved'
-      ? rawPreview
-      : Object.freeze({
-          ...rawPreview,
-          suppressionNotice: authorityStatus === 'pending'
-            ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
-            : PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
-        })
-    const specimen = authorityStatus !== 'resolved' || preview.availability === 'source_withdrawn_suppressed'
-      ? null
-      : TRACK_SPECIMENS[slug]
-    const uniqueLicenses: StarterTrackLicenseId[] = []
-    const seenLicenses = new Set<StarterTrackLicenseId>()
-    for (const badge of preview.sourceAttributionBadges) {
-      if (!seenLicenses.has(badge.licenseId)) {
-        seenLicenses.add(badge.licenseId)
-        uniqueLicenses.push(badge.licenseId)
-      }
-    }
-    const sourceSummaryLine = authorityStatus === 'pending'
-      ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
-      : authorityStatus === 'unavailable'
-        ? PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE
-        : preview.sourceAttributionBadges.length > 0
-          ? preview.sourceAttributionBadges.map(badge => `${badge.title} (${badge.publisher})`).join(' · ')
-          : 'Source attribution suspended pending rights review'
-    const compactSourceLine = authorityStatus === 'pending'
-      ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
-      : authorityStatus === 'unavailable'
-        ? 'Source verification temporarily unavailable'
-        : preview.sourceAttributionBadges.length > 0
-          ? preview.sourceAttributionBadges.map(badge => badge.title).join(' · ')
-          : 'Source attribution paused pending review'
-    const licenseSummaryLine = authorityStatus === 'pending'
-      ? 'Verifying sources…'
-      : authorityStatus === 'unavailable'
-        ? 'Verification paused'
-        : uniqueLicenses.length > 0
-          ? uniqueLicenses.join(' · ')
-          : 'Source withdrawn'
-    const totalObjectives = preview.syllabusOutline.reduce(
-      (sum, milestone) => sum + milestone.objectives.length,
-      0,
-    )
-    const verificationBadgeLabel = authorityStatus === 'pending'
-      ? 'Verifying availability…'
-      : authorityStatus === 'unavailable'
-        ? 'Verification unavailable'
-        : preview.availability === 'source_withdrawn_suppressed'
-          ? 'Source withdrawn'
-          : preview.masteryAuthorityReady
-            ? 'T0 Snapshot Verified'
-            : 'OER · Pending live ingestion'
+  const notice = status === 'pending'
+    ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
+    : PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE
+  const compactSourceLine = status === 'pending'
+    ? PROSPECTUS_AUTHORITY_PENDING_NOTICE
+    : 'Source verification temporarily unavailable'
+  const licenseSummaryLine = status === 'pending'
+    ? 'Verifying sources…'
+    : 'Verification paused'
+  const verificationBadgeLabel = status === 'pending'
+    ? 'Verifying availability…'
+    : 'Verification unavailable'
+  const cadenceLabel = status === 'pending'
+    ? 'Verifying schedule…'
+    : 'Schedule paused'
+
+  return Object.freeze(PROSPECTUS_TRACK_PLACEHOLDERS.map((placeholder) => {
+    const preview: PublicStarterTrackPreview = Object.freeze({
+      schemaVersion: 'budds.track.v1',
+      slug: placeholder.slug,
+      catalogOrder: placeholder.catalogOrder,
+      title: placeholder.title,
+      subtitle: placeholder.tagline,
+      discipline: placeholder.discipline,
+      summary: placeholder.tagline,
+      learningOutcomes: Object.freeze([]) as unknown as string[],
+      availability: 'source_withdrawn_suppressed',
+      enrollmentAllowed: false,
+      masteryAuthorityReady: false,
+      withdrawnSourceCount: 0,
+      suppressionNotice: notice,
+      cadence: Object.freeze({
+        estimatedWeeks: 0,
+        weeklyMinutes: 0,
+        minimumDayMinutes: 15,
+        totalEstimatedMinutes: 0,
+      }),
+      syllabusOutline: Object.freeze([]) as unknown as PublicStarterTrackPreview['syllabusOutline'],
+      prerequisiteEdges: Object.freeze([]) as unknown as PublicStarterTrackPreview['prerequisiteEdges'],
+      sourceAttributionBadges: Object.freeze([]) as unknown as PublicStarterTrackPreview['sourceAttributionBadges'],
+      publicDemonstration: null,
+    })
 
     return Object.freeze({
       preview,
-      catalogNumber: formatCatalogNumber(preview.catalogOrder),
-      disciplineLabel: DISCIPLINE_LABELS[preview.discipline],
-      cadenceLabel: formatWeeklyCadence(preview.cadence.weeklyMinutes, preview.cadence.estimatedWeeks),
-      sourceSummaryLine,
+      catalogNumber: formatCatalogNumber(placeholder.catalogOrder),
+      disciplineLabel: DISCIPLINE_LABELS[placeholder.discipline],
+      cadenceLabel,
+      sourceSummaryLine: notice,
       compactSourceLine,
-      uniqueLicenseIds: Object.freeze(uniqueLicenses),
+      uniqueLicenseIds: Object.freeze([]),
       licenseSummaryLine,
-      totalObjectives,
+      totalObjectives: 0,
       verificationBadgeLabel,
-      specimen,
+      specimen: null,
     })
   }))
 }
 
-export const PROSPECTUS_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog()
-export const PROSPECTUS_PENDING_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog(undefined, 'pending')
-export const PROSPECTUS_UNAVAILABLE_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusTrackCatalog(undefined, 'unavailable')
+export const PROSPECTUS_PENDING_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusPlaceholderCatalog('pending')
+export const PROSPECTUS_UNAVAILABLE_STARTER_TRACKS: readonly ProspectusTrackCardView[] = buildProspectusPlaceholderCatalog('unavailable')
 
 export function getProspectusTrackBySlug(
   slug: string,
-  catalog: readonly ProspectusTrackCardView[] = PROSPECTUS_STARTER_TRACKS,
+  catalog: readonly ProspectusTrackCardView[] = PROSPECTUS_PENDING_STARTER_TRACKS,
 ): ProspectusTrackCardView {
   return catalog.find(item => item.preview.slug === slug) ?? catalog[0]!
 }
@@ -948,11 +656,13 @@ export function assertProspectusStaticDataInvariants(): void {
     lanes: PROSPECTUS_HARNESS_LANES,
     authorityStatement: PROSPECTUS_AUTHORITY_STATEMENT,
     faq: PROSPECTUS_FAQ_ITEMS,
-    tracks: PROSPECTUS_STARTER_TRACKS,
+    placeholders: PROSPECTUS_TRACK_PLACEHOLDERS,
+    pendingTracks: PROSPECTUS_PENDING_STARTER_TRACKS,
+    unavailableTracks: PROSPECTUS_UNAVAILABLE_STARTER_TRACKS,
     pricingMonthly: buildProspectusPricingTiers('monthly', false),
     pricingAnnual: buildProspectusPricingTiers('annual', true),
     maxPortfolioSubjects: MAX_PORTFOLIO_SUBJECTS,
-    catalogCount: FLAGSHIP_STARTER_TRACKS.length,
+    catalogCount: PROSPECTUS_FLAGSHIP_SLUGS.length,
   }
 
   const scopeHits = findForbiddenProspectusScopeMatches(fullPayload)
@@ -964,17 +674,10 @@ export function assertProspectusStaticDataInvariants(): void {
   if (ncHits.length > 0) {
     throw new Error(`Prospectus contains disallowed non-commercial OER markers: ${ncHits.join(', ')}`)
   }
-
-  assertStarterTrackStandard20Clean(fullPayload, 'M3-C Prospectus static data')
-  const s20Scan = scanStarterTrackStandard20(TRACK_SPECIMENS)
-  if (!s20Scan.ok) {
-    throw new Error(`Prospectus specimens failed Learn #20 check: ${s20Scan.violations[0]?.detail ?? 'unknown'}`)
-  }
 }
 
-// Re-export catalog constants so callers can inspect single-source truth directly
+// Re-export non-withdrawable billing constants so callers can inspect single-source truth directly
 export {
-  FLAGSHIP_STARTER_TRACKS,
   M3_BILLING_PLAN_CATALOG,
   MAX_PORTFOLIO_SUBJECTS,
 }

@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import {
   M3_BILLING_PLAN_CATALOG,
@@ -10,21 +13,29 @@ import {
   scanStarterTrackStandard20,
 } from '~~/shared/learn-m3-starter-tracks'
 import {
+  assertServerProspectusCatalogInvariants,
+  buildServerProspectusTrackCatalog,
+  getServerTrackSpecimen,
+} from '~~/convex/lib/learnM3StarterTrackProspectus'
+import {
   MAX_PROSPECTUS_TOPIC_LENGTH,
   PROSPECTUS_AUTHORITY_PENDING_NOTICE,
   PROSPECTUS_AUTHORITY_STATEMENT,
   PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
   PROSPECTUS_CADENCE_OPTIONS,
   PROSPECTUS_FAQ_ITEMS,
+  PROSPECTUS_FLAGSHIP_SLUGS,
   PROSPECTUS_HARNESS_LANES,
   PROSPECTUS_MAX_TOPIC_LENGTH,
   PROSPECTUS_MODALITIES,
-  PROSPECTUS_STARTER_TRACKS,
+  PROSPECTUS_PENDING_STARTER_TRACKS,
+  PROSPECTUS_TRACK_PLACEHOLDERS,
+  PROSPECTUS_UNAVAILABLE_STARTER_TRACKS,
   assertProspectusStaticDataInvariants,
+  buildProspectusPlaceholderCatalog,
   buildProspectusPlanRoute,
   buildProspectusPricingTiers,
   buildProspectusTopicRoute,
-  buildProspectusTrackCatalog,
   computeAnnualSavingsDollars,
   findForbiddenProspectusNcMatches,
   findForbiddenProspectusScopeMatches,
@@ -37,16 +48,148 @@ import {
   normalizeProspectusTopic,
 } from '~/utils/learn-m3-prospectus'
 
-describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
-  it('loads all 10 commercially cleared flagship starter tracks directly from shared/learn-m3-starter-tracks.ts', () => {
-    expect(PROSPECTUS_STARTER_TRACKS).toHaveLength(10)
-    expect(PROSPECTUS_STARTER_TRACKS.map(t => t.preview.slug)).toEqual([...STARTER_TRACK_FLAGSHIP_SLUGS])
-    expect(PROSPECTUS_STARTER_TRACKS.map(t => t.catalogNumber)).toEqual([
+const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+
+function listClientProspectusSourceFiles(): string[] {
+  const prospectusComponentsDir = resolve(REPO_ROOT, 'app/components/learn/prospectus')
+  const componentFiles = readdirSync(prospectusComponentsDir)
+    .filter(name => name.endsWith('.vue') || name.endsWith('.ts'))
+    .sort()
+    .map(name => resolve(prospectusComponentsDir, name))
+
+  return [
+    resolve(REPO_ROOT, 'app/utils/learn-m3-prospectus.ts'),
+    resolve(REPO_ROOT, 'app/pages/university.vue'),
+    ...componentFiles,
+  ]
+}
+
+describe('learn-m3-prospectus client shell, server projection & bundle isolation', () => {
+  it('keeps client placeholders lightweight, slug-aligned, and strictly fail-closed with ZERO withdrawable OER data', () => {
+    expect(PROSPECTUS_FLAGSHIP_SLUGS).toEqual([...STARTER_TRACK_FLAGSHIP_SLUGS])
+    expect(PROSPECTUS_TRACK_PLACEHOLDERS).toHaveLength(10)
+    expect(PROSPECTUS_TRACK_PLACEHOLDERS.map(p => p.slug)).toEqual([...STARTER_TRACK_FLAGSHIP_SLUGS])
+
+    for (const [status, catalog, expectedNotice] of [
+      ['pending', PROSPECTUS_PENDING_STARTER_TRACKS, PROSPECTUS_AUTHORITY_PENDING_NOTICE],
+      ['unavailable', PROSPECTUS_UNAVAILABLE_STARTER_TRACKS, PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE],
+    ] as const) {
+      expect(catalog).toHaveLength(10)
+      expect(buildProspectusPlaceholderCatalog(status)).toEqual(catalog)
+      expect(catalog.map(t => t.catalogNumber)).toEqual([
+        '01', '02', '03', '04', '05', '06', '07', '08', '09', '10',
+      ])
+      for (const card of catalog) {
+        expect(card.preview.availability).toBe('source_withdrawn_suppressed')
+        expect(card.preview.enrollmentAllowed).toBe(false)
+        expect(card.preview.sourceAttributionBadges).toEqual([])
+        expect(card.preview.publicDemonstration).toBeNull()
+        expect(card.preview.syllabusOutline).toEqual([])
+        expect(card.preview.suppressionNotice).toBe(expectedNotice)
+        expect(card.specimen).toBeNull()
+        expect(card.uniqueLicenseIds).toEqual([])
+        expect(card.totalObjectives).toBe(0)
+      }
+    }
+  })
+
+  it('prevents ALL client prospectus files from importing FLAGSHIP_STARTER_TRACKS or shipping withdrawable OER passages, URLs, attributions, or demos (Invariant #2)', () => {
+    const clientFiles = listClientProspectusSourceFiles()
+    expect(clientFiles.length).toBeGreaterThanOrEqual(8)
+
+    const forbiddenImports = [
+      'FLAGSHIP_STARTER_TRACKS',
+      'projectPublicStarterTrackPreview',
+      'projectAllPublicStarterTrackPreviews',
+      'listPublicStarterTrackPreviews',
+      'learnM3StarterTrackProspectus',
+    ]
+
+    const canonicalUrls = [...new Set(FLAGSHIP_STARTER_TRACKS.flatMap(track => track.sources.map(source => source.canonicalUrl)))]
+    const sourceAttributions = FLAGSHIP_STARTER_TRACKS.flatMap(track => track.sources.map(source => source.attribution))
+    const demoPrompts = FLAGSHIP_STARTER_TRACKS.map(track => track.publicDemonstration.prompt)
+    const specimenExcerpts = STARTER_TRACK_FLAGSHIP_SLUGS.map(slug => getServerTrackSpecimen(slug).passageExcerpt)
+    const specimenReferences = STARTER_TRACK_FLAGSHIP_SLUGS.map(slug => getServerTrackSpecimen(slug).passageReference)
+
+    const forbiddenFixtureStrings = [
+      'PALNI Press',
+      'openstax.org',
+      'An Open Guide to',
+      'BCcampus',
+      'OnlineStatBook',
+      'forall x',
+      'Understanding Linear Algebra',
+      'Google Technical Writing One',
+      'A hash table sustains O(1) expected lookup',
+      'The orthogonal projection of b onto the column space of A',
+      ...canonicalUrls,
+      ...sourceAttributions,
+      ...demoPrompts,
+      ...specimenExcerpts,
+      ...specimenReferences,
+    ]
+
+    for (const filePath of clientFiles) {
+      const source = readFileSync(filePath, 'utf8')
+      const scriptContent = filePath.endsWith('.vue')
+        ? [...source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gu)].map(match => match[1] ?? '').join('\n')
+        : source
+      const ast = ts.createSourceFile(filePath, scriptContent, ts.ScriptTarget.Latest, true)
+
+      // Must NEVER have a runtime import or re-export from shared/learn-m3-starter-tracks (type-only imports ONLY)
+      for (const stmt of ast.statements) {
+        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const spec = stmt.moduleSpecifier.text
+          if (spec.includes('learn-m3-starter-tracks') || spec.includes('learnM3StarterTrackProspectus')) {
+            const clause = stmt.importClause
+            const isAllTypeOnly = Boolean(
+              clause?.isTypeOnly
+              || (
+                clause
+                && !clause.name
+                && clause.namedBindings
+                && ts.isNamedImports(clause.namedBindings)
+                && clause.namedBindings.elements.length > 0
+                && clause.namedBindings.elements.every(el => el.isTypeOnly)
+              ),
+            )
+            expect(
+              isAllTypeOnly,
+              `${filePath} must only use type-only imports from ${spec}`,
+            ).toBe(true)
+          }
+        }
+        if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const spec = stmt.moduleSpecifier.text
+          if (spec.includes('learn-m3-starter-tracks') || spec.includes('learnM3StarterTrackProspectus')) {
+            expect(stmt.isTypeOnly, `${filePath} must not runtime-re-export from ${spec}`).toBe(true)
+          }
+        }
+      }
+      expect(source, `${filePath} must not dynamically import learn-m3-starter-tracks`).not.toMatch(/import\s*\([^)]*learn-m3-starter-tracks/u)
+
+      for (const symbol of forbiddenImports) {
+        expect(source, `${filePath} must not reference runtime symbol ${symbol}`).not.toContain(symbol)
+      }
+
+      for (const needle of forbiddenFixtureStrings) {
+        expect(source, `${filePath} must not embed withdrawable OER string "${needle}"`).not.toContain(needle)
+      }
+    }
+  })
+
+  it('projects all 10 commercially cleared flagship starter tracks server-side and redacts withdrawn URLs fail-closed (G-01)', () => {
+    expect(() => assertServerProspectusCatalogInvariants()).not.toThrow()
+
+    const cleanCatalog = buildServerProspectusTrackCatalog()
+    expect(cleanCatalog).toHaveLength(10)
+    expect(cleanCatalog.map(t => t.preview.slug)).toEqual([...STARTER_TRACK_FLAGSHIP_SLUGS])
+    expect(cleanCatalog.map(t => t.catalogNumber)).toEqual([
       '01', '02', '03', '04', '05', '06', '07', '08', '09', '10',
     ])
 
     const allowedLicenses = new Set<string>(STARTER_TRACK_ALLOWED_LICENSE_IDS)
-    for (const track of PROSPECTUS_STARTER_TRACKS) {
+    for (const track of cleanCatalog) {
       expect(track.preview.sourceAttributionBadges.length).toBeGreaterThan(0)
       expect(track.uniqueLicenseIds.length).toBeGreaterThan(0)
       for (const licenseId of track.uniqueLicenseIds) {
@@ -54,7 +197,32 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
       }
       expect(track.preview.cadence.minimumDayMinutes).toBe(15)
       expect(track.totalObjectives).toBeGreaterThanOrEqual(6)
+      expect(track.specimen).not.toBeNull()
+      expect(track.specimen!.disjointFromScoredAssessments).toBe(true)
+      expect(track.specimen!.awardsMastery).toBe(false)
+      expect(track.specimen!.hintSteps).toHaveLength(4)
+      expect(track.specimen!.hintSteps.map(s => s.levelCode)).toEqual(['H1', 'H2', 'H3', 'H4'])
+      expect(scanStarterTrackStandard20(track.specimen)).toEqual({ ok: true, violations: [] })
     }
+
+    const linearAlgebra = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    const withdrawnUrl = linearAlgebra.sources[0]!.canonicalUrl
+
+    const catalog = buildServerProspectusTrackCatalog([withdrawnUrl])
+    const withdrawnCard = getProspectusTrackBySlug('linear-algebra', catalog)
+    const untouchedCard = getProspectusTrackBySlug('python-programming', catalog)
+
+    expect(withdrawnCard.preview.availability).toBe('source_withdrawn_suppressed')
+    expect(withdrawnCard.preview.enrollmentAllowed).toBe(false)
+    expect(withdrawnCard.preview.publicDemonstration).toBeNull()
+    expect(withdrawnCard.preview.sourceAttributionBadges).toEqual([])
+    expect(withdrawnCard.verificationBadgeLabel).toBe('Source withdrawn')
+    expect(withdrawnCard.specimen).toBeNull()
+
+    expect(untouchedCard.preview.availability).toBe('available')
+    expect(untouchedCard.preview.enrollmentAllowed).toBe(true)
+    expect(untouchedCard.preview.publicDemonstration).not.toBeNull()
+    expect(untouchedCard.specimen).not.toBeNull()
   })
 
   it('derives all 3 pricing tiers directly from M3_BILLING_PLAN_CATALOG and MAX_PORTFOLIO_SUBJECTS = 64', () => {
@@ -89,7 +257,8 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
       lanes: PROSPECTUS_HARNESS_LANES,
       authority: PROSPECTUS_AUTHORITY_STATEMENT,
       faq: PROSPECTUS_FAQ_ITEMS,
-      tracks: PROSPECTUS_STARTER_TRACKS,
+      placeholders: PROSPECTUS_TRACK_PLACEHOLDERS,
+      serverTracks: buildServerProspectusTrackCatalog(),
       monthly: buildProspectusPricingTiers('monthly', false),
       annual: buildProspectusPricingTiers('annual', true),
     }
@@ -97,15 +266,6 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
     expect(findForbiddenProspectusScopeMatches(fullStaticSurface)).toEqual([])
     expect(findForbiddenProspectusNcMatches(fullStaticSurface)).toEqual([])
     expect(scanStarterTrackStandard20(fullStaticSurface)).toEqual({ ok: true, violations: [] })
-
-    for (const track of PROSPECTUS_STARTER_TRACKS) {
-      expect(track.specimen).not.toBeNull()
-      expect(track.specimen!.disjointFromScoredAssessments).toBe(true)
-      expect(track.specimen!.awardsMastery).toBe(false)
-      expect(track.specimen!.hintSteps).toHaveLength(4)
-      expect(track.specimen!.hintSteps.map(s => s.levelCode)).toEqual(['H1', 'H2', 'H3', 'H4'])
-      expect(scanStarterTrackStandard20(track.specimen)).toEqual({ ok: true, violations: [] })
-    }
   })
 
   it('detects deferred Void Lab and disallowed NC license strings fail-closed', () => {
@@ -119,43 +279,6 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
       'MIT OCW',
       'OpenStax',
     ])
-  })
-
-  it('fails closed immediately when a starter track source canonical URL is withdrawn (G-01)', () => {
-    const linearAlgebra = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
-    const withdrawnUrl = linearAlgebra.sources[0]!.canonicalUrl
-
-    const catalog = buildProspectusTrackCatalog([withdrawnUrl])
-    const withdrawnCard = getProspectusTrackBySlug('linear-algebra', catalog)
-    const untouchedCard = getProspectusTrackBySlug('python-programming', catalog)
-
-    expect(withdrawnCard.preview.availability).toBe('source_withdrawn_suppressed')
-    expect(withdrawnCard.preview.enrollmentAllowed).toBe(false)
-    expect(withdrawnCard.preview.publicDemonstration).toBeNull()
-    expect(withdrawnCard.preview.sourceAttributionBadges).toEqual([])
-    expect(withdrawnCard.verificationBadgeLabel).toBe('Source withdrawn')
-    expect(withdrawnCard.specimen).toBeNull()
-
-    expect(untouchedCard.preview.availability).toBe('available')
-    expect(untouchedCard.preview.enrollmentAllowed).toBe(true)
-    expect(untouchedCard.preview.publicDemonstration).not.toBeNull()
-    expect(untouchedCard.specimen).not.toBeNull()
-
-    // Unresolved authority ('pending' & 'unavailable') fails closed across all 10 tracks
-    for (const [status, expectedNotice] of [
-      ['pending', PROSPECTUS_AUTHORITY_PENDING_NOTICE],
-      ['unavailable', PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE],
-    ] as const) {
-      const unresolvedCatalog = buildProspectusTrackCatalog(undefined, status)
-      expect(unresolvedCatalog).toHaveLength(10)
-      for (const card of unresolvedCatalog) {
-        expect(card.specimen).toBeNull()
-        expect(card.preview.sourceAttributionBadges).toEqual([])
-        expect(card.preview.publicDemonstration).toBeNull()
-        expect(card.preview.enrollmentAllowed).toBe(false)
-        expect(card.preview.suppressionNotice).toBe(expectedNotice)
-      }
-    }
   })
 
   it('sanitizes worst-case topic inputs with 160-char create-page alignment and generates strict internal guest vs signed-in routes', () => {

@@ -17,11 +17,9 @@ import {
   PROSPECTUS_BTN_PRIMARY,
   PROSPECTUS_FOCUS_RING,
   PROSPECTUS_PENDING_STARTER_TRACKS,
-  PROSPECTUS_STARTER_TRACKS,
   PROSPECTUS_UNAVAILABLE_STARTER_TRACKS,
   buildProspectusPlanRoute,
   buildProspectusTopicRoute,
-  buildProspectusTrackCatalog,
   getProspectusTrackBySlug,
   normalizeProspectusTopic,
   type ProspectusCadencePreset,
@@ -41,7 +39,7 @@ const props = withDefaults(defineProps<{
   checkingAccess: boolean
   learnAccessState?: ProspectusLearnAccessState
   learnerLabel?: string | null
-  withdrawnCanonicalUrls?: readonly string[] | null
+  serverTracks?: readonly ProspectusTrackCardView[] | null
   withdrawalAuthorityStatus?: ProspectusWithdrawalAuthorityStatus
   initialBillingInterval?: M3BillingInterval
   initialTrackSlug?: string
@@ -49,7 +47,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   learnAccessState: undefined,
   learnerLabel: null,
-  withdrawnCanonicalUrls: null,
+  serverTracks: null,
   withdrawalAuthorityStatus: 'pending',
   initialBillingInterval: 'monthly',
   initialTrackSlug: 'linear-algebra',
@@ -71,17 +69,20 @@ const isCheckingAccess = computed(() => resolvedLearnAccessState.value === 'chec
 const isLearnAllowed = computed(() => resolvedLearnAccessState.value === 'allowed')
 const isLearnDenied = computed(() => resolvedLearnAccessState.value === 'denied')
 
+const effectiveWithdrawalAuthorityStatus = computed<ProspectusWithdrawalAuthorityStatus>(() => {
+  if (props.withdrawalAuthorityStatus === 'pending') return 'pending'
+  if (props.withdrawalAuthorityStatus === 'unavailable') return 'unavailable'
+  return props.serverTracks && props.serverTracks.length > 0 ? 'resolved' : 'unavailable'
+})
+
 const catalog = computed(() => {
-  if (props.withdrawalAuthorityStatus === 'pending') {
+  if (effectiveWithdrawalAuthorityStatus.value === 'pending') {
     return PROSPECTUS_PENDING_STARTER_TRACKS
   }
-  if (props.withdrawalAuthorityStatus === 'unavailable') {
+  if (effectiveWithdrawalAuthorityStatus.value === 'unavailable') {
     return PROSPECTUS_UNAVAILABLE_STARTER_TRACKS
   }
-  if (!props.withdrawnCanonicalUrls || props.withdrawnCanonicalUrls.length === 0) {
-    return PROSPECTUS_STARTER_TRACKS
-  }
-  return buildProspectusTrackCatalog(props.withdrawnCanonicalUrls, 'resolved')
+  return props.serverTracks!
 })
 
 const selectedTrackSlug = ref<string>(getProspectusTrackBySlug(props.initialTrackSlug, catalog.value).preview.slug)
@@ -183,7 +184,7 @@ function handleStartTrack(track: ProspectusTrackCardView) {
   if (
     isCheckingAccess.value
     || isLearnDenied.value
-    || props.withdrawalAuthorityStatus !== 'resolved'
+    || effectiveWithdrawalAuthorityStatus.value !== 'resolved'
     || !track.preview.enrollmentAllowed
   ) {
     return
@@ -516,7 +517,7 @@ function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/lea
             :track="activeTrack"
             :cadence="selectedCadence"
             :hint-index="activeHintIndex"
-            :withdrawal-authority-status="withdrawalAuthorityStatus"
+            :withdrawal-authority-status="effectiveWithdrawalAuthorityStatus"
             @update:cadence="handleUpdateCadence"
             @update:hint-index="handleUpdateHintIndex"
           />
@@ -532,7 +533,7 @@ function handleNavigateDirect(path: '/login' | '/app' | '/app/learn' | '/app/lea
         :is-signed-in="isLearnAllowed"
         :checking-access="isCheckingAccess"
         :learn-access-state="resolvedLearnAccessState"
-        :withdrawal-authority-status="withdrawalAuthorityStatus"
+        :withdrawal-authority-status="effectiveWithdrawalAuthorityStatus"
         @select-track="handleSelectTrack"
         @start-track="handleStartTrack"
       />

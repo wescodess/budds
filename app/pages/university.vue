@@ -2,12 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '#convex/api'
 import type { M3BillingInterval } from '~~/shared/learn-m3-billing'
-import { STARTER_TRACK_FLAGSHIP_SLUGS } from '~~/shared/learn-m3-starter-tracks'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
 import {
+  PROSPECTUS_FLAGSHIP_SLUGS,
   formatLearnerDisplayLabel,
   type ProspectusLearnAccessState,
   type ProspectusRouteTarget,
+  type ProspectusTrackCardView,
   type ProspectusWithdrawalAuthorityStatus,
 } from '~/utils/learn-m3-prospectus'
 
@@ -26,32 +27,50 @@ useHead({
   ],
 })
 
-type PublicStarterTrackWithdrawalsResponse = {
-  withdrawnCanonicalUrls: string[]
+type PublicStarterTrackCatalogResponse = {
+  tracks: readonly ProspectusTrackCardView[]
   checkedAt: number
 }
 
-function isValidWithdrawalsResponse(value: unknown): value is PublicStarterTrackWithdrawalsResponse {
+function isValidTrackCardView(value: unknown): value is ProspectusTrackCardView {
   if (!value || typeof value !== 'object') return false
-  const candidate = value as Record<string, unknown>
-  return Array.isArray(candidate.withdrawnCanonicalUrls)
-    && candidate.withdrawnCanonicalUrls.every(item => typeof item === 'string')
+  const card = value as Record<string, unknown>
+  if (!card.preview || typeof card.preview !== 'object') return false
+  const preview = card.preview as Record<string, unknown>
+  return typeof preview.slug === 'string'
+    && typeof preview.title === 'string'
+    && (preview.availability === 'available' || preview.availability === 'source_withdrawn_suppressed')
+    && typeof preview.enrollmentAllowed === 'boolean'
+    && Array.isArray(preview.sourceAttributionBadges)
+    && Array.isArray(preview.syllabusOutline)
+    && typeof card.catalogNumber === 'string'
+    && typeof card.licenseSummaryLine === 'string'
+    && (card.specimen === null || typeof card.specimen === 'object')
 }
 
-function createStarterTrackWithdrawalsQuery() {
+function isValidCatalogResponse(value: unknown): value is PublicStarterTrackCatalogResponse {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.checkedAt === 'number'
+    && Array.isArray(candidate.tracks)
+    && candidate.tracks.length > 0
+    && candidate.tracks.every(isValidTrackCardView)
+}
+
+function createStarterTrackCatalogQuery() {
   if (!import.meta.client) {
     return {
-      data: ref<PublicStarterTrackWithdrawalsResponse | null>(null),
+      data: ref<PublicStarterTrackCatalogResponse | null>(null),
       pending: ref(true),
       error: ref<unknown>(null),
     }
   }
   try {
-    return useConvexQuery(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {}, { ssr: false })
+    return useConvexQuery(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {}, { ssr: false })
   }
   catch (error) {
     return {
-      data: ref<PublicStarterTrackWithdrawalsResponse | null>(null),
+      data: ref<PublicStarterTrackCatalogResponse | null>(null),
       pending: ref(false),
       error: ref<unknown>(error),
     }
@@ -63,7 +82,7 @@ const router = useRouter()
 const { mode: themeMode, toggleTheme } = useAppTheme()
 const { loggedIn, ready, user } = useUserSession()
 const { allowed: learnAccessAllowed, checkingAccess: checkingLearnAccess } = useLearnV2Access()
-const withdrawalsQuery = createStarterTrackWithdrawalsQuery()
+const catalogQuery = createStarterTrackCatalogQuery()
 
 const hydrated = ref(false)
 onMounted(() => {
@@ -90,16 +109,16 @@ const learnerLabel = computed(() =>
 
 const withdrawalAuthorityStatus = computed<ProspectusWithdrawalAuthorityStatus>(() => {
   if (!import.meta.client || !hydrated.value) return 'pending'
-  if (withdrawalsQuery.error?.value) return 'unavailable'
-  if (withdrawalsQuery.pending?.value) return 'pending'
-  if (isValidWithdrawalsResponse(withdrawalsQuery.data?.value)) return 'resolved'
-  return withdrawalsQuery.data?.value === undefined ? 'pending' : 'unavailable'
+  if (catalogQuery.error?.value) return 'unavailable'
+  if (catalogQuery.pending?.value) return 'pending'
+  if (isValidCatalogResponse(catalogQuery.data?.value)) return 'resolved'
+  return catalogQuery.data?.value === undefined ? 'pending' : 'unavailable'
 })
 
-const withdrawnCanonicalUrls = computed<readonly string[]>(() => (
+const serverTracks = computed<readonly ProspectusTrackCardView[] | null>(() => (
   withdrawalAuthorityStatus.value === 'resolved'
-    ? (withdrawalsQuery.data?.value as PublicStarterTrackWithdrawalsResponse).withdrawnCanonicalUrls
-    : []
+    ? (catalogQuery.data?.value as PublicStarterTrackCatalogResponse).tracks
+    : null
 ))
 
 const initialBillingInterval = computed<M3BillingInterval>(() =>
@@ -108,7 +127,7 @@ const initialBillingInterval = computed<M3BillingInterval>(() =>
 
 const initialTrackSlug = computed<string>(() => {
   const raw = typeof route.query.track === 'string' ? route.query.track : ''
-  return (STARTER_TRACK_FLAGSHIP_SLUGS as readonly string[]).includes(raw) ? raw : 'linear-algebra'
+  return (PROSPECTUS_FLAGSHIP_SLUGS as readonly string[]).includes(raw) ? raw : 'linear-algebra'
 })
 
 let navigationGeneration = 0
@@ -137,7 +156,7 @@ async function handleNavigate(target: ProspectusRouteTarget) {
     :checking-access="checkingAccess"
     :learn-access-state="learnAccessState"
     :learner-label="learnerLabel"
-    :withdrawn-canonical-urls="withdrawnCanonicalUrls"
+    :server-tracks="serverTracks"
     :withdrawal-authority-status="withdrawalAuthorityStatus"
     :initial-billing-interval="initialBillingInterval"
     :initial-track-slug="initialTrackSlug"

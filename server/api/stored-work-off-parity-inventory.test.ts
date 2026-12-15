@@ -5,6 +5,7 @@ import { v } from 'convex/values'
 import { expect, test, vi } from 'vitest'
 import { mutation, query } from '../../convex/_generated/server'
 import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContract'
+import { buildServerProspectusTrackCatalog } from '../../convex/lib/learnM3StarterTrackProspectus'
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept-identity'
 import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
@@ -476,10 +477,10 @@ const addedReadOnlyExportOutcomes: Readonly<Record<string, Sample['outcome']>> =
 }
 
 const addedReadOnlyPublicCatalogOutcomes: Readonly<Record<string, Sample['outcome']>> = {
-  'learnM3StarterTracks:getPublicStarterTrackWithdrawals': {
+  'learnM3StarterTracks:getPublicStarterTrackCatalog': {
     status: 'ok',
     value: {
-      withdrawnCanonicalUrls: [],
+      tracks: buildServerProspectusTrackCatalog(),
       checkedAt: 1_800_000_000_001,
     },
   },

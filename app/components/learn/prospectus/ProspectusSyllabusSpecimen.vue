@@ -68,7 +68,15 @@ const activeHintStep = computed(
     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3.5 sm:px-5">
       <div class="min-w-0 flex-1 basis-40">
         <p class="font-inter text-xs font-medium text-muted-foreground" data-testid="specimen-week-meta">
-          Syllabus specimen · Week 1 of {{ track.preview.cadence.estimatedWeeks }}
+          <template v-if="withdrawalAuthorityStatus === 'resolved' && track.preview.cadence.estimatedWeeks > 0">
+            Syllabus specimen · Week 1 of {{ track.preview.cadence.estimatedWeeks }}
+          </template>
+          <template v-else-if="withdrawalAuthorityStatus === 'pending'">
+            Syllabus specimen · Verifying availability
+          </template>
+          <template v-else>
+            Syllabus specimen · Verification paused
+          </template>
         </p>
         <p class="break-words text-base font-semibold text-foreground" data-testid="specimen-track-title">
           {{ track.preview.title }}

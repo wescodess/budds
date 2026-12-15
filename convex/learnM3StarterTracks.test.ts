@@ -5,9 +5,15 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
 import {
   FLAGSHIP_STARTER_TRACKS,
+  STARTER_TRACK_FLAGSHIP_SLUGS,
   scanStarterTrackStandard20,
+  type FlagshipStarterTrackSlug,
 } from '../shared/learn-m3-starter-tracks'
 import { api } from './_generated/api'
+import {
+  assertServerProspectusCatalogInvariants,
+  getServerTrackSpecimen,
+} from './lib/learnM3StarterTrackProspectus'
 import {
   sourceRepresentationRightsKey,
   sourceRightsKey,
@@ -41,15 +47,37 @@ function buildProhibitedSharedSourceRow(canonicalKey: string, now: number) {
   }
 }
 
-describe('learnM3StarterTracks.getPublicStarterTrackWithdrawals', () => {
+function assertWithdrawnTrackRedactedInSerializedPayload(
+  serialized: string,
+  slug: FlagshipStarterTrackSlug,
+  withdrawnCanonicalUrl: string,
+) {
+  const track = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === slug)!
+  const specimen = getServerTrackSpecimen(slug)
+
+  expect(serialized).not.toContain(specimen.passageExcerpt)
+  expect(serialized).not.toContain(specimen.passageReference)
+  for (const step of specimen.hintSteps) {
+    expect(serialized).not.toContain(step.guidanceText)
+  }
+  expect(serialized).not.toContain(track.publicDemonstration.prompt)
+  expect(serialized).not.toContain(track.publicDemonstration.guidedPreviewNote)
+  expect(serialized).not.toContain(withdrawnCanonicalUrl)
+  const withdrawnSource = track.sources.find(source => source.canonicalUrl === withdrawnCanonicalUrl)!
+  expect(serialized).not.toContain(withdrawnSource.attribution)
+}
+
+describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  test('returns empty withdrawnCanonicalUrls in a clean state with exact allowlisted keys and zero user or #20 data', async () => {
+  test('returns all 10 permitted tracks in a clean state with exact allowlisted keys, specimens, and zero user or #20 data', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
     const t = convexTest(schema, modules)
+
+    expect(() => assertServerProspectusCatalogInvariants()).not.toThrow()
 
     // Seed unrelated private user data to confirm zero user-private leakage.
     await t.run(async (ctx) => {
@@ -60,19 +88,30 @@ describe('learnM3StarterTracks.getPublicStarterTrackWithdrawals', () => {
       })
     })
 
-    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {})
+    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {})
 
-    expect(Object.keys(result).sort()).toEqual(['checkedAt', 'withdrawnCanonicalUrls'])
-    expect(result).toEqual({
-      withdrawnCanonicalUrls: [],
-      checkedAt: BASE_TIME,
-    })
+    expect(Object.keys(result).sort()).toEqual(['checkedAt', 'tracks'])
+    expect(result.checkedAt).toBe(BASE_TIME)
+    expect(result.tracks).toHaveLength(10)
+    expect(result.tracks.map(item => item.preview.slug)).toEqual([...STARTER_TRACK_FLAGSHIP_SLUGS])
+
+    for (const card of result.tracks) {
+      expect(card.preview.availability).toBe('available')
+      expect(card.preview.enrollmentAllowed).toBe(true)
+      expect(card.preview.withdrawnSourceCount).toBe(0)
+      expect(card.preview.sourceAttributionBadges.length).toBeGreaterThan(0)
+      expect(card.preview.publicDemonstration).not.toBeNull()
+      expect(card.specimen).not.toBeNull()
+      expect(card.specimen!.hintSteps).toHaveLength(4)
+    }
+
     expect(scanStarterTrackStandard20(result)).toEqual({ ok: true, violations: [] })
-    expect(JSON.stringify(result)).not.toContain('private-learner')
-    expect(JSON.stringify(result)).not.toContain('private@example.edu')
+    const serialized = JSON.stringify(result)
+    expect(serialized).not.toContain('private-learner')
+    expect(serialized).not.toContain('private@example.edu')
   })
 
-  test('detects path-level prohibited canonical authority rows immediately', async () => {
+  test('suppresses path-level prohibited canonical authority rows server-side with ZERO leaked passages, hints, URLs, attributions, or demos', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
     const t = convexTest(schema, modules)
@@ -86,15 +125,31 @@ describe('learnM3StarterTracks.getPublicStarterTrackWithdrawals', () => {
       await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(pathKey!, BASE_TIME))
     })
 
-    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {})
-    expect(result).toEqual({
-      withdrawnCanonicalUrls: [targetUrl],
-      checkedAt: BASE_TIME,
-    })
-    expect(Object.keys(result).sort()).toEqual(['checkedAt', 'withdrawnCanonicalUrls'])
+    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {})
+    const csCard = result.tracks.find(item => item.preview.slug === 'cs-foundations')!
+    const pythonCard = result.tracks.find(item => item.preview.slug === 'python-programming')!
+
+    expect(result.checkedAt).toBe(BASE_TIME)
+    expect(csCard.preview.availability).toBe('source_withdrawn_suppressed')
+    expect(csCard.preview.enrollmentAllowed).toBe(false)
+    expect(csCard.preview.withdrawnSourceCount).toBeGreaterThan(0)
+    expect(csCard.preview.suppressionNotice).toBeTruthy()
+    expect(csCard.preview.sourceAttributionBadges).toEqual([])
+    expect(csCard.preview.publicDemonstration).toBeNull()
+    expect(csCard.specimen).toBeNull()
+    expect(csCard.verificationBadgeLabel).toBe('Source withdrawn')
+
+    expect(pythonCard.preview.availability).toBe('available')
+    expect(pythonCard.preview.enrollmentAllowed).toBe(true)
+    expect(pythonCard.specimen).not.toBeNull()
+    expect(pythonCard.preview.publicDemonstration).not.toBeNull()
+
+    const serialized = JSON.stringify(result)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'cs-foundations', targetUrl)
+    expect(scanStarterTrackStandard20(result)).toEqual({ ok: true, violations: [] })
   })
 
-  test('detects representation-level prohibited canonical authority rows immediately', async () => {
+  test('suppresses representation-level prohibited canonical authority rows server-side with ZERO leaked content', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
     const t = convexTest(schema, modules)
@@ -108,35 +163,62 @@ describe('learnM3StarterTracks.getPublicStarterTrackWithdrawals', () => {
       await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(reprKey!, BASE_TIME))
     })
 
-    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {})
-    expect(result).toEqual({
-      withdrawnCanonicalUrls: [targetUrl],
-      checkedAt: BASE_TIME,
-    })
+    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {})
+    const linearCard = result.tracks.find(item => item.preview.slug === 'linear-algebra')!
+
+    expect(linearCard.preview.availability).toBe('source_withdrawn_suppressed')
+    expect(linearCard.preview.enrollmentAllowed).toBe(false)
+    expect(linearCard.preview.withdrawnSourceCount).toBeGreaterThan(0)
+    expect(linearCard.preview.sourceAttributionBadges).toEqual([])
+    expect(linearCard.preview.publicDemonstration).toBeNull()
+    expect(linearCard.specimen).toBeNull()
+
+    const serialized = JSON.stringify(result)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'linear-algebra', targetUrl)
   })
 
-  test('reflects live withdrawObservedPublicAccess tombstones deterministically and ignores unrelated withdrawn URLs', async () => {
+  test('reflects live withdrawObservedPublicAccess tombstones deterministically (including multi-source tracks) and ignores unrelated URLs', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
     const t = convexTest(schema, modules)
 
     const statsTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'introductory-statistics')!
-    const sqlTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'sql-data-modeling')!
+    const distTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'distributed-systems-design')!
     const statsUrl = statsTrack.sources[0]!.canonicalUrl
-    const sqlUrl = sqlTrack.sources[0]!.canonicalUrl
+    // Withdraw the second (unique to distributed-systems-design) source on a 2-source track.
+    const distUrl = distTrack.sources[1]!.canonicalUrl
 
     await t.run(async (ctx) => {
       await withdrawObservedPublicAccess(ctx, {
-        urls: [statsUrl, sqlUrl, 'https://unrelated-external-site.example.org/notes'],
+        urls: [statsUrl, distUrl, 'https://unrelated-external-site.example.org/notes'],
         reason: 'robots_denied',
         now: BASE_TIME,
       })
     })
 
-    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackWithdrawals, {})
-    expect(result.withdrawnCanonicalUrls).toEqual([statsUrl, sqlUrl].sort())
-    expect(result.withdrawnCanonicalUrls).not.toContain('https://unrelated-external-site.example.org/notes')
+    const result = await t.query(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {})
+    const statsCard = result.tracks.find(item => item.preview.slug === 'introductory-statistics')!
+    const distCard = result.tracks.find(item => item.preview.slug === 'distributed-systems-design')!
+    const sqlCard = result.tracks.find(item => item.preview.slug === 'sql-data-modeling')!
+
+    expect(statsCard.preview.availability).toBe('source_withdrawn_suppressed')
+    expect(statsCard.preview.sourceAttributionBadges).toEqual([])
+    expect(statsCard.preview.publicDemonstration).toBeNull()
+    expect(statsCard.specimen).toBeNull()
+
+    expect(distCard.preview.availability).toBe('source_withdrawn_suppressed')
+    expect(distCard.preview.sourceAttributionBadges).toEqual([])
+    expect(distCard.preview.publicDemonstration).toBeNull()
+    expect(distCard.specimen).toBeNull()
+
+    expect(sqlCard.preview.availability).toBe('available')
+    expect(sqlCard.specimen).not.toBeNull()
     expect(result.checkedAt).toBe(BASE_TIME)
+
+    const serialized = JSON.stringify(result)
+    expect(serialized).not.toContain('https://unrelated-external-site.example.org/notes')
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'introductory-statistics', statsUrl)
+    assertWithdrawnTrackRedactedInSerializedPayload(serialized, 'distributed-systems-design', distUrl)
     expect(scanStarterTrackStandard20(result)).toEqual({ ok: true, violations: [] })
   })
 })
