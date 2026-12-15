@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
+import { getFunctionName } from 'convex/server'
 import type { H3Event } from 'h3'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from '../../../convex/_generated/api'
@@ -8,6 +9,7 @@ import schema from '../../../convex/schema'
 import { withdrawObservedPublicAccess } from '../../../convex/lib/learnPhaseGSourceAuthority'
 import { LEARN_DELAYED_DELIVERY_VERSION } from '../../../convex/lib/learnV2SessionStates'
 import { LEARN_M2_TUTOR_POLICY_VERSION } from '../../../shared/learn-m2-capabilities'
+import { M2_TUTOR_RESPONSE_JSON_SCHEMA } from '../../../shared/learn-m2-tutor'
 import {
   BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
   createByokKeyring,
@@ -806,14 +808,17 @@ describe('POST /api/learn/tutor', () => {
       fallbackToOpenWeight: true,
     })
 
-    const byokUpstreamCalls: string[] = []
+    const byokUpstreamCalls: Array<{ url: string; body: Record<string, unknown> }> = []
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input))
       if (url.origin === convexSiteUrl && url.pathname === M3_BYOK_BRIDGE_PATH) {
         return await t.fetch(M3_BYOK_BRIDGE_PATH, init)
       }
       if (url.toString() === BYOK_OPENROUTER_CHAT_COMPLETIONS_URL) {
-        byokUpstreamCalls.push(url.toString())
+        byokUpstreamCalls.push({
+          url: url.toString(),
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        })
         return Response.json({
           id: 'or_byok_gen_999',
           model: 'anthropic/claude-sonnet-5.5',
@@ -836,7 +841,8 @@ describe('POST /api/learn/tutor', () => {
       throw new Error(`Unexpected fetch to ${url.toString()}`)
     })
 
-    // 1. First tutor turn routes through BYOK (ZERO open-weight generateCompletion calls).
+    // 1. First tutor turn routes through BYOK (ZERO open-weight generateCompletion calls)
+    //    and carries canonical M2_TUTOR_RESPONSE_JSON_SCHEMA in response_format + system prompt.
     mocks.readBody.mockResolvedValueOnce({
       studySessionId: String(ids.studySessionId),
       action: 'explain_simpler',
@@ -847,6 +853,17 @@ describe('POST /api/learn/tutor', () => {
     expect(byokRes.provenanceTier).toBe('T0')
     expect(byokRes.awardsMastery).toBe(false)
     expect(byokUpstreamCalls).toHaveLength(1)
+    expect(byokUpstreamCalls[0]!.body.response_format).toEqual({
+      type: 'json_schema',
+      json_schema: {
+        name: M2_TUTOR_RESPONSE_JSON_SCHEMA.name,
+        strict: true,
+        schema: M2_TUTOR_RESPONSE_JSON_SCHEMA.schema,
+      },
+    })
+    const byokSentMessages = byokUpstreamCalls[0]!.body.messages as Array<{ role: string; content: string }>
+    expect(byokSentMessages[0]!.role).toBe('system')
+    expect(byokSentMessages[0]!.content).toContain(JSON.stringify(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema))
     expect(mocks.generateCompletion).not.toHaveBeenCalled()
     expect(JSON.stringify(byokRes)).not.toContain(syntheticByokKey)
     expect(JSON.stringify(byokRes)).not.toContain('or_byok_gen_999')
@@ -867,5 +884,32 @@ describe('POST /api/learn/tutor', () => {
     expect(fallbackRes.enabled).toBe(true)
     expect(byokUpstreamCalls).toHaveLength(1)
     expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
+  })
+
+  test('M3 BYOK tutor fail-closed: returns 503 with zero open-weight generateCompletion calls when getByokVaultSummary rejects', async () => {
+    m3ByokFlags.enabled = true
+    const { owner, ids } = await seedApiFixture()
+
+    mocks.client = {
+      query: vi.fn(async (ref: unknown, args: unknown) => {
+        if (getFunctionName(ref as never) === 'learnM3Byok:getByokVaultSummary') {
+          throw new Error('Transient Convex BYOK vault summary outage')
+        }
+        return await owner.query(ref as never, args as never)
+      }),
+      mutation: vi.fn((ref: unknown, args: unknown) => owner.mutation(ref as never, args as never)),
+    }
+
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+      learnerMessage: 'Explain the chain rule.',
+    })
+
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({
+      statusCode: 503,
+      message: 'BYOK routing preferences are temporarily unavailable. Please retry shortly.',
+    })
+    expect(mocks.generateCompletion).not.toHaveBeenCalled()
   })
 })

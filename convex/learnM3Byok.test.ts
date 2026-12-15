@@ -344,6 +344,23 @@ describe('convex/learnM3Byok & POST /learn-m3/byok/bridge', () => {
       }),
     ).rejects.toThrow(/generation mismatch/i)
 
+    // 5b. Defense-in-depth: openrouter_pkce connectionSource MUST pair with provider "openrouter".
+    const mismatchedPkceKeyId = generateByokKeyId('openrouter_pkce')
+    await expect(
+      t.mutation(internal.learnM3Byok.internalUpsertEncryptedByokCredential, {
+        userId: userIdA,
+        keyId: mismatchedPkceKeyId,
+        provider: 'openai',
+        connectionSource: 'openrouter_pkce',
+        envelopeVersion: env1.envelopeVersion,
+        keyVersion: formatByokKeyVersion(env1.keyVersion),
+        ciphertext: env1.ciphertext,
+        nonce: env1.nonce,
+        aadDigest: env1.aadDigest,
+        maskedSuffix: formatMaskedCredentialSuffix(key1Secret),
+      }),
+    ).rejects.toThrow(/openrouter_pkce connectionSource requires provider "openrouter"/i)
+
     // 6. Rotation: storing a second OpenRouter key auto-revokes & scrubs the first key!
     const key2Secret = makeSyntheticApiKey('or2', 'Z9Y8')
     const keyId2 = generateByokKeyId('openrouter_pkce')

@@ -264,6 +264,7 @@ export default definePilotRoute(async (event) => {
     event,
     client,
     messages,
+    responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
     temperature,
     maxTokens,
     timeoutMs: TUTOR_PROVIDER_TIMEOUT_MS,

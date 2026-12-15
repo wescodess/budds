@@ -129,6 +129,7 @@ const CLOUDFLARE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/
 const CLOUDFLARE_GATEWAY_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/
 const CONTENT_LENGTH_REGEX = /^\d+$/
 const PRINTABLE_ASCII_REGEX = /^[!-~]+$/
+const RESPONSE_JSON_SCHEMA_NAME_REGEX = /^[A-Za-z0-9_-]{1,64}$/
 const MAX_BYOK_API_KEY_LENGTH = 4096
 
 const FORBIDDEN_ENDPOINT_OVERRIDE_KEYS = Object.freeze([
@@ -203,6 +204,12 @@ export interface ByokChatMessage {
   readonly content: string
 }
 
+export interface ByokResponseJsonSchema {
+  readonly name: string
+  readonly schema: Record<string, unknown>
+  readonly strict?: boolean
+}
+
 export interface ByokCloudflareAiGatewayConfig {
   readonly accountId: string
   readonly gatewayId: string
@@ -220,6 +227,7 @@ export interface ByokCompletionRequest {
   readonly model: string
   readonly apiKey: string
   readonly messages: readonly ByokChatMessage[]
+  readonly responseJsonSchema?: ByokResponseJsonSchema
   readonly temperature?: number
   readonly maxTokens?: number
   readonly strictZeroDataRetention?: boolean
@@ -955,6 +963,80 @@ async function executeSingleAttemptJsonPost(options: {
   }
 }
 
+export function formatByokResponseJsonSchemaContract(
+  responseJsonSchema: ByokResponseJsonSchema,
+): string {
+  return [
+    `REQUIRED JSON OUTPUT SCHEMA (${responseJsonSchema.name}):`,
+    'Return ONLY a single valid JSON object conforming strictly to this JSON Schema (no markdown fences, no commentary):',
+    JSON.stringify(responseJsonSchema.schema),
+  ].join('\n')
+}
+
+export function applyByokResponseJsonSchemaToMessages(
+  messages: readonly ByokChatMessage[],
+  responseJsonSchema?: ByokResponseJsonSchema,
+): readonly ByokChatMessage[] {
+  if (!responseJsonSchema) return messages
+  const serializedSchema = JSON.stringify(responseJsonSchema.schema)
+  const directive = formatByokResponseJsonSchemaContract(responseJsonSchema)
+  const systemIndex = messages.findIndex(message => message.role === 'system')
+  if (systemIndex >= 0) {
+    const existingSystem = messages[systemIndex]!
+    if (existingSystem.content.includes(serializedSchema)) {
+      return messages
+    }
+    return messages.map((message, index) =>
+      index === systemIndex
+        ? { ...message, content: `${message.content}\n\n${directive}` }
+        : message,
+    )
+  }
+  return [{ role: 'system', content: directive }, ...messages]
+}
+
+function validateResponseJsonSchema(
+  responseJsonSchema: ByokResponseJsonSchema | undefined,
+): ByokResponseJsonSchema | undefined {
+  if (responseJsonSchema === undefined) return undefined
+  if (!responseJsonSchema || typeof responseJsonSchema !== 'object' || Array.isArray(responseJsonSchema)) {
+    throw new ByokTransportError(
+      'INVALID_REQUEST',
+      'BYOK responseJsonSchema must be an object',
+      { statusCode: 400, failureKind: 'not_dispatched' },
+    )
+  }
+  if (
+    typeof responseJsonSchema.name !== 'string'
+    || !RESPONSE_JSON_SCHEMA_NAME_REGEX.test(responseJsonSchema.name)
+  ) {
+    throw new ByokTransportError(
+      'INVALID_REQUEST',
+      'BYOK responseJsonSchema.name must match /^[A-Za-z0-9_-]{1,64}$/',
+      { statusCode: 400, failureKind: 'not_dispatched' },
+    )
+  }
+  if (
+    !responseJsonSchema.schema
+    || typeof responseJsonSchema.schema !== 'object'
+    || Array.isArray(responseJsonSchema.schema)
+  ) {
+    throw new ByokTransportError(
+      'INVALID_REQUEST',
+      'BYOK responseJsonSchema.schema must be a JSON Schema object',
+      { statusCode: 400, failureKind: 'not_dispatched' },
+    )
+  }
+  if (responseJsonSchema.strict !== undefined && typeof responseJsonSchema.strict !== 'boolean') {
+    throw new ByokTransportError(
+      'INVALID_REQUEST',
+      'BYOK responseJsonSchema.strict must be a boolean when provided',
+      { statusCode: 400, failureKind: 'not_dispatched' },
+    )
+  }
+  return responseJsonSchema
+}
+
 function buildProviderRequestPayload(
   provider: ByokProvider,
   model: string,
@@ -962,15 +1044,31 @@ function buildProviderRequestPayload(
   temperature: number,
   explicitTemperature: number | undefined,
   maxTokens: number,
+  responseJsonSchema?: ByokResponseJsonSchema,
 ): string {
+  const effectiveMessages = applyByokResponseJsonSchemaToMessages(messages, responseJsonSchema)
+  const openAiResponseFormat = responseJsonSchema
+    ? {
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: responseJsonSchema.name,
+            strict: responseJsonSchema.strict ?? true,
+            schema: responseJsonSchema.schema,
+          },
+        },
+      }
+    : {}
+
   switch (provider) {
     case 'openrouter':
       return JSON.stringify({
         model,
-        messages,
+        messages: effectiveMessages,
         temperature,
         max_tokens: maxTokens,
         stream: false,
+        ...openAiResponseFormat,
         provider: {
           zdr: true,
           data_collection: 'deny',
@@ -980,18 +1078,19 @@ function buildProviderRequestPayload(
     case 'openai':
       return JSON.stringify({
         model,
-        messages,
+        messages: effectiveMessages,
         ...(explicitTemperature !== undefined ? { temperature: explicitTemperature } : {}),
         max_completion_tokens: maxTokens,
         stream: false,
         store: false,
+        ...openAiResponseFormat,
       })
     case 'anthropic': {
-      const systemText = messages
+      const systemText = effectiveMessages
         .filter(message => message.role === 'system')
         .map(message => message.content)
         .join('\n\n')
-      const conversationMessages = messages
+      const conversationMessages = effectiveMessages
         .filter(message => message.role !== 'system')
         .map(message => ({ role: message.role, content: message.content }))
       if (conversationMessages.length === 0) {
@@ -1010,11 +1109,11 @@ function buildProviderRequestPayload(
       })
     }
     case 'gemini': {
-      const systemText = messages
+      const systemText = effectiveMessages
         .filter(message => message.role === 'system')
         .map(message => message.content)
         .join('\n\n')
-      const contents = messages
+      const contents = effectiveMessages
         .filter(message => message.role !== 'system')
         .map(message => ({
           role: message.role === 'assistant' ? 'model' : 'user',
@@ -1033,6 +1132,12 @@ function buildProviderRequestPayload(
         generationConfig: {
           temperature,
           maxOutputTokens: maxTokens,
+          ...(responseJsonSchema
+            ? {
+                responseMimeType: 'application/json',
+                responseJsonSchema: responseJsonSchema.schema,
+              }
+            : {}),
         },
       })
     }
@@ -1328,6 +1433,7 @@ export async function executeByokCompletion(
   const validatedGateway = request.cloudflareAiGateway
     ? validateCloudflareAiGatewayConfig(request.cloudflareAiGateway)
     : undefined
+  const validatedResponseJsonSchema = validateResponseJsonSchema(request.responseJsonSchema)
 
   const url = resolveByokProviderEndpoint(request.provider, policy.model, request.cloudflareAiGateway)
   const headers = buildProviderRequestHeaders(request.provider, request.apiKey, validatedGateway)
@@ -1338,6 +1444,7 @@ export async function executeByokCompletion(
     temperature,
     request.temperature,
     maxTokens,
+    validatedResponseJsonSchema,
   )
 
   const secrets = [request.apiKey, validatedGateway?.gatewayApiKey]

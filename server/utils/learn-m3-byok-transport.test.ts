@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
+import { M2_TUTOR_RESPONSE_JSON_SCHEMA } from '../../shared/learn-m2-tutor'
 import {
   BYOK_ANTHROPIC_MESSAGES_URL,
   BYOK_OPENAI_CHAT_COMPLETIONS_URL,
@@ -1047,6 +1048,156 @@ describe('server/utils/learn-m3-byok-transport', () => {
         expect(reflectErr.message).not.toContain(CANARY_PKCE_CODE)
         expect(reflectErr.message).not.toContain(CANARY_PKCE_VERIFIER)
       }
+    })
+  })
+
+  describe('canonical structured JSON schema output contract across providers', () => {
+    test('embeds canonical M2_TUTOR_RESPONSE_JSON_SCHEMA contract in outgoing HTTP request body and system instructions for OpenRouter, OpenAI, Anthropic, and Gemini', async () => {
+      const captured: Array<{ provider: string; url: string; body: Record<string, unknown> }> = []
+      const serializedSchema = JSON.stringify(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema)
+      const tutorReplyJson = JSON.stringify({
+        reply: 'Structured reply.',
+        provenanceTier: 'T2',
+        t2TeachingUse: 'analogy',
+        citedSourceSnapshotIds: [],
+        mermaidSource: null,
+        mermaidDescription: null,
+        revisionCheckpoints: null,
+      })
+
+      const fetchImpl: ByokFetchLike = async (input, init) => {
+        const url = String(input)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        if (url === BYOK_OPENROUTER_CHAT_COMPLETIONS_URL) {
+          captured.push({ provider: 'openrouter', url, body })
+          return jsonResponse({
+            id: 'gen_schema_or',
+            choices: [{ message: { content: tutorReplyJson }, finish_reason: 'stop' }],
+          })
+        }
+        if (url === BYOK_OPENAI_CHAT_COMPLETIONS_URL) {
+          captured.push({ provider: 'openai', url, body })
+          return jsonResponse({
+            id: 'gen_schema_oai',
+            choices: [{ message: { content: tutorReplyJson }, finish_reason: 'stop' }],
+          })
+        }
+        if (url === BYOK_ANTHROPIC_MESSAGES_URL) {
+          captured.push({ provider: 'anthropic', url, body })
+          return jsonResponse({
+            id: 'msg_schema_ant',
+            content: [{ type: 'text', text: tutorReplyJson }],
+            stop_reason: 'end_turn',
+          })
+        }
+        captured.push({ provider: 'gemini', url, body })
+        return jsonResponse({
+          candidates: [{ content: { parts: [{ text: tutorReplyJson }] }, finishReason: 'STOP' }],
+        })
+      }
+
+      const baseMessages = [
+        { role: 'system' as const, content: 'You are the Budds tutor.' },
+        { role: 'user' as const, content: 'Explain derivatives.' },
+      ]
+
+      await executeByokCompletion({
+        provider: 'openrouter',
+        model: 'anthropic/claude-sonnet-5.5',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: true,
+        strictZdrAccountVerified: true,
+        messages: baseMessages,
+        responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+        fetchImpl,
+      })
+
+      await executeByokCompletion({
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: baseMessages,
+        responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+        fetchImpl,
+      })
+
+      await executeByokCompletion({
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: baseMessages,
+        responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+        fetchImpl,
+      })
+
+      await executeByokCompletion({
+        provider: 'gemini',
+        model: 'gemini-4-neon',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: baseMessages,
+        responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+        fetchImpl,
+      })
+
+      expect(captured).toHaveLength(4)
+
+      // OpenRouter: response_format + system schema contract + ZDR routing
+      const orBody = captured[0]!.body
+      expect(orBody.response_format).toEqual({
+        type: 'json_schema',
+        json_schema: {
+          name: M2_TUTOR_RESPONSE_JSON_SCHEMA.name,
+          strict: true,
+          schema: M2_TUTOR_RESPONSE_JSON_SCHEMA.schema,
+        },
+      })
+      expect(orBody.provider).toEqual({ zdr: true, data_collection: 'deny', allow_fallbacks: false })
+      const orMessages = orBody.messages as Array<{ role: string; content: string }>
+      expect(orMessages[0]!.role).toBe('system')
+      expect(orMessages[0]!.content).toContain(serializedSchema)
+
+      // OpenAI: response_format + system schema contract
+      const oaiBody = captured[1]!.body
+      expect(oaiBody.response_format).toEqual({
+        type: 'json_schema',
+        json_schema: {
+          name: M2_TUTOR_RESPONSE_JSON_SCHEMA.name,
+          strict: true,
+          schema: M2_TUTOR_RESPONSE_JSON_SCHEMA.schema,
+        },
+      })
+      const oaiMessages = oaiBody.messages as Array<{ role: string; content: string }>
+      expect(oaiMessages[0]!.content).toContain(serializedSchema)
+
+      // Anthropic: canonical JSON schema contract in system prompt
+      const antBody = captured[2]!.body
+      expect(typeof antBody.system).toBe('string')
+      expect(String(antBody.system)).toContain(serializedSchema)
+
+      // Gemini: generationConfig responseMimeType + responseJsonSchema + systemInstruction contract
+      const gemBody = captured[3]!.body as {
+        systemInstruction: { parts: Array<{ text: string }> }
+        generationConfig: { responseMimeType: string; responseJsonSchema: Record<string, unknown> }
+      }
+      expect(gemBody.generationConfig.responseMimeType).toBe('application/json')
+      expect(gemBody.generationConfig.responseJsonSchema).toEqual(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema)
+      expect(gemBody.systemInstruction.parts[0]!.text).toContain(serializedSchema)
+
+      // Invalid responseJsonSchema fails closed before dispatch (0 fetch calls)
+      const zeroFetch = vi.fn<ByokFetchLike>()
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-6-luna',
+        apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
+        messages: baseMessages,
+        responseJsonSchema: { name: 'bad name!', schema: {} },
+        fetchImpl: zeroFetch,
+      })).rejects.toMatchObject({ code: 'INVALID_REQUEST', statusCode: 400, failureKind: 'not_dispatched' })
+      expect(zeroFetch).not.toHaveBeenCalled()
     })
   })
 })

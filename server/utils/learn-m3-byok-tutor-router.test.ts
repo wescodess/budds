@@ -17,7 +17,10 @@ import {
   generateByokKeyId,
   M3_BYOK_BRIDGE_PATH,
 } from '../../shared/learn-m3-byok-vault'
+import { M2_TUTOR_RESPONSE_JSON_SCHEMA } from '../../shared/learn-m2-tutor'
 import {
+  BYOK_ANTHROPIC_MESSAGES_URL,
+  BYOK_OPENAI_CHAT_COMPLETIONS_URL,
   BYOK_OPENROUTER_CHAT_COMPLETIONS_URL,
   type ByokFetchLike,
 } from './learn-m3-byok-transport'
@@ -174,7 +177,9 @@ beforeEach(() => {
   vi.stubEnv('BUDDS_M3_BYOK_BRIDGE_SECRET', BRIDGE_SECRET)
   vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY', MASTER_KEY_HEX)
   vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY_VERSION', '1')
+  vi.stubEnv('BUDDS_BYOK_STRICT_ZDR_VERIFIED_KEY_IDS', '')
   vi.stubEnv('BYOK_OPENROUTER_STRICT_ZDR_VERIFIED', '')
+  vi.stubEnv('BUDDS_BYOK_STRICT_ZDR_ACCOUNT_VERIFIED_PROVIDERS', '')
 })
 
 afterEach(() => {
@@ -236,8 +241,22 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
       expect(String(input)).toBe(BYOK_OPENROUTER_CHAT_COMPLETIONS_URL)
       const headers = init?.headers as Record<string, string>
       expect(headers.Authorization).toBe(`Bearer ${apiKey}`)
-      const body = JSON.parse(String(init?.body ?? '{}')) as { provider: Record<string, unknown> }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        provider: Record<string, unknown>
+        response_format?: Record<string, unknown>
+        messages: Array<{ role: string; content: string }>
+      }
       expect(body.provider).toEqual({ zdr: true, data_collection: 'deny', allow_fallbacks: false })
+      expect(body.response_format).toEqual({
+        type: 'json_schema',
+        json_schema: {
+          name: M2_TUTOR_RESPONSE_JSON_SCHEMA.name,
+          strict: true,
+          schema: M2_TUTOR_RESPONSE_JSON_SCHEMA.schema,
+        },
+      })
+      expect(body.messages[0]!.role).toBe('system')
+      expect(body.messages[0]!.content).toContain(JSON.stringify(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema))
       return makeOpenAiStyleResponse({ reply: 'Grounded BYOK OpenRouter explanation.' })
     })
 
@@ -245,6 +264,7 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
       event: dummyEvent,
       client: { query: ((ref: unknown, args: unknown) => owner.query(ref as never, args as never)) as never },
       messages: SAMPLE_MESSAGES,
+      responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
       temperature: 0.35,
       maxTokens: 1024,
       bridgeFetchImpl: bridgeFetch,
@@ -297,7 +317,7 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
     ).rejects.toMatchObject({ statusCode: 403 })
     expect(zeroFetchSpy).not.toHaveBeenCalled()
 
-    // Strict ZDR on OpenRouter succeeds ONLY when strictZdrAccountVerified: true!
+    // Strict ZDR on OpenRouter succeeds ONLY when the exact active credential keyId is verified!
     const orStrict = await seedOwnerWithKey({
       provider: 'openrouter',
       activateLane: true,
@@ -311,7 +331,7 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
         messages: SAMPLE_MESSAGES,
         temperature: 0.35,
         maxTokens: 1024,
-        strictZdrAccountVerified: false,
+        isStrictZdrCredentialVerified: () => false,
         bridgeFetchImpl: orStrict.bridgeFetch,
         fetchImpl: zeroFetchSpy,
       }),
@@ -327,7 +347,8 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
       messages: SAMPLE_MESSAGES,
       temperature: 0.35,
       maxTokens: 1024,
-      strictZdrAccountVerified: true,
+      isStrictZdrCredentialVerified: cred =>
+        cred.provider === 'openrouter' && cred.keyId === orStrict.keyId && cred.generation === 1,
       bridgeFetchImpl: orStrict.bridgeFetch,
       fetchImpl: verifiedOrFetch,
     })
@@ -336,6 +357,348 @@ describe('server/utils/learn-m3-byok-tutor-router', () => {
       provider: 'openrouter',
       strictZeroDataRetention: true,
     })
+  })
+
+  test('Material P2 #1 + Stage 0 note #1: fails closed 503 when BYOK vault summary is unavailable and throws 403 on mid-request access_denied / account_tombstoned', async () => {
+    const bridgeSpy = vi.fn<ByokFetchLike>()
+    const providerSpy = vi.fn<ByokFetchLike>()
+
+    // 1. Transient outage on getByokVaultSummary throws 503 (NEVER returns { usedByok: false }).
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: {
+          query: vi.fn(async () => {
+            throw new Error('Convex transient network timeout')
+          }) as never,
+        },
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: bridgeSpy,
+        fetchImpl: providerSpy,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 503,
+      message: 'BYOK routing preferences are temporarily unavailable. Please retry shortly.',
+    })
+    expect(bridgeSpy).not.toHaveBeenCalled()
+    expect(providerSpy).not.toHaveBeenCalled()
+
+    // 2. Access denied / tombstoned account on getByokVaultSummary throws 403.
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: {
+          query: vi.fn(async () => {
+            throw new Error('Account deletion in progress (account_tombstoned)')
+          }) as never,
+        },
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: bridgeSpy,
+        fetchImpl: providerSpy,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: 'Learn V2 access denied',
+    })
+
+    // 3. Mid-request 403 / account_tombstoned on resolveAuthenticatedByokActor throws 403 directly even with fallbackToOpenWeight: true.
+    const { owner } = await seedOwnerWithKey({
+      provider: 'openrouter',
+      activateLane: true,
+      strictZeroDataRetention: false,
+      fallbackToOpenWeight: true,
+    })
+    let callCount = 0
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: {
+          query: vi.fn(async (ref: unknown, args: unknown) => {
+            callCount += 1
+            if (callCount === 1) return await owner.query(ref as never, args as never)
+            throw Object.assign(new Error('account_tombstoned'), { code: 'account_tombstoned' })
+          }) as never,
+        },
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: bridgeSpy,
+        fetchImpl: providerSpy,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403, message: 'Learn V2 access denied' })
+
+    // 4. Mid-request HTTP 403 (account_tombstoned) from read_active_envelope bridge throws 403 directly even with fallbackToOpenWeight: true.
+    const ownerClient = { query: ((ref: unknown, args: unknown) => owner.query(ref as never, args as never)) as never }
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: ownerClient,
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: vi.fn(async () =>
+          Response.json({ error: 'account_tombstoned', error_description: 'Account deletion in progress' }, { status: 403 }),
+        ),
+        fetchImpl: providerSpy,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403, message: 'Learn V2 access denied' })
+
+    // 5. Mid-request 200 { eligible: false, reason: 'access_denied' } from read_active_envelope throws 403 directly even with fallbackToOpenWeight: true.
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: ownerClient,
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: vi.fn(async () =>
+          Response.json({ enabled: true, policyVersion: 'learn-v2.m3-harness.v1', eligible: false, reason: 'access_denied' }, { status: 200 }),
+        ),
+        fetchImpl: providerSpy,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403, message: 'Learn V2 access denied' })
+    expect(providerSpy).not.toHaveBeenCalled()
+  })
+
+  test('Material P2 #2: embeds canonical M2_TUTOR_RESPONSE_JSON_SCHEMA contract in outgoing requests for OpenAI, Anthropic, and Gemini direct BYOK routes', async () => {
+    const serializedSchema = JSON.stringify(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema)
+    const validTutorJson = JSON.stringify({
+      reply: 'Schema-verified tutor explanation.',
+      provenanceTier: 'T2',
+      t2TeachingUse: 'analogy',
+      citedSourceSnapshotIds: [],
+      mermaidSource: null,
+      mermaidDescription: null,
+      revisionCheckpoints: null,
+    })
+
+    // OpenAI direct route
+    const openaiSeed = await seedOwnerWithKey({
+      provider: 'openai',
+      activateLane: true,
+      strictZeroDataRetention: false,
+      fallbackToOpenWeight: false,
+    })
+    const openaiFetch = vi.fn<ByokFetchLike>(async (input, init) => {
+      expect(String(input)).toBe(BYOK_OPENAI_CHAT_COMPLETIONS_URL)
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        response_format: Record<string, unknown>
+        messages: Array<{ role: string; content: string }>
+      }
+      expect(body.response_format).toEqual({
+        type: 'json_schema',
+        json_schema: {
+          name: M2_TUTOR_RESPONSE_JSON_SCHEMA.name,
+          strict: true,
+          schema: M2_TUTOR_RESPONSE_JSON_SCHEMA.schema,
+        },
+      })
+      expect(body.messages[0]!.content).toContain(serializedSchema)
+      return makeOpenAiStyleResponse({ reply: 'OpenAI schema reply.' })
+    })
+    const openaiOutcome = await tryExecuteByokTutorCompletion({
+      event: dummyEvent,
+      client: { query: ((ref: unknown, args: unknown) => openaiSeed.owner.query(ref as never, args as never)) as never },
+      messages: SAMPLE_MESSAGES,
+      responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+      temperature: 0.35,
+      maxTokens: 1024,
+      bridgeFetchImpl: openaiSeed.bridgeFetch,
+      fetchImpl: openaiFetch,
+    })
+    expect(openaiOutcome.usedByok).toBe(true)
+
+    // Anthropic direct route
+    const anthropicSeed = await seedOwnerWithKey({
+      provider: 'anthropic',
+      activateLane: true,
+      strictZeroDataRetention: false,
+      fallbackToOpenWeight: false,
+    })
+    const anthropicFetch = vi.fn<ByokFetchLike>(async (input, init) => {
+      expect(String(input)).toBe(BYOK_ANTHROPIC_MESSAGES_URL)
+      const body = JSON.parse(String(init?.body ?? '{}')) as { system: string }
+      expect(body.system).toContain(serializedSchema)
+      return Response.json({
+        id: 'msg_ant_schema',
+        content: [{ type: 'text', text: validTutorJson }],
+        stop_reason: 'end_turn',
+      })
+    })
+    const anthropicOutcome = await tryExecuteByokTutorCompletion({
+      event: dummyEvent,
+      client: { query: ((ref: unknown, args: unknown) => anthropicSeed.owner.query(ref as never, args as never)) as never },
+      messages: SAMPLE_MESSAGES,
+      responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+      temperature: 0.35,
+      maxTokens: 1024,
+      bridgeFetchImpl: anthropicSeed.bridgeFetch,
+      fetchImpl: anthropicFetch,
+    })
+    expect(anthropicOutcome.usedByok).toBe(true)
+
+    // Gemini direct route
+    const geminiSeed = await seedOwnerWithKey({
+      provider: 'gemini',
+      activateLane: true,
+      strictZeroDataRetention: false,
+      fallbackToOpenWeight: false,
+    })
+    const geminiFetch = vi.fn<ByokFetchLike>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        systemInstruction: { parts: Array<{ text: string }> }
+        generationConfig: { responseMimeType: string; responseJsonSchema: Record<string, unknown> }
+      }
+      expect(body.generationConfig.responseMimeType).toBe('application/json')
+      expect(body.generationConfig.responseJsonSchema).toEqual(M2_TUTOR_RESPONSE_JSON_SCHEMA.schema)
+      expect(body.systemInstruction.parts[0]!.text).toContain(serializedSchema)
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: validTutorJson }] }, finishReason: 'STOP' }],
+      })
+    })
+    const geminiOutcome = await tryExecuteByokTutorCompletion({
+      event: dummyEvent,
+      client: { query: ((ref: unknown, args: unknown) => geminiSeed.owner.query(ref as never, args as never)) as never },
+      messages: SAMPLE_MESSAGES,
+      responseJsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+      temperature: 0.35,
+      maxTokens: 1024,
+      bridgeFetchImpl: geminiSeed.bridgeFetch,
+      fetchImpl: geminiFetch,
+    })
+    expect(geminiOutcome.usedByok).toBe(true)
+  })
+
+  test('Material P2 #3: binds Strict ZDR verification to exact credential keyId so sibling and rotated credentials never inherit verification', async () => {
+    const first = await seedOwnerWithKey({
+      provider: 'openrouter',
+      activateLane: true,
+      strictZeroDataRetention: true,
+      fallbackToOpenWeight: false,
+    })
+    const firstClient = { query: ((ref: unknown, args: unknown) => first.owner.query(ref as never, args as never)) as never }
+    const zeroFetch = vi.fn<ByokFetchLike>()
+
+    // 1. Global / provider-wide legacy env flags MUST NOT verify any credential.
+    vi.stubEnv('BYOK_OPENROUTER_STRICT_ZDR_VERIFIED', 'true')
+    vi.stubEnv('BUDDS_BYOK_STRICT_ZDR_ACCOUNT_VERIFIED_PROVIDERS', 'openrouter')
+    vi.stubEnv('BUDDS_BYOK_STRICT_ZDR_VERIFIED_KEY_IDS', 'openrouter,*,true')
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: firstClient,
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: first.bridgeFetch,
+        fetchImpl: zeroFetch,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(zeroFetch).not.toHaveBeenCalled()
+
+    // 2. Credential whose exact keyId is in BUDDS_BYOK_STRICT_ZDR_VERIFIED_KEY_IDS passes strict ZDR.
+    vi.stubEnv('BUDDS_BYOK_STRICT_ZDR_VERIFIED_KEY_IDS', first.keyId)
+    const verifiedFetch = vi.fn<ByokFetchLike>(async () =>
+      makeOpenAiStyleResponse({ reply: 'Exact keyId ZDR verified reply.' }),
+    )
+    const verifiedOutcome = await tryExecuteByokTutorCompletion({
+      event: dummyEvent,
+      client: firstClient,
+      messages: SAMPLE_MESSAGES,
+      temperature: 0.35,
+      maxTokens: 1024,
+      bridgeFetchImpl: first.bridgeFetch,
+      fetchImpl: verifiedFetch,
+    })
+    expect(verifiedOutcome).toMatchObject({
+      usedByok: true,
+      provider: 'openrouter',
+      strictZeroDataRetention: true,
+    })
+    expect(verifiedFetch).toHaveBeenCalledTimes(1)
+
+    // 3. Sibling credential for the SAME provider (`openrouter`, different keyId) does NOT inherit verification!
+    const sibling = await seedOwnerWithKey({
+      provider: 'openrouter',
+      activateLane: true,
+      strictZeroDataRetention: true,
+      fallbackToOpenWeight: false,
+    })
+    expect(sibling.keyId).not.toBe(first.keyId)
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: { query: ((ref: unknown, args: unknown) => sibling.owner.query(ref as never, args as never)) as never },
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: sibling.bridgeFetch,
+        fetchImpl: zeroFetch,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(zeroFetch).not.toHaveBeenCalled()
+
+    // 4. Rotating the verified credential mints a new keyId -> automatically starts unverified and fails closed!
+    const rotatedApiKey = makeSyntheticKey('openrouter-rotated', '9911')
+    const rotatedKeyId = generateByokKeyId('direct_api_key')
+    const keyring = createByokKeyring({ currentKeyVersion: 1, keys: { 1: MASTER_KEY_BYTES } })
+    const rotatedEnv = await encryptByokSecret(
+      rotatedApiKey,
+      {
+        purpose: BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
+        canonicalOwner: String(first.userId),
+        provider: 'openrouter',
+        keyId: rotatedKeyId,
+      },
+      keyring,
+    )
+    await first.t.mutation(internal.learnM3Byok.internalUpsertEncryptedByokCredential, {
+      userId: first.userId,
+      keyId: rotatedKeyId,
+      provider: 'openrouter',
+      connectionSource: 'direct_api_key',
+      envelopeVersion: rotatedEnv.envelopeVersion,
+      keyVersion: formatByokKeyVersion(rotatedEnv.keyVersion),
+      ciphertext: rotatedEnv.ciphertext,
+      nonce: rotatedEnv.nonce,
+      aadDigest: rotatedEnv.aadDigest,
+      maskedSuffix: formatMaskedCredentialSuffix(rotatedApiKey),
+      activateLane: true,
+      strictZeroDataRetention: true,
+      fallbackToOpenWeight: false,
+    })
+
+    // fallbackToOpenWeight: false -> throws 403 with 0 upstream calls
+    await expect(
+      tryExecuteByokTutorCompletion({
+        event: dummyEvent,
+        client: firstClient,
+        messages: SAMPLE_MESSAGES,
+        temperature: 0.35,
+        maxTokens: 1024,
+        bridgeFetchImpl: first.bridgeFetch,
+        fetchImpl: zeroFetch,
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(zeroFetch).not.toHaveBeenCalled()
+
+    // fallbackToOpenWeight: true -> returns zdr_policy_violation fallback with 0 upstream calls
+    await first.owner.mutation(api.learnM3Byok.updateByokPreferences, { fallbackToOpenWeight: true })
+    const rotatedFallback = await tryExecuteByokTutorCompletion({
+      event: dummyEvent,
+      client: firstClient,
+      messages: SAMPLE_MESSAGES,
+      temperature: 0.35,
+      maxTokens: 1024,
+      bridgeFetchImpl: first.bridgeFetch,
+      fetchImpl: zeroFetch,
+    })
+    expect(rotatedFallback).toEqual({ usedByok: false, fallbackReason: 'zdr_policy_violation' })
+    expect(zeroFetch).not.toHaveBeenCalled()
   })
 
   test('blocks Learn Standard #20 rubric leaks fail-closed even when fallbackToOpenWeight is true, and falls back cleanly on revoke/401/429/timeout', async () => {

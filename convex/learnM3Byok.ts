@@ -482,6 +482,12 @@ export const internalUpsertEncryptedByokCredential = internalMutation({
     if (keyId.startsWith('byok_or_') && args.connectionSource !== 'openrouter_pkce') {
       throw new M3HarnessAuthorityError('invalid_input', 'keyId source prefix mismatch')
     }
+    if (args.connectionSource === 'openrouter_pkce' && args.provider !== 'openrouter') {
+      throw new M3HarnessAuthorityError(
+        'invalid_input',
+        'openrouter_pkce connectionSource requires provider "openrouter"',
+      )
+    }
     const keyVersion = assertRegexMatch(args.keyVersion, BYOK_KEY_VERSION_STRING_RE, 'keyVersion')
     const ciphertext = assertRegexMatch(args.ciphertext, BYOK_CIPHERTEXT_BASE64URL_RE, 'ciphertext')
     const nonce = assertRegexMatch(args.nonce, BYOK_NONCE_BASE64URL_RE, 'nonce')

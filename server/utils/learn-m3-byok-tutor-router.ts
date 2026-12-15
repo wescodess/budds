@@ -8,8 +8,12 @@ import {
   parseByokKeyVersion,
   type ByokProvider,
 } from '../../shared/learn-m3-byok-crypto'
-import { M3_BYOK_DEFAULT_TUTOR_MODEL_BY_PROVIDER } from '../../shared/learn-m3-byok-vault'
 import {
+  BYOK_GENERATED_KEY_ID_RE,
+  M3_BYOK_DEFAULT_TUTOR_MODEL_BY_PROVIDER,
+} from '../../shared/learn-m3-byok-vault'
+import {
+  M2_TUTOR_RESPONSE_JSON_SCHEMA,
   detectLearnStandard20Leak,
   m2TutorModelOutputSchema,
 } from '../../shared/learn-m2-tutor'
@@ -20,6 +24,7 @@ import {
   type ByokReadActiveEnvelopeBridgeResponse,
 } from './learn-m3-byok-bridge-client'
 import {
+  applyByokResponseJsonSchemaToMessages,
   ByokTransportError,
   executeByokCompletion,
   isAllowlistedByokModel,
@@ -28,6 +33,7 @@ import {
   type ByokChatMessage,
   type ByokCloudflareAiGatewayConfig,
   type ByokFetchLike,
+  type ByokResponseJsonSchema,
 } from './learn-m3-byok-transport'
 import { readConfiguredRuntimeValue } from './runtime-config'
 
@@ -58,10 +64,19 @@ export type ByokTutorCompletionOutcome =
     readonly fallbackReason: ByokTutorFallbackReason
   }
 
+export interface ByokStrictZdrCredentialContext {
+  readonly provider: ByokProvider
+  readonly keyId: string
+  readonly generation: number
+}
+
+export type ByokStrictZdrVerifier = (credential: ByokStrictZdrCredentialContext) => boolean
+
 export interface TryExecuteByokTutorCompletionInput {
   readonly event: H3Event
   readonly client: Pick<NonNullable<ReturnType<typeof makeConvexClient>>, 'query'>
   readonly messages: readonly ByokChatMessage[]
+  readonly responseJsonSchema?: ByokResponseJsonSchema
   readonly temperature: number
   readonly maxTokens: number
   readonly timeoutMs?: number
@@ -69,11 +84,64 @@ export interface TryExecuteByokTutorCompletionInput {
   readonly maxResponseBytes?: number
   readonly requestedProvider?: ByokProvider
   readonly requestedModel?: string
-  readonly strictZdrAccountVerified?: boolean
+  readonly isStrictZdrCredentialVerified?: ByokStrictZdrVerifier
   readonly cloudflareAiGateway?: ByokCloudflareAiGatewayConfig
   readonly signal?: AbortSignal
   readonly fetchImpl?: ByokFetchLike
   readonly bridgeFetchImpl?: ByokFetchLike
+}
+
+function isByokAccessDeniedError(error: unknown): boolean {
+  if (error && typeof error === 'object') {
+    const statusCode = (error as { statusCode?: unknown }).statusCode
+    if (statusCode === 403) return true
+    const code = (error as { code?: unknown }).code
+    if (
+      code === 'access_denied'
+      || code === 'resource_access_denied'
+      || code === 'account_tombstoned'
+      || code === 'owner_not_found'
+    ) {
+      return true
+    }
+  }
+  const rawMsg = error instanceof Error ? error.message : ''
+  return /Learn V2 access denied|Account deletion|account_tombstoned|resource_access_denied|Harness resource access denied|access_denied/i.test(rawMsg)
+}
+
+function isByokBridgeAccessDenied(result: { readonly status: number, readonly error: string }): boolean {
+  return (
+    result.status === 403
+    || result.error === 'access_denied'
+    || result.error === 'account_tombstoned'
+    || result.error === 'resource_access_denied'
+    || result.error === 'owner_not_found'
+  )
+}
+
+function parseVerifiedStrictZdrKeyIds(raw: string | undefined): ReadonlySet<string> {
+  if (!raw) return new Set()
+  const verified = new Set<string>()
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim()
+    if (BYOK_GENERATED_KEY_ID_RE.test(trimmed)) {
+      verified.add(trimmed)
+    }
+  }
+  return verified
+}
+
+function resolveCredentialStrictZdrVerified(
+  credential: ByokStrictZdrCredentialContext,
+  verifier?: ByokStrictZdrVerifier,
+): boolean {
+  if (verifier) {
+    return verifier(credential) === true
+  }
+  const verifiedKeyIds = parseVerifiedStrictZdrKeyIds(
+    readConfiguredRuntimeValue(undefined, 'BUDDS_BYOK_STRICT_ZDR_VERIFIED_KEY_IDS'),
+  )
+  return verifiedKeyIds.has(credential.keyId)
 }
 
 function handleByokFailure(
@@ -190,11 +258,13 @@ export async function tryExecuteByokTutorCompletion(
     summary = await input.client.query(api.learnM3Byok.getByokVaultSummary, {})
   }
   catch (error) {
-    const rawMsg = error instanceof Error ? error.message : ''
-    if (/Learn V2 access denied|Account deletion|account_tombstoned/i.test(rawMsg)) {
+    if (isByokAccessDeniedError(error)) {
       throw createError({ statusCode: 403, message: 'Learn V2 access denied' })
     }
-    return { usedByok: false, fallbackReason: 'credential_unavailable' }
+    throw createError({
+      statusCode: 503,
+      message: 'BYOK routing preferences are temporarily unavailable. Please retry shortly.',
+    })
   }
 
   if (!summary || summary.enabled !== true) {
@@ -219,11 +289,14 @@ export async function tryExecuteByokTutorCompletion(
   try {
     actor = await input.client.query(api.learnM3Byok.resolveAuthenticatedByokActor, {})
   }
-  catch {
+  catch (error) {
+    if (isByokAccessDeniedError(error)) {
+      throw createError({ statusCode: 403, message: 'Learn V2 access denied' })
+    }
     return handleByokFailure(
       summary.preferences.fallbackToOpenWeight,
       'credential_unavailable',
-      403,
+      503,
       'BYOK caller identity verification failed',
     )
   }
@@ -244,12 +317,19 @@ export async function tryExecuteByokTutorCompletion(
   )
 
   if (!bridgeResult.ok) {
+    if (isByokBridgeAccessDenied(bridgeResult)) {
+      throw createError({ statusCode: 403, message: 'Learn V2 access denied' })
+    }
     return handleByokFailure(
       summary.preferences.fallbackToOpenWeight,
       'bridge_unavailable',
       bridgeResult.status === 504 ? 504 : 503,
       'BYOK credential vault is temporarily unavailable',
     )
+  }
+
+  if (bridgeResult.data.reason === 'access_denied') {
+    throw createError({ statusCode: 403, message: 'Learn V2 access denied' })
   }
 
   const livePrefs = bridgeResult.data.preferences ?? summary.preferences
@@ -270,7 +350,8 @@ export async function tryExecuteByokTutorCompletion(
   const provider = envelope.provider
   const model = input.requestedModel ?? M3_BYOK_DEFAULT_TUTOR_MODEL_BY_PROVIDER[provider]
 
-  // 5. Enforce closed model allowlist and Strict ZDR policy BEFORE decryption or network.
+  // 5. Enforce closed model allowlist and Strict ZDR policy (including credential-specific
+  //    keyId verification) BEFORE decryption or network.
   if (!isAllowlistedByokModel(provider, model)) {
     return handleByokFailure(
       livePrefs.fallbackToOpenWeight,
@@ -286,6 +367,26 @@ export async function tryExecuteByokTutorCompletion(
       'zdr_policy_violation',
       403,
       'Strict Zero Data Retention is not supported by the active BYOK provider/model route',
+    )
+  }
+
+  const strictZdrAccountVerified = livePrefs.strictZeroDataRetention
+    ? resolveCredentialStrictZdrVerified(
+        {
+          provider: envelope.provider,
+          keyId: envelope.keyId,
+          generation: envelope.generation,
+        },
+        input.isStrictZdrCredentialVerified,
+      )
+    : false
+
+  if (livePrefs.strictZeroDataRetention && !strictZdrAccountVerified) {
+    return handleByokFailure(
+      livePrefs.fallbackToOpenWeight,
+      'zdr_policy_violation',
+      403,
+      'Strict Zero Data Retention requires verified zero-retention evidence for the active BYOK credential',
     )
   }
 
@@ -335,9 +436,10 @@ export async function tryExecuteByokTutorCompletion(
     )
   }
 
-  // 7. Execute single-attempt strict-ZDR BYOK completion (bounded timeout/request/response bytes).
-  const strictZdrAccountVerified = input.strictZdrAccountVerified
-    ?? (readConfiguredRuntimeValue(undefined, 'BYOK_OPENROUTER_STRICT_ZDR_VERIFIED') === 'true')
+  // 7. Execute single-attempt strict-ZDR BYOK completion (bounded timeout/request/response bytes)
+  //    with the canonical tutor JSON output schema contract attached to every provider request.
+  const responseJsonSchema = input.responseJsonSchema ?? M2_TUTOR_RESPONSE_JSON_SCHEMA
+  const messagesWithSchema = applyByokResponseJsonSchemaToMessages(input.messages, responseJsonSchema)
   const cloudflareAiGateway = resolveOptionalCloudflareAiGateway(input.cloudflareAiGateway)
 
   let completion
@@ -346,7 +448,8 @@ export async function tryExecuteByokTutorCompletion(
       provider,
       model,
       apiKey,
-      messages: input.messages,
+      messages: messagesWithSchema,
+      responseJsonSchema,
       temperature: input.temperature,
       maxTokens: input.maxTokens,
       strictZeroDataRetention: livePrefs.strictZeroDataRetention,
