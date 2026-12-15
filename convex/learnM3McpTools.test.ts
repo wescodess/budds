@@ -2396,7 +2396,11 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       includePriorDraft: true,
     }, 501)
     expect(ctxRes.status).toBe(200)
-    // Must never leak the held-out prompt even when sessionContent failed live canonical withdrawal!
+    // Must suppress T2 scaffolds (proving publicAuthority.ok === false triggered) AND never leak heldOutSecretPhrase!
+    const ctxOut = (ctxRes.body.result as {
+      structuredContent: BuddsHarnessMcpToolOutputMap['budds_get_session_context']
+    }).structuredContent
+    expect(ctxOut.t2ExploratoryScaffolds).toBeUndefined()
     expect(JSON.stringify(ctxRes.body)).not.toContain(heldOutSecretPhrase)
 
     // 2. Mid-week Wednesday reflow (2026-12-16) with a next-week Monday (2026-12-21) occupied session
@@ -2405,19 +2409,23 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const nextMondaySlotStart = Date.parse('2026-12-21T14:00:00Z')
     const nextMondaySlotEnd = Date.parse('2026-12-21T15:00:00Z')
     await t.run(async (ctx) => {
-      const budgets = await ctx.db
-        .query('learnWeeklyAvailabilityBudgets')
+      const profiles = await ctx.db
+        .query('learnWeeklyAvailabilityProfiles')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
         .collect()
-      for (const b of budgets) {
-        await ctx.db.patch(b._id, {
-          weeklyMinutesBudget: 60,
-          availabilityWindows: [{ dayOfWeek: 1, startMinutes: 14 * 60, endMinutes: 15 * 60 }],
+      expect(profiles.length).toBeGreaterThan(0)
+      for (const p of profiles) {
+        await ctx.db.patch(p._id, {
+          timezone: 'UTC',
+          weeklyMinutesCap: 60,
+          dailyWindows: [{ weekday: 1, start: '14:00', end: '15:00' }],
         })
       }
       const existingGuided = await ctx.db.get(fx.guidedSessionId)
       const { _id: _omitId, _creationTime: _omitTime, ...baseSession } = existingGuided!
       await ctx.db.insert('studySessions', {
         ...baseSession,
+        timezone: 'UTC',
         status: 'planned',
         scheduledStartAt: nextMondaySlotStart,
         scheduledEndAt: nextMondaySlotEnd,
