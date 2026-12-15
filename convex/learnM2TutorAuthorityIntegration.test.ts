@@ -858,4 +858,100 @@ describe('M2 Exit Blockers 1 & 3 — Tutor hints atomically bind to assessment a
     expect(persistedOpp2!.assistanceSnapshot.answerRevealedAt).toBeNull()
     expect(persistedOpp2!.validitySnapshot.masteryEligible).toBe(true)
   })
+
+  test('PR #909 Fix 4: freshProblemEligible is false in recordTutorInteraction and getSessionTutorContext while an active independent application is open, and becomes true once closed', async () => {
+    const { owner, ids } = await seedPhaseDTutorSession({ formativeCommitted: true })
+
+    // 1. Open active independent application opp1.
+    const opp1 = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: 'fix4_open_opp1_01',
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 4,
+      expectedContentRevision: 5,
+      teachingEpisodeId: 'ep:fix4:1',
+      candidateCaseRef: ids.caseKeyB,
+      flow: 'today',
+    })
+    expect(opp1.status).toBe('opened')
+    if (opp1.status !== 'opened') return
+
+    // 2. Disclose H1 while opp1 is open -> contaminated is true, but freshProblemEligible MUST be false (matches application_already_open guard).
+    vi.setSystemTime(NOW + 2_000)
+    const hint1 = await owner.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: ids.sessionId,
+      action: 'progressive_hint',
+      requestedHintTier: 1,
+      provenanceTier: 'T0',
+      tutorResponse: 'Multiply tray count by vials per tray.',
+      pinnedSourceSnapshotIds: [ids.sourceId],
+      citedSourceSnapshotIds: [ids.sourceId],
+    })
+    expect(hint1.enabled).toBe(true)
+    if (!hint1.enabled) return
+    expect(hint1.state.assistedAttemptContaminated).toBe(true)
+    expect(hint1.state.freshProblemEligible).toBe(false)
+
+    // Follow-up non-hint turn while opp1 is still open also reports freshProblemEligible === false.
+    vi.setSystemTime(NOW + 2_500)
+    const followUp = await owner.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: ids.sessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'Each tray holds the same number of vials.',
+      pinnedSourceSnapshotIds: [ids.sourceId],
+      citedSourceSnapshotIds: [ids.sourceId],
+    })
+    expect(followUp.enabled).toBe(true)
+    if (!followUp.enabled) return
+    expect(followUp.state.assistedAttemptContaminated).toBe(true)
+    expect(followUp.state.freshProblemEligible).toBe(false)
+
+    // 3. Registered getSessionTutorContext reports freshProblemEligible === false while opp1 is open.
+    const ctxWhileOpen = await owner.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: ids.sessionId,
+    })
+    expect(ctxWhileOpen.enabled).toBe(true)
+    if (!ctxWhileOpen.enabled) return
+    expect(ctxWhileOpen.assistedAttemptContaminated).toBe(true)
+    expect(ctxWhileOpen.freshProblemEligible).toBe(false)
+    expect(ctxWhileOpen.state.freshProblemEligible).toBe(false)
+
+    // Server mutation guard still rejects with application_already_open.
+    await expect(owner.mutation(api.learnM2Tutor.requestFreshIndependentProblem, {
+      studySessionId: ids.sessionId,
+      pinnedSourceSnapshotIds: [ids.sourceId],
+    })).rejects.toThrow(/application_already_open/i)
+
+    // 4. Close/cancel opp1 -> getSessionTutorContext flips freshProblemEligible to true and requestFreshIndependentProblem succeeds!
+    vi.setSystemTime(NOW + 4_000)
+    const term = await owner.mutation(api.learnV2Mastery.terminalizeOpportunityAuthority, {
+      assessmentOpportunityId: opp1.assessmentOpportunityId,
+      expectedRevision: opp1.revision,
+      disposition: 'cancelled',
+      reasonCode: 'learner_requested_fresh_case',
+      idempotencyKey: 'fix4_term_opp1_01',
+      flow: 'today',
+    })
+    expect(term.status).toBe('terminalized')
+
+    const ctxAfterClose = await owner.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: ids.sessionId,
+    })
+    expect(ctxAfterClose.enabled).toBe(true)
+    if (!ctxAfterClose.enabled) return
+    expect(ctxAfterClose.assistedAttemptContaminated).toBe(true)
+    expect(ctxAfterClose.freshProblemEligible).toBe(true)
+    expect(ctxAfterClose.state.freshProblemEligible).toBe(true)
+
+    const fresh = await owner.mutation(api.learnM2Tutor.requestFreshIndependentProblem, {
+      studySessionId: ids.sessionId,
+      pinnedSourceSnapshotIds: [ids.sourceId],
+    })
+    expect(fresh.enabled).toBe(true)
+    if (!fresh.enabled) return
+    expect(fresh.attemptCycle).toBe(2)
+    expect(fresh.freshProblemEligible).toBe(false)
+    expect(fresh.state.freshProblemEligible).toBe(false)
+  })
 })

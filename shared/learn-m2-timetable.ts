@@ -154,6 +154,14 @@ export interface M2TimetableBlock {
   offsetMinutes: number
   adjustment?: M2ScheduleAdjustment
   existingSessionId?: string
+  existingSessionStatus?: M2ExistingSessionInterval['status']
+  isCompleted?: boolean
+}
+
+export function isCompletedTimetableBlock(
+  block: Pick<M2TimetableBlock, 'existingSessionStatus' | 'isCompleted'>,
+): boolean {
+  return block.isCompleted === true || block.existingSessionStatus === 'completed'
 }
 
 export interface M2SubjectAllocationSummary {
@@ -759,6 +767,8 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
       localDate: localDateAtInstant(session.startAt, budget.timezone),
       offsetMinutes: offsetMinutesAtInstant(session.startAt, budget.timezone),
       existingSessionId: session.studySessionId,
+      existingSessionStatus: session.status,
+      ...(session.status === 'completed' ? { isCompleted: true } : {}),
     })
   }
 
@@ -1128,7 +1138,8 @@ export function computeDailyEnergyPlan(input: {
 }): DailyEnergyPlanResult {
   parseLocalDate(input.localDate, 'localDate')
   const targetMinutes = M2_ENERGY_MODE_MINUTES[input.mode]
-  const ordered = [...input.todayBlocks].sort((a, b) =>
+  const actionableBlocks = input.todayBlocks.filter(block => !isCompletedTimetableBlock(block))
+  const ordered = [...actionableBlocks].sort((a, b) =>
     Number(b.isRetentionCritical) - Number(a.isRetentionCritical)
     || PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
     || a.startAt - b.startAt
@@ -1191,11 +1202,14 @@ export function computeDailyEnergyPlan(input: {
     })
   }
 
-  const guiltFreeMessage = input.mode === 'minimum_15'
-    ? 'Showing your focused 15-minute minimum day. Retention comes first, and deferred blocks stay safely queued.'
-    : input.mode === 'standard_25'
-      ? 'Balanced 25-minute plan ready. Remaining items will glide forward without penalty.'
-      : 'Full 45-minute study plan ready across your active subjects.'
+  const hasCompletedToday = input.todayBlocks.some(block => isCompletedTimetableBlock(block))
+  const guiltFreeMessage = actionableBlocks.length === 0 && hasCompletedToday
+    ? 'Today’s scheduled study sessions are complete. Your weekly schedule and progress are up to date.'
+    : input.mode === 'minimum_15'
+      ? 'Showing your focused 15-minute minimum day. Retention comes first, and deferred blocks stay safely queued.'
+      : input.mode === 'standard_25'
+        ? 'Balanced 25-minute plan ready. Remaining items will glide forward without penalty.'
+        : 'Full 45-minute study plan ready across your active subjects.'
 
   return {
     version: LEARN_M2_TIMETABLE_VERSION,

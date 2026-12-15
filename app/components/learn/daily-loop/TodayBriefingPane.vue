@@ -8,6 +8,7 @@ import {
 } from '@lucide/vue'
 import {
   M2_ENERGY_MODE_MINUTES,
+  isCompletedTimetableBlock,
   type CrossSubjectTimetableResult,
   type DailyEnergyPlanResult,
   type M2DailyEnergyMode,
@@ -78,7 +79,38 @@ const pausedSubjects = computed(() =>
 )
 const hasActiveSubjects = computed(() => activeOrMaintenanceSubjects.value.length > 0)
 
-const leadItem = computed(() => props.activeEnergyPlan?.selectedItems[0] ?? null)
+const todayTimetableBlocks = computed(() =>
+  (props.timetable?.blocks ?? []).filter(b => b.localDate === props.todayLocalDate),
+)
+const todayCompletedBlocks = computed(() =>
+  todayTimetableBlocks.value.filter(isCompletedTimetableBlock),
+)
+const todayOpenBlocks = computed(() =>
+  todayTimetableBlocks.value.filter(b => !isCompletedTimetableBlock(b)),
+)
+const completedSessionIds = computed(() =>
+  new Set(
+    (props.timetable?.blocks ?? [])
+      .filter(isCompletedTimetableBlock)
+      .map(b => b.existingSessionId)
+      .filter((id): id is string => Boolean(id)),
+  ),
+)
+const actionableSelectedItems = computed(() =>
+  (props.activeEnergyPlan?.selectedItems ?? []).filter(item =>
+    !item.existingSessionId || !completedSessionIds.value.has(item.existingSessionId),
+  ),
+)
+const leadItem = computed(() => actionableSelectedItems.value[0] ?? null)
+const allTodaySessionsCompleted = computed(() =>
+  hasActiveSubjects.value
+  && todayCompletedBlocks.value.length > 0
+  && todayOpenBlocks.value.length === 0
+  && leadItem.value === null,
+)
+const completedMinutesToday = computed(() =>
+  todayCompletedBlocks.value.reduce((sum, block) => sum + block.durationMinutes, 0),
+)
 const leadSubject = computed(() => {
   if (leadItem.value) {
     return props.subjects.find(s => s.learningVoidId === leadItem.value!.learningVoidId)
@@ -88,9 +120,18 @@ const leadSubject = computed(() => {
   return activeOrMaintenanceSubjects.value[0] ?? null
 })
 
+function actionableSessionId(sessionId?: string | null, status?: string | null): string | undefined {
+  if (!sessionId) return undefined
+  if (status === 'completed' || completedSessionIds.value.has(sessionId)) return undefined
+  return sessionId
+}
+
 const plannedMinutesToday = computed(() => {
-  if (!hasActiveSubjects.value) return 0
-  if (props.activeEnergyPlan && props.activeEnergyPlan.plannedMinutes > 0) {
+  if (!hasActiveSubjects.value || allTodaySessionsCompleted.value) return 0
+  if (actionableSelectedItems.value.length > 0) {
+    return actionableSelectedItems.value.reduce((sum, item) => sum + item.plannedMinutes, 0)
+  }
+  if (props.activeEnergyPlan && props.activeEnergyPlan.plannedMinutes > 0 && props.activeEnergyPlan.selectedItems.length === 0) {
     return props.activeEnergyPlan.plannedMinutes
   }
   return M2_ENERGY_MODE_MINUTES[props.activeEnergyMode]
@@ -99,15 +140,22 @@ const plannedMinutesToday = computed(() => {
 const headerKicker = computed(() => {
   const datePart = formatLocalDateHeading(props.todayLocalDate)
   if (!hasActiveSubjects.value) return `${datePart} · 0 active subjects`
+  if (allTodaySessionsCompleted.value) return `${datePart} · Sessions complete`
   return `${datePart} · ${formatEnergyModeLabel(props.activeEnergyMode)}`
 })
 
 const todaySessionMatchesLead = computed(() => {
+  if (allTodaySessionsCompleted.value) return false
   const expectedVoidId = props.todaySessionLearningVoidId ?? null
   const expectedSessionId = props.todaySessionId ?? null
   if (!expectedVoidId && !expectedSessionId) return true
   const leadVoidId = leadItem.value?.learningVoidId ?? leadSubject.value?.learningVoidId ?? null
-  const leadSessionId = leadItem.value?.existingSessionId ?? leadSubject.value?.nextScheduledSession?.studySessionId ?? null
+  const leadSessionId = actionableSessionId(leadItem.value?.existingSessionId)
+    ?? actionableSessionId(
+      leadSubject.value?.nextScheduledSession?.studySessionId,
+      leadSubject.value?.nextScheduledSession?.status,
+    )
+    ?? null
   if (expectedVoidId && leadVoidId !== expectedVoidId) {
     return false
   }
@@ -121,7 +169,7 @@ const todaySessionMatchesLead = computed(() => {
 })
 
 const headerTitle = computed(() => {
-  if (!hasActiveSubjects.value) return 'Today'
+  if (!hasActiveSubjects.value || allTodaySessionsCompleted.value) return 'Today'
   if (todaySessionMatchesLead.value && props.todaySessionTitle && props.todaySessionTitle.trim().length > 0) {
     return props.todaySessionTitle
   }
@@ -152,8 +200,8 @@ const queueSummaryLine = computed(() => {
       ? `Minimum Day: 1 core check today · ${deferredCount} remaining ${deferredCount === 1 ? 'block' : 'blocks'} deferred cleanly with zero penalty`
       : 'Minimum Day: 1 focused core check today · Deferred blocks stay queued with zero penalty'
   }
-  if (plan && plan.selectedItems.length > 1) {
-    const names = plan.selectedItems
+  if (actionableSelectedItems.value.length > 1) {
+    const names = actionableSelectedItems.value
       .slice(0, 2)
       .map(item => `${item.subjectTitle} (${item.plannedMinutes}m)`)
       .join(' followed by ')
@@ -290,9 +338,15 @@ const reflowAcceptLabel = computed(() => {
 })
 
 function handleStartSession() {
+  if (!hasActiveSubjects.value || allTodaySessionsCompleted.value) return
+  const targetSessionId = actionableSessionId(leadItem.value?.existingSessionId)
+    ?? actionableSessionId(
+      leadSubject.value?.nextScheduledSession?.studySessionId,
+      leadSubject.value?.nextScheduledSession?.status,
+    )
   emit('start-session', {
     learningVoidId: leadItem.value?.learningVoidId ?? leadSubject.value?.learningVoidId,
-    studySessionId: leadItem.value?.existingSessionId ?? leadSubject.value?.nextScheduledSession?.studySessionId,
+    studySessionId: targetSessionId,
     plannedMinutes: plannedMinutesToday.value,
   })
 }
@@ -328,8 +382,13 @@ function handleResumeSubject() {
         data-testid="daily-loop-today-pill"
         :class="[DAILY_LOOP_STATUS_PILL, 'shrink-0 tabular-nums']"
       >
-        <span class="text-primary" aria-hidden="true">●</span>
-        <span>{{ plannedMinutesToday }} min planned</span>
+        <CheckCircle2
+          v-if="allTodaySessionsCompleted"
+          class="size-3.5 shrink-0 text-green-700 dark:text-green-400"
+          aria-hidden="true"
+        />
+        <span v-else class="text-primary" aria-hidden="true">●</span>
+        <span>{{ allTodaySessionsCompleted ? `${completedMinutesToday} min completed` : `${plannedMinutesToday} min planned` }}</span>
       </span>
     </header>
 
@@ -416,6 +475,41 @@ function handleResumeSubject() {
           @click="handleResumeSubject"
         >
           Resume a subject
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-else-if="allTodaySessionsCompleted"
+      data-testid="daily-loop-completed-card"
+      class="flex flex-col gap-3 rounded-xl border border-border bg-card p-5"
+    >
+      <div class="flex items-start gap-2.5">
+        <CheckCircle2
+          class="mt-0.5 size-5 shrink-0 text-green-700 dark:text-green-400"
+          aria-hidden="true"
+        />
+        <div class="min-w-0">
+          <span class="font-inter text-xs font-medium text-muted-foreground tabular-nums">
+            {{ completedMinutesToday }} min completed today · 0 sessions remaining
+          </span>
+          <h3 class="mt-0.5 font-dm-sans text-lg font-semibold leading-[1.4] text-foreground">
+            Today's scheduled sessions are complete
+          </h3>
+          <p class="mt-1 text-sm leading-[1.6] text-muted-foreground">
+            Your completed study time stays counted in this week's budget and mastery progress. Review your portfolio or adjust next week's plan whenever you are ready.
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+        <button
+          type="button"
+          data-testid="daily-loop-jump-portfolio"
+          :disabled="ctaDisabled"
+          :class="[DAILY_LOOP_BTN_OUTLINE, 'shrink-0']"
+          @click="emit('open-portfolio', null)"
+        >
+          Portfolio &amp; tradeoffs
         </button>
       </div>
     </div>

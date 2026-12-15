@@ -74,6 +74,28 @@ type Block = { kind: string, content: string, order?: number }
 type SessionContent = { revision: number, blocks: Block[], adaptivePresentation?: { purpose: string, reasonCode: string, requiredAction: { kind: 'continue', label: string }, composition: { type: 'cited_explanation', testId: string, heading: string, explanation: string } } } | null
 const SAVED_UNSCORED_CODES = new Set(['scoring_pending', 'retryable_failure', 'reconciliation_required', 'invalid', 'disabled', 'unavailable', 'provider_outcome_requires_reconciliation'])
 const NON_PLAYABLE_CANDIDATE_STATUSES = new Set(['blocked', 'archived', 'cancelled', 'superseded'])
+const READY_NATIVE_CHECK_PHASES = new Set(['ready', 'test_open'])
+
+function hasActiveAssessmentCheck(assessment: unknown): boolean {
+  if (!assessment || typeof assessment !== 'object') return false
+  const record = assessment as {
+    kind?: unknown
+    check?: unknown
+    state?: { status?: unknown, phase?: unknown, submissionId?: unknown } | null
+  }
+  if (record.kind !== 'check') return false
+  if (record.check) {
+    const parsed = learnTodayCheckPointerSchema.safeParse(record.check)
+    if (parsed.success && parsed.data.state === 'ready') return true
+  }
+  return Boolean(
+    record.state
+    && record.state.status === 'available'
+    && !record.state.submissionId
+    && typeof record.state.phase === 'string'
+    && READY_NATIVE_CHECK_PHASES.has(record.state.phase),
+  )
+}
 
 function isRawContentBlockedOrUnavailable(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object') return false
@@ -96,6 +118,7 @@ const {
   candidate,
   checkPointers = null,
   checkLock = null,
+  nativeCheckActive = null,
   planNotice = null,
   teachingProjection = null,
   flowCommands = null,
@@ -112,6 +135,7 @@ const {
   candidate: Candidate
   checkPointers?: TodayCheckEnvelope | null
   checkLock?: LearnTodayCheckPointer | null
+  nativeCheckActive?: boolean | null
   planNotice?: LearnTodayPlanNotice | null
   teachingProjection?: LearnTodayTeachingProjection | null
   flowCommands?: LearnSessionFlowCommands | null
@@ -268,6 +292,7 @@ watch(() => candidate.studySessionId, () => {
   tutorLastDeliveredFreshPrompt.value = null
   tutorLastDeliveredHandoffKey.value = null
   tutorOpenCasePendingCommand.value = null
+  nativeStartCheckActive.value = false
 })
 watch(() => candidate.status, (status) => {
   if (status === 'in_progress' || status === 'completed') {
@@ -289,6 +314,7 @@ const meaningfulStartRetryTick = ref(0)
 const adaptiveActionElement = ref<HTMLButtonElement | null>(null)
 const meaningfulStartOperableSeen = ref(false)
 const startLock = shallowRef<LearnTodayCheckPointer | null>(null)
+const nativeStartCheckActive = ref(false)
 let authoritativeVersion = 0
 watch(() => [checkPointers, checkLock], () => {
   authoritativeVersion++
@@ -508,8 +534,26 @@ const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(()
   }
   return propTodayProjection.value
 })
+const hasActiveCanvasCheck = computed(() => Boolean(
+  lessonLock.value
+  || checkLock
+  || startLock.value,
+))
+const hasActiveContentCheck = computed(() => {
+  const raw = contentQuery.data?.value as { assessment?: unknown } | null | undefined
+  return Boolean(raw && hasActiveAssessmentCheck(raw.assessment))
+})
+const hasActiveNativeCheck = computed(() => Boolean(
+  nativeCheckActive === true
+  || nativeStartCheckActive.value
+  || hasActiveContentCheck.value,
+))
+const hasActiveTodayCheck = computed(() => Boolean(
+  hasActiveCanvasCheck.value
+  || hasActiveNativeCheck.value,
+))
 const phaseDSessionProjection = computed(() => {
-  if (lessonLock.value || isTreatmentDelayedCheck.value) return null
+  if (hasActiveTodayCheck.value || isTreatmentDelayedCheck.value) return null
   const proj = resolvedTodayProjection.value
   if (!proj || proj.status === 'legacy_baseline') return null
   return proj
@@ -531,9 +575,9 @@ const phaseDActiveTestOpen = computed(() => Boolean(
   && phaseDSessionProjection.value.stageState.activeTestOpen,
 ))
 watch(
-  phaseDActiveTestOpen,
-  (active) => {
-    if (!active) return
+  [phaseDActiveTestOpen, hasActiveTodayCheck],
+  ([activeTest, activeCheck]) => {
+    if (!activeTest && !activeCheck) return
     tutorCheckGeneration += 1
     if (tutorCheckPending.value) busy.value = false
     tutorCheckPending.value = false
@@ -564,7 +608,7 @@ const phaseDPreApplicationFormativePending = computed(() => {
 const showInSessionTutor = computed(() => Boolean(
   resolvedInSessionTutorEnabled.value
   && resolvedInSessionTutorComponent.value
-  && !lessonLock.value
+  && !hasActiveTodayCheck.value
   && !isTreatmentDelayedCheck.value
   && !isLockedAssessmentPurpose.value
   && !isPrerequisiteRecoveryActive()
@@ -687,7 +731,7 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         status?: string
         code?: string
         reasonCode?: string
-        assessment?: { kind?: string, reasonCode?: string, check?: unknown }
+        assessment?: { kind?: string, reasonCode?: string, check?: unknown, state?: { status?: unknown, phase?: unknown, submissionId?: unknown } | null }
         deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null
       } | null
       if (isUnmounted) {
@@ -704,6 +748,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
           notice.value = 'Your check comes first. Today’s session opens after your check.'
         }
         return { started: false, reason: 'check_lock' }
+      }
+      if (result?.status === 'assessment' && hasActiveAssessmentCheck(result.assessment)) {
+        nativeStartCheckActive.value = true
       }
       if (result?.status === 'blocked' || result?.status === 'unavailable' || result?.status === 'assessment') {
         startKey.value = null
@@ -1110,7 +1157,7 @@ async function start() {
   const dispatchedRevision = sessionRevision.value
   const isStale = sessionStartGuard(candidate.studySessionId)
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, code?: string, reasonCode?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: dispatchedRevision, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, code?: string, reasonCode?: string, assessment?: { kind?: string, check?: unknown, state?: { status?: unknown, phase?: unknown, submissionId?: unknown } | null }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     if (isStale()) return
     const lock = canvasLock(result)
     if (lock) {
@@ -1119,6 +1166,9 @@ async function start() {
       startLock.value = lock
       notice.value = 'Your check comes first. Today’s session opens after your check.'
       return
+    }
+    if (result?.status === 'assessment' && hasActiveAssessmentCheck(result.assessment)) {
+      nativeStartCheckActive.value = true
     }
     if (result?.status === 'blocked' || result?.status === 'unavailable') {
       startKey.value = null

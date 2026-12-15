@@ -24,6 +24,7 @@ import {
   type M2DailyWindow,
   type M2DeferredEnergyItem,
   type M2EnergyPlanItem,
+  type M2ExistingSessionInterval,
   type M2MisconceptionStatus,
   type M2ProposedRebalance,
   type M2ReflowedSession,
@@ -483,6 +484,18 @@ export function sanitizeWeeklyBudgetResponse(raw: unknown): DailyLoopWeeklyBudge
   }
 }
 
+const VALID_EXISTING_SESSION_STATUSES = new Set<M2ExistingSessionInterval['status']>([
+  'planned',
+  'ready',
+  'in_progress',
+  'completed',
+  'missed',
+  'cancelled',
+  'blocked',
+  'generation_failed',
+  'needs_reschedule',
+])
+
 function sanitizeTimetableBlock(raw: unknown): M2TimetableBlock | null {
   if (!isRecord(raw)) return null
   const blockId = asString(raw.blockId)
@@ -493,6 +506,11 @@ function sanitizeTimetableBlock(raw: unknown): M2TimetableBlock | null {
     ? raw.adjustment
     : undefined
   const existingSessionId = asNullableString(raw.existingSessionId) ?? undefined
+  const rawExistingStatus = asNullableString(raw.existingSessionStatus)
+  const existingSessionStatus = rawExistingStatus && VALID_EXISTING_SESSION_STATUSES.has(rawExistingStatus as M2ExistingSessionInterval['status'])
+    ? (rawExistingStatus as M2ExistingSessionInterval['status'])
+    : undefined
+  const isCompleted = raw.isCompleted === true || existingSessionStatus === 'completed'
   return {
     blockId,
     learningVoidId,
@@ -507,6 +525,8 @@ function sanitizeTimetableBlock(raw: unknown): M2TimetableBlock | null {
     offsetMinutes: asFiniteNumber(raw.offsetMinutes),
     ...(adjustment ? { adjustment } : {}),
     ...(existingSessionId ? { existingSessionId } : {}),
+    ...(existingSessionStatus ? { existingSessionStatus } : {}),
+    ...(isCompleted ? { isCompleted: true } : {}),
   }
 }
 

@@ -74,6 +74,7 @@ mockNuxtImport('useConvexMutation', () => (refFn: unknown) => {
   }
   return { mutate: vi.fn(async () => ({})) }
 })
+mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn(async () => ({})) }))
 mockNuxtImport('navigateTo', () => (...args: unknown[]) => navigateToSpy(...args))
 
 const FIXED_NOW_UTC_MS = Date.UTC(2026, 11, 14, 15, 0) // Monday Dec 14, 2026 15:00 UTC
@@ -2675,5 +2676,337 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     await flushPromises()
     expect(emptyWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
     emptyWrapper.unmount()
+  })
+
+  it('PR #909 Fix 1: ready native assessment.state and matching native admittedChecks take precedence over Daily Loop desk and preserve canonical learn-v2-start flow', async () => {
+    const TodayPage = await import('~/pages/app/learn/today.vue')
+
+    // 1. Ready native Today check via todayAssessmentSummary ({ kind: 'check', state: { status: 'available', phase: 'ready' } })
+    //    MUST bypass Daily Loop desk and mount LearnV2TodaySession with nativeCheckActive=true and checkLock=null (preserving learn-v2-start!).
+    todayQueryDataRef.value = {
+      status: 'ready',
+      sessionId: 'sess_native_ready_1',
+      sessionRevision: 2,
+      content: { revision: 1 },
+      plan: { recordRevision: 1, blueprintRecordRevision: 1 },
+      objective: { title: 'Native Delayed Check Objective', estimatedMinutes: 15 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+      assessment: {
+        kind: 'check',
+        reasonCode: null,
+        state: {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          assessmentOpportunityId: 'opp_native_1',
+          revision: 1,
+          phase: 'ready',
+          submissionId: null,
+        },
+      },
+    }
+    const nativeStateWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['candidate', 'checkLock', 'nativeCheckActive'],
+            template: '<section data-testid="native-check-session">{{ candidate.studySessionId }}:{{ String(Boolean(checkLock)) }}:{{ String(Boolean(nativeCheckActive)) }}</section>',
+          },
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(nativeStateWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(false)
+    expect(nativeStateWrapper.get('[data-testid="native-check-session"]').text()).toBe('sess_native_ready_1:false:true')
+    nativeStateWrapper.unmount()
+
+    // 2. Real LearnV2TodaySession mounted by today.vue for a matching ready native admission preserves canonical [data-testid="learn-v2-start"] (NOT locked as canvas check).
+    todayQueryDataRef.value = {
+      status: 'ready',
+      sessionId: 'sess_native_admitted_1',
+      sessionRevision: 2,
+      content: { revision: 1 },
+      plan: { recordRevision: 1, blueprintRecordRevision: 1 },
+      objective: { title: 'Admitted Native Check Objective', estimatedMinutes: 15 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+      admittedChecks: [
+        {
+          reference: 'native_ref_1',
+          assessmentOpportunityId: 'opp_native_admitted_1',
+          ledgerRevision: 3,
+          primary: true,
+          state: 'ready',
+          destination: {
+            kind: 'today',
+            studySessionId: 'sess_native_admitted_1',
+            sessionRevision: 2,
+            contentRevision: 1,
+          },
+        },
+      ],
+    }
+    const realNativeWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(realNativeWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(false)
+    expect(realNativeWrapper.find('[data-testid="learn-v2-session-locked"]').exists()).toBe(false)
+    expect(realNativeWrapper.find('[data-testid="learn-v2-start"]').exists()).toBe(true)
+    expect(realNativeWrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    realNativeWrapper.unmount()
+
+    // 3. Non-matching native admission (for a different studySessionId) or already-submitted terminal state does NOT block Daily Loop desk.
+    todayQueryDataRef.value = {
+      status: 'ready',
+      sessionId: 'sess_ordinary_1',
+      sessionRevision: 1,
+      content: { revision: 1 },
+      plan: { recordRevision: 1, blueprintRecordRevision: 1 },
+      objective: { title: 'Ordinary Ready Session', estimatedMinutes: 25 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+      assessment: {
+        kind: 'check',
+        reasonCode: null,
+        state: {
+          version: 'learn-v2.public-api.v1',
+          status: 'available',
+          assessmentOpportunityId: 'opp_terminal_1',
+          revision: 3,
+          phase: 'scored_fail',
+          submissionId: 'sub_terminal_1',
+        },
+      },
+      admittedChecks: [
+        {
+          reference: 'native_other_1',
+          assessmentOpportunityId: 'opp_other_1',
+          ledgerRevision: 1,
+          primary: false,
+          state: 'ready',
+          destination: {
+            kind: 'today',
+            studySessionId: 'sess_other_99',
+            sessionRevision: 1,
+            contentRevision: 1,
+          },
+        },
+      ],
+    }
+    const ordinaryWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(ordinaryWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
+    ordinaryWrapper.unmount()
+  })
+
+  it('PR #909 Fix 2: TodayBriefingPane excludes completed sessions from primary Start CTA, picks next open session, and renders clean completed state when all today sessions are completed', async () => {
+    // Part A: 1 completed high-priority session + 1 open medium-priority session today -> primary Start CTA targets open session, NEVER completed session!
+    const baseA = makeBaseResponses()
+    const completedAndOpenMock = createMockClient({
+      queryHandlers: {
+        computeCrossSubjectTimetable: () => ({
+          ...baseA.computeCrossSubjectTimetable,
+          timetable: {
+            ...baseA.computeCrossSubjectTimetable.timetable,
+            allocatedMinutes: 55,
+            remainingCapacityMinutes: 245,
+            blocks: [
+              {
+                blockId: 'existing:sess_done_prob',
+                learningVoidId: 'void_prob',
+                subjectTitle: 'Applied Probability & Bayes',
+                priority: 'high',
+                kind: 'retention_review',
+                isRetentionCritical: true,
+                startAt: Date.UTC(2026, 11, 14, 9, 0),
+                endAt: Date.UTC(2026, 11, 14, 9, 30),
+                durationMinutes: 30,
+                localDate: '2026-12-14',
+                offsetMinutes: 0,
+                existingSessionId: 'sess_done_prob',
+                existingSessionStatus: 'completed',
+                isCompleted: true,
+              },
+              {
+                blockId: 'existing:sess_open_ds',
+                learningVoidId: 'void_ds',
+                subjectTitle: 'Distributed Systems',
+                priority: 'medium',
+                kind: 'learning',
+                isRetentionCritical: false,
+                startAt: Date.UTC(2026, 11, 14, 18, 30),
+                endAt: Date.UTC(2026, 11, 14, 18, 55),
+                durationMinutes: 25,
+                localDate: '2026-12-14',
+                offsetMinutes: 0,
+                existingSessionId: 'sess_open_ds',
+                existingSessionStatus: 'ready',
+              },
+            ],
+          },
+        }),
+      },
+    })
+
+    const mixedWrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: completedAndOpenMock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    expect(mixedWrapper.get('[data-testid="daily-loop-today-title"]').text()).toBe('Distributed Systems')
+    expect(mixedWrapper.get('[data-testid="daily-loop-week-summary"]').text()).toContain('0h 55m / 5h 00m')
+    await mixedWrapper.get('[data-testid="daily-loop-start-cta"]').trigger('click')
+    expect(mixedWrapper.emitted('start-session')?.[0]).toEqual([
+      { learningVoidId: 'void_ds', studySessionId: 'sess_open_ds', plannedMinutes: 25 },
+    ])
+    mixedWrapper.unmount()
+
+    // Part B: ALL sessions scheduled for today are completed -> clean completed state rendered, NO primary Start CTA!
+    const allCompletedMock = createMockClient({
+      queryHandlers: {
+        computeCrossSubjectTimetable: () => ({
+          ...baseA.computeCrossSubjectTimetable,
+          timetable: {
+            ...baseA.computeCrossSubjectTimetable.timetable,
+            allocatedMinutes: 30,
+            remainingCapacityMinutes: 270,
+            blocks: [
+              {
+                blockId: 'existing:sess_done_prob',
+                learningVoidId: 'void_prob',
+                subjectTitle: 'Applied Probability & Bayes',
+                priority: 'high',
+                kind: 'retention_review',
+                isRetentionCritical: true,
+                startAt: Date.UTC(2026, 11, 14, 9, 0),
+                endAt: Date.UTC(2026, 11, 14, 9, 30),
+                durationMinutes: 30,
+                localDate: '2026-12-14',
+                offsetMinutes: 0,
+                existingSessionId: 'sess_done_prob',
+                existingSessionStatus: 'completed',
+                isCompleted: true,
+              },
+            ],
+          },
+        }),
+      },
+    })
+
+    const completedWrapper = await mountSuspended(DailyLoopEntry, {
+      props: {
+        enabled: true,
+        allowed: true,
+        checkingAccess: false,
+        client: allCompletedMock.client,
+        nowUtcMs: FIXED_NOW_UTC_MS,
+      },
+    })
+    await flushPromises()
+    expect(completedWrapper.find('[data-testid="daily-loop-completed-card"]').exists()).toBe(true)
+    expect(completedWrapper.find('[data-testid="daily-loop-start-cta"]').exists()).toBe(false)
+    expect(completedWrapper.get('[data-testid="daily-loop-today-pill"]').text()).toContain('30 min completed')
+    expect(completedWrapper.get('[data-testid="daily-loop-week-summary"]').text()).toContain('0h 30m / 5h 00m')
+    expect(completedWrapper.emitted('start-session')).toBeUndefined()
+    completedWrapper.unmount()
+  })
+
+  it('PR #909 Fix 3: today.vue honors exact studySessionId match for same-day early Start when ordinary getToday omits learningVoidId, while preserving cross-subject mismatch routing', async () => {
+    navigateToSpy.mockClear()
+    const TodayPage = await import('~/pages/app/learn/today.vue')
+
+    // Ordinary registered getToday ready payload intentionally OMITS learningVoidId (convex/learnV2Today.ts:1599).
+    todayQueryDataRef.value = {
+      status: 'ready',
+      sessionId: 'sess_same_day_early_1',
+      sessionRevision: 1,
+      content: { revision: 2 },
+      plan: { recordRevision: 3, blueprintRecordRevision: 4 },
+      objective: { title: 'Same-Day Early Objective', estimatedMinutes: 25 },
+      scheduledStartAt: FIXED_NOW_UTC_MS + 3_600_000,
+      timezone: 'UTC',
+    }
+    const wrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['candidate'],
+            template: '<section data-testid="early-start-session">{{ candidate.studySessionId }}</section>',
+          },
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
+
+    // 1. Missing payload.studySessionId with omitted current.learningVoidId MUST NOT blindly start a different subject -> navigates to subject overview!
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_other', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="early-start-session"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_other')
+
+    // 2. Mismatched payload.studySessionId navigates to target session route.
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_prob', studySessionId: 'sess_different_2', plannedMinutes: 25 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="early-start-session"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_prob/sessions/sess_different_2')
+
+    // 3. Exact payload.studySessionId === current.studySessionId with omitted current.learningVoidId launches inline via beginSession() (NO navigateTo)!
+    navigateToSpy.mockClear()
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_prob', studySessionId: 'sess_same_day_early_1', plannedMinutes: 25 })
+    await flushPromises()
+    expect(navigateToSpy).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="early-start-session"]').text()).toBe('sess_same_day_early_1')
+    wrapper.unmount()
+
+    // 4. When current.learningVoidId IS present and differs from payload.learningVoidId, even matching studySessionId does NOT bypass cross-subject guard!
+    todayQueryDataRef.value = {
+      status: 'ready',
+      learningVoidId: 'void_A',
+      sessionId: 'sess_explicit_void_1',
+      sessionRevision: 1,
+      content: { revision: 2 },
+      plan: { recordRevision: 3, blueprintRecordRevision: 4 },
+      objective: { title: 'Explicit Void Objective', estimatedMinutes: 25 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+    }
+    const explicitWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['candidate'],
+            template: '<section data-testid="explicit-void-session">{{ candidate.studySessionId }}</section>',
+          },
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    navigateToSpy.mockClear()
+    todayRouteHarness.triggerStartSession!({ learningVoidId: 'void_B', studySessionId: 'sess_explicit_void_1', plannedMinutes: 25 })
+    await flushPromises()
+    expect(explicitWrapper.find('[data-testid="explicit-void-session"]').exists()).toBe(false)
+    expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void_B/sessions/sess_explicit_void_1')
+    explicitWrapper.unmount()
   })
 })

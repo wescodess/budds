@@ -418,6 +418,7 @@ async function isSessionSealedAssessmentLocked(
   userId: string,
   session: Doc<'studySessions'>,
   content: Doc<'sessionContent'> | null,
+  preloadedOppState?: Awaited<ReturnType<typeof loadSessionOpportunitiesBounded>>,
 ): Promise<boolean> {
   if (
     session.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION
@@ -428,28 +429,12 @@ async function isSessionSealedAssessmentLocked(
     return true
   }
 
-  const opportunities = new Map<Id<'learnAssessmentOpportunities'>, Doc<'learnAssessmentOpportunities'>>()
-  if (session.assessmentOpportunityId !== undefined) {
-    const direct = await ctx.db.get(session.assessmentOpportunityId)
-    if (!direct || direct.userId !== userId) {
-      return true
-    }
-    opportunities.set(direct._id, direct)
-  }
-
-  const bySession = await ctx.db
-    .query('learnAssessmentOpportunities')
-    .withIndex('by_userId_and_contextPins_studySessionId', q =>
-      q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
-    .take(MAX_ASSESSMENT_OPPORTUNITIES_SCAN + 1)
-  if (bySession.length > MAX_ASSESSMENT_OPPORTUNITIES_SCAN) {
+  const oppState = preloadedOppState ?? await loadSessionOpportunitiesBounded(ctx, userId, session)
+  if (oppState.overflow) {
     return true
   }
-  for (const row of bySession) {
-    opportunities.set(row._id, row)
-  }
 
-  for (const opp of opportunities.values()) {
+  for (const opp of oppState.opportunities) {
     if (opp.userId !== userId || hasStoredPilotScope(opp)) return true
     if (opp.pilotLearnerCancelledAt !== undefined || opp.phase === 'cancelled') continue
     if (!opp.submissionId && LOCKED_ASSESSMENT_PURPOSES.has(opp.purpose.kind)) {
@@ -910,11 +895,13 @@ function buildStepStateDto(input: {
   stepKey: string
   latestStepTurn: Doc<'learnSessionTutorTurns'> | null
   sealedAssessmentLocked: boolean
+  applicationAlreadyOpen?: boolean
 }): M2TutorStepStateDto {
   const attemptCycle = input.latestStepTurn?.attemptCycle ?? 1
   const currentHintTier: M2CurrentHintTier = input.latestStepTurn?.currentHintTierAfter ?? 0
   const assistedAttemptContaminated = input.latestStepTurn?.assistedAttemptContaminated ?? false
   const nextTier = nextUnlockableHintTier(currentHintTier)
+  const applicationAlreadyOpen = input.applicationAlreadyOpen === true
   return {
     stepKey: input.stepKey,
     attemptCycle,
@@ -922,7 +909,7 @@ function buildStepStateDto(input: {
     nextHintTier: nextTier,
     nextHintTierCode: nextTier ? hintTierNumberToCode(nextTier) : null,
     assistedAttemptContaminated,
-    freshProblemEligible: !input.sealedAssessmentLocked && assistedAttemptContaminated,
+    freshProblemEligible: !input.sealedAssessmentLocked && !applicationAlreadyOpen && assistedAttemptContaminated,
     sealedAssessmentLocked: input.sealedAssessmentLocked,
     lastTurnSequence: input.latestStepTurn?.turnSequence ?? 0,
   }
@@ -1001,8 +988,8 @@ export const getSessionTutorContext = query({
       args.studySessionId,
     )
 
-    const [sealedAssessmentLocked, activeBrief, recentTurnsRaw] = await Promise.all([
-      isSessionSealedAssessmentLocked(ctx, userId, session, content),
+    const [oppState, activeBrief, recentTurnsRaw] = await Promise.all([
+      loadSessionOpportunitiesBounded(ctx, userId, session),
       loadActiveSafeBrief(ctx, userId, session, learningVoid._id),
       ctx.db
         .query('learnSessionTutorTurns')
@@ -1011,6 +998,8 @@ export const getSessionTutorContext = query({
         .order('desc')
         .take(recentLimit + 1),
     ])
+    const sealedAssessmentLocked = await isSessionSealedAssessmentLocked(ctx, userId, session, content, oppState)
+    const applicationAlreadyOpen = oppState.overflow || oppState.openIndependentOpportunities.length > 0
     const latestStepTurn = recentTurnsRaw[0] ?? null
 
     const sourceCleanCache = new Map<string, LiveSourceCleanResult>()
@@ -1164,6 +1153,7 @@ export const getSessionTutorContext = query({
       stepKey,
       latestStepTurn,
       sealedAssessmentLocked,
+      applicationAlreadyOpen,
     })
 
     return {
@@ -1333,7 +1323,8 @@ export const recordTutorInteraction = mutation({
       args.objectiveId,
     )
 
-    if (await isSessionSealedAssessmentLocked(ctx, userId, session, content)) {
+    const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
+    if (await isSessionSealedAssessmentLocked(ctx, userId, session, content, oppState)) {
       throw new LearnAccessError('Tutor assistance is unavailable during a locked or held-out assessment')
     }
 
@@ -1524,7 +1515,6 @@ export const recordTutorInteraction = mutation({
     // Bind progressive-hint disclosure (H1–H4) atomically to assessment authority so no active
     // independent application or legacy attempt can be classified as unassisted after tutor help.
     if (args.action === 'progressive_hint' && hintTierDisclosed !== undefined) {
-      const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
       if (oppState.overflow) {
         throw new LearnAccessError('Session assessment opportunity scan exceeded bounded limit')
       }
@@ -1628,6 +1618,7 @@ export const recordTutorInteraction = mutation({
       stepKey,
       latestStepTurn: inserted,
       sealedAssessmentLocked: false,
+      applicationAlreadyOpen: oppState.overflow || oppState.openIndependentOpportunities.length > 0,
     })
 
     return {
@@ -1670,7 +1661,8 @@ export const requestFreshIndependentProblem = mutation({
       args.objectiveId,
     )
 
-    const sealedAssessmentLocked = await isSessionSealedAssessmentLocked(ctx, userId, session, content)
+    const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
+    const sealedAssessmentLocked = await isSessionSealedAssessmentLocked(ctx, userId, session, content, oppState)
 
     // Exact indexed O(1) lookups for latest step turn & latest session turn sequence (G-08).
     const [latestStepTurn, latestSessionTurn, activeBrief] = await Promise.all([
@@ -1706,7 +1698,6 @@ export const requestFreshIndependentProblem = mutation({
 
     // Never advance tutor attemptCycle or clear contamination while a contaminated independent
     // application remains open/unreplaced, already sealed, or blocked on unfinished formative work.
-    const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
     if (oppState.overflow) {
       throw new LearnAccessError('Session assessment opportunity scan exceeded bounded limit')
     }
@@ -1808,6 +1799,7 @@ export const requestFreshIndependentProblem = mutation({
       stepKey,
       latestStepTurn: inserted,
       sealedAssessmentLocked: false,
+      applicationAlreadyOpen: false,
     })
 
     return {
