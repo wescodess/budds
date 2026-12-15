@@ -320,6 +320,9 @@ export const MICROLAB_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'h4WorkedSolution',
   'rubric',
   'rubrics',
+  'criteria',
+  'weights',
+  'tolerances',
   'rubricCriteria',
   'rubric_criteria',
   'rubricSnapshot',
@@ -375,9 +378,15 @@ const FORBIDDEN_DISCLOSURE_KEY_SET: ReadonlySet<string> = new Set(
   MICROLAB_STANDARD_20_FORBIDDEN_KEYS.map(normalizeDisclosureKey),
 )
 
+const PROSE_AMBIGUOUS_COLON_KEYS: ReadonlySet<string> = new Set([
+  'criteria',
+  'weights',
+  'tolerances',
+])
+
 const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
-const FORBIDDEN_DISCLOSURE_PROSE_RE = /\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?answers?|model[\s_.:-]?answers?|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+answers?\s+(?:is|are)|rubrics?|rubric[\s_.:-]?(?:criteria|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteria|guide|weights?|thresholds?|tolerance|spec|prompt|binding)|answer[\s_.:-]?tolerance|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?formula|criterion[\s_.:-]?(?:results|weights)|criteria[\s_.:-]?keys|essential[\s_.:-]?criterion[\s_.:-]?keys|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteria[\s_.:-]?met)\b/iu
+const FORBIDDEN_DISCLOSURE_PROSE_RE = /(?:\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?answers?|model[\s_.:-]?answers?|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|rubric[\s_.:-]?(?:criteria|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteria|guide|weights?|thresholds?|tolerances?|spec|prompt|binding)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?formula|criterion[\s_.:-]?(?:results|weights)|criteria[\s_.:-]?keys|essential[\s_.:-]?criterion[\s_.:-]?keys|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteria[\s_.:-]?met)\b|\b(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
 
 export interface MicroLabDisclosureViolation {
   readonly path: string
@@ -440,10 +449,16 @@ export function detectMicroLabForbiddenDisclosureKeys(
     EMBEDDED_KEY_TOKEN_RE.lastIndex = 0
     let match: RegExpExecArray | null = EMBEDDED_KEY_TOKEN_RE.exec(sanitized)
     while (match !== null) {
-      const candidateKey = match[2] ?? match[3]
+      const quotedKey = match[2]
+      const bareKey = match[3]
+      const separator = match[4]
+      const candidateKey = quotedKey ?? bareKey
       if (candidateKey) {
         const normalized = normalizeDisclosureKey(candidateKey)
-        if (FORBIDDEN_DISCLOSURE_KEY_SET.has(normalized)) {
+        const isAllowedBareProseColon = quotedKey === undefined
+          && separator === ':'
+          && PROSE_AMBIGUOUS_COLON_KEYS.has(normalized)
+        if (!isAllowedBareProseColon && FORBIDDEN_DISCLOSURE_KEY_SET.has(normalized)) {
           violations.push({
             path,
             kind: 'forbidden_embedded_key',

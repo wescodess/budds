@@ -945,4 +945,56 @@ describe('G-01 Canonical rights-withdrawal fail-closed projection (projectPublic
       expect(curve.points.every(pt => pt.y === null)).toBe(true)
     }
   })
+
+  test('Astra P1 #20 regressions: rejects criteria/weights/tolerances and colon-delimited correct-answer leaks in public projections while allowing benign educational prose', () => {
+    const baseTemplate = getDeclarativeMicroLabTemplateById('bfs-queue-traversal')!
+    if (baseTemplate.spec.engine !== 'algorithm_stepper') throw new Error('Expected algorithm_stepper')
+
+    const withCaption = (caption: string) => ({
+      ...baseTemplate,
+      spec: {
+        ...baseTemplate.spec,
+        steps: baseTemplate.spec.steps.map((step, idx) =>
+          idx === 0 ? { ...step, caption } : step,
+        ),
+      },
+    })
+
+    // 1. Colon/equals-delimited correct-answer disclosures must fail closed in public projection.
+    expect(() => projectPublicMicroLabTemplate(withCaption('Correct answer: B'))).toThrow()
+    expect(() => projectPublicMicroLabTemplate(withCaption('The correct choice = Option 2'))).toThrow()
+
+    // 2. Serialized JSON / escaped JSON / key=value criteria, weights, and tolerances must fail closed.
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('{"criteria":["must cite natural frequencies"],"weights":[100]}'),
+    )).toThrow()
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('debug \\"criteria\\": [\\"secret\\"]'),
+    )).toThrow()
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('{"tolerances":{"abs":0.05}}'),
+    )).toThrow()
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('criteria=hidden_rubric_weight'),
+    )).toThrow()
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('weights=100'),
+    )).toThrow()
+    expect(() => projectPublicMicroLabTemplate(
+      withCaption('tolerances=0.01'),
+    )).toThrow()
+
+    // 3. Structural object keys `criteria`, `weights`, and `tolerances` must be flagged by the guard.
+    expect(detectMicroLabForbiddenDisclosureKeys({ criteria: ['secret'] })).not.toEqual([])
+    expect(detectMicroLabForbiddenDisclosureKeys({ weights: [100] })).not.toEqual([])
+    expect(detectMicroLabForbiddenDisclosureKeys({ tolerances: { abs: 0.05 } })).not.toEqual([])
+
+    // 4. Benign educational prose using ordinary filtering criteria or graph weights remains allowed.
+    const benignProjection = projectPublicMicroLabTemplate(
+      withCaption('Filter nodes by these criteria: unvisited neighbors ordered by edge weights: u to v.'),
+    )
+    expect(benignProjection.availability).toBe('available')
+    expect(benignProjection.accessibleFallback?.plainText).toContain('Filter nodes by these criteria')
+    expect(detectMicroLabForbiddenDisclosureKeys(benignProjection)).toEqual([])
+  })
 })
