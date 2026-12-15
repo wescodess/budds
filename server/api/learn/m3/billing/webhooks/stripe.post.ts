@@ -93,6 +93,18 @@ export default definePilotRoute(async (event) => {
           message: 'Billing webhook association temporarily unavailable',
         })
       }
+      if (association.code === 'conflict') {
+        throw createError({
+          statusCode: 409,
+          message: 'Billing webhook association conflict',
+        })
+      }
+      if (association.code === 'invalid_request') {
+        throw createError({
+          statusCode: 400,
+          message: 'Billing webhook association reference is invalid',
+        })
+      }
     }
     else {
       // Fail closed if authoritative Stripe association disagrees with webhook payload.

@@ -1165,7 +1165,7 @@ describe('server/utils/learn-m3-billing-stripe', () => {
   })
 
   describe('authoritative HTTPS-pinned resolveChargeAssociation lookups', () => {
-    it('resolves customerRef and subscriptionRef from expanded charge invoice, Basil parent invoice, metadata, unexpanded invoice follow-up, and PaymentIntent', async () => {
+    it('resolves customerRef and subscriptionRef across both pre-Basil and 2025-03-31.basil+ without fragile expand[]=invoice params', async () => {
       const requestedUrls: string[] = []
       const fetchMock: StripeBillingFetchLike = vi.fn(async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -1173,62 +1173,176 @@ describe('server/utils/learn-m3-billing-stripe', () => {
         expect(init?.method).toBe('GET')
         expect(init?.redirect).toBe('error')
         expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${TEST_SECRET_KEY}`)
+        // Never send ?expand[]=invoice or ?expand[]=latest_charge.invoice (rejected with HTTP 400 on 2025-03-31.basil+).
+        expect(url).not.toContain('expand[]=invoice')
+        expect(url).not.toContain('latest_charge.invoice')
 
-        if (url === 'https://api.stripe.com/v1/charges/ch_expanded_1?expand[]=invoice') {
+        // 1. Pre-Basil expanded invoice on charge (already expanded -> no redundant GET /v1/invoices/...)
+        if (url === 'https://api.stripe.com/v1/charges/ch_expanded_1') {
           return Response.json({
             id: 'ch_expanded_1',
             customer: 'cus_assoc_1',
             invoice: { id: 'in_assoc_1', customer: 'cus_assoc_1', subscription: 'sub_assoc_1' },
           })
         }
-        if (url === 'https://api.stripe.com/v1/charges/ch_basil_1?expand[]=invoice') {
+        // 2. Pre-Basil unexpanded charge.invoice string -> Path A GET /v1/invoices/in_followup_1 (never hits invoice_payments)
+        if (url === 'https://api.stripe.com/v1/charges/ch_prebasil_1') {
           return Response.json({
-            id: 'ch_basil_1',
-            customer: 'cus_basil_1',
-            invoice: {
-              id: 'in_basil_1',
-              customer: 'cus_basil_1',
-              parent: { subscription_details: { subscription: 'sub_basil_1' } },
-            },
+            id: 'ch_prebasil_1',
+            customer: 'cus_prebasil_1',
+            invoice: 'in_prebasil_1',
+            payment_intent: 'pi_prebasil_1',
           })
         }
-        if (url === 'https://api.stripe.com/v1/charges/ch_unexpanded_inv?expand[]=invoice') {
+        if (url === 'https://api.stripe.com/v1/invoices/in_prebasil_1') {
           return Response.json({
-            id: 'ch_unexpanded_inv',
-            customer: 'cus_followup_1',
-            invoice: 'in_followup_1',
+            id: 'in_prebasil_1',
+            customer: 'cus_prebasil_1',
+            subscription: 'sub_prebasil_1',
           })
         }
-        if (url === 'https://api.stripe.com/v1/invoices/in_followup_1') {
+        // 3. Basil+ charge.dispute.created (unexpanded charge + payment_intent, NO invoice field on Charge)
+        if (url === 'https://api.stripe.com/v1/charges/ch_basil_dispute_1') {
           return Response.json({
-            id: 'in_followup_1',
-            customer: 'cus_followup_1',
-            subscription: 'sub_followup_1',
+            id: 'ch_basil_dispute_1',
+            customer: 'cus_basil_dispute_1',
+            payment_intent: 'pi_basil_dispute_1',
           })
         }
-        if (url === 'https://api.stripe.com/v1/charges/ch_non_sub_1?expand[]=invoice') {
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_dispute_1&expand[]=data.invoice&limit=2') {
           return Response.json({
-            id: 'ch_non_sub_1',
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_basil_dispute_1',
+                object: 'invoice_payment',
+                payment: { type: 'payment_intent', payment_intent: 'pi_basil_dispute_1' },
+                invoice: {
+                  id: 'in_basil_dispute_1',
+                  customer: 'cus_basil_dispute_1',
+                  parent: {
+                    type: 'subscription_details',
+                    subscription_details: { subscription: 'sub_basil_dispute_1' },
+                  },
+                },
+              },
+            ],
+          })
+        }
+        // 4. Basil+ charge.refunded (unexpanded charge only, no payment_intent in event -> discovers pi from charge)
+        if (url === 'https://api.stripe.com/v1/charges/ch_basil_refund_sub_a') {
+          return Response.json({
+            id: 'ch_basil_refund_sub_a',
+            customer: 'cus_basil_refund_1',
+            payment_intent: 'pi_basil_refund_sub_a',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_refund_sub_a&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_basil_refund_sub_a',
+                object: 'invoice_payment',
+                payment: { type: 'payment_intent', payment_intent: 'pi_basil_refund_sub_a' },
+                invoice: {
+                  id: 'in_basil_refund_sub_a',
+                  customer: 'cus_basil_refund_1',
+                  parent: {
+                    type: 'subscription_details',
+                    subscription_details: { subscription: 'sub_superseded_A' },
+                  },
+                },
+              },
+            ],
+          })
+        }
+        // 5. Basil+ invoice_payments returning unexpanded invoice string -> 3rd bounded GET /v1/invoices/in_...
+        if (url === 'https://api.stripe.com/v1/charges/ch_basil_unexp_inv') {
+          return Response.json({
+            id: 'ch_basil_unexp_inv',
+            customer: 'cus_basil_unexp_1',
+            payment_intent: 'pi_basil_unexp_1',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_unexp_1&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_unexp_1',
+                object: 'invoice_payment',
+                payment: { type: 'payment_intent', payment_intent: 'pi_basil_unexp_1' },
+                invoice: 'in_basil_unexp_1',
+              },
+            ],
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoices/in_basil_unexp_1') {
+          return Response.json({
+            id: 'in_basil_unexp_1',
+            customer: 'cus_basil_unexp_1',
+            parent: { subscription_details: { subscription: 'sub_basil_unexp_1' } },
+          })
+        }
+        // 6. Basil+ non-subscription one-time charge -> invoice_payments returns empty data: []
+        if (url === 'https://api.stripe.com/v1/charges/ch_basil_onetime_1') {
+          return Response.json({
+            id: 'ch_basil_onetime_1',
             customer: 'cus_onetime_1',
-            invoice: null,
+            payment_intent: 'pi_basil_onetime_1',
           })
         }
-        if (url === 'https://api.stripe.com/v1/payment_intents/pi_only_1?expand[]=latest_charge.invoice') {
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_onetime_1&expand[]=data.invoice&limit=2') {
           return Response.json({
-            id: 'pi_only_1',
-            customer: 'cus_pi_1',
-            latest_charge: {
-              id: 'ch_pi_1',
-              customer: 'cus_pi_1',
-              invoice: { id: 'in_pi_1', customer: 'cus_pi_1', subscription: 'sub_pi_1' },
-            },
+            object: 'list',
+            has_more: false,
+            data: [],
           })
         }
+        // 7. Expanded one-off invoice on charge with matching invoiceRef -> does NOT issue redundant GET /v1/invoices/in_onetime_exp
+        if (url === 'https://api.stripe.com/v1/charges/ch_expanded_onetime') {
+          return Response.json({
+            id: 'ch_expanded_onetime',
+            customer: 'cus_exp_onetime',
+            invoice: { id: 'in_onetime_exp', customer: 'cus_exp_onetime', subscription: null },
+          })
+        }
+        // 8. Basil+ PaymentIntent-only lookup (no chargeRef, no invoice field on PI -> hits invoice_payments)
+        if (url === 'https://api.stripe.com/v1/payment_intents/pi_only_basil_1') {
+          return Response.json({
+            id: 'pi_only_basil_1',
+            customer: 'cus_pi_basil_1',
+            latest_charge: 'ch_pi_basil_1',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_only_basil_1&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_pi_only_1',
+                object: 'invoice_payment',
+                payment: { type: 'payment_intent', payment_intent: 'pi_only_basil_1' },
+                invoice: {
+                  id: 'in_pi_basil_1',
+                  customer: 'cus_pi_basil_1',
+                  parent: { subscription_details: { subscription: 'sub_pi_basil_1' } },
+                },
+              },
+            ],
+          })
+        }
+        // 9. Direct invoiceRef lookup
         if (url === 'https://api.stripe.com/v1/invoices/in_direct_1') {
           return Response.json({
             id: 'in_direct_1',
             customer: 'cus_direct_1',
-            subscription: 'sub_direct_1',
+            parent: { subscription_details: { subscription: 'sub_direct_1' } },
           })
         }
         return new Response('not found', { status: 404 })
@@ -1241,40 +1355,190 @@ describe('server/utils/learn-m3-billing-stripe', () => {
         customerRef: 'cus_assoc_1',
         subscriptionRef: 'sub_assoc_1',
       })
-      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_basil_1' })).toEqual({
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_prebasil_1' })).toEqual({
         ok: true,
-        customerRef: 'cus_basil_1',
-        subscriptionRef: 'sub_basil_1',
+        customerRef: 'cus_prebasil_1',
+        subscriptionRef: 'sub_prebasil_1',
       })
-      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_unexpanded_inv' })).toEqual({
+      expect(await adapter.resolveChargeAssociation({
+        chargeRef: 'ch_basil_dispute_1',
+        paymentIntentRef: 'pi_basil_dispute_1',
+      })).toEqual({
         ok: true,
-        customerRef: 'cus_followup_1',
-        subscriptionRef: 'sub_followup_1',
+        customerRef: 'cus_basil_dispute_1',
+        subscriptionRef: 'sub_basil_dispute_1',
       })
-      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_non_sub_1' })).toEqual({
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_basil_refund_sub_a' })).toEqual({
+        ok: true,
+        customerRef: 'cus_basil_refund_1',
+        subscriptionRef: 'sub_superseded_A',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_basil_unexp_inv' })).toEqual({
+        ok: true,
+        customerRef: 'cus_basil_unexp_1',
+        subscriptionRef: 'sub_basil_unexp_1',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_basil_onetime_1' })).toEqual({
         ok: true,
         customerRef: 'cus_onetime_1',
         subscriptionRef: null,
       })
-      expect(await adapter.resolveChargeAssociation({ paymentIntentRef: 'pi_only_1' })).toEqual({
+      expect(await adapter.resolveChargeAssociation({
+        chargeRef: 'ch_expanded_onetime',
+        invoiceRef: 'in_onetime_exp',
+      })).toEqual({
         ok: true,
-        customerRef: 'cus_pi_1',
-        subscriptionRef: 'sub_pi_1',
+        customerRef: 'cus_exp_onetime',
+        subscriptionRef: null,
+      })
+      expect(await adapter.resolveChargeAssociation({ paymentIntentRef: 'pi_only_basil_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_pi_basil_1',
+        subscriptionRef: 'sub_pi_basil_1',
       })
       expect(await adapter.resolveChargeAssociation({ invoiceRef: 'in_direct_1' })).toEqual({
         ok: true,
         customerRef: 'cus_direct_1',
         subscriptionRef: 'sub_direct_1',
       })
+
       expect(requestedUrls).toEqual([
-        'https://api.stripe.com/v1/charges/ch_expanded_1?expand[]=invoice',
-        'https://api.stripe.com/v1/charges/ch_basil_1?expand[]=invoice',
-        'https://api.stripe.com/v1/charges/ch_unexpanded_inv?expand[]=invoice',
-        'https://api.stripe.com/v1/invoices/in_followup_1',
-        'https://api.stripe.com/v1/charges/ch_non_sub_1?expand[]=invoice',
-        'https://api.stripe.com/v1/payment_intents/pi_only_1?expand[]=latest_charge.invoice',
+        'https://api.stripe.com/v1/charges/ch_expanded_1',
+        'https://api.stripe.com/v1/charges/ch_prebasil_1',
+        'https://api.stripe.com/v1/invoices/in_prebasil_1',
+        'https://api.stripe.com/v1/charges/ch_basil_dispute_1',
+        'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_dispute_1&expand[]=data.invoice&limit=2',
+        'https://api.stripe.com/v1/charges/ch_basil_refund_sub_a',
+        'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_refund_sub_a&expand[]=data.invoice&limit=2',
+        'https://api.stripe.com/v1/charges/ch_basil_unexp_inv',
+        'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_unexp_1&expand[]=data.invoice&limit=2',
+        'https://api.stripe.com/v1/invoices/in_basil_unexp_1',
+        'https://api.stripe.com/v1/charges/ch_basil_onetime_1',
+        'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_onetime_1&expand[]=data.invoice&limit=2',
+        'https://api.stripe.com/v1/charges/ch_expanded_onetime',
+        'https://api.stripe.com/v1/payment_intents/pi_only_basil_1',
+        'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_only_basil_1&expand[]=data.invoice&limit=2',
         'https://api.stripe.com/v1/invoices/in_direct_1',
       ])
+    })
+
+    it('fails closed as conflict on ambiguous Basil+ invoice_payments (data.length === 2) and on customer mismatch between invoiceCustomerRef and piCustomerRef even when chargeCustomerRef is null', async () => {
+      const fetchMock: StripeBillingFetchLike = vi.fn(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+
+        // Ambiguous invoice_payments (2 records) -> must fail closed as conflict, never pick arbitrary invoice
+        if (url === 'https://api.stripe.com/v1/charges/ch_ambig_1') {
+          return Response.json({
+            id: 'ch_ambig_1',
+            customer: 'cus_ambig_1',
+            payment_intent: 'pi_ambig_1',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_ambig_1&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_ambig_1',
+                payment: { type: 'payment_intent', payment_intent: 'pi_ambig_1' },
+                invoice: { id: 'in_ambig_1', customer: 'cus_ambig_1', parent: { subscription_details: { subscription: 'sub_ambig_1' } } },
+              },
+              {
+                id: 'inpay_ambig_2',
+                payment: { type: 'payment_intent', payment_intent: 'pi_ambig_1' },
+                invoice: { id: 'in_ambig_2', customer: 'cus_ambig_1', parent: { subscription_details: { subscription: 'sub_ambig_2' } } },
+              },
+            ],
+          })
+        }
+
+        // Customer mismatch between invoiceCustomerRef and piCustomerRef when chargeCustomerRef === null (inline expanded)
+        if (url === 'https://api.stripe.com/v1/charges/ch_null_cust_inline_mismatch') {
+          return Response.json({
+            id: 'ch_null_cust_inline_mismatch',
+            customer: null,
+            invoice: { id: 'in_mismatch_1', customer: 'cus_invoice_A', subscription: 'sub_mismatch_1' },
+            payment_intent: { id: 'pi_mismatch_1', customer: 'cus_pi_B' },
+          })
+        }
+
+        // Customer mismatch between invoiceCustomerRef (from Basil+ invoice_payments) and piCustomerRef when chargeCustomerRef === null
+        if (url === 'https://api.stripe.com/v1/charges/ch_null_cust_basil_mismatch') {
+          return Response.json({
+            id: 'ch_null_cust_basil_mismatch',
+            customer: null,
+            payment_intent: { id: 'pi_basil_mismatch_1', customer: 'cus_pi_B' },
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_basil_mismatch_1&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_mismatch_1',
+                payment: { type: 'payment_intent', payment_intent: 'pi_basil_mismatch_1' },
+                invoice: {
+                  id: 'in_basil_mismatch_1',
+                  customer: 'cus_invoice_A',
+                  parent: { subscription_details: { subscription: 'sub_basil_mismatch_1' } },
+                },
+              },
+            ],
+          })
+        }
+
+        // Customer mismatch on PI-only path (chargeCustomerRef === null, piCustomerRef !== invoiceCustomerRef)
+        if (url === 'https://api.stripe.com/v1/payment_intents/pi_only_mismatch_1') {
+          return Response.json({
+            id: 'pi_only_mismatch_1',
+            customer: 'cus_pi_only_B',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_only_mismatch_1&expand[]=data.invoice&limit=2') {
+          return Response.json({
+            object: 'list',
+            has_more: false,
+            data: [
+              {
+                id: 'inpay_pi_mismatch_1',
+                payment: { type: 'payment_intent', payment_intent: 'pi_only_mismatch_1' },
+                invoice: {
+                  id: 'in_pi_mismatch_1',
+                  customer: 'cus_invoice_only_A',
+                  parent: { subscription_details: { subscription: 'sub_pi_mismatch_1' } },
+                },
+              },
+            ],
+          })
+        }
+
+        return new Response('not found', { status: 404 })
+      })
+
+      const adapter = createStripeBillingAdapter(buildValidConfig({ fetchImpl: fetchMock }))
+
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_ambig_1' })).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'conflict',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_null_cust_inline_mismatch' })).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'conflict',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_null_cust_basil_mismatch' })).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'conflict',
+      })
+      expect(await adapter.resolveChargeAssociation({ paymentIntentRef: 'pi_only_mismatch_1' })).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'conflict',
+      })
     })
 
     it('rejects path traversal, query injection, and malformed Stripe IDs with zero network calls', async () => {

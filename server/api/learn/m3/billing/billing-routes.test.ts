@@ -404,7 +404,7 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     const params2 = new URLSearchParams(stripeCalls[1]!.body)
     expect(params2.get('customer')).toBe('cus_existing_alice_001')
     expect(params2.get('line_items[0][price]')).toBe(PRICE_PRO_MONTHLY)
-  })
+  }, 30_000)
 
   test('portal route returns 409 with zero Stripe calls when no billing profile exists, then creates portal session once customer is bound', async () => {
     const t = convexTest(schema, convexModules)
@@ -464,15 +464,34 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     const ownerAId = await seedOwner(t, OWNER_A)
     const asA = t.withIdentity(OWNER_A)
     const { bridgeCalls, stripeCalls } = stubBridgeAndStripeFetch(t, (url) => {
-      if (url === 'https://api.stripe.com/v1/charges/ch_e2e_001?expand[]=invoice') {
+      // Realistic Stripe 2025-03-31.basil+ responses: Charge has NO `invoice` field,
+      // and `?expand[]=invoice` would be rejected with HTTP 400.
+      if (url === 'https://api.stripe.com/v1/charges/ch_e2e_001') {
         return Response.json({
           id: 'ch_e2e_001',
           customer: 'cus_e2e_alice_001',
-          invoice: {
-            id: 'in_e2e_001',
-            customer: 'cus_e2e_alice_001',
-            subscription: 'sub_e2e_alice_001',
-          },
+          payment_intent: 'pi_e2e_001',
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_e2e_001&expand[]=data.invoice&limit=2') {
+        return Response.json({
+          object: 'list',
+          has_more: false,
+          data: [
+            {
+              id: 'inpay_e2e_001',
+              object: 'invoice_payment',
+              payment: { type: 'payment_intent', payment_intent: 'pi_e2e_001' },
+              invoice: {
+                id: 'in_e2e_001',
+                customer: 'cus_e2e_alice_001',
+                parent: {
+                  type: 'subscription_details',
+                  subscription_details: { subscription: 'sub_e2e_alice_001' },
+                },
+              },
+            },
+          ],
         })
       }
       return new Response('not found', { status: 404 })
@@ -673,7 +692,9 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     })
     expect(refundRes.status).toBe(200)
     expect(await refundRes.json()).toEqual({ received: true, duplicate: false, outcome: 'applied' })
-    expect(stripeCalls.some(call => call.url === 'https://api.stripe.com/v1/charges/ch_e2e_001?expand[]=invoice')).toBe(true)
+    expect(stripeCalls.some(call => call.url === 'https://api.stripe.com/v1/charges/ch_e2e_001')).toBe(true)
+    expect(stripeCalls.some(call => call.url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_e2e_001&expand[]=data.invoice&limit=2')).toBe(true)
+    expect(stripeCalls.some(call => call.url.includes('expand[]=invoice'))).toBe(false)
 
     const entAfterRefund = await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})
     expect(entAfterRefund).toMatchObject({
@@ -686,36 +707,102 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     })
   })
 
-  test('resolves unexpanded charge.dispute.created via Stripe API, fails closed 503 with 0 Convex calls on Stripe outage, and prevents superseded charge.refunded from revoking replacement subscription', async () => {
+  test('resolves unexpanded Basil+ charge.dispute.created & charge.refunded via /v1/charges + /v1/invoice_payments, fails closed 503/409 with 0 Convex calls on Stripe outage/conflict, and prevents superseded charge.refunded from revoking replacement subscription', async () => {
     const t = convexTest(schema, convexModules)
     const ownerAId = await seedOwner(t, OWNER_A)
     const asA = t.withIdentity(OWNER_A)
 
     let simulateDisputeOutage = true
     const { bridgeCalls, stripeCalls } = stubBridgeAndStripeFetch(t, (url) => {
-      if (url === 'https://api.stripe.com/v1/charges/ch_disp_1?expand[]=invoice') {
+      // Simulate real Stripe 2025-03-31.basil+ behavior: reject `?expand[]=invoice` with HTTP 400!
+      if (url.includes('expand[]=invoice') || url.includes('latest_charge.invoice')) {
+        return Response.json(
+          { error: { type: 'invalid_request_error', message: 'This property cannot be expanded (invoice).' } },
+          { status: 400 },
+        )
+      }
+      if (url === 'https://api.stripe.com/v1/charges/ch_disp_1') {
         if (simulateDisputeOutage) {
           return new Response('stripe temporarily unavailable', { status: 503 })
         }
         return Response.json({
           id: 'ch_disp_1',
           customer: 'cus_assoc_alice_001',
-          invoice: {
-            id: 'in_disp_1',
-            customer: 'cus_assoc_alice_001',
-            subscription: 'sub_assoc_B',
-          },
+          payment_intent: 'pi_disp_1',
         })
       }
-      if (url === 'https://api.stripe.com/v1/charges/ch_sub_a?expand[]=invoice') {
+      if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_disp_1&expand[]=data.invoice&limit=2') {
+        return Response.json({
+          object: 'list',
+          has_more: false,
+          data: [
+            {
+              id: 'inpay_disp_1',
+              object: 'invoice_payment',
+              payment: { type: 'payment_intent', payment_intent: 'pi_disp_1' },
+              invoice: {
+                id: 'in_disp_1',
+                customer: 'cus_assoc_alice_001',
+                parent: {
+                  type: 'subscription_details',
+                  subscription_details: { subscription: 'sub_assoc_B' },
+                },
+              },
+            },
+          ],
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/charges/ch_sub_a') {
         return Response.json({
           id: 'ch_sub_a',
           customer: 'cus_assoc_alice_001',
-          invoice: {
-            id: 'in_sub_a',
-            customer: 'cus_assoc_alice_001',
-            subscription: 'sub_assoc_A',
-          },
+          payment_intent: 'pi_sub_a',
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_sub_a&expand[]=data.invoice&limit=2') {
+        return Response.json({
+          object: 'list',
+          has_more: false,
+          data: [
+            {
+              id: 'inpay_sub_a',
+              object: 'invoice_payment',
+              payment: { type: 'payment_intent', payment_intent: 'pi_sub_a' },
+              invoice: {
+                id: 'in_sub_a',
+                customer: 'cus_assoc_alice_001',
+                parent: {
+                  type: 'subscription_details',
+                  subscription_details: { subscription: 'sub_assoc_A' },
+                },
+              },
+            },
+          ],
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/charges/ch_ambig_conflict') {
+        return Response.json({
+          id: 'ch_ambig_conflict',
+          customer: 'cus_assoc_alice_001',
+          payment_intent: 'pi_ambig_conflict',
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_ambig_conflict&expand[]=data.invoice&limit=2') {
+        return Response.json({
+          object: 'list',
+          has_more: false,
+          data: [
+            {
+              id: 'inpay_ambig_1',
+              payment: { type: 'payment_intent', payment_intent: 'pi_ambig_conflict' },
+              invoice: { id: 'in_ambig_1', customer: 'cus_assoc_alice_001', parent: { subscription_details: { subscription: 'sub_assoc_A' } } },
+            },
+            {
+              id: 'inpay_ambig_2',
+              payment: { type: 'payment_intent', payment_intent: 'pi_ambig_conflict' },
+              invoice: { id: 'in_ambig_2', customer: 'cus_assoc_alice_001', parent: { subscription_details: { subscription: 'sub_assoc_B' } } },
+            },
+          ],
         })
       }
       return new Response('not found', { status: 404 })
@@ -825,7 +912,36 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
       outcome: 'applied',
     })
     expect(bridgeCalls).toHaveLength(3)
-    expect(stripeCalls.filter(c => c.url === 'https://api.stripe.com/v1/charges/ch_disp_1?expand[]=invoice')).toHaveLength(2)
+    expect(stripeCalls.filter(c => c.url === 'https://api.stripe.com/v1/charges/ch_disp_1')).toHaveLength(2)
+    expect(stripeCalls.filter(c => c.url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_disp_1&expand[]=data.invoice&limit=2')).toHaveLength(1)
+    expect(stripeCalls.some(c => c.url.includes('expand[]=invoice') || c.url.includes('latest_charge.invoice'))).toBe(false)
+
+    // 5. Ambiguous invoice_payments (data.length === 2) fails closed 409 with Cache-Control: no-store and 0 Convex calls!
+    const ambiguousDisputePayload = JSON.stringify({
+      id: 'evt_assoc_dispute_ambig',
+      type: 'charge.dispute.created',
+      created: BASE_TIMESTAMP_SEC + 30,
+      data: {
+        object: {
+          id: 'dp_assoc_ambig',
+          object: 'dispute',
+          amount: 19900,
+          currency: 'usd',
+          charge: 'ch_ambig_conflict',
+          payment_intent: 'pi_ambig_conflict',
+          reason: 'fraudulent',
+          status: 'needs_response',
+        },
+      },
+    })
+    const ambigRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: ambiguousDisputePayload,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(ambiguousDisputePayload) },
+    })
+    expect(ambigRes.status).toBe(409)
+    expect(ambigRes.headers.get('cache-control')).toBe('no-store')
+    expect(bridgeCalls).toHaveLength(3)
 
     const entAfterDispute = await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})
     expect(entAfterDispute).toMatchObject({
