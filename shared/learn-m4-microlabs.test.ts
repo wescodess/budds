@@ -949,12 +949,13 @@ describe('G-01 Canonical rights-withdrawal fail-closed projection (projectPublic
   test('Astra P1 #20 regressions: rejects criteria/weights/tolerances and colon-delimited correct-answer leaks in public projections while allowing benign educational prose', () => {
     const baseTemplate = getDeclarativeMicroLabTemplateById('bfs-queue-traversal')!
     if (baseTemplate.spec.engine !== 'algorithm_stepper') throw new Error('Expected algorithm_stepper')
+    const stepperSpec = baseTemplate.spec
 
     const withCaption = (caption: string) => ({
       ...baseTemplate,
       spec: {
-        ...baseTemplate.spec,
-        steps: baseTemplate.spec.steps.map((step, idx) =>
+        ...stepperSpec,
+        steps: stepperSpec.steps.map((step, idx) =>
           idx === 0 ? { ...step, caption } : step,
         ),
       },
