@@ -2,7 +2,9 @@ import { httpRouter } from 'convex/server'
 import { httpAction } from './_generated/server'
 import { internal } from './_generated/api'
 import { authComponent, createAuth } from './auth'
+import { handleM3ByokBridgeHttpRequest } from './lib/learnM3ByokBridge'
 import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
+import { M3_BYOK_BRIDGE_PATH } from '../shared/learn-m3-byok-vault'
 import { M3_OAUTH_BRIDGE_PATH } from '../shared/learn-m3-oauth-mcp'
 
 const http = httpRouter()
@@ -39,6 +41,17 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
     return await handleM3McpBridgeHttpRequest(ctx, request)
+  }),
+})
+
+// Dedicated, HMAC-authenticated internal Nitro -> Convex HTTP bridge for M3
+// BYOK encrypted credential vault and OpenRouter OAuth PKCE transactions.
+// Fails closed with 404 (+0 DB reads/writes) while `byokVault` is off.
+http.route({
+  path: M3_BYOK_BRIDGE_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    return await handleM3ByokBridgeHttpRequest(ctx, request)
   }),
 })
 

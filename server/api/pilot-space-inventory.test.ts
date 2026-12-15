@@ -1817,6 +1817,10 @@ const routes = {
   'api/learn-v2/calendar/callback.get.ts': 'api.calendarConnections.upsertConnection',
   'api/learn-v2/calendar/connect.get.ts': 'defineLearnV2Handler',
   'api/learn-v2/calendar/disconnect.post.ts': 'api.calendarEvents.disconnectCalendar',
+  'api/learn/m3/byok/credentials.post.ts': 'invokeConvexByokBridge',
+  'api/learn/m3/byok/credentials/revoke.post.ts': 'invokeConvexByokBridge',
+  'api/learn/m3/byok/openrouter/callback.post.ts': 'invokeConvexByokBridge',
+  'api/learn/m3/byok/openrouter/start.post.ts': 'invokeConvexByokBridge',
   'api/learn/section-cache-payload.get.ts': 'api.courseSections.getOfflineCachePayloadDelivery',
   'api/learn/tutor.post.ts': 'api.learnM2Tutor.getSessionTutorContext',
   'api/mcp/oauth/authorize.post.ts': 'api.learnM3OAuth.createHarnessOAuthAuthorization',
@@ -1908,7 +1912,7 @@ test('each Nitro API route has an audited scope boundary or a non-teaching purpo
   }
 })
 
-test('Convex HTTP registers only auth, the calendar webhook, and the M3 MCP bridge', async () => {
+test('Convex HTTP registers only auth, the calendar webhook, and the M3 MCP/BYOK bridges', async () => {
   vi.stubEnv('SITE_URL', 'https://inventory.example')
   vi.stubEnv('BETTER_AUTH_SECRET', 'inventory-test-secret-only-00000000')
   try {
@@ -1917,6 +1921,7 @@ test('Convex HTTP registers only auth, the calendar webhook, and the M3 MCP brid
       'GET /.well-known/openid-configuration',
       'GET /api/auth/*',
       'POST /api/auth/*',
+      'POST /learn-m3/byok/bridge',
       'POST /learn-m3/mcp/bridge',
       'POST /learn-v2/calendar/webhook',
     ])

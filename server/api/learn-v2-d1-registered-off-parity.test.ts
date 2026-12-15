@@ -171,6 +171,10 @@ const D1_NITRO_ROUTE_CLASSIFICATION: Readonly<Record<string, 'teaching_surface' 
   'api/learn-v2/calendar/callback.get.ts': 'non_teaching',
   'api/learn-v2/calendar/connect.get.ts': 'non_teaching',
   'api/learn-v2/calendar/disconnect.post.ts': 'non_teaching',
+  'api/learn/m3/byok/credentials.post.ts': 'non_teaching',
+  'api/learn/m3/byok/credentials/revoke.post.ts': 'non_teaching',
+  'api/learn/m3/byok/openrouter/callback.post.ts': 'non_teaching',
+  'api/learn/m3/byok/openrouter/start.post.ts': 'non_teaching',
   'api/learn/section-cache-payload.get.ts': 'teaching_surface',
   'api/learn/tutor.post.ts': 'teaching_surface',
   'api/mcp/oauth/authorize.post.ts': 'non_teaching',
@@ -187,10 +191,11 @@ const D1_NITRO_ROUTE_CLASSIFICATION: Readonly<Record<string, 'teaching_surface' 
   'routes/.well-known/oauth-protected-resource.get.ts': 'non_teaching',
 }
 
-const D1_CONVEX_HTTP_ROUTES: Readonly<Record<string, 'auth' | 'calendar_webhook' | 'm3_mcp_bridge'>> = {
+const D1_CONVEX_HTTP_ROUTES: Readonly<Record<string, 'auth' | 'calendar_webhook' | 'm3_byok_bridge' | 'm3_mcp_bridge'>> = {
   'GET /.well-known/openid-configuration': 'auth',
   'GET /api/auth/*': 'auth',
   'POST /api/auth/*': 'auth',
+  'POST /learn-m3/byok/bridge': 'm3_byok_bridge',
   'POST /learn-m3/mcp/bridge': 'm3_mcp_bridge',
   'POST /learn-v2/calendar/webhook': 'calendar_webhook',
 }

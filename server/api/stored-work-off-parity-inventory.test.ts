@@ -146,6 +146,15 @@ const m3HarnessDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m3ByokVaultDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M3_HARNESS_POLICY_VERSION,
+    reason: 'm3_byok_vault_disabled',
+  },
+}
+
 const m3RemoteMcpDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -221,6 +230,16 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
 }
 
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'Convex POST /learn-m3/byok/bridge': {
+    status: 404,
+    headers: {
+      'cache-control': 'no-store',
+      'content-type': 'application/json; charset=utf-8',
+      'pragma': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    },
+    body: { error: 'not_found', error_description: 'Not found' },
+  },
   'Convex POST /learn-m3/mcp/bridge': {
     status: 404,
     headers: {
@@ -233,6 +252,10 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   },
   'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
   'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/byok/credentials': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/byok/credentials/revoke': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/byok/openrouter/callback': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/byok/openrouter/start': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/tutor': {
     status: 404,
     headers: { 'content-type': 'application/json' },
@@ -273,6 +296,10 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM2Tutor:getSessionTutorContext': m2TutorDisabledOutcome,
   'learnM2Tutor:recordTutorInteraction': m2TutorDisabledOutcome,
   'learnM2Tutor:requestFreshIndependentProblem': m2TutorDisabledOutcome,
+  'learnM3Byok:getByokVaultSummary': m3ByokVaultDisabledOutcome,
+  'learnM3Byok:resolveAuthenticatedByokActor': m3ByokVaultDisabledOutcome,
+  'learnM3Byok:revokeByokCredential': m3ByokVaultDisabledOutcome,
+  'learnM3Byok:updateByokPreferences': m3ByokVaultDisabledOutcome,
   'learnM3HarnessFoundation:getHarnessCredentialMetadata': m3HarnessDisabledOutcome,
   'learnM3HarnessFoundation:getHarnessPreferences': m3HarnessDisabledOutcome,
   'learnM3HarnessFoundation:listHarnessCredentialMetadata': m3HarnessDisabledOutcome,
