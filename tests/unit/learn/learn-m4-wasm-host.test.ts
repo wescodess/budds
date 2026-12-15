@@ -26,8 +26,12 @@ import {
   type WasmSandboxRuntimeDriver,
 } from '../../../app/utils/learn-m4-wasm-drivers'
 import {
+  WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS,
   WASM_SANDBOX_DENIED_GUEST_APIS,
+  WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+  attachWasmSandboxGuestBootstrapReceiver,
   buildWasmSandboxGuestBootstrapDocument,
+  buildWasmSandboxGuestBootstrapScript,
   buildWasmSandboxGuestWorkerBootstrapSource,
   createBrowserIframeWasmSandboxTransportFactory,
   createInProcessWasmSandboxTransportFactory,
@@ -35,6 +39,9 @@ import {
   createWasmSandboxIframeElement,
   generateWasmSandboxSessionCredentials,
   verifyOpaqueIframeBootstrapMessage,
+  type WasmSandboxGuestBootstrapReceiverHandle,
+  type WasmSandboxGuestHandoffRejectionReason,
+  type WasmSandboxGuestWindowTarget,
   type WasmSandboxTransportFactory,
   type WasmSandboxTransportHandle,
   type WasmSandboxTransportSpawnRequest,
@@ -1671,5 +1678,564 @@ describe('M4-04B reactive controller composable (useLearnM4WasmSandbox)', () => 
     expect(sandbox2.status.value).toBe('terminated')
     expect(sandbox2.getHostDiagnostics()).toBeNull()
     scope2.stop()
+  })
+
+  test('refreshes controllerEpoch, rehydrates code/seedFixture, clears cached results, and preserves withdrawal on same-ID template update', async () => {
+    const scope = effectScope()
+    const template = ref<WasmLabTemplateEnvelope>(buildRightsDependentSqlTemplate())
+    const withdrawnCanonicalUrls = ref<readonly string[]>([])
+
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template,
+      withdrawnCanonicalUrls,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        resourceLimits: { workerLifetime: 'recycle_on_fault' },
+        transportFactory: createInProcessWasmSandboxTransportFactory(),
+      },
+    }))!
+
+    // 1. Initial run with enrollment 45 and HAVING >= 40 returns 1 row (CS total 77)
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.code.value).toContain('>= 40')
+    expect(sandbox.seedFixture.value?.tables?.[0]?.rows[0]?.[2]).toBe(45)
+
+    const initialOutcome = await sandbox.run()
+    expect(initialOutcome?.kind).toBe('result')
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.lastResult.value).not.toBeNull()
+    expect(sandbox.tables.value).toHaveLength(1)
+    expect(sandbox.tables.value[0]?.rows).toEqual([['Computer Science', 2, 77]])
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBe(1)
+
+    // Learner also edits editor buffer locally before template refresh arrives
+    sandbox.setCode('SELECT department FROM courses;')
+    expect(sandbox.code.value).toBe('SELECT department FROM courses;')
+
+    const epochBeforeRefresh = sandbox.controllerEpoch.value
+
+    // 2. Refresh the SAME labId (`wasm-sqlite-group-by-having`) with revised enrollment 45 -> 55 and threshold 40 -> 20
+    const revisedBase = buildRightsDependentSqlTemplate()
+    const revisedRaw = structuredClone(revisedBase) as unknown as Record<string, unknown>
+    revisedRaw.starterCode = revisedBase.starterCode.replace('>= 40', '>= 20')
+    const revisedFixture = structuredClone(revisedBase.seedFixture!)
+    const revisedTables = revisedFixture.tables!.map((tbl) => ({
+      ...tbl,
+      rows: tbl.rows.map((row, idx) => (idx === 0 ? [row[0]!, row[1]!, 55] : [...row])),
+    }))
+    revisedRaw.seedFixture = {
+      ...revisedFixture,
+      tables: revisedTables,
+    }
+    const revisedTemplate = validateWasmLabTemplateEnvelope(revisedRaw)
+    expect(revisedTemplate.labId).toBe('wasm-sqlite-group-by-having')
+
+    template.value = revisedTemplate
+
+    // Must increment controllerEpoch, terminate active worker, clear cached outputs, and rehydrate code + seedFixture
+    expect(sandbox.controllerEpoch.value).toBeGreaterThan(epochBeforeRefresh)
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.seedFixture.value?.tables?.[0]?.rows[0]?.[2]).toBe(55)
+    expect(sandbox.code.value).toContain('>= 20')
+    expect(sandbox.code.value).not.toContain('>= 40')
+    expect(sandbox.lastResult.value).toBeNull()
+    expect(sandbox.lastFault.value).toBeNull()
+    expect(sandbox.tables.value).toEqual([])
+    expect(sandbox.stdout.value).toBe('')
+    expect(sandbox.stderr.value).toBe('')
+    expect(sandbox.errorMessage.value).toBeNull()
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBeNull()
+
+    // 3. Subsequent run executes rehydrated code against updated fixture and returns 2 matching rows (CS 87, Math 28)
+    const refreshedOutcome = await sandbox.run()
+    expect(refreshedOutcome?.kind).toBe('result')
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.tables.value).toHaveLength(1)
+    expect(sandbox.tables.value[0]?.rows).toEqual([
+      ['Computer Science', 2, 87],
+      ['Mathematics', 1, 28],
+    ])
+
+    // 4. Subsequent rights withdrawal still wipes everything immediately
+    withdrawnCanonicalUrls.value = ['https://open-sql.example.org/datasets/courses']
+    expect(sandbox.status.value).toBe('suppressed')
+    expect(sandbox.isSuppressed.value).toBe(true)
+    expect(sandbox.suppressionNotice.value).toBe(WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(sandbox.code.value).toBe('')
+    expect(sandbox.seedFixture.value).toBeNull()
+    expect(sandbox.tables.value).toEqual([])
+    expect(sandbox.lastResult.value).toBeNull()
+    expect(sandbox.stdout.value).toBe('')
+    expect(sandbox.stderr.value).toBe('')
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBeNull()
+
+    scope.stop()
+  })
+
+  test('preserves warm worker across clean sequential runs under recycle_on_fault', async () => {
+    const scope = effectScope()
+    const template = ref(cloneTemplate('wasm-js-recursion-trace'))
+
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        resourceLimits: { workerLifetime: 'recycle_on_fault' },
+        transportFactory: createInProcessWasmSandboxTransportFactory(),
+      },
+    }))!
+
+    const run1 = await sandbox.run()
+    expect(run1?.kind).toBe('result')
+    expect(run1?.workerId).toBe(1)
+    expect(run1?.workerRecycled).toBe(false)
+    expect(sandbox.getHostDiagnostics()?.totalWorkersSpawned).toBe(1)
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBe(1)
+
+    sandbox.setCode(template.value.starterCode.replace('factorial(4)', 'factorial(5)'))
+    const run2 = await sandbox.run()
+    expect(run2?.kind).toBe('result')
+    expect(run2?.workerId).toBe(1)
+    expect(run2?.workerRecycled).toBe(false)
+    expect(sandbox.stdout.value).toContain('Result: 120')
+    expect(sandbox.getHostDiagnostics()?.totalWorkersSpawned).toBe(1)
+    expect(sandbox.getHostDiagnostics()?.totalWorkersRecycled).toBe(0)
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBe(1)
+
+    scope.stop()
+  })
+})
+
+describe('M4-04B browser iframe transport <-> guest bootstrap receiver end-to-end & negative boundaries', () => {
+  function createMockGuestWindow() {
+    const messageListeners = new Set<(event: MessageEvent) => void>()
+    const guestWindow: WasmSandboxGuestWindowTarget & {
+      dispatchMessage(event: Pick<MessageEvent, 'origin' | 'source' | 'data' | 'ports'>): void
+      listenerCount(): number
+    } = {
+      navigator: {
+        sendBeacon: () => true,
+      },
+      addEventListener(type: 'message', listener: (event: MessageEvent) => void) {
+        if (type === 'message') {
+          messageListeners.add(listener)
+        }
+      },
+      removeEventListener(type: 'message', listener: (event: MessageEvent) => void) {
+        if (type === 'message') {
+          messageListeners.delete(listener)
+        }
+      },
+      dispatchMessage(event) {
+        for (const listener of [...messageListeners]) {
+          listener(event as unknown as MessageEvent)
+        }
+      },
+      listenerCount() {
+        return messageListeners.size
+      },
+    }
+    return guestWindow
+  }
+
+  test('executes Python, SQLite, and JS end-to-end via default createBrowserIframeWasmSandboxTransportFactory -> postMessage port handoff -> attachWasmSandboxGuestBootstrapReceiver', async () => {
+    const mountedIframes: Array<{
+      readonly attrs: Map<string, string>
+      readonly src: string
+      removed: boolean
+      readonly receiver: WasmSandboxGuestBootstrapReceiverHandle
+      readonly guestWindow: ReturnType<typeof createMockGuestWindow>
+      readonly handoffPayloads: Array<{ readonly data: unknown, readonly targetOrigin: string, readonly portCount: number }>
+    }> = []
+
+    const fakeHostWindow = { id: 'budds-app-host-window' }
+
+    const fakeBody = {
+      appendChild(iframeNode: {
+        attrs: Map<string, string>
+        src: string
+        removed: boolean
+        listeners: Map<string, Set<EventListenerOrEventListenerObject>>
+        contentWindow: { postMessage(data: unknown, targetOrigin: string, transfer?: Transferable[]): void }
+      }) {
+        const guestWindow = createMockGuestWindow()
+        const receiver = attachWasmSandboxGuestBootstrapReceiver({
+          guestWindow,
+          sandboxOrigin: TEST_SANDBOX_ORIGIN,
+          allowedHostOrigins: [TEST_APP_ORIGIN],
+          expectedHostWindow: fakeHostWindow,
+        })
+        const handoffPayloads: Array<{ readonly data: unknown, readonly targetOrigin: string, readonly portCount: number }> = []
+
+        iframeNode.contentWindow = {
+          postMessage(data: unknown, targetOrigin: string, transfer?: Transferable[]) {
+            const ports = (transfer ?? []) as unknown as MessagePort[]
+            handoffPayloads.push({ data, targetOrigin, portCount: ports.length })
+            guestWindow.dispatchMessage({
+              origin: TEST_APP_ORIGIN,
+              source: fakeHostWindow as unknown as MessageEventSource,
+              data,
+              ports,
+            })
+          },
+        }
+
+        const record = {
+          attrs: iframeNode.attrs,
+          src: iframeNode.src,
+          removed: false,
+          receiver,
+          guestWindow,
+          handoffPayloads,
+        }
+        mountedIframes.push(record)
+
+        // Simulate browser firing iframe load once `/wasm-sandbox/index.html` + `/wasm-sandbox/bootstrap.js` execute
+        queueMicrotask(() => {
+          const loadListeners = iframeNode.listeners.get('load')
+          if (loadListeners) {
+            for (const listener of [...loadListeners]) {
+              if (typeof listener === 'function') {
+                listener(new Event('load'))
+              }
+            }
+          }
+        })
+      },
+    } as unknown as HTMLElement
+
+    const prevDocument = globalThis.document
+    const prevWindow = globalThis.window
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        body: fakeBody,
+        createElement(tag: string) {
+          expect(tag).toBe('iframe')
+          const attrs = new Map<string, string>()
+          const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>()
+          const node = {
+            attrs,
+            listeners,
+            style: { display: '' },
+            src: '',
+            removed: false,
+            contentWindow: null as unknown,
+            setAttribute(name: string, value: string) {
+              attrs.set(name, value)
+            },
+            getAttribute(name: string) {
+              return attrs.get(name) ?? null
+            },
+            addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+              let set = listeners.get(type)
+              if (!set) {
+                set = new Set()
+                listeners.set(type, set)
+              }
+              set.add(listener)
+            },
+            removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+              listeners.get(type)?.delete(listener)
+            },
+            remove() {
+              node.removed = true
+              const match = mountedIframes.find(item => item.attrs === attrs)
+              if (match) {
+                match.removed = true
+                match.receiver.dispose()
+              }
+            },
+          }
+          return node
+        },
+      },
+    })
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: fakeHostWindow,
+    })
+
+    // Intentionally omit `transportFactory` so createWasmSandboxHost exercises its real default
+    // `createBrowserIframeWasmSandboxTransportFactory()` end-to-end!
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+    })
+
+    try {
+      const pyTemplate = cloneTemplate('wasm-python-moving-average')
+      const pyOutcome = await host.execute({
+        runtime: pyTemplate.runtime,
+        code: pyTemplate.starterCode,
+      })
+      expect(pyOutcome.kind).toBe('result')
+      if (pyOutcome.kind === 'result') {
+        expect(pyOutcome.result.status).toBe('completed')
+        expect(pyOutcome.result.stdout).toBe('Smoothed: [19.5, 21.5, 21.83, 22.17]\n')
+        expect(pyOutcome.result.graded).toBe(false)
+        expect(pyOutcome.result.awardsMastery).toBe(false)
+      }
+
+      const sqlTemplate = cloneTemplate('wasm-sqlite-group-by-having')
+      const sqlOutcome = await host.execute({
+        runtime: sqlTemplate.runtime,
+        code: sqlTemplate.starterCode,
+        seedFixture: sqlTemplate.seedFixture,
+      })
+      expect(sqlOutcome.kind).toBe('result')
+      if (sqlOutcome.kind === 'result') {
+        expect(sqlOutcome.result.status).toBe('completed')
+        expect(sqlOutcome.result.tables[0]?.rows).toEqual([['Computer Science', 2, 77]])
+      }
+
+      const jsTemplate = cloneTemplate('wasm-js-recursion-trace')
+      const jsOutcome = await host.execute({
+        runtime: jsTemplate.runtime,
+        code: jsTemplate.starterCode,
+      })
+      expect(jsOutcome.kind).toBe('result')
+      if (jsOutcome.kind === 'result') {
+        expect(jsOutcome.result.status).toBe('completed')
+        expect(jsOutcome.result.stdout).toContain('Result: 24')
+      }
+
+      // Verify all 3 browser iframes enforced allow-scripts only, port handoff message type, scope lockdown, and clean removal
+      expect(mountedIframes).toHaveLength(3)
+      for (const frame of mountedIframes) {
+        expect(frame.attrs.get('sandbox')).toBe('allow-scripts')
+        expect(frame.attrs.get('referrerpolicy')).toBe('no-referrer')
+        expect(frame.src).toBe(`${TEST_SANDBOX_ORIGIN}/wasm-sandbox/index.html`)
+        expect(frame.handoffPayloads).toHaveLength(1)
+        expect(frame.handoffPayloads[0]?.portCount).toBe(1)
+        expect((frame.handoffPayloads[0]?.data as Record<string, unknown>).type).toBe(WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE)
+        expect(frame.removed).toBe(true)
+        expect(frame.receiver.getState().bound).toBe(true)
+        expect(frame.receiver.getState().boundOrigin).toBe(TEST_APP_ORIGIN)
+        expect(frame.receiver.getState().disposed).toBe(true)
+
+        // Confirm WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS + navigator.sendBeacon fail closed on guest scope
+        for (const deniedGlobal of WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS) {
+          expect(() => frame.guestWindow[deniedGlobal]).toThrow(/Denied credential-free sandbox API/i)
+        }
+        expect(() => (frame.guestWindow.navigator as Record<string, unknown>).sendBeacon).toThrow(
+          /Denied credential-free sandbox API: sendBeacon/i,
+        )
+      }
+
+      // Verify bootstrap script generator emits matching handshake + lockdown contract
+      const bootstrapScript = buildWasmSandboxGuestBootstrapScript({
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      })
+      expect(bootstrapScript.handoffMessageType).toBe(WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE)
+      expect(bootstrapScript.allowedHostOrigins).toEqual([TEST_APP_ORIGIN])
+      expect(bootstrapScript.headers['Cache-Control']).toBe('no-store')
+      expect(bootstrapScript.headers['Content-Security-Policy']).toContain('connect-src \'none\'')
+      expect(bootstrapScript.source).toContain(WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE)
+      expect(bootstrapScript.source).toContain(TEST_APP_ORIGIN)
+      for (const deniedGlobal of WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS) {
+        expect(bootstrapScript.source).toContain(deniedGlobal)
+      }
+    }
+    finally {
+      host.dispose()
+      for (const frame of mountedIframes) {
+        frame.receiver.dispose()
+      }
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument })
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow })
+    }
+  })
+
+  test('rejects wrong origins, invalid ports, malformed handoffs, and duplicate port handoffs fail-closed on guest receiver', async () => {
+    const guestWindow = createMockGuestWindow()
+    const rejections: WasmSandboxGuestHandoffRejectionReason[] = []
+
+    // Invalid allowlist configurations fail closed at attach time
+    expect(() => attachWasmSandboxGuestBootstrapReceiver({
+      guestWindow,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      allowedHostOrigins: [],
+    })).toThrow(LearnInputValidationError)
+    expect(() => attachWasmSandboxGuestBootstrapReceiver({
+      guestWindow,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      allowedHostOrigins: [TEST_SANDBOX_ORIGIN],
+    })).toThrow(LearnInputValidationError)
+    expect(() => attachWasmSandboxGuestBootstrapReceiver({
+      guestWindow,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      allowedHostOrigins: ['null'],
+    })).toThrow(LearnInputValidationError)
+
+    const hostWindow = { id: 'expected-host' }
+    const otherWindow = { id: 'rogue-host' }
+    const receiver = attachWasmSandboxGuestBootstrapReceiver({
+      guestWindow,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      allowedHostOrigins: [TEST_APP_ORIGIN],
+      expectedHostWindow: hostWindow,
+      onRejectedHandoff(reason) {
+        rejections.push(reason)
+      },
+    })
+
+    const creds = generateWasmSandboxSessionCredentials()
+    const validHandoffPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+      channelToken: creds.channelToken,
+      runtime: 'js_sandbox' as const,
+    }
+
+    const rogueCh1 = new MessageChannel()
+    const rogueCh2 = new MessageChannel()
+    const rogueCh3 = new MessageChannel()
+    const validCh = new MessageChannel()
+    const dupCh = new MessageChannel()
+
+    try {
+      // 1. Disallowed origin (`https://evil.example` and opaque `'null'`) rejected fail-closed
+      guestWindow.dispatchMessage({
+        origin: 'https://evil.example',
+        source: hostWindow as unknown as MessageEventSource,
+        data: validHandoffPayload,
+        ports: [rogueCh1.port2],
+      })
+      guestWindow.dispatchMessage({
+        origin: 'null',
+        source: hostWindow as unknown as MessageEventSource,
+        data: validHandoffPayload,
+        ports: [rogueCh2.port2],
+      })
+      expect(receiver.getState().bound).toBe(false)
+      expect(rejections).toEqual(['disallowed_origin', 'disallowed_origin'])
+
+      // 2. Unexpected event.source rejected fail-closed
+      guestWindow.dispatchMessage({
+        origin: TEST_APP_ORIGIN,
+        source: otherWindow as unknown as MessageEventSource,
+        data: validHandoffPayload,
+        ports: [rogueCh3.port2],
+      })
+      expect(receiver.getState().bound).toBe(false)
+      expect(rejections.at(-1)).toBe('unexpected_source')
+
+      // 3. Missing or multiple transferred ports rejected fail-closed
+      guestWindow.dispatchMessage({
+        origin: TEST_APP_ORIGIN,
+        source: hostWindow as unknown as MessageEventSource,
+        data: validHandoffPayload,
+        ports: [],
+      })
+      expect(receiver.getState().bound).toBe(false)
+      expect(rejections.at(-1)).toBe('invalid_ports')
+
+      // 4. Unexpected message type rejected fail-closed
+      guestWindow.dispatchMessage({
+        origin: TEST_APP_ORIGIN,
+        source: hostWindow as unknown as MessageEventSource,
+        data: { ...validHandoffPayload, type: 'wrong_handoff_type' },
+        ports: [dupCh.port2],
+      })
+      expect(receiver.getState().bound).toBe(false)
+      expect(rejections.at(-1)).toBe('unexpected_message_type')
+
+      // 5. Valid single-use handoff binds port cleanly
+      guestWindow.dispatchMessage({
+        origin: TEST_APP_ORIGIN,
+        source: hostWindow as unknown as MessageEventSource,
+        data: validHandoffPayload,
+        ports: [validCh.port2],
+      })
+      expect(receiver.getState().bound).toBe(true)
+      expect(receiver.getState().boundOrigin).toBe(TEST_APP_ORIGIN)
+      expect(receiver.getState().boundRuntime).toBe('js_sandbox')
+
+      // 6. Subsequent duplicate handoff even from valid origin & source MUST be rejected fail-closed!
+      const dupCh2 = new MessageChannel()
+      try {
+        guestWindow.dispatchMessage({
+          origin: TEST_APP_ORIGIN,
+          source: hostWindow as unknown as MessageEventSource,
+          data: {
+            ...validHandoffPayload,
+            channelToken: generateWasmSandboxSessionCredentials().channelToken,
+          },
+          ports: [dupCh2.port2],
+        })
+        expect(receiver.getState().lastRejectionReason).toBe('duplicate_handoff')
+        expect(receiver.getState().rejectedHandoffCount).toBe(6)
+
+        // Original bound port remains intact and executes cleanly!
+        const resultPromise = new Promise<Record<string, unknown>>((resolve) => {
+          validCh.port1.onmessage = (event: MessageEvent) => {
+            const msg = event.data as Record<string, unknown>
+            if (msg.type === 'sandbox_ready') {
+              validCh.port1.postMessage({
+                contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+                direction: 'host_to_sandbox',
+                type: 'execute_code',
+                runId: creds.runId,
+                channelToken: creds.channelToken,
+                code: 'console.log("bound-port-intact");',
+              })
+            }
+            else if (msg.type === 'execution_result') {
+              resolve(msg)
+            }
+          }
+          if (typeof validCh.port1.start === 'function') validCh.port1.start()
+        })
+
+        validCh.port1.postMessage({
+          contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+          direction: 'host_to_sandbox',
+          type: 'init_session',
+          runId: creds.runId,
+          channelToken: creds.channelToken,
+          runtime: 'js_sandbox',
+          resourceLimits: {
+            maxCodeInputBytes: 4096,
+            timeoutMs: 2000,
+            memoryLimitBytes: 16 * 1024 * 1024,
+            maxOutputBytes: 4096,
+            maxTableRows: 50,
+            maxTableColumns: 10,
+            maxTableCellChars: 128,
+            workerLifetime: 'single_run',
+            maxFaultsBeforeRecycle: 1,
+          },
+        })
+
+        const execResult = await resultPromise
+        expect(execResult.status).toBe('completed')
+        expect(execResult.stdout).toBe('bound-port-intact\n')
+      }
+      finally {
+        dupCh2.port1.close()
+        dupCh2.port2.close()
+      }
+    }
+    finally {
+      receiver.dispose()
+      expect(guestWindow.listenerCount()).toBe(0)
+      rogueCh1.port1.close()
+      rogueCh1.port2.close()
+      rogueCh2.port1.close()
+      rogueCh2.port2.close()
+      rogueCh3.port1.close()
+      rogueCh3.port2.close()
+      validCh.port1.close()
+      validCh.port2.close()
+      dupCh.port1.close()
+      dupCh.port2.close()
+    }
   })
 })

@@ -8,6 +8,7 @@ import {
   WASM_SANDBOX_NO_STORE_CACHE_CONTROL,
   WASM_SANDBOX_RUNTIMES,
   assertWasmSandboxStandard20Clean,
+  buildSafeWasmExecutionResult,
   buildWasmSandboxDocumentCsp,
   buildWasmSandboxWorkerCsp,
   shouldRecycleSandboxWorker,
@@ -25,8 +26,10 @@ import {
   type HostToSandboxMessage,
   type SandboxExecutionFaultMessage,
   type SandboxExecutionResultMessage,
+  type SandboxReadyMessage,
   type SandboxToHostMessage,
   type ValidatedWasmSandboxOriginPolicy,
+  type WasmSandboxFaultCode,
   type WasmSandboxResourceLimits,
   type WasmSandboxRuntime,
   type WasmSandboxTerminateReason,
@@ -37,6 +40,7 @@ import {
   attachInProcessWasmGuestProtocolHarness,
   createDefaultWasmSandboxDriverRegistry,
   createWasmSandboxAbortError,
+  isWasmSandboxAbortError,
   validateAndCloneWasmSeedFixture,
   type WasmSandboxDriverRegistry,
 } from './learn-m4-wasm-drivers'
@@ -81,6 +85,22 @@ export const WASM_SANDBOX_DENIED_GUEST_APIS = Object.freeze([
 export const WASM_SANDBOX_BOOTSTRAP_DOCUMENT_PATH = '/wasm-sandbox/index.html' as const
 export const WASM_SANDBOX_BOOTSTRAP_SCRIPT_PATH = '/wasm-sandbox/bootstrap.js' as const
 export const WASM_SANDBOX_BOOTSTRAP_WORKER_PATH = '/wasm-sandbox/worker.js' as const
+export const WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE = 'budds_wasm_sandbox_port_handoff' as const
+
+export const WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS = Object.freeze([
+  'fetch',
+  'XMLHttpRequest',
+  'WebSocket',
+  'EventSource',
+  'caches',
+  'indexedDB',
+  'localStorage',
+  'sessionStorage',
+  'BroadcastChannel',
+  'SharedWorker',
+  'document',
+  'cookie',
+] as const)
 
 export interface WasmSandboxSessionCredentials {
   readonly runId: string
@@ -236,22 +256,15 @@ export function buildWasmSandboxGuestWorkerBootstrapSource(
   const workerCsp = workerCspOverride ?? buildWasmSandboxWorkerCsp()
   validateWasmSandboxCsp(workerCsp, { target: 'worker' })
 
+  const deniedGlobalsLines = WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS
+    .map(name => `    '${name}',`)
+    .join('\n')
+
   const source = [
     '\'use strict\';',
     '(function lockDownCredentialFreeWorkerScope(scope) {',
     '  const deniedGlobals = [',
-    '    \'fetch\',',
-    '    \'XMLHttpRequest\',',
-    '    \'WebSocket\',',
-    '    \'EventSource\',',
-    '    \'caches\',',
-    '    \'indexedDB\',',
-    '    \'localStorage\',',
-    '    \'sessionStorage\',',
-    '    \'BroadcastChannel\',',
-    '    \'SharedWorker\',',
-    '    \'document\',',
-    '    \'cookie\',',
+    deniedGlobalsLines,
     '  ];',
     '  for (const name of deniedGlobals) {',
     '    try {',
@@ -441,8 +454,17 @@ export function createInProcessWasmSandboxTransportFactory(
  * Browser DOM transport factory that mounts a credential-free
  * `<iframe sandbox="allow-scripts">` pointing at `policy.sandboxOrigin`,
  * transfers `guestPort` via `iframe.contentWindow.postMessage(..., '*', [guestPort])`
+ * using `WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE` (`budds_wasm_sandbox_port_handoff`)
  * after verifying the iframe is mounted with strict `allow-scripts`-only policy,
  * and removes the iframe cleanly on `terminate()`.
+ *
+ * Deployment boundary (default-off dark-merge):
+ * The separately hosted static sandbox origin (`sandbox.budds.app` serving
+ * `/wasm-sandbox/index.html` + `/wasm-sandbox/bootstrap.js` bundled from
+ * `buildWasmSandboxGuestBootstrapDocument` / `buildWasmSandboxGuestBootstrapScript`
+ * and `attachWasmSandboxGuestBootstrapReceiver`, plus external WASM runtime assets)
+ * is provisioned at M4 activation, while this module delivers and verifies the
+ * complete host <-> `postMessage` port-handoff <-> guest protocol contract end-to-end.
  */
 export function createBrowserIframeWasmSandboxTransportFactory(options: {
   readonly mountTarget?: HTMLElement | null
@@ -518,7 +540,7 @@ export function createBrowserIframeWasmSandboxTransportFactory(options: {
         contentWindow.postMessage(
           {
             contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-            type: 'bind_message_port',
+            type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
             channelToken: request.channelToken,
             runtime: request.runtime,
           },
@@ -1426,4 +1448,774 @@ export function createWasmSandboxHost(options: WasmSandboxHostOptions): WasmSand
       })
     },
   }
+}
+
+// ============================================================================
+// Browser Guest Bootstrap Receiver, Scope Lockdown & `/wasm-sandbox/bootstrap.js`
+// ============================================================================
+
+export type WasmSandboxGuestHandoffRejectionReason =
+  | 'disallowed_origin'
+  | 'unexpected_source'
+  | 'duplicate_handoff'
+  | 'invalid_ports'
+  | 'invalid_payload'
+  | 'unexpected_message_type'
+
+export interface WasmSandboxGuestWindowTarget {
+  addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
+  removeEventListener(type: 'message', listener: (event: MessageEvent) => void): void
+  readonly parent?: unknown
+  readonly navigator?: unknown
+  [key: string]: unknown
+}
+
+export interface AttachWasmSandboxGuestBootstrapReceiverOptions {
+  /** Guest iframe window (or EventTarget) receiving the port-handoff MessageEvent. */
+  readonly guestWindow: WasmSandboxGuestWindowTarget
+  /** Dedicated sandbox origin hosting `/wasm-sandbox/index.html` and `/wasm-sandbox/bootstrap.js`. */
+  readonly sandboxOrigin: string
+  /** Non-empty allowlist of host app origins permitted to hand off a MessagePort. */
+  readonly allowedHostOrigins: readonly string[]
+  /** Allow loopback dev origins (defaults to false, fail-closed). */
+  readonly allowLoopbackDev?: boolean
+  /** Optional explicit expected host Window (`event.source` binding). */
+  readonly expectedHostWindow?: unknown
+  /** Runtime drivers (`python_pyodide`, `sqlite_wasm`, `js_sandbox`). */
+  readonly driverRegistry?: WasmSandboxDriverRegistry
+  /** Inbound & outbound envelope UTF-8 byte cap. */
+  readonly maxEnvelopeBytes?: number
+  /** Target scope to lock down with `WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS` (defaults to `guestWindow`). */
+  readonly lockdownScope?: Record<string, unknown>
+  /** Enforce global lockdown immediately on attach (defaults to `true`). */
+  readonly enforceLockdown?: boolean
+  /** Optional hook invoked when a port handoff event is rejected fail-closed. */
+  readonly onRejectedHandoff?: (reason: WasmSandboxGuestHandoffRejectionReason, detail: string) => void
+}
+
+export interface WasmSandboxGuestBootstrapReceiverState {
+  readonly bound: boolean
+  readonly boundOrigin: string | null
+  readonly boundRuntime: WasmSandboxRuntime | null
+  readonly allowedHostOrigins: readonly string[]
+  readonly sandboxOrigin: string
+  readonly lockedGlobals: readonly string[]
+  readonly rejectedHandoffCount: number
+  readonly lastRejectionReason: WasmSandboxGuestHandoffRejectionReason | null
+  readonly disposed: boolean
+}
+
+export interface WasmSandboxGuestBootstrapReceiverHandle {
+  getState(): WasmSandboxGuestBootstrapReceiverState
+  dispose(): void
+}
+
+export interface WasmSandboxGuestBootstrapScript {
+  readonly source: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly documentCsp: string
+  readonly workerCsp: string
+  readonly handoffMessageType: typeof WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE
+  readonly contractVersion: typeof LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION
+  readonly allowedHostOrigins: readonly string[]
+  readonly lockedGlobals: readonly string[]
+  readonly maxEnvelopeBytes: number
+}
+
+const GUEST_HANDOFF_ALLOWED_KEYS = new Set(['contractVersion', 'type', 'channelToken', 'runtime'])
+const GUEST_HANDOFF_TOKEN_RE = /^[A-Za-z0-9._-]{16,256}$/u
+
+function validateGuestMaxEnvelopeBytes(input?: number): number {
+  const maxEnvelopeBytes = input ?? WASM_SANDBOX_LIMITS.maxEnvelopeBytes
+  if (
+    !Number.isSafeInteger(maxEnvelopeBytes)
+    || maxEnvelopeBytes < WASM_SANDBOX_LIMITS.minEnvelopeBytesCap
+    || maxEnvelopeBytes > WASM_SANDBOX_LIMITS.maxEnvelopeBytes
+  ) {
+    throw new LearnInputValidationError(
+      `maxEnvelopeBytes must be a safe integer in [${WASM_SANDBOX_LIMITS.minEnvelopeBytesCap}, ${WASM_SANDBOX_LIMITS.maxEnvelopeBytes}]`,
+    )
+  }
+  return maxEnvelopeBytes
+}
+
+function validateGuestAllowedHostOrigins(
+  allowedHostOrigins: readonly string[],
+  sandboxOrigin: string,
+  allowLoopbackDev?: boolean,
+): { readonly sandboxOrigin: string, readonly allowedHostOrigins: readonly string[] } {
+  if (!Array.isArray(allowedHostOrigins) || allowedHostOrigins.length === 0) {
+    throw new LearnInputValidationError('WASM sandbox guest receiver requires a non-empty allowedHostOrigins allowlist')
+  }
+
+  let normalizedSandboxOrigin = ''
+  const seen = new Set<string>()
+  const normalizedList: string[] = []
+
+  for (const rawHostOrigin of allowedHostOrigins) {
+    const validated = validateWasmSandboxOrigins({
+      appOrigin: rawHostOrigin,
+      sandboxOrigin,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      allowLoopbackDev,
+    })
+    normalizedSandboxOrigin = validated.sandboxOrigin
+    if (!seen.has(validated.appOrigin)) {
+      seen.add(validated.appOrigin)
+      normalizedList.push(validated.appOrigin)
+    }
+  }
+
+  return {
+    sandboxOrigin: normalizedSandboxOrigin,
+    allowedHostOrigins: Object.freeze(normalizedList),
+  }
+}
+
+function closeTransferredEventPorts(ports: unknown): void {
+  if (!ports || typeof (ports as ArrayLike<unknown>).length !== 'number') {
+    return
+  }
+  const list = ports as ArrayLike<unknown>
+  for (let i = 0; i < list.length; i++) {
+    const candidate = list[i] as Partial<MessagePort> | null | undefined
+    if (candidate && typeof candidate.close === 'function') {
+      try {
+        candidate.close()
+      }
+      catch {
+        // Best-effort close for rejected transferred ports
+      }
+    }
+  }
+}
+
+/**
+ * Applies credential-free global lockdown (`WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS`
+ * plus `navigator.sendBeacon`) to a guest window or worker global scope.
+ */
+export function applyWasmSandboxScopeLockdown(
+  scope: Record<string, unknown>,
+  deniedGlobals: readonly string[] = WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS,
+): readonly string[] {
+  const locked: string[] = []
+
+  for (const name of deniedGlobals) {
+    try {
+      Object.defineProperty(scope, name, {
+        configurable: false,
+        enumerable: false,
+        get() {
+          throw new Error(`Denied credential-free sandbox API: ${name}`)
+        },
+      })
+      locked.push(name)
+    }
+    catch {
+      // Property is already non-configurable on guest/worker global
+    }
+  }
+
+  const nav = scope.navigator
+  if (nav !== null && nav !== undefined && typeof nav === 'object') {
+    try {
+      Object.defineProperty(nav, 'sendBeacon', {
+        configurable: false,
+        enumerable: false,
+        get() {
+          throw new Error('Denied credential-free sandbox API: sendBeacon')
+        },
+      })
+      locked.push('navigator.sendBeacon')
+    }
+    catch {
+      // Already non-configurable
+    }
+  }
+
+  return Object.freeze(locked)
+}
+
+/**
+ * Attaches the real, fail-closed browser guest port-handoff receiver onto `guestWindow`.
+ *
+ * Lifecycle:
+ * 1. Validates `allowedHostOrigins` against `sandboxOrigin` via `validateWasmSandboxOrigins`.
+ * 2. Applies `WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS` on `lockdownScope ?? guestWindow`.
+ * 3. Listens for a single `budds_wasm_sandbox_port_handoff` `MessageEvent` with exact
+ *    `event.origin` membership in `allowedHostOrigins` and `event.ports.length === 1`.
+ * 4. Rejects wrong origins, malformed/oversized payloads, invalid port counts, and
+ *    subsequent duplicate handoff attempts fail-closed.
+ * 5. Over the bound single-use `MessagePort`, verifies every `init_session`, `execute_code`,
+ *    and `terminate_run` envelope with `verifySandboxMessageEnvelope` +
+ *    `timingSafeEqualWasmTokens` + `maxEnvelopeBytes`, dispatching execution to
+ *    `driverRegistry` (`python_pyodide`, `sqlite_wasm`, `js_sandbox`).
+ */
+export function attachWasmSandboxGuestBootstrapReceiver(
+  options: AttachWasmSandboxGuestBootstrapReceiverOptions,
+): WasmSandboxGuestBootstrapReceiverHandle {
+  const { sandboxOrigin, allowedHostOrigins } = validateGuestAllowedHostOrigins(
+    options.allowedHostOrigins,
+    options.sandboxOrigin,
+    options.allowLoopbackDev,
+  )
+  const allowedOriginSet = new Set<string>(allowedHostOrigins)
+  const maxEnvelopeBytes = validateGuestMaxEnvelopeBytes(options.maxEnvelopeBytes)
+  const registry = options.driverRegistry ?? createDefaultWasmSandboxDriverRegistry()
+
+  const lockedGlobals = options.enforceLockdown !== false
+    ? applyWasmSandboxScopeLockdown(options.lockdownScope ?? options.guestWindow)
+    : Object.freeze([])
+
+  let boundPort: MessagePort | null = null
+  let boundChannelToken: string | null = null
+  let boundOrigin: string | null = null
+  let boundRuntime: WasmSandboxRuntime | null = null
+  let rejectedHandoffCount = 0
+  let lastRejectionReason: WasmSandboxGuestHandoffRejectionReason | null = null
+  let disposed = false
+
+  const seenRunIds = new Set<string>()
+  let activeSession: {
+    readonly runId: string
+    readonly runtime: WasmSandboxRuntime
+    readonly resourceLimits: WasmSandboxResourceLimits
+  } | null = null
+  let activeAbortController: AbortController | null = null
+
+  function recordRejection(
+    reason: WasmSandboxGuestHandoffRejectionReason,
+    detail: string,
+    event: MessageEvent,
+  ): void {
+    rejectedHandoffCount += 1
+    lastRejectionReason = reason
+    closeTransferredEventPorts(event.ports)
+    options.onRejectedHandoff?.(reason, detail)
+  }
+
+  function postFault(
+    runId: string,
+    faultCode: WasmSandboxFaultCode,
+    message: string,
+    workerRecycled: boolean,
+  ): void {
+    if (disposed || !boundPort || !boundChannelToken) return
+    const safeMsg = message.replace(/[\r\n\t]+/gu, ' ').trim().slice(0, 240) || 'Sandbox protocol fault'
+    const fault: SandboxExecutionFaultMessage = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'sandbox_to_host',
+      type: 'execution_fault',
+      runId,
+      channelToken: boundChannelToken,
+      faultCode,
+      message: safeMsg,
+      workerRecycled,
+      awardsMastery: false,
+      graded: false,
+      provenanceTier: 'T2',
+    }
+    boundPort.postMessage(fault)
+  }
+
+  async function handleExecuteCode(msg: HostExecuteCodeMessage): Promise<void> {
+    if (!boundPort || !boundChannelToken) return
+    if (!activeSession || !timingSafeEqualWasmTokens(msg.runId, activeSession.runId)) {
+      postFault(msg.runId, 'protocol_violation', 'Received execute_code before matching init_session', true)
+      return
+    }
+
+    const session = activeSession
+    if (activeAbortController) {
+      activeAbortController.abort(createWasmSandboxAbortError())
+    }
+    const controller = new AbortController()
+    activeAbortController = controller
+
+    try {
+      const driver = registry.get(session.runtime)
+      const outcome = await driver.execute({
+        runId: session.runId,
+        channelToken: boundChannelToken,
+        runtime: session.runtime,
+        code: msg.code,
+        seedFixture: msg.seedFixture,
+        resourceLimits: session.resourceLimits,
+        signal: controller.signal,
+      })
+
+      if (disposed || controller.signal.aborted || !boundPort || !boundChannelToken) {
+        return
+      }
+
+      if (
+        outcome.memoryBytesUsed !== undefined
+        && outcome.memoryBytesUsed > session.resourceLimits.memoryLimitBytes
+      ) {
+        postFault(
+          session.runId,
+          'memory_limit_exceeded',
+          'WASM linear memory cap exceeded and worker was terminated.',
+          true,
+        )
+        return
+      }
+
+      const result: SandboxExecutionResultMessage = buildSafeWasmExecutionResult({
+        runId: session.runId,
+        channelToken: boundChannelToken,
+        status: outcome.status,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        tables: outcome.tables,
+        elapsedMs: Math.min(Math.max(0, Math.trunc(outcome.elapsedMs)), session.resourceLimits.timeoutMs),
+        maxOutputBytes: session.resourceLimits.maxOutputBytes,
+        maxEnvelopeBytes,
+      })
+
+      if (utf8ByteLength(JSON.stringify(result)) > maxEnvelopeBytes) {
+        postFault(session.runId, 'protocol_violation', 'Serialized execution_result exceeded maxEnvelopeBytes', true)
+        return
+      }
+
+      boundPort.postMessage(result)
+    }
+    catch (error) {
+      if (disposed || isWasmSandboxAbortError(error) || controller.signal.aborted) {
+        return
+      }
+      const message = error instanceof Error ? error.message : 'WASM guest driver crashed'
+      postFault(session.runId, 'worker_crashed', message, true)
+    }
+    finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null
+      }
+    }
+  }
+
+  function handleBoundPortMessage(event: MessageEvent): void {
+    if (disposed || !boundPort || !boundChannelToken || !boundRuntime) return
+
+    if (event.ports && event.ports.length > 0) {
+      closeTransferredEventPorts(event.ports)
+      if (activeSession) {
+        postFault(activeSession.runId, 'protocol_violation', 'Rejected unexpected transferred ports on guest MessagePort', true)
+      }
+      return
+    }
+
+    if (!isPlainRecord(event.data)) {
+      if (activeSession) {
+        postFault(activeSession.runId, 'protocol_violation', 'Rejected non-plain host_to_sandbox payload', true)
+      }
+      return
+    }
+
+    const rawToken = readBoundedOwnDataString(event.data, 'channelToken')
+    const rawRunId = readBoundedOwnDataString(event.data, 'runId')
+    const rawType = readBoundedOwnDataString(event.data, 'type', 64)
+    if (rawToken === null || rawRunId === null || rawType === null) {
+      if (activeSession) {
+        postFault(activeSession.runId, 'protocol_violation', 'Rejected host_to_sandbox message missing bounded string identifiers', true)
+      }
+      return
+    }
+
+    if (!timingSafeEqualWasmTokens(rawToken, boundChannelToken)) {
+      if (activeSession) {
+        postFault(activeSession.runId, 'protocol_violation', 'Rejected host_to_sandbox message failing constant-time token verification', true)
+      }
+      return
+    }
+
+    const expectedRunId = rawType === 'init_session' ? rawRunId : (activeSession?.runId ?? rawRunId)
+
+    let verified: HostToSandboxMessage
+    try {
+      verified = verifySandboxMessageEnvelope({
+        direction: 'host_to_sandbox',
+        transport: 'message_port',
+        eventOrigin: event.origin ?? '',
+        expectedRunId,
+        expectedChannelToken: boundChannelToken,
+        maxPayloadBytes: maxEnvelopeBytes,
+        resourceLimits: activeSession?.resourceLimits,
+        payload: event.data,
+      })
+    }
+    catch (error) {
+      const msg = error instanceof Error ? error.message : 'Invalid host_to_sandbox envelope'
+      if (activeSession) {
+        postFault(activeSession.runId, 'protocol_violation', msg, true)
+      }
+      return
+    }
+
+    if (verified.type === 'init_session') {
+      if (seenRunIds.has(verified.runId)) {
+        postFault(verified.runId, 'protocol_violation', 'Replayed runId rejected in init_session', true)
+        return
+      }
+      seenRunIds.add(verified.runId)
+
+      const initMsg: HostInitSessionMessage = verified
+      if (initMsg.runtime !== boundRuntime) {
+        postFault(
+          initMsg.runId,
+          'protocol_violation',
+          `init_session runtime "${initMsg.runtime}" does not match handoff runtime "${boundRuntime}"`,
+          true,
+        )
+        return
+      }
+
+      const validatedLimits = validateWasmSandboxResourceLimits(initMsg.resourceLimits)
+      if (!registry.has(initMsg.runtime)) {
+        postFault(initMsg.runId, 'runtime_unavailable', `Runtime "${initMsg.runtime}" is unavailable`, true)
+        return
+      }
+
+      activeSession = {
+        runId: initMsg.runId,
+        runtime: initMsg.runtime,
+        resourceLimits: validatedLimits,
+      }
+
+      const ready: SandboxReadyMessage = {
+        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+        direction: 'sandbox_to_host',
+        type: 'sandbox_ready',
+        runId: initMsg.runId,
+        channelToken: boundChannelToken,
+        runtime: initMsg.runtime,
+      }
+      boundPort.postMessage(ready)
+      return
+    }
+
+    if (verified.type === 'terminate_run') {
+      if (activeAbortController) {
+        activeAbortController.abort(createWasmSandboxAbortError())
+        activeAbortController = null
+      }
+      activeSession = null
+      return
+    }
+
+    if (verified.type === 'execute_code') {
+      void handleExecuteCode(verified)
+    }
+  }
+
+  function handleWindowMessage(event: MessageEvent): void {
+    if (disposed) return
+
+    // 1. Single-use port binding: reject any subsequent handoff attempt fail-closed.
+    if (boundPort !== null) {
+      recordRejection(
+        'duplicate_handoff',
+        'Rejected duplicate port handoff after single-use guest MessagePort binding',
+        event,
+      )
+      return
+    }
+
+    // 2. Strict host origin allowlist check (no wildcard, no opaque "null", no sandboxOrigin).
+    if (typeof event.origin !== 'string' || !allowedOriginSet.has(event.origin)) {
+      recordRejection(
+        'disallowed_origin',
+        `Rejected port handoff from disallowed origin "${String(event.origin)}"`,
+        event,
+      )
+      return
+    }
+
+    // 3. Optional strict event.source check.
+    if (options.expectedHostWindow !== undefined && event.source !== options.expectedHostWindow) {
+      recordRejection(
+        'unexpected_source',
+        'Rejected port handoff from unexpected event.source',
+        event,
+      )
+      return
+    }
+
+    // 4. Plain-object allowlisted handoff payload check (zero getter invocation).
+    if (!isPlainRecord(event.data)) {
+      recordRejection('invalid_payload', 'Rejected non-plain port handoff payload', event)
+      return
+    }
+
+    const keys = Object.keys(event.data)
+    if (keys.length !== GUEST_HANDOFF_ALLOWED_KEYS.size || keys.some(k => !GUEST_HANDOFF_ALLOWED_KEYS.has(k))) {
+      recordRejection('invalid_payload', 'Rejected port handoff payload with unexpected keys', event)
+      return
+    }
+
+    const messageType = readBoundedOwnDataString(event.data, 'type', 64)
+    if (messageType !== WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE) {
+      recordRejection(
+        'unexpected_message_type',
+        `Rejected unexpected guest window message type "${String(messageType)}"`,
+        event,
+      )
+      return
+    }
+
+    const contractVersion = readBoundedOwnDataString(event.data, 'contractVersion', 64)
+    const channelToken = readBoundedOwnDataString(event.data, 'channelToken', MAX_HANDSHAKE_IDENTIFIER_CHARS)
+    const runtime = readBoundedOwnDataString(event.data, 'runtime', 64)
+
+    if (
+      contractVersion !== LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION
+      || channelToken === null
+      || !GUEST_HANDOFF_TOKEN_RE.test(channelToken)
+      || runtime === null
+      || !WASM_SANDBOX_RUNTIMES.includes(runtime as WasmSandboxRuntime)
+    ) {
+      recordRejection('invalid_payload', 'Rejected port handoff with invalid contractVersion, channelToken, or runtime', event)
+      return
+    }
+
+    const handoffBytes = utf8ByteLength(JSON.stringify({
+      contractVersion,
+      type: messageType,
+      channelToken,
+      runtime,
+    }))
+    if (handoffBytes > maxEnvelopeBytes) {
+      recordRejection('invalid_payload', 'Rejected port handoff exceeding maxEnvelopeBytes', event)
+      return
+    }
+
+    // 5. Strict single transferred MessagePort check (`event.ports.length === 1`).
+    if (!event.ports || event.ports.length !== 1) {
+      recordRejection(
+        'invalid_ports',
+        `Rejected port handoff with invalid transferred port count (${event.ports ? event.ports.length : 0})`,
+        event,
+      )
+      return
+    }
+
+    const transferredPort = event.ports[0]
+    if (
+      !transferredPort
+      || typeof transferredPort.postMessage !== 'function'
+      || typeof transferredPort.close !== 'function'
+    ) {
+      recordRejection('invalid_ports', 'Rejected port handoff carrying invalid MessagePort object', event)
+      return
+    }
+
+    // 6. Bind single-use port & attach verified MessagePort protocol handler.
+    boundPort = transferredPort
+    boundChannelToken = channelToken
+    boundOrigin = event.origin
+    boundRuntime = runtime as WasmSandboxRuntime
+    boundPort.onmessage = handleBoundPortMessage
+    if (typeof boundPort.start === 'function') {
+      boundPort.start()
+    }
+  }
+
+  options.guestWindow.addEventListener('message', handleWindowMessage)
+
+  return {
+    getState(): WasmSandboxGuestBootstrapReceiverState {
+      return Object.freeze({
+        bound: boundPort !== null,
+        boundOrigin,
+        boundRuntime,
+        allowedHostOrigins,
+        sandboxOrigin,
+        lockedGlobals,
+        rejectedHandoffCount,
+        lastRejectionReason,
+        disposed,
+      })
+    },
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      options.guestWindow.removeEventListener('message', handleWindowMessage)
+      if (activeAbortController) {
+        activeAbortController.abort(createWasmSandboxAbortError('WASM guest receiver disposed'))
+        activeAbortController = null
+      }
+      activeSession = null
+      if (boundPort) {
+        boundPort.onmessage = null
+        try {
+          boundPort.close()
+        }
+        catch {
+          // Best-effort port close
+        }
+      }
+    },
+  }
+}
+
+/**
+ * Builds the deterministic `/wasm-sandbox/bootstrap.js` script artifact for the
+ * separately hosted static sandbox origin (`sandbox.budds.app`), referencing the
+ * exact same `budds_wasm_sandbox_port_handoff` handshake contract, `allowedHostOrigins`
+ * allowlist, `maxEnvelopeBytes` cap, and `WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS`
+ * lockdown enforced by `attachWasmSandboxGuestBootstrapReceiver`.
+ */
+export function buildWasmSandboxGuestBootstrapScript(policyInput: {
+  readonly appOrigin: string
+  readonly sandboxOrigin: string
+  readonly allowedHostOrigins?: readonly string[]
+  readonly documentCsp?: string
+  readonly workerCsp?: string
+  readonly allowLoopbackDev?: boolean
+  readonly maxEnvelopeBytes?: number
+}): WasmSandboxGuestBootstrapScript {
+  const hostOriginsInput = policyInput.allowedHostOrigins && policyInput.allowedHostOrigins.length > 0
+    ? policyInput.allowedHostOrigins
+    : [policyInput.appOrigin]
+  const validated = validateGuestAllowedHostOrigins(
+    hostOriginsInput,
+    policyInput.sandboxOrigin,
+    policyInput.allowLoopbackDev,
+  )
+  const primaryAppOrigin = validated.allowedHostOrigins[0]!
+  const documentCsp = policyInput.documentCsp ?? buildWasmSandboxDocumentCsp(primaryAppOrigin, {
+    allowLoopbackDev: policyInput.allowLoopbackDev,
+  })
+  const workerCsp = policyInput.workerCsp ?? buildWasmSandboxWorkerCsp()
+
+  validateWasmSandboxCsp(documentCsp, {
+    target: 'document',
+    expectedAppOrigin: primaryAppOrigin,
+    allowLoopbackDev: policyInput.allowLoopbackDev,
+  })
+  validateWasmSandboxCsp(workerCsp, { target: 'worker' })
+
+  const maxEnvelopeBytes = validateGuestMaxEnvelopeBytes(policyInput.maxEnvelopeBytes)
+
+  const deniedGlobalsLiteral = WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS
+    .map(name => `    ${JSON.stringify(name)},`)
+    .join('\n')
+  const allowedOriginsLiteral = validated.allowedHostOrigins
+    .map(origin => `    ${JSON.stringify(origin)},`)
+    .join('\n')
+  const runtimesLiteral = WASM_SANDBOX_RUNTIMES
+    .map(rt => `    ${JSON.stringify(rt)},`)
+    .join('\n')
+
+  const source = [
+    '\'use strict\';',
+    '(function bootstrapBuddsWasmSandboxGuest(scope) {',
+    `  const CONTRACT_VERSION = ${JSON.stringify(LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION)};`,
+    `  const HANDOFF_TYPE = ${JSON.stringify(WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE)};`,
+    `  const MAX_ENVELOPE_BYTES = ${maxEnvelopeBytes};`,
+    '  const ALLOWED_HOST_ORIGINS = new Set([',
+    allowedOriginsLiteral,
+    '  ]);',
+    '  const ALLOWED_RUNTIMES = new Set([',
+    runtimesLiteral,
+    '  ]);',
+    '  const DENIED_GLOBALS = [',
+    deniedGlobalsLiteral,
+    '  ];',
+    '  for (const name of DENIED_GLOBALS) {',
+    '    try {',
+    '      Object.defineProperty(scope, name, {',
+    '        configurable: false,',
+    '        enumerable: false,',
+    '        get() {',
+    '          throw new Error(\'Denied credential-free sandbox API: \' + name);',
+    '        },',
+    '      });',
+    '    } catch (_) {',
+    '      // Property already non-configurable on guest global',
+    '    }',
+    '  }',
+    '  if (scope.navigator && typeof scope.navigator === \'object\') {',
+    '    try {',
+    '      Object.defineProperty(scope.navigator, \'sendBeacon\', {',
+    '        configurable: false,',
+    '        enumerable: false,',
+    '        get() {',
+    '          throw new Error(\'Denied credential-free sandbox API: sendBeacon\');',
+    '        },',
+    '      });',
+    '    } catch (_) {',
+    '      // Already locked',
+    '    }',
+    '  }',
+    '  let bound = false;',
+    '  function closePorts(ports) {',
+    '    if (!ports) return;',
+    '    for (let i = 0; i < ports.length; i += 1) {',
+    '      try { ports[i].close(); } catch (_) {}',
+    '    }',
+    '  }',
+    '  scope.addEventListener(\'message\', function onPortHandoff(event) {',
+    '    if (bound) { closePorts(event.ports); return; }',
+    '    if (typeof event.origin !== \'string\' || !ALLOWED_HOST_ORIGINS.has(event.origin)) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    const data = event.data;',
+    '    if (!data || typeof data !== \'object\' || Array.isArray(data)) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    if (data.type !== HANDOFF_TYPE || data.contractVersion !== CONTRACT_VERSION) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    if (typeof data.channelToken !== \'string\' || data.channelToken.length < 16 || data.channelToken.length > 256) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    if (typeof data.runtime !== \'string\' || !ALLOWED_RUNTIMES.has(data.runtime)) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    if (!event.ports || event.ports.length !== 1) {',
+    '      closePorts(event.ports);',
+    '      return;',
+    '    }',
+    '    bound = true;',
+    '    const guestPort = event.ports[0];',
+    '    const worker = new Worker(\'/wasm-sandbox/worker.js\');',
+    '    worker.postMessage({',
+    '      contractVersion: CONTRACT_VERSION,',
+    '      type: HANDOFF_TYPE,',
+    '      channelToken: data.channelToken,',
+    '      runtime: data.runtime,',
+    '      maxEnvelopeBytes: MAX_ENVELOPE_BYTES,',
+    '    }, [guestPort]);',
+    '  });',
+    '})(globalThis);',
+  ].join('\n')
+
+  const result: WasmSandboxGuestBootstrapScript = Object.freeze({
+    source,
+    headers: Object.freeze({
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Content-Security-Policy': workerCsp,
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': WASM_SANDBOX_NO_STORE_CACHE_CONTROL,
+    }),
+    documentCsp,
+    workerCsp,
+    handoffMessageType: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+    contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+    allowedHostOrigins: validated.allowedHostOrigins,
+    lockedGlobals: WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS,
+    maxEnvelopeBytes,
+  })
+
+  assertMicroLabStandard20Clean(result, 'WASM sandbox guest bootstrap script')
+  assertWasmSandboxStandard20Clean(result, 'WASM sandbox guest bootstrap script')
+
+  return result
 }

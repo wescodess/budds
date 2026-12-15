@@ -117,6 +117,59 @@ export interface UseLearnM4WasmSandboxReturn {
   getHostDiagnostics(): ReturnType<WasmSandboxHost['getDiagnostics']> | null
 }
 
+function stableSerializeForFingerprint(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
+  if (value === null) return 'null'
+  if (value === undefined) return 'undefined'
+  const valueType = typeof value
+  if (valueType === 'string' || valueType === 'boolean') {
+    return JSON.stringify(value)
+  }
+  if (valueType === 'number') {
+    return Number.isFinite(value) ? JSON.stringify(value) : JSON.stringify(String(value))
+  }
+  if (valueType !== 'object') {
+    return JSON.stringify(String(value))
+  }
+  const obj = value as object
+  if (seen.has(obj)) {
+    return '"[Circular]"'
+  }
+  seen.add(obj)
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map(item => stableSerializeForFingerprint(item, seen)).join(',')}]`
+    }
+    const record = obj as Record<string, unknown>
+    const keys = Object.keys(record).sort()
+    const entries = keys.map(key => `${JSON.stringify(key)}:${stableSerializeForFingerprint(record[key], seen)}`)
+    return `{${entries.join(',')}}`
+  }
+  finally {
+    seen.delete(obj)
+  }
+}
+
+function computeTemplateContentFingerprint(live: SafeWasmLabTemplateProjection): string {
+  return stableSerializeForFingerprint({
+    labId: live.labId,
+    runtime: live.runtime,
+    title: live.title,
+    prompt: live.prompt,
+    starterCode: live.starterCode,
+    seedFixture: live.seedFixture,
+    provenanceTier: live.provenanceTier,
+    sourceDependencies: live.sourceDependencies,
+    availability: live.availability,
+    executable: live.executable,
+    resourceLimits: live.resourceLimits,
+  })
+}
+
+function serializeTemplateWatchKey(rawTemplate: WasmLabTemplateEnvelope | null | undefined): string {
+  if (!rawTemplate) return ''
+  return stableSerializeForFingerprint(rawTemplate)
+}
+
 function serializeWithdrawnUrlsKey(
   urls: ReadonlySet<string> | readonly string[] | null | undefined,
 ): string {
@@ -155,7 +208,7 @@ export function useLearnM4WasmSandbox(
   let host: WasmSandboxHost | null = null
   let activeAbortController: AbortController | null = null
   let disposed = false
-  let hydratedLabId: string | null = null
+  let hydratedTemplateFingerprint: string | null = null
 
   const isEnabled = computed<boolean>(() => toValue(options.enabled) === true)
   const isCheckingAccess = computed<boolean>(() => toValue(options.checkingAccess) === true)
@@ -233,7 +286,7 @@ export function useLearnM4WasmSandbox(
   function wipeAndSuppress(reason: Exclude<WasmSandboxSuppressionReason, null>, errText?: string | null): void {
     controllerEpoch.value += 1
     abortAndTerminateHost('host_unmount')
-    hydratedLabId = null
+    hydratedTemplateFingerprint = null
     code.value = ''
     seedFixture.value = null
     clearOutputs()
@@ -269,7 +322,7 @@ export function useLearnM4WasmSandbox(
     if (!live) {
       controllerEpoch.value += 1
       abortAndTerminateHost('host_unmount')
-      hydratedLabId = null
+      hydratedTemplateFingerprint = null
       code.value = ''
       seedFixture.value = null
       clearOutputs()
@@ -284,13 +337,14 @@ export function useLearnM4WasmSandbox(
       return
     }
 
-    const switchingTemplates = hydratedLabId !== live.labId
+    const nextFingerprint = computeTemplateContentFingerprint(live)
+    const templateContentChanged = hydratedTemplateFingerprint !== nextFingerprint
     const recoveringFromSuppression = status.value === 'suppressed'
-    if (switchingTemplates || recoveringFromSuppression) {
+    if (templateContentChanged || recoveringFromSuppression) {
       controllerEpoch.value += 1
       abortAndTerminateHost('host_unmount')
       clearOutputs()
-      hydratedLabId = live.labId
+      hydratedTemplateFingerprint = nextFingerprint
       code.value = live.starterCode ?? ''
       seedFixture.value = live.seedFixture ? structuredClone(live.seedFixture) : null
       suppressionReason.value = null
@@ -302,12 +356,13 @@ export function useLearnM4WasmSandbox(
   // Initial fail-closed hydration before returning.
   syncAuthorityAndHydration()
 
-  // Live synchronous authority watcher (G-01): mid-session capability disable or
-  // rights withdrawal immediately terminates workers and wipes hydrated state.
+  // Live synchronous authority watcher (G-01): mid-session capability disable,
+  // rights withdrawal, or template content refresh (including same-labId revisions)
+  // immediately terminates workers and resets/rehydrates state cleanly.
   watch(
     [
       () => toValue(options.enabled) === true,
-      () => toValue(options.template),
+      () => serializeTemplateWatchKey(toValue(options.template)),
       () => serializeWithdrawnUrlsKey(toValue(options.withdrawnCanonicalUrls)),
     ],
     () => {
@@ -374,14 +429,24 @@ export function useLearnM4WasmSandbox(
       return null
     }
 
+    const runTemplateFingerprint = computeTemplateContentFingerprint(liveBefore)
+    if (hydratedTemplateFingerprint !== runTemplateFingerprint) {
+      syncAuthorityAndHydration()
+    }
+
     const codeToRun = runOptions.codeOverride ?? code.value
     if (codeToRun.trim().length === 0) {
       return null
     }
 
     // Invalidate any prior in-flight execution via monotonic controllerEpoch.
+    // Only terminate an existing host worker when a boot or run is actually in flight
+    // so clean sequential runs preserve warm worker reuse under `recycle_on_fault`.
+    const hasInFlightRun = status.value === 'running' || status.value === 'booting' || activeAbortController !== null
     const epoch = ++controllerEpoch.value
-    abortAndTerminateHost('user_cancelled')
+    if (hasInFlightRun) {
+      abortAndTerminateHost('user_cancelled')
+    }
 
     const runController = new AbortController()
     activeAbortController = runController
@@ -455,6 +520,10 @@ export function useLearnM4WasmSandbox(
       const { projection: liveAfter } = computeLiveProjection()
       if (!liveAfter || liveAfter.availability !== 'available' || !liveAfter.executable) {
         wipeAndSuppress('source_withdrawn')
+        return null
+      }
+      if (computeTemplateContentFingerprint(liveAfter) !== runTemplateFingerprint) {
+        syncAuthorityAndHydration()
         return null
       }
 
@@ -536,7 +605,7 @@ export function useLearnM4WasmSandbox(
       return
     }
     if (!live) {
-      hydratedLabId = null
+      hydratedTemplateFingerprint = null
       code.value = ''
       seedFixture.value = null
       suppressionReason.value = null
@@ -549,7 +618,7 @@ export function useLearnM4WasmSandbox(
       return
     }
 
-    hydratedLabId = live.labId
+    hydratedTemplateFingerprint = computeTemplateContentFingerprint(live)
     code.value = live.starterCode ?? ''
     seedFixture.value = live.seedFixture ? structuredClone(live.seedFixture) : null
     suppressionReason.value = null
