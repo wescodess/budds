@@ -5,6 +5,7 @@ import {
   computeDailyEnergyPlan,
   computeGuiltFreeMissedSessionReflow,
   evaluateSubjectFeasibility,
+  isCompletedTimetableBlock,
   LEARN_M2_TIMETABLE_VERSION,
   validateWeeklyAvailabilityBudget,
   type M2PortfolioSubjectInput,
@@ -658,5 +659,94 @@ describe('computeGuiltFreeMissedSessionReflow', () => {
       .reduce((sum, b) => sum + b.durationMinutes, 0)
     expect(newCrossWeekMinutes).toBe(30)
     expect(crossWeekTimetable.remainingCapacityMinutes).toBe(0)
+  })
+
+  test('PR #909 Fix 2: preserves completed session status in timetable projection and capacity accounting while excluding completed blocks from computeDailyEnergyPlan', () => {
+    const budget = standardBudget({
+      weeklyMinutesCap: 120,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+    const completedStart = Date.UTC(2026, 11, 14, 9, 0, 0)
+    const completedEnd = Date.UTC(2026, 11, 14, 9, 30, 0)
+    const openStart = Date.UTC(2026, 11, 14, 10, 0, 0)
+    const openEnd = Date.UTC(2026, 11, 14, 10, 25, 0)
+
+    const tt = computeCrossSubjectTimetable({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      startLocalDate: '2026-12-14',
+      horizonDays: 1,
+      budget,
+      subjects: [
+        { learningVoidId: 'void_a', title: 'Probability', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 30 },
+        { learningVoidId: 'void_b', title: 'Distributed Systems', lifecycle: 'active', priority: 'medium', targetWeeklyMinutes: 25 },
+      ],
+      existingSessions: [
+        {
+          studySessionId: 'sess_done_a',
+          learningVoidId: 'void_a',
+          subjectTitle: 'Probability',
+          status: 'completed',
+          startAt: completedStart,
+          endAt: completedEnd,
+          placementKind: 'retained_review',
+          isRetentionCritical: true,
+        },
+        {
+          studySessionId: 'sess_open_b',
+          learningVoidId: 'void_b',
+          subjectTitle: 'Distributed Systems',
+          status: 'ready',
+          startAt: openStart,
+          endAt: openEnd,
+          placementKind: 'learning',
+        },
+      ],
+    })
+
+    // Completed session stays in timetable blocks with completion metadata and counts toward capacity.
+    const completedBlock = tt.blocks.find(b => b.existingSessionId === 'sess_done_a')
+    const openBlock = tt.blocks.find(b => b.existingSessionId === 'sess_open_b')
+    expect(completedBlock).toMatchObject({
+      existingSessionId: 'sess_done_a',
+      existingSessionStatus: 'completed',
+      isCompleted: true,
+      durationMinutes: 30,
+    })
+    expect(openBlock).toMatchObject({
+      existingSessionId: 'sess_open_b',
+      existingSessionStatus: 'ready',
+      durationMinutes: 25,
+    })
+    expect(openBlock?.isCompleted).toBeUndefined()
+    expect(isCompletedTimetableBlock(completedBlock!)).toBe(true)
+    expect(isCompletedTimetableBlock(openBlock!)).toBe(false)
+    expect(isCompletedTimetableBlock({ existingSessionStatus: 'completed' })).toBe(true)
+    expect(isCompletedTimetableBlock({ isCompleted: true })).toBe(true)
+    expect(tt.allocatedMinutes).toBe(55)
+    expect(tt.remainingCapacityMinutes).toBe(65)
+    assertStrictlyNonOverlapping(tt.blocks)
+
+    // Energy plan excludes the completed high-priority retention block and chooses the open session!
+    for (const mode of ['minimum_15', 'standard_25', 'full_45'] as const) {
+      const plan = computeDailyEnergyPlan({
+        mode,
+        localDate: '2026-12-14',
+        todayBlocks: tt.blocks,
+      })
+      expect(plan.selectedItems.map(i => i.existingSessionId)).toEqual(['sess_open_b'])
+      expect(plan.deferredItems.map(i => i.id)).not.toContain('existing:sess_done_a')
+      expect(plan.selectedItems.map(i => i.id)).not.toContain('existing:sess_done_a')
+    }
+
+    // When all today blocks are completed, energy plan returns 0 actionable items and 0 deferred items.
+    const allCompletedPlan = computeDailyEnergyPlan({
+      mode: 'standard_25',
+      localDate: '2026-12-14',
+      todayBlocks: [completedBlock!],
+    })
+    expect(allCompletedPlan.selectedItems).toEqual([])
+    expect(allCompletedPlan.deferredItems).toEqual([])
+    expect(allCompletedPlan.plannedMinutes).toBe(0)
+    expect(allCompletedPlan.guiltFreeMessage).toMatch(/complete/i)
   })
 })

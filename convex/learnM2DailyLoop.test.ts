@@ -2536,4 +2536,97 @@ describe('Stage B security, lineage & per-week cap regressions', () => {
       expect(combined).not.toContain(forbidden)
     }
   })
+
+  test('PR #909 Fix 2: completed sessions stay in weekly capacity accounting while registered computeCrossSubjectTimetable marks completion and selectDailyEnergyMode excludes them from actionable selection', async () => {
+    const t = convexTest(schema, modules)
+    const asA = t.withIdentity(USER_A)
+    const subjA = await seedSubjectGraph(t, USER_A, {
+      title: 'Applied Probability',
+      objectiveTitle: 'Bayes posterior updating',
+      sessionStatus: 'completed',
+      sessionStartAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 9, 30, 0),
+      placementKind: 'retained_review',
+    })
+    const subjB = await seedSubjectGraph(t, USER_A, {
+      title: 'Distributed Systems',
+      objectiveTitle: 'Raft log replication',
+      sessionStatus: 'ready',
+      sessionStartAt: Date.UTC(2026, 11, 14, 10, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 10, 25, 0),
+      placementKind: 'learning',
+    })
+
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: subjA.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 30,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: subjB.learningVoidId,
+      lifecycle: 'active',
+      priority: 'medium',
+      targetWeeklyMinutes: 25,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 60,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+
+    const tt = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: Date.UTC(2026, 11, 14, 8, 30, 0),
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    expect(tt.enabled).toBe(true)
+    if (!tt.enabled) return
+
+    const doneBlock = tt.timetable.blocks.find(b => b.existingSessionId === String(subjA.studySessionId))
+    const openBlock = tt.timetable.blocks.find(b => b.existingSessionId === String(subjB.studySessionId))
+    expect(doneBlock).toMatchObject({
+      existingSessionId: String(subjA.studySessionId),
+      existingSessionStatus: 'completed',
+      isCompleted: true,
+      durationMinutes: 30,
+    })
+    expect(openBlock).toMatchObject({
+      existingSessionId: String(subjB.studySessionId),
+      existingSessionStatus: 'ready',
+      durationMinutes: 25,
+    })
+    expect(openBlock?.isCompleted).toBeUndefined()
+    // Weekly capacity still accounts for the 30m completed session + 25m open session (55m / 60m cap -> 5m remaining, 0 new blocks).
+    expect(tt.timetable.allocatedMinutes).toBe(55)
+    expect(tt.timetable.remainingCapacityMinutes).toBe(5)
+    expect(tt.timetable.blocks.filter(b => !b.existingSessionId)).toHaveLength(0)
+
+    // Registered selectDailyEnergyMode excludes completed Subject A and selects open Subject B!
+    const energy = await asA.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, {
+      mode: 'standard_25',
+      localDate: '2026-12-14',
+      nowUtcMs: Date.UTC(2026, 11, 14, 8, 30, 0),
+    })
+    expect(energy.enabled).toBe(true)
+    if (!energy.enabled) return
+    expect(energy.dailyPlan.selectedItems.map(i => i.existingSessionId)).toEqual([String(subjB.studySessionId)])
+    expect(energy.dailyPlan.selectedItems.map(i => i.existingSessionId)).not.toContain(String(subjA.studySessionId))
+    expect(energy.dailyPlan.deferredItems.map(i => i.id)).not.toContain(`existing:${String(subjA.studySessionId)}`)
+
+    // Completing Subject B too leaves 0 actionable items and 0 deferred items in selectDailyEnergyMode.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(subjB.studySessionId, { status: 'completed' })
+    })
+    const allDoneEnergy = await asA.mutation(api.learnM2DailyLoop.selectDailyEnergyMode, {
+      mode: 'standard_25',
+      localDate: '2026-12-14',
+      nowUtcMs: Date.UTC(2026, 11, 14, 10, 30, 0),
+    })
+    expect(allDoneEnergy.enabled).toBe(true)
+    if (!allDoneEnergy.enabled) return
+    expect(allDoneEnergy.dailyPlan.selectedItems).toEqual([])
+    expect(allDoneEnergy.dailyPlan.deferredItems).toEqual([])
+    expect(allDoneEnergy.dailyPlan.plannedMinutes).toBe(0)
+  })
 })

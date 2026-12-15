@@ -608,4 +608,73 @@ describe('M2-B daily loop compile-time off-mode gate & contracts', () => {
     })
     expect(buildFeasibilityTradeoffOptions(impossibleFeasibility)).toEqual([])
   })
+
+  it('preserves existingSessionStatus and isCompleted in sanitizeTimetableResponse', () => {
+    const sanitized = sanitizeTimetableResponse({
+      enabled: true,
+      budgetConfigured: true,
+      inventoryTruncated: false,
+      timetable: {
+        version: 'learn-v2.m2-timetable.v1',
+        timezone: 'UTC',
+        windowStartLocalDate: '2026-12-14',
+        windowEndLocalDate: '2026-12-20',
+        effectiveWeeklyBudgetMinutes: 180,
+        allocatedMinutes: 55,
+        unallocatedMinutes: 0,
+        remainingCapacityMinutes: 125,
+        hasOverlaps: false,
+        hasNewOverlaps: false,
+        hasPersistedConflicts: false,
+        persistedConflictCount: 0,
+        persistedConflictSessionIds: [],
+        detectedExistingConflicts: 0,
+        inventoryTruncated: false,
+        subjectAllocations: [],
+        blocks: [
+          {
+            blockId: 'existing:sess_done',
+            learningVoidId: 'void_prob',
+            subjectTitle: 'Probability',
+            priority: 'high',
+            kind: 'retention_review',
+            isRetentionCritical: true,
+            startAt: Date.UTC(2026, 11, 14, 9, 0),
+            endAt: Date.UTC(2026, 11, 14, 9, 30),
+            durationMinutes: 30,
+            localDate: '2026-12-14',
+            offsetMinutes: 0,
+            existingSessionId: 'sess_done',
+            existingSessionStatus: 'completed',
+            isCompleted: true,
+          },
+          {
+            blockId: 'existing:sess_ready',
+            learningVoidId: 'void_ds',
+            subjectTitle: 'Distributed Systems',
+            priority: 'medium',
+            kind: 'learning',
+            isRetentionCritical: false,
+            startAt: Date.UTC(2026, 11, 14, 10, 0),
+            endAt: Date.UTC(2026, 11, 14, 10, 25),
+            durationMinutes: 25,
+            localDate: '2026-12-14',
+            offsetMinutes: 0,
+            existingSessionId: 'sess_ready',
+            existingSessionStatus: 'ready',
+          },
+        ],
+      },
+    })
+    expect(sanitized?.timetable.blocks[0]).toMatchObject({
+      existingSessionId: 'sess_done',
+      existingSessionStatus: 'completed',
+      isCompleted: true,
+    })
+    expect(sanitized?.timetable.blocks[1]).toMatchObject({
+      existingSessionId: 'sess_ready',
+      existingSessionStatus: 'ready',
+    })
+    expect(sanitized?.timetable.blocks[1]?.isCompleted).toBeUndefined()
+  })
 })

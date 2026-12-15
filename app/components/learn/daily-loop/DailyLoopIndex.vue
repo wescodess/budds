@@ -80,6 +80,9 @@ const budgetSummaryLine = computed(() => {
 const todayIndexSubtitle = computed(() => {
   if (!hasActiveSubjects.value) return '0 active subjects'
   const plan = props.activeEnergyPlan
+  if (plan && plan.selectedItems.length === 0 && plan.plannedMinutes === 0) {
+    return 'No open sessions remaining'
+  }
   if (props.activeEnergyMode === 'minimum_15') {
     const mins = plan?.plannedMinutes || M2_ENERGY_MODE_MINUTES.minimum_15
     return `Minimum Day · ${mins}m`

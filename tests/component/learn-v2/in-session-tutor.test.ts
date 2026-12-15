@@ -4201,4 +4201,82 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
 
     wrapper.unmount()
   })
+
+  it('PR #909 Fix 1: TodaySession excludes in-session tutor mounting while a native or canvas ready check is active and preserves learn-v2-start for native checks', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const baseCandidate = {
+      studySessionId: SESSION_ID,
+      sessionRevision: 1,
+      contentRevision: 1,
+      planRecordRevision: 1,
+      blueprintRecordRevision: 1,
+      objectiveTitle: 'Bayes’ Theorem',
+      capability: 'Conditional updating',
+      estimatedMinutes: 20,
+      scheduledStartAt: 0,
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 0, independent: 0, total: 1 },
+    }
+
+    // 1. Native ready check active (unstarted) -> tutor MUST NOT mount, and canonical [data-testid="learn-v2-start"] stays available!
+    const nativeUnstarted = await mountSuspended(TodaySession, {
+      props: {
+        candidate: baseCandidate,
+        nativeCheckActive: true,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    expect(nativeUnstarted.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    expect(nativeUnstarted.find('[data-testid="learn-v2-start"]').exists()).toBe(true)
+    expect(nativeUnstarted.find('[data-testid="learn-v2-session-locked"]').exists()).toBe(false)
+
+    // Flipping nativeCheckActive -> false mounts Margin Companion cleanly.
+    await nativeUnstarted.setProps({ nativeCheckActive: false })
+    await flushPromises()
+    expect(nativeUnstarted.find('[data-testid="margin-companion-workspace"]').exists()).toBe(true)
+    nativeUnstarted.unmount()
+
+    // 2. Native ready check active (already in_progress) -> tutor STILL MUST NOT mount!
+    const nativeStarted = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...baseCandidate, status: 'in_progress' },
+        nativeCheckActive: true,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    expect(nativeStarted.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    nativeStarted.unmount()
+
+    // 3. Canvas ready check (checkLock) active EVEN IF candidate.status === 'in_progress' (started === true) -> tutor MUST NOT mount!
+    const canvasCheckLock = {
+      version: 'learn-v2.today-check-pointer.v2' as const,
+      reference: 'canvas_ready_check_1',
+      state: 'ready' as const,
+      timing: 'this_session' as const,
+      destination: {
+        kind: 'canvas' as const,
+        threadId: 'thread_canvas_1' as never,
+        route: '/app/learn/void/thread_canvas_1?check=canvas_ready_check_1',
+      },
+    }
+    const canvasStarted = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...baseCandidate, status: 'in_progress' },
+        checkLock: canvasCheckLock,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    expect(canvasStarted.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    canvasStarted.unmount()
+  })
 })

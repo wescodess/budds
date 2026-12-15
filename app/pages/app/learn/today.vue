@@ -14,7 +14,13 @@ import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQue
 import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
-type TodayResult = ({ status: 'ready', learningVoidId?: string, sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown }, assessmentPurpose?: string, teachingProjection?: LearnTodayTeachingProjection | null, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
+type TodayAssessmentState = {
+  status?: string
+  assessmentOpportunityId?: string
+  phase?: string
+  submissionId?: string | null
+}
+type TodayResult = ({ status: 'ready', learningVoidId?: string, sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown, state?: TodayAssessmentState | null }, assessmentPurpose?: string, teachingProjection?: LearnTodayTeachingProjection | null, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
   checkPointers?: TodayCheckEnvelope
   admittedChecks?: FunctionReturnType<typeof api.learnV2Today.getToday>['admittedChecks']
   planRoute?: string
@@ -71,11 +77,63 @@ const liveCandidate = computed(() => {
   const admission = row.admittedChecks?.find(({ destination }) => destination.kind === 'today' && destination.studySessionId === row.sessionId)
   return { ...(row.learningVoidId ? { learningVoidId: row.learningVoidId } : {}), studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), ...(row.assessmentPurpose ? { assessmentPurpose: row.assessmentPurpose } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, teachingProjection: row.teachingProjection ?? null, progress: { retained: 0, independent: 0, total: 0 } }
 })
+const READY_NATIVE_CHECK_PHASES = new Set(['ready', 'test_open'])
+const DELAYED_ASSESSMENT_PURPOSES = new Set(['retained_transfer', 'measurement_delayed', 'measurement_cold'])
+const nativeCheckActive = computed(() => {
+  if (result.value?.status !== 'ready') return false
+  const row = result.value
+  if (
+    treatment.value
+    && row.treatmentAssessmentOpportunityId
+    && row.assessmentPurpose
+    && DELAYED_ASSESSMENT_PURPOSES.has(row.assessmentPurpose)
+  ) {
+    return true
+  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
+  const assessment = row.assessment
+  if (
+    assessment?.kind === 'check'
+    && !assessment.check
+    && assessment.state?.status === 'available'
+    && !assessment.state.submissionId
+    && typeof assessment.state.phase === 'string'
+    && READY_NATIVE_CHECK_PHASES.has(assessment.state.phase)
+  ) {
+    return true
+  }
+  return Boolean(
+    row.admittedChecks?.some(admission =>
+      admission.state === 'ready'
+      && admission.destination.kind === 'today'
+      && admission.destination.studySessionId === row.sessionId,
+    ),
+  )
+})
 const retainedCandidate = shallowRef<NonNullable<typeof liveCandidate.value> | null>(null)
-watch(liveCandidate, (value) => {
-  if (value && !sessionActive.value) retainedCandidate.value = value
+const retainedNativeCheckActive = ref(false)
+watch([liveCandidate, nativeCheckActive], ([value, active]) => {
+  if (value && !sessionActive.value) {
+    retainedCandidate.value = value
+    retainedNativeCheckActive.value = active
+  }
+  else if (
+    sessionActive.value
+    && value
+    && retainedCandidate.value
+    && value.studySessionId === retainedCandidate.value.studySessionId
+    && active
+  ) {
+    retainedNativeCheckActive.value = true
+  }
 }, { immediate: true })
 const candidate = computed(() => sessionActive.value ? retainedCandidate.value : liveCandidate.value)
+const effectiveNativeCheckActive = computed(() =>
+  sessionActive.value
+    ? (retainedNativeCheckActive.value
+      || (liveCandidate.value?.studySessionId === retainedCandidate.value?.studySessionId && nativeCheckActive.value))
+    : nativeCheckActive.value,
+)
 const checkPointers = computed(() => LEARN_MEASUREMENT_CAPABILITIES.responses ? result.value?.checkPointers ?? null : null)
 const listedPointers = computed(() => checkPointers.value ? [checkPointers.value] : [])
 const planPage = computed(() => result.value?.status === 'blocked' && planNotice.value && (planNotice.value.kind === 'capacity' || result.value.reason === 'today_candidate_limit') ? planNotice.value : null)
@@ -94,7 +152,7 @@ useTodayCheckPresentation({
   nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
 const hasBlockingTodayGate = computed(() =>
-  Boolean(planPage.value || result.value?.status === 'blocked' || checkLock.value),
+  Boolean(planPage.value || result.value?.status === 'blocked' || checkLock.value || nativeCheckActive.value),
 )
 const showDailyLoopDesk = computed(() =>
   Boolean(
@@ -108,8 +166,15 @@ const showDailyLoopDesk = computed(() =>
 function handleDailyLoopStartSession(payload: { learningVoidId?: string, studySessionId?: string, plannedMinutes: number }) {
   if (!LEARN_M2_DAILY_LOOP_ENTRY_ENABLED) return
   const current = candidate.value
-  const sessionMatches = !payload.studySessionId || (current !== null && current.studySessionId === payload.studySessionId)
-  const voidMatches = !payload.learningVoidId || (current !== null && current.learningVoidId === payload.learningVoidId)
+  const exactSessionMatch = Boolean(
+    current !== null
+    && payload.studySessionId
+    && current.studySessionId === payload.studySessionId,
+  )
+  const sessionMatches = !payload.studySessionId || exactSessionMatch
+  const voidMatches = !payload.learningVoidId
+    || (current !== null && current.learningVoidId === payload.learningVoidId)
+    || (exactSessionMatch && current !== null && current.learningVoidId === undefined)
   if (current && sessionMatches && voidMatches) {
     beginSession()
     return
@@ -129,7 +194,10 @@ function handleDailyLoopOpenSubjectPractice(learningVoidId: string) {
   void navigateTo(`/app/learn/${encodeURIComponent(trimmed)}`)
 }
 function beginSession() {
-  retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
+  if (!sessionActive.value) {
+    retainedCandidate.value = liveCandidate.value ?? retainedCandidate.value
+    retainedNativeCheckActive.value = liveCandidate.value ? nativeCheckActive.value : retainedNativeCheckActive.value
+  }
   sessionActive.value = true
 }
 function completeSession() {
@@ -138,6 +206,7 @@ function completeSession() {
 function leaveSession() {
   sessionActive.value = false
   retainedCandidate.value = null
+  retainedNativeCheckActive.value = false
   void navigateTo('/app/learn')
 }
 </script>
@@ -190,7 +259,7 @@ function leaveSession() {
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>
     </template>
     <template v-else-if="candidate">
-      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @leave="leaveSession" />
+      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @leave="leaveSession" />
       <div class="mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6">
         <LearnV2CalendarProjectionCard :study-session-id="candidate.studySessionId" :scheduled-start-at="candidate.scheduledStartAt" />
       </div>
