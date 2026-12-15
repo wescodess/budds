@@ -1143,6 +1143,7 @@
   "mounted:m3.mcpV1": null,
   "mounted:m3.oauthAuthorizationServerMetadata": null,
   "mounted:m3.oauthAuthorize": null,
+  "mounted:m3.oauthAuthorizeGet": null,
   "mounted:m3.oauthProtectedResourceMetadata": null,
   "mounted:m3.oauthRegister": null,
   "mounted:m3.oauthRevoke": null,

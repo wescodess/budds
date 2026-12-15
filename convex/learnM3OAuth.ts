@@ -29,6 +29,7 @@ import {
   isCanonicalOAuthIssuer,
   isCanonicalOAuthResource,
   isValidClientId,
+  isValidConsentOwnerDigest,
   isValidGrantId,
   isValidKeyedDigest,
   isValidPkceCodeChallenge,
@@ -42,6 +43,7 @@ import {
   M3_OAUTH_POLICY_VERSION,
   matchesRegisteredRedirectUri,
   parseAndValidateOAuthScopes,
+  timingSafeEqualStrings,
   verifyPkceS256,
 } from '../shared/learn-m3-oauth-mcp'
 import { isSafeHarnessText } from '../shared/learn-m3-harness-mcp'
@@ -53,6 +55,22 @@ export const m3OAuthClientProfileValidator = v.union(
 )
 
 const NON_DISCLOSING_DENIAL = 'Harness resource access denied'
+const CONSENT_OWNER_DIGEST_PREFIX = 'budds-m3-oauth-consent-owner:v1:'
+
+/**
+ * Pure deterministic owner digest for OAuth consent account continuity.
+ * Binds `GET /api/mcp/oauth/authorize` consent rendering to the exact learner
+ * who submits `POST /api/mcp/oauth/authorize` without exposing raw Convex `_id`s.
+ */
+export async function computeHarnessOAuthConsentOwnerDigest(userId: Id<'users'>): Promise<string> {
+  const payload = new TextEncoder().encode(`${CONSENT_OWNER_DIGEST_PREFIX}${String(userId)}`)
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', payload))
+  let hex = ''
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i]!.toString(16).padStart(2, '0')
+  }
+  return hex
+}
 
 function remoteMcpDisabledResponse() {
   return {
@@ -456,6 +474,108 @@ async function pruneOwnerStaleOAuthGrants(
 // Public Authenticated Browser Consent, Grant Listing & Rollback-Safe Revocation
 // ============================================================================
 
+export const getHarnessOAuthConsentContext = query({
+  args: {
+    clientId: v.string(),
+    redirectUri: v.string(),
+    requestedScopes: v.array(v.string()),
+    resource: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM3RemoteMcpEnabled()) return remoteMcpDisabledResponse()
+    await requireLearnV2QueryAccess(ctx)
+    const owner = await assertNonTombstonedHarnessOwner(ctx)
+
+    // Pre-DB syntax and canonical audience validation (G-02).
+    if (args.resource !== undefined && !isCanonicalOAuthResource(args.resource)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_target' as const,
+        errorDescription: 'Invalid OAuth resource audience',
+      }
+    }
+    if (!isValidClientId(args.clientId)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Invalid OAuth client_id',
+      }
+    }
+    const parsedScopes = parseAndValidateOAuthScopes(args.requestedScopes)
+    if (!parsedScopes.ok) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_scope' as const,
+        errorDescription: parsedScopes.error,
+      }
+    }
+
+    const clientRows = await ctx.db
+      .query('learnM3OAuthClients')
+      .withIndex('by_client_id', q => q.eq('clientId', args.clientId))
+      .take(2)
+    if (clientRows.length > 1) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Duplicate OAuth client authority records detected',
+      }
+    }
+    const client = clientRows[0]
+    if (!client || client.status !== 'active') {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_client' as const,
+        errorDescription: 'Unknown or inactive OAuth client',
+      }
+    }
+    if (!matchesRegisteredRedirectUri(client.profile, client.allowedRedirectUris, args.redirectUri)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_request' as const,
+        errorDescription: 'Redirect URI is not permitted for this OAuth client',
+      }
+    }
+    if (!areScopesSubset(parsedScopes.scopes, client.allowedScopes)) {
+      return {
+        enabled: true as const,
+        valid: false as const,
+        policyVersion: M3_OAUTH_POLICY_VERSION,
+        error: 'invalid_scope' as const,
+        errorDescription: 'Requested scopes exceed client allowed scopes',
+      }
+    }
+
+    const consentOwnerDigest = await computeHarnessOAuthConsentOwnerDigest(owner._id)
+
+    return {
+      enabled: true as const,
+      valid: true as const,
+      policyVersion: M3_OAUTH_POLICY_VERSION,
+      clientId: client.clientId,
+      displayName: client.displayName,
+      profile: client.profile,
+      redirectUri: args.redirectUri,
+      resource: M3_OAUTH_CANONICAL_RESOURCE,
+      issuer: M3_OAUTH_CANONICAL_ISSUER,
+      scopes: parsedScopes.scopes,
+      consentOwnerDigest,
+    }
+  },
+})
+
 export const createHarnessOAuthAuthorization = mutation({
   args: {
     responseType: v.string(),
@@ -468,12 +588,27 @@ export const createHarnessOAuthAuthorization = mutation({
     state: v.string(),
     requestedScopes: v.array(v.string()),
     sessionBinding: v.string(),
+    expectedConsentOwnerDigest: v.optional(v.string()),
     deviceLabel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     if (!isLearnM3RemoteMcpEnabled()) return remoteMcpDisabledResponse()
     await requireLearnV2MutationAccess(ctx)
     const owner = await assertNonTombstonedHarnessOwner(ctx)
+
+    // Pre-DB consent account continuity verification (fail-closed before any reads/writes).
+    if (args.expectedConsentOwnerDigest !== undefined) {
+      if (!isValidConsentOwnerDigest(args.expectedConsentOwnerDigest)) {
+        throw new M3HarnessAuthorityError('invalid_input', 'Invalid expectedConsentOwnerDigest')
+      }
+      const actualConsentOwnerDigest = await computeHarnessOAuthConsentOwnerDigest(owner._id)
+      if (!timingSafeEqualStrings(actualConsentOwnerDigest, args.expectedConsentOwnerDigest)) {
+        throw new M3HarnessAuthorityError(
+          'resource_access_denied',
+          'OAuth consent account mismatch: active session does not match the account that initiated consent',
+        )
+      }
+    }
 
     // Pre-DB protocol & PKCE validation (S256 ONLY, authorization_code ONLY).
     if (args.responseType !== 'code') {

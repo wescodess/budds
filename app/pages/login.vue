@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { SIGN_IN_REDIRECT_QUERY } from '#shared/learn-sign-in-destination'
+import { isLearnM3RemoteMcpEnabled } from '#shared/learn-m3-capabilities'
+import {
+  SIGN_IN_REDIRECT_QUERY,
+  validateMcpOAuthAuthorizeSignInDestination,
+} from '#shared/learn-sign-in-destination'
 import { resolveVoidSignInDestination } from '~/utils/learn-void-routes'
 
 definePageMeta({ layout: false })
@@ -20,7 +24,9 @@ type GoogleSocialSignIn = (options: {
 async function loginWithGoogle() {
   const hashStart = route.fullPath.indexOf('#')
   const inheritedHash = hashStart === -1 ? '' : route.fullPath.slice(hashStart)
-  const destination = resolveVoidSignInDestination(router, route.query[SIGN_IN_REDIRECT_QUERY], inheritedHash)
+  const rawRedirect = route.query[SIGN_IN_REDIRECT_QUERY]
+  const destination = resolveVoidSignInDestination(router, rawRedirect, inheritedHash)
+    ?? (isLearnM3RemoteMcpEnabled() ? validateMcpOAuthAuthorizeSignInDestination(rawRedirect) : undefined)
   const loginQuery = destination ? new URLSearchParams({ [SIGN_IN_REDIRECT_QUERY]: destination }) : undefined
   await (socialSignIn.execute as GoogleSocialSignIn)({
     provider: 'google',

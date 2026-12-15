@@ -536,6 +536,7 @@ learnM3McpTools
 
 learnM3OAuth
   createHarnessOAuthAuthorization [shared guard]: clientId -> identifier or key
+  getHarnessOAuthConsentContext [shared guard]: clientId -> identifier or key
   internalExchangeAuthorizationCode [shared guard]: clientId -> identifier or key
   internalRegisterOAuthClient [shared guard]
   internalRevokeByTokenDigest [shared guard]: clientId -> identifier or key

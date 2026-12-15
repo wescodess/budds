@@ -58,6 +58,9 @@
     "GET /.well-known/oauth-protected-resource": [
       "m3.oauthProtectedResourceMetadata"
     ],
+    "GET /api/mcp/oauth/authorize": [
+      "m3.oauthAuthorizeGet"
+    ],
     "POST /api/mcp/oauth/authorize": [
       "m3.oauthAuthorize"
     ],

@@ -12,7 +12,14 @@ vi.mock('@convex-vue/core', async (importOriginal) => ({
 }))
 vi.mock('~/pages/app/learn/void/[threadId].vue', () => ({ default: { render: () => null } }))
 
-const { execute } = vi.hoisted(() => ({ execute: vi.fn() }))
+const { execute, remoteMcpEnabled } = vi.hoisted(() => ({
+  execute: vi.fn(),
+  remoteMcpEnabled: { value: false },
+}))
+vi.mock('#shared/learn-m3-capabilities', async (importOriginal) => ({
+  ...await importOriginal<typeof import('#shared/learn-m3-capabilities')>(),
+  isLearnM3RemoteMcpEnabled: () => remoteMcpEnabled.value,
+}))
 const loggedIn = ref(false)
 const ready = ref(false)
 mockNuxtImport('useSignIn', () => () => ({ execute, status: ref('idle'), error: ref(null) }))
@@ -33,6 +40,7 @@ describe('signed-out Void links', () => {
   beforeEach(async () => {
     ready.value = false
     loggedIn.value = false
+    remoteMcpEnabled.value = false
     execute.mockReset()
     const router = useNuxtApp().$router
     await router.replace('/login')
@@ -198,6 +206,30 @@ describe('signed-out Void links', () => {
     `/login?redirect=${encodeURIComponent(v1Link)}`,
   ])('uses app home for %s', async (login) => {
     await signIn(login)
+    expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
+  })
+
+  it('preserves /api/mcp/oauth/authorize redirect on /login when remote MCP is enabled and fails closed when disabled or non-authorize', async () => {
+    const validAuthorize = '/api/mcp/oauth/authorize?client_id=m3cl_client_1234567890abcdef&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&response_type=code&scope=learn%3Aread&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_12345678&resource=https%3A%2F%2Fmcp.budds.app%2Fv1'
+    const encodedLogin = `/login?redirect=${encodeURIComponent(validAuthorize)}`
+
+    // Default off-mode: exact +0 parity (falls back to /app)
+    await signIn(encodedLogin)
+    expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
+
+    // Remote MCP enabled: preserves callbackURL and errorCallbackURL cleanly
+    execute.mockReset()
+    remoteMcpEnabled.value = true
+    await signIn(encodedLogin)
+    expect(execute).toHaveBeenCalledWith({
+      provider: 'google',
+      callbackURL: validAuthorize,
+      errorCallbackURL: `/login?${new URLSearchParams({ redirect: validAuthorize })}`,
+    })
+
+    // Non-authorize /api/... paths still fail closed to /app even when remote MCP is enabled
+    execute.mockReset()
+    await signIn(`/login?redirect=${encodeURIComponent('/api/mcp/oauth/token?client_id=m3cl_1')}`)
     expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
   })
 })

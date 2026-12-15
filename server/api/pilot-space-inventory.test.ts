@@ -1826,6 +1826,7 @@ const routes = {
   'api/learn/m3/byok/openrouter/start.post.ts': 'invokeConvexByokBridge',
   'api/learn/section-cache-payload.get.ts': 'api.courseSections.getOfflineCachePayloadDelivery',
   'api/learn/tutor.post.ts': 'api.learnM2Tutor.getSessionTutorContext',
+  'api/mcp/oauth/authorize.get.ts': 'api.learnM3OAuth.getHarnessOAuthConsentContext',
   'api/mcp/oauth/authorize.post.ts': 'api.learnM3OAuth.createHarnessOAuthAuthorization',
   'api/mcp/oauth/register.post.ts': 'invokeConvexM3Bridge',
   'api/mcp/oauth/revoke.post.ts': 'api.learnM3OAuth.revokeHarnessOAuthGrant',

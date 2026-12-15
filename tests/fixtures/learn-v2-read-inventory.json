@@ -405,6 +405,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM3OAuth.getHarnessOAuthConsentContext",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM3OAuth.listHarnessOAuthGrants",
     "handling": "summary_or_own_work"
   },

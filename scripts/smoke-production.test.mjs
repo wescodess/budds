@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { verifyWorkerBuildArtifacts } from './smoke-production.mjs'
 
 const fakePnpm = `#!/usr/bin/env node
 const { createServer } = require('node:http')
@@ -49,19 +50,42 @@ createServer((request, response) => {
 })
 `
 
+function createValidWorkerDist(targetDist) {
+  mkdirSync(join(targetDist, '_worker.js/chunks/nitro'), { recursive: true })
+  mkdirSync(join(targetDist, '_worker.js/chunks/routes/.well-known'), { recursive: true })
+  mkdirSync(join(targetDist, '_worker.js/chunks/routes/api/mcp/oauth'), { recursive: true })
+  writeFileSync(
+    join(targetDist, '_worker.js/index.js'),
+    'export { default } from "./chunks/nitro/nitro.mjs";\n',
+  )
+  writeFileSync(
+    join(targetDist, '_worker.js/chunks/nitro/nitro.mjs'),
+    [
+      'const lazyHandlers = {',
+      '  authServer: () => import("../routes/.well-known/oauth-authorization-server.get.mjs"),',
+      '  protectedResource: () => import("../routes/.well-known/oauth-protected-resource.get.mjs"),',
+      '  authorizeGet: () => import("../routes/api/mcp/oauth/authorize.get.mjs"),',
+      '};',
+      'export default lazyHandlers;',
+    ].join('\n'),
+  )
+  writeFileSync(join(targetDist, '_worker.js/chunks/routes/.well-known/oauth-authorization-server.get.mjs'), 'export default () => ({})\n')
+  writeFileSync(join(targetDist, '_worker.js/chunks/routes/.well-known/oauth-protected-resource.get.mjs'), 'export default () => ({})\n')
+  writeFileSync(join(targetDist, '_worker.js/chunks/routes/api/mcp/oauth/authorize.get.mjs'), 'export default () => ({})\n')
+}
+
 const root = mkdtempSync(join(tmpdir(), 'budds-smoke-fixture-'))
 const bin = join(root, 'bin')
 const dist = join(root, 'dist')
 mkdirSync(bin)
-mkdirSync(join(dist, '_worker.js'), { recursive: true })
-writeFileSync(join(dist, '_worker.js/index.js'), '')
+createValidWorkerDist(dist)
 writeFileSync(join(bin, 'pnpm'), fakePnpm)
 chmodSync(join(bin, 'pnpm'), 0o755)
 after(() => rmSync(root, { recursive: true, force: true }))
 
-async function smoke(scenario, env = {}) {
+async function smoke(scenario, env = {}, targetDist = dist) {
   const startedAt = Date.now()
-  const child = spawn(process.execPath, [fileURLToPath(new URL('./smoke-production.mjs', import.meta.url)), dist], {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./smoke-production.mjs', import.meta.url)), targetDist], {
     env: { ...process.env, ...env, FAKE_WRANGLER_SCENARIO: scenario, PATH: `${bin}${delimiter}${process.env.PATH}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -73,11 +97,48 @@ async function smoke(scenario, env = {}) {
   return { status, stdout, stderr, elapsed: Date.now() - startedAt }
 }
 
-describe('production smoke startup', { concurrency: true }, () => {
+describe('production smoke startup & build artifact integrity', { concurrency: true }, () => {
+  test('verifies all lazy _worker.js chunks including .well-known discovery modules exist on disk', async () => {
+    const result = await verifyWorkerBuildArtifacts(dist)
+    assert.equal(result.moduleCount, 5)
+    assert.equal(result.checkedReferences, 4)
+  })
+
+  test('fails closed before starting Wrangler when a .well-known discovery chunk is missing from dist/', async () => {
+    const brokenDist = mkdtempSync(join(tmpdir(), 'budds-smoke-broken-wellknown-'))
+    try {
+      createValidWorkerDist(brokenDist)
+      unlinkSync(join(brokenDist, '_worker.js/chunks/routes/.well-known/oauth-authorization-server.get.mjs'))
+      const result = await smoke('missing-redirect', {}, brokenDist)
+      assert.equal(result.status, 1)
+      assert.match(result.stderr, /oauth-authorization-server\.get\.mjs/)
+      assert.doesNotMatch(result.stderr, /fake wrangler booted/)
+    }
+    finally {
+      rmSync(brokenDist, { recursive: true, force: true })
+    }
+  })
+
+  test('fails closed when another lazy route chunk referenced by _worker.js is missing', async () => {
+    const brokenDist = mkdtempSync(join(tmpdir(), 'budds-smoke-broken-route-'))
+    try {
+      createValidWorkerDist(brokenDist)
+      unlinkSync(join(brokenDist, '_worker.js/chunks/routes/api/mcp/oauth/authorize.get.mjs'))
+      await assert.rejects(
+        () => verifyWorkerBuildArtifacts(brokenDist),
+        /authorize\.get\.mjs/,
+      )
+    }
+    finally {
+      rmSync(brokenDist, { recursive: true, force: true })
+    }
+  })
+
   test('a worker that loads after the request limit still passes', async () => {
     const result = await smoke('slow-start')
     assert.equal(result.status, 0, result.stderr)
     assert.ok(result.elapsed >= 16_000, `elapsed ${result.elapsed}`)
+    assert.match(result.stdout, /Production artifact integrity passed/)
     assert.match(result.stdout, /Production SSR passed: \/login/)
     assert.match(result.stdout, /Production SSR passed: \/privacy/)
     assert.match(result.stdout, /Production redirect passed: legacy adaptive entry HTTP 302 no-store/)

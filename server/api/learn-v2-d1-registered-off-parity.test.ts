@@ -180,6 +180,7 @@ const D1_NITRO_ROUTE_CLASSIFICATION: Readonly<Record<string, 'teaching_surface' 
   'api/learn/m3/byok/openrouter/start.post.ts': 'non_teaching',
   'api/learn/section-cache-payload.get.ts': 'teaching_surface',
   'api/learn/tutor.post.ts': 'teaching_surface',
+  'api/mcp/oauth/authorize.get.ts': 'non_teaching',
   'api/mcp/oauth/authorize.post.ts': 'non_teaching',
   'api/mcp/oauth/register.post.ts': 'non_teaching',
   'api/mcp/oauth/revoke.post.ts': 'non_teaching',

@@ -117,6 +117,7 @@
   "m3.mcpV1": null,
   "m3.oauthAuthorizationServerMetadata": null,
   "m3.oauthAuthorize": null,
+  "m3.oauthAuthorizeGet": null,
   "m3.oauthProtectedResourceMetadata": null,
   "m3.oauthRegister": null,
   "m3.oauthRevoke": null,

@@ -4,18 +4,28 @@ import { readConfiguredRuntimeValue } from './runtime-config'
 import {
   assertValidSigningSecret,
   computeKeyedPurposeDigest,
+  decodeBase64Url,
+  encodeBase64Url,
   isApprovedMcpOrigin,
+  isValidKeyedDigest,
   M3_OAUTH_BRIDGE_PATH,
   M3_OAUTH_BRIDGE_SIGNATURE_HEADER,
   M3_OAUTH_BRIDGE_TIMESTAMP_HEADER,
   M3_OAUTH_CANONICAL_ISSUER,
   M3_OAUTH_DIGEST_PURPOSES,
+  M3_OAUTH_LIFETIMES_MS,
   M3_OAUTH_LIMITS,
+  m3OAuthConsentTokenPayloadSchema,
+  parseAndValidateOAuthScopes,
   parseBoundedJsonBody,
   sanitizeOAuthLogOrError,
   signInternalBridgeRequest,
+  timingSafeEqualStrings,
+  type M3_OAUTH_CANONICAL_RESOURCE,
   type M3InternalBridgePayload,
+  type M3OAuthConsentTokenPayload,
   type M3OAuthDigestPurpose,
+  type M3OAuthScope,
 } from '../../shared/learn-m3-oauth-mcp'
 
 export interface M3TransportRuntimeLimits {
@@ -78,6 +88,7 @@ export function resetM3TransportStateForTests(): void {
 }
 
 export function applyM3NoStoreHeaders(event: H3Event): void {
+  if (typeof setResponseHeader !== 'function') return
   setResponseHeader(event, 'Cache-Control', 'no-store')
   setResponseHeader(event, 'Pragma', 'no-cache')
   setResponseHeader(event, 'X-Content-Type-Options', 'nosniff')
@@ -521,6 +532,28 @@ export async function readBoundedOAuthFormOrJsonBody(
   return { ok: true, data: parsed.data }
 }
 
+function readM3OAuthHmacKeyFromEnv():
+  | { readonly ok: true, readonly key: string }
+  | { readonly ok: false, readonly status: 503, readonly body: Record<string, string> } {
+  const hmacKey = readConfiguredRuntimeValue(undefined, 'M3_OAUTH_TOKEN_HMAC_KEY')
+  try {
+    return {
+      ok: true,
+      key: assertValidSigningSecret(hmacKey, 'M3_OAUTH_TOKEN_HMAC_KEY'),
+    }
+  }
+  catch {
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        error: 'server_error',
+        error_description: 'OAuth token signing service is not configured',
+      },
+    }
+  }
+}
+
 export async function computeM3TokenDigestFromEnv(
   purpose: M3OAuthDigestPurpose,
   rawToken: string,
@@ -528,10 +561,10 @@ export async function computeM3TokenDigestFromEnv(
   | { readonly ok: true, readonly digest: string }
   | { readonly ok: false, readonly status: 503, readonly body: Record<string, string> }
 > {
-  const hmacKey = readConfiguredRuntimeValue(undefined, 'M3_OAUTH_TOKEN_HMAC_KEY')
+  const keyResult = readM3OAuthHmacKeyFromEnv()
+  if (!keyResult.ok) return keyResult
   try {
-    const validKey = assertValidSigningSecret(hmacKey, 'M3_OAUTH_TOKEN_HMAC_KEY')
-    const digest = await computeKeyedPurposeDigest(validKey, purpose, rawToken)
+    const digest = await computeKeyedPurposeDigest(keyResult.key, purpose, rawToken)
     return { ok: true, digest }
   }
   catch {
@@ -544,6 +577,201 @@ export async function computeM3TokenDigestFromEnv(
       },
     }
   }
+}
+
+const CONSENT_TOKEN_PREFIX = 'm3ct_v1'
+const CONSENT_TOKEN_MAX_CLOCK_SKEW_MS = 30_000
+
+export interface M3OAuthConsentTokenIssueInput {
+  readonly ownerDigest: string
+  readonly clientId: string
+  readonly redirectUri: string
+  readonly resource: typeof M3_OAUTH_CANONICAL_RESOURCE
+  readonly issuer: typeof M3_OAUTH_CANONICAL_ISSUER
+  readonly codeChallenge: string
+  readonly codeChallengeMethod: 'S256'
+  readonly state: string
+  readonly scopes: readonly M3OAuthScope[]
+  readonly now?: number
+}
+
+export interface M3OAuthConsentTokenExpectedBinding {
+  readonly clientId: string
+  readonly redirectUri: string
+  readonly resource: string
+  readonly issuer: string
+  readonly codeChallenge: string
+  readonly codeChallengeMethod: 'S256'
+  readonly state: string
+  readonly scopes: readonly M3OAuthScope[]
+  readonly now?: number
+}
+
+function invalidConsentTokenResult(description: string): {
+  readonly ok: false
+  readonly status: 400
+  readonly body: Record<string, string>
+} {
+  return {
+    ok: false,
+    status: 400,
+    body: {
+      error: 'invalid_request',
+      error_description: description,
+    },
+  }
+}
+
+/**
+ * Issues a short-lived HMAC-SHA256 signed consent token binding `GET /api/mcp/oauth/authorize`
+ * rendering to the authenticated learner's `ownerDigest` and exact OAuth request parameters.
+ */
+export async function issueM3OAuthConsentToken(
+  input: M3OAuthConsentTokenIssueInput,
+): Promise<
+  | { readonly ok: true, readonly token: string, readonly payload: M3OAuthConsentTokenPayload }
+  | { readonly ok: false, readonly status: 400 | 503, readonly body: Record<string, string> }
+> {
+  const keyResult = readM3OAuthHmacKeyFromEnv()
+  if (!keyResult.ok) return keyResult
+
+  const normalizedScopes = parseAndValidateOAuthScopes(input.scopes)
+  if (!normalizedScopes.ok) {
+    return invalidConsentTokenResult(normalizedScopes.error)
+  }
+
+  const now = input.now ?? Date.now()
+  const parsedPayload = m3OAuthConsentTokenPayloadSchema.safeParse({
+    v: 1,
+    ownerDigest: input.ownerDigest,
+    clientId: input.clientId,
+    redirectUri: input.redirectUri,
+    resource: input.resource,
+    issuer: input.issuer,
+    codeChallenge: input.codeChallenge,
+    codeChallengeMethod: input.codeChallengeMethod,
+    state: input.state,
+    scopes: normalizedScopes.scopes,
+    iat: now,
+    exp: now + M3_OAUTH_LIFETIMES_MS.consentTokenTtlMs,
+  })
+  if (!parsedPayload.success) {
+    return invalidConsentTokenResult('Invalid OAuth consent token payload')
+  }
+
+  const encodedPayload = encodeBase64Url(new TextEncoder().encode(JSON.stringify(parsedPayload.data)))
+  const signature = await computeKeyedPurposeDigest(
+    keyResult.key,
+    M3_OAUTH_DIGEST_PURPOSES.consentToken,
+    encodedPayload,
+  )
+
+  return {
+    ok: true,
+    token: `${CONSENT_TOKEN_PREFIX}.${encodedPayload}.${signature}`,
+    payload: parsedPayload.data,
+  }
+}
+
+/**
+ * Verifies a server-issued `consent_token` signature (constant-time, MAC-before-parse),
+ * expiry window, and exact parameter equality against the submitted POST consent request.
+ */
+export async function verifyM3OAuthConsentToken(
+  rawToken: string,
+  expected: M3OAuthConsentTokenExpectedBinding,
+): Promise<
+  | { readonly ok: true, readonly payload: M3OAuthConsentTokenPayload }
+  | { readonly ok: false, readonly status: 400 | 503, readonly body: Record<string, string> }
+> {
+  const keyResult = readM3OAuthHmacKeyFromEnv()
+  if (!keyResult.ok) return keyResult
+
+  if (typeof rawToken !== 'string' || rawToken.length === 0) {
+    return invalidConsentTokenResult('Missing OAuth consent token')
+  }
+
+  const parts = rawToken.split('.')
+  if (parts.length !== 3) {
+    return invalidConsentTokenResult('Malformed OAuth consent token')
+  }
+  const [prefix, encodedPayload, signature] = parts
+  if (
+    prefix !== CONSENT_TOKEN_PREFIX
+    || !encodedPayload
+    || encodedPayload.length < 16
+    || encodedPayload.length > 2_048
+    || !signature
+    || !isValidKeyedDigest(signature)
+  ) {
+    return invalidConsentTokenResult('Malformed OAuth consent token')
+  }
+
+  // Constant-time MAC verification BEFORE decoding or parsing payload bytes.
+  const expectedSignature = await computeKeyedPurposeDigest(
+    keyResult.key,
+    M3_OAUTH_DIGEST_PURPOSES.consentToken,
+    encodedPayload,
+  )
+  if (!timingSafeEqualStrings(expectedSignature, signature)) {
+    return invalidConsentTokenResult('Invalid OAuth consent token signature')
+  }
+
+  const payloadBytes = decodeBase64Url(encodedPayload)
+  if (!payloadBytes) {
+    return invalidConsentTokenResult('Malformed OAuth consent token payload')
+  }
+
+  let rawPayload: unknown
+  try {
+    const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes)
+    rawPayload = JSON.parse(jsonText)
+  }
+  catch {
+    return invalidConsentTokenResult('Malformed OAuth consent token payload')
+  }
+
+  const parsedPayload = m3OAuthConsentTokenPayloadSchema.safeParse(rawPayload)
+  if (!parsedPayload.success) {
+    return invalidConsentTokenResult('Invalid OAuth consent token payload')
+  }
+
+  const payload = parsedPayload.data
+  const now = expected.now ?? Date.now()
+  if (
+    payload.exp <= payload.iat
+    || payload.exp - payload.iat > M3_OAUTH_LIFETIMES_MS.consentTokenTtlMs
+    || payload.iat > now + CONSENT_TOKEN_MAX_CLOCK_SKEW_MS
+  ) {
+    return invalidConsentTokenResult('Invalid OAuth consent token lifetime')
+  }
+  if (now >= payload.exp) {
+    return invalidConsentTokenResult('OAuth consent token has expired; please restart authorization')
+  }
+
+  const normalizedPayloadScopes = parseAndValidateOAuthScopes(payload.scopes)
+  const normalizedExpectedScopes = parseAndValidateOAuthScopes(expected.scopes)
+  if (!normalizedPayloadScopes.ok || !normalizedExpectedScopes.ok) {
+    return invalidConsentTokenResult('OAuth consent token scope mismatch')
+  }
+
+  const scopesMatch = normalizedPayloadScopes.scopes.length === normalizedExpectedScopes.scopes.length
+    && normalizedPayloadScopes.scopes.every((scope, index) => scope === normalizedExpectedScopes.scopes[index])
+
+  if (
+    payload.clientId !== expected.clientId
+    || payload.redirectUri !== expected.redirectUri
+    || payload.resource !== expected.resource
+    || payload.issuer !== expected.issuer
+    || payload.codeChallenge !== expected.codeChallenge
+    || payload.codeChallengeMethod !== expected.codeChallengeMethod
+    || payload.state !== expected.state
+    || !scopesMatch
+  ) {
+    return invalidConsentTokenResult('OAuth consent token does not match authorization request parameters')
+  }
+
+  return { ok: true, payload }
 }
 
 export function resolveM3ConvexBridgeSiteUrl(event: H3Event): string {
@@ -629,13 +857,18 @@ export async function invokeConvexM3Bridge(
 
     const responseText = await response.text()
     let parsedBody: unknown
-    try {
-      parsedBody = responseText ? JSON.parse(responseText) : {}
+    if ((response.status === 202 || response.status === 204) && responseText.length === 0) {
+      parsedBody = null
     }
-    catch {
-      parsedBody = {
-        error: 'server_error',
-        error_description: sanitizeOAuthLogOrError(responseText || 'Unexpected bridge response'),
+    else {
+      try {
+        parsedBody = responseText ? JSON.parse(responseText) : {}
+      }
+      catch {
+        parsedBody = {
+          error: 'server_error',
+          error_description: sanitizeOAuthLogOrError(responseText || 'Unexpected bridge response'),
+        }
       }
     }
 

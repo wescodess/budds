@@ -40,8 +40,10 @@ import {
 } from '../tests/fixtures/learn-m3-harness-conformance'
 import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
 import { LEARN_M3_HARNESS_COLLECTIONS } from '../shared/learn-m3-capabilities'
+import { MAX_PORTFOLIO_SUBJECTS } from '../shared/learn-m3-billing'
 import {
   BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+  M3_HARNESS_LIMITS,
   BUDDS_HARNESS_MCP_TOOLS,
   BUDDS_SEALED_TODAY_DEEP_LINK_BASE,
   M3_HARNESS_T2_REQUIRED_LABEL,
@@ -1613,13 +1615,13 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(offObserved.cost.documents).toBe(0)
     expect(offObserved.cost.writes).toBe(0)
 
-    // 2. Re-enable and verify .take(N + 1) overflow-sentinel fail-closed on learningVoids (> 24) and learnObjectiveSources (> 32)
+    // 2. Re-enable and verify .take(N + 1) overflow-sentinel fail-closed on learningVoids (> 64) and learnObjectiveSources (> 32)
     m3Flags.hasAny = true
     m3Flags.remoteMcp = true
 
     await t.run(async (ctx) => {
       const folder = (await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', fx.userId)).first())!
-      // Already have 2 voids; insert 23 more to hit maxOwnerVoids + 1 = 25
+      // Already have 2 voids; insert 63 more to hit maxOwnerVoids + 1 = 65
       for (let i = 0; i < M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerVoids - 1; i++) {
         await ctx.db.insert('learningVoids', {
           userId: fx.userId,
@@ -4479,5 +4481,146 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(masteryAfterWrongModel?.state).toBe('independent')
     expect(masteryAfterWrongModel?.readinessAttemptId).toBe(preservedReadinessAttemptId)
     expect(masteryAfterWrongModel?.nextReviewAt).toBe(preservedNextReviewAt)
+  })
+
+  test('[B3 Launch Gate] MCP portfolio ceiling aligns with MAX_PORTFOLIO_SUBJECTS (64): 24, 25, 32, 33, 64 succeed and 65 fails closed with HTTP 503', async () => {
+    expect(M3_HARNESS_LIMITS.maxActiveSubjects).toBe(MAX_PORTFOLIO_SUBJECTS)
+    expect(M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerVoids).toBe(MAX_PORTFOLIO_SUBJECTS)
+    expect(M3_MCP_TOOL_BOUNDED_LIMITS.maxOwnerPortfolioProfiles).toBe(MAX_PORTFOLIO_SUBJECTS)
+
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A)
+    const grant = await issueAccessTokenDigest(t, USER_A)
+
+    const folderId = await t.run(async (ctx) => {
+      const folder = (await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', fx.userId)).first())!
+      return folder._id
+    })
+
+    // Seed voids + portfolio profiles incrementally through boundary checkpoints: 24, 25, 32, 33, 64.
+    let currentCount = 2 // seedLearningWorld creates 2 active voids + 2 portfolio profiles
+    for (const targetCount of [24, 25, 32, 33, 64]) {
+      const toAdd = targetCount - currentCount
+      await t.run(async (ctx) => {
+        for (let i = 0; i < toAdd; i++) {
+          const idx = currentCount + i + 1
+          const voidId = await ctx.db.insert('learningVoids', {
+            userId: fx.userId,
+            folderId,
+            title: `Portfolio Subject ${idx}`,
+            status: 'active',
+            revision: 1,
+            createdAt: BASE_TIME + idx,
+            updatedAt: BASE_TIME + idx,
+          })
+          await ctx.db.insert('learnSubjectPortfolioProfiles', {
+            storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+            userId: fx.userId,
+            learningVoidId: voidId,
+            lifecycle: 'active',
+            priority: 'medium',
+            revision: 1,
+            createdAt: BASE_TIME + idx,
+            updatedAt: BASE_TIME + idx,
+          })
+        }
+      })
+      currentCount = targetCount
+
+      // Registered HTTP bridge `budds_start_day` MUST succeed and pass strict output validation at every boundary <= 64.
+      const startBridge = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {
+        energyMode: 'standard_25',
+      }, 2000 + targetCount)
+      expect(startBridge.status, `budds_start_day HTTP status at ${targetCount} subjects`).toBe(200)
+      const structured = (startBridge.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_start_day'] }).structuredContent
+      expect(structured.activeSubjects, `activeSubjects count at ${targetCount}`).toHaveLength(targetCount)
+
+      // Registered `budds_manage_subject` propose MUST also succeed at 24, 25, 32, 33, 64!
+      const proposeRes = await t.mutation(internal.learnM3McpTools.internalManageSubject, {
+        ownerUserId: fx.ownerId,
+        grantId: grant.grantId,
+        lane: 'remote_mcp',
+        input: {
+          idempotencyKey: `idem_b3_propose_${targetCount}_001`,
+          stage: 'propose',
+          action: 'set_priority',
+          learningVoidId: encodeM3ExternalId(String(fx.primaryVoidId)),
+          priority: 'high',
+        },
+      })
+      expect(proposeRes.ok, `budds_manage_subject propose at ${targetCount} subjects`).toBe(true)
+      if (proposeRes.ok && proposeRes.data.stage === 'propose') {
+        expect(proposeRes.data.feasibilityPreview.impactedSubjectIds).toHaveLength(targetCount)
+      }
+    }
+
+    // At 64 voids, attempting to enroll a 65th via `budds_manage_subject` confirm MUST fail cleanly with invalid_input (cap = 64).
+    const enrollProp = await t.mutation(internal.learnM3McpTools.internalManageSubject, {
+      ownerUserId: fx.ownerId,
+      grantId: grant.grantId,
+      lane: 'remote_mcp',
+      input: {
+        idempotencyKey: 'idem_b3_enroll65_prop_01',
+        stage: 'propose',
+        action: 'enroll_proposal',
+        subjectTitle: 'Subject 65 Over Ceiling',
+      },
+    })
+    expect(enrollProp.ok).toBe(true)
+    if (enrollProp.ok && enrollProp.data.stage === 'propose') {
+      const enrollConfirm = await t.mutation(internal.learnM3McpTools.internalManageSubject, {
+        ownerUserId: fx.ownerId,
+        grantId: grant.grantId,
+        lane: 'remote_mcp',
+        input: {
+          idempotencyKey: 'idem_b3_enroll65_conf_01',
+          stage: 'confirm',
+          action: 'enroll_proposal',
+          subjectTitle: 'Subject 65 Over Ceiling',
+          confirmationToken: enrollProp.data.confirmationToken,
+        },
+      })
+      expect(enrollConfirm).toMatchObject({
+        ok: false,
+        error: {
+          code: 'invalid_input',
+          message: 'Active subject limit (64) reached',
+        },
+      })
+    }
+
+    // Inserting a 65th portfolio profile alone (while voids = 64) triggers `.take(64 + 1)` overflow sentinel -> HTTP 503!
+    const extraProfileId = await t.run(async (ctx) => {
+      return await ctx.db.insert('learnSubjectPortfolioProfiles', {
+        storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+        userId: fx.userId,
+        learningVoidId: fx.primaryVoidId,
+        lifecycle: 'active',
+        priority: 'low',
+        revision: 1,
+        createdAt: BASE_TIME + 999,
+        updatedAt: BASE_TIME + 999,
+      })
+    })
+    const profileOverflow = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2100)
+    expect(profileOverflow.status).toBe(503)
+    expect(profileOverflow.body).toMatchObject({ error: 'bounded_query_overflow' })
+
+    // Remove the 65th profile and insert a 65th void -> `.take(64 + 1)` overflow sentinel triggers HTTP 503!
+    await t.run(async (ctx) => {
+      await ctx.db.delete(extraProfileId)
+      await ctx.db.insert('learningVoids', {
+        userId: fx.userId,
+        folderId,
+        title: 'Overflow Subject 65',
+        status: 'active',
+        revision: 1,
+        createdAt: BASE_TIME + 1000,
+        updatedAt: BASE_TIME + 1000,
+      })
+    })
+    const voidOverflow = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_start_day', {}, 2101)
+    expect(voidOverflow.status).toBe(503)
+    expect(voidOverflow.body).toMatchObject({ error: 'bounded_query_overflow' })
   })
 })

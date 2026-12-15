@@ -53,6 +53,7 @@ export const M3_OAUTH_APPROVED_REDIRECT_URIS = Object.freeze({
 
 export const M3_OAUTH_LIFETIMES_MS = Object.freeze({
   authCodeTtlMs: 60_000,
+  consentTokenTtlMs: 10 * 60_000,
   accessTokenTtlMs: 5 * 60_000,
   refreshTokenTtlMs: 7 * 24 * 60 * 60_000,
   grantAbsoluteTtlMs: 30 * 24 * 60 * 60_000,
@@ -95,11 +96,13 @@ export const M3_OAUTH_DIGEST_PURPOSES = Object.freeze({
   refreshToken: 'm3-oauth:refresh-token:v1',
   sessionBinding: 'm3-oauth:session-binding:v1',
   bridgeSignature: 'm3-oauth:bridge-sig:v1',
+  consentToken: 'm3-oauth:consent-token:v1',
 } as const)
 export type M3OAuthDigestPurpose = typeof M3_OAUTH_DIGEST_PURPOSES[keyof typeof M3_OAUTH_DIGEST_PURPOSES]
 
 export const M3_MCP_SUPPORTED_METHODS = Object.freeze([
   'initialize',
+  'notifications/initialized',
   'ping',
   'tools/list',
   'tools/call',
@@ -122,6 +125,9 @@ const SAFE_STATE_RE = /^[A-Za-z0-9._~-]{8,256}$/u
 const CLIENT_ID_RE = /^m3cl_[A-Za-z0-9_-]{16,96}$/u
 const GRANT_ID_RE = /^m3g_[A-Za-z0-9_-]{16,96}$/u
 const DIGEST_RE = /^hmacv1_[a-f0-9]{64}$/u
+const CONSENT_OWNER_DIGEST_RE = /^[a-f0-9]{64}$/u
+const CONSENT_TOKEN_RE = /^m3ct_v1\.[A-Za-z0-9_-]{16,2048}\.hmacv1_[a-f0-9]{64}$/u
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/u
 const OPAQUE_TOKEN_PREFIX_RE = /^(?:m3a|m3r|m3c|m3s)_[A-Za-z0-9_-]{16,128}$/u
 const ACCESS_TOKEN_PREFIX_RE = /^m3a_[A-Za-z0-9_-]{16,128}$/u
 
@@ -159,6 +165,27 @@ export function encodeBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
 }
 
+export function decodeBase64Url(encoded: string): Uint8Array | null {
+  if (typeof encoded !== 'string' || encoded.length === 0 || !BASE64URL_RE.test(encoded)) {
+    return null
+  }
+  const remainder = encoded.length % 4
+  if (remainder === 1) return null
+  const padded = remainder === 0 ? encoded : `${encoded}${'='.repeat(4 - remainder)}`
+  const base64 = padded.replace(/-/gu, '+').replace(/_/gu, '/')
+  try {
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+  }
+  catch {
+    return null
+  }
+}
+
 function bytesToHex(bytes: Uint8Array): string {
   let out = ''
   for (let i = 0; i < bytes.length; i++) {
@@ -189,6 +216,10 @@ export function assertValidSigningSecret(secret: string | undefined, label: stri
 
 export function isValidKeyedDigest(value: string): boolean {
   return DIGEST_RE.test(value)
+}
+
+export function isValidConsentOwnerDigest(value: string): boolean {
+  return CONSENT_OWNER_DIGEST_RE.test(value)
 }
 
 export function isValidClientId(value: string): boolean {
@@ -584,6 +615,87 @@ export const m3OAuthClientRegistrationRequestSchema = z.object({
 
 export type M3OAuthClientRegistrationRequest = z.infer<typeof m3OAuthClientRegistrationRequestSchema>
 
+export const m3OAuthAuthorizeQuerySchema = z.object({
+  response_type: z.literal('code'),
+  client_id: z.string().regex(CLIENT_ID_RE, 'Invalid client_id format'),
+  redirect_uri: safeBoundedString(1, M3_OAUTH_LIMITS.maxRedirectUriChars),
+  scope: safeBoundedString(1, 128),
+  code_challenge: z.string().regex(PKCE_S256_CHALLENGE_RE, 'code_challenge must be a valid S256 base64url digest'),
+  code_challenge_method: z.literal('S256'),
+  state: z.string().regex(SAFE_STATE_RE, 'state must be 8..256 URL-safe characters'),
+  resource: z.literal(M3_OAUTH_CANONICAL_RESOURCE).optional(),
+}).strict().superRefine((data, ctx) => {
+  const parsedScopes = parseAndValidateOAuthScopes(data.scope)
+  if (!parsedScopes.ok) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['scope'],
+      message: parsedScopes.error,
+    })
+  }
+  const matchesAnyApprovedProfile = M3_OAUTH_CLIENT_PROFILES.some(
+    profile => isApprovedOAuthRedirectUri(profile, data.redirect_uri),
+  )
+  if (!matchesAnyApprovedProfile) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['redirect_uri'],
+      message: 'redirect_uri is not an approved OAuth callback URL',
+    })
+  }
+})
+
+export type M3OAuthAuthorizeQuery = z.infer<typeof m3OAuthAuthorizeQuerySchema>
+
+/**
+ * Reconstructs a strictly first-party relative `/api/mcp/oauth/authorize?...`
+ * path exclusively from schema-validated OAuth 2.1 GET query parameters so
+ * unauthenticated `/login?redirect=...` redirects can never become open redirects.
+ */
+export function buildCanonicalRelativeOAuthAuthorizePath(params: M3OAuthAuthorizeQuery): string {
+  const parsedScopes = parseAndValidateOAuthScopes(params.scope)
+  const canonicalScope = parsedScopes.ok ? parsedScopes.scopes.join(' ') : params.scope.trim()
+  const search = new URLSearchParams()
+  search.set('response_type', params.response_type)
+  search.set('client_id', params.client_id)
+  search.set('redirect_uri', params.redirect_uri)
+  search.set('scope', canonicalScope)
+  search.set('code_challenge', params.code_challenge)
+  search.set('code_challenge_method', params.code_challenge_method)
+  search.set('state', params.state)
+  search.set('resource', params.resource ?? M3_OAUTH_CANONICAL_RESOURCE)
+  return `/api/mcp/oauth/authorize?${search.toString()}`
+}
+
+export function buildOAuthErrorRedirectUrl(
+  redirectUri: string,
+  error: 'access_denied',
+  state: string,
+): string {
+  const url = new URL(redirectUri)
+  url.searchParams.set('error', error)
+  url.searchParams.set('state', state)
+  url.searchParams.set('iss', M3_OAUTH_CANONICAL_ISSUER)
+  return url.toString()
+}
+
+export const m3OAuthConsentTokenPayloadSchema = z.object({
+  v: z.literal(1),
+  ownerDigest: z.string().regex(CONSENT_OWNER_DIGEST_RE, 'Invalid consent owner digest'),
+  clientId: z.string().regex(CLIENT_ID_RE, 'Invalid client_id format'),
+  redirectUri: safeBoundedString(1, M3_OAUTH_LIMITS.maxRedirectUriChars),
+  resource: z.literal(M3_OAUTH_CANONICAL_RESOURCE),
+  issuer: z.literal(M3_OAUTH_CANONICAL_ISSUER),
+  codeChallenge: z.string().regex(PKCE_S256_CHALLENGE_RE, 'code_challenge must be a valid S256 base64url digest'),
+  codeChallengeMethod: z.literal('S256'),
+  state: z.string().regex(SAFE_STATE_RE, 'state must be 8..256 URL-safe characters'),
+  scopes: z.array(m3OAuthScopeSchema).min(1).max(M3_OAUTH_SCOPES.length),
+  iat: z.number().int().finite(),
+  exp: z.number().int().finite(),
+}).strict()
+
+export type M3OAuthConsentTokenPayload = z.infer<typeof m3OAuthConsentTokenPayloadSchema>
+
 export const m3OAuthAuthorizeRequestSchema = z.object({
   response_type: z.literal('code'),
   client_id: z.string().regex(CLIENT_ID_RE, 'Invalid client_id format'),
@@ -595,6 +707,7 @@ export const m3OAuthAuthorizeRequestSchema = z.object({
   state: z.string().regex(SAFE_STATE_RE, 'state must be 8..256 URL-safe characters'),
   scope: safeBoundedString(1, 128),
   consent_approved: z.literal(true),
+  consent_token: z.string().regex(CONSENT_TOKEN_RE, 'Valid server-issued consent_token is required'),
   device_label: safeBoundedString(1, M3_OAUTH_LIMITS.maxDeviceLabelChars).optional(),
 }).strict().superRefine((data, ctx) => {
   const parsedScopes = parseAndValidateOAuthScopes(data.scope)
@@ -654,7 +767,25 @@ export const m3McpJsonRpcRequestSchema = z.object({
   id: m3McpJsonRpcIdSchema.optional(),
   method: z.enum(M3_MCP_SUPPORTED_METHODS),
   params: z.record(z.string(), z.unknown()).optional(),
-}).strict()
+}).strict().superRefine((data, ctx) => {
+  if (data.method === 'notifications/initialized') {
+    if (data.id !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['id'],
+        message: 'JSON-RPC notification "notifications/initialized" must omit id',
+      })
+    }
+    return
+  }
+  if (data.id === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id'],
+      message: `JSON-RPC request "${data.method}" requires an id`,
+    })
+  }
+})
 
 export type M3McpJsonRpcRequest = z.infer<typeof m3McpJsonRpcRequestSchema>
 
@@ -773,10 +904,12 @@ export function parseBoundedJsonBody(
 }
 
 const RAW_SECRET_REDACT_RE = /\b(?:m3a|m3r|m3c|m3s)_[A-Za-z0-9_-]{8,}\b/gu
+const CONSENT_TOKEN_REDACT_RE = /\bm3ct_v1\.[A-Za-z0-9_-]+\.hmacv1_[a-f0-9]+\b/gu
 const BEARER_HEADER_REDACT_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu
 
 export function sanitizeOAuthLogOrError(message: string): string {
   return message
+    .replace(CONSENT_TOKEN_REDACT_RE, '[redacted_m3_consent_token]')
     .replace(RAW_SECRET_REDACT_RE, '[redacted_m3_token]')
     .replace(BEARER_HEADER_REDACT_RE, 'Bearer [redacted]')
 }

@@ -288,7 +288,9 @@ export const M3_HARNESS_ERROR_CODES = Object.freeze([
 export type M3HarnessErrorCode = typeof M3_HARNESS_ERROR_CODES[number]
 
 export const M3_HARNESS_LIMITS = Object.freeze({
-  maxActiveSubjects: 24,
+  // Reconciled with `MAX_PORTFOLIO_SUBJECTS = 64` in `shared/learn-m3-billing.ts`
+  // and `convex/learnM2DailyLoop.ts` so paid tiers never fail early in MCP.
+  maxActiveSubjects: 64,
   maxExcerpts: 16,
   maxExcerptChars: 2_400,
   maxT2Scaffolds: 8,

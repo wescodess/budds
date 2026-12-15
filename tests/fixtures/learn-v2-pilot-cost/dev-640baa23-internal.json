@@ -978,6 +978,7 @@
   "learnM3McpTools:internalStartDay": null,
   "learnM3McpTools:internalSubmitAttempt": null,
   "learnM3OAuth:createHarnessOAuthAuthorization": null,
+  "learnM3OAuth:getHarnessOAuthConsentContext": null,
   "learnM3OAuth:internalExchangeAuthorizationCode": null,
   "learnM3OAuth:internalRegisterOAuthClient": null,
   "learnM3OAuth:internalRevokeByTokenDigest": null,

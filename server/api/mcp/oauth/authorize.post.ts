@@ -1,6 +1,7 @@
 import { api } from '../../../../convex/_generated/api'
 import { isLearnM3RemoteMcpEnabled } from '../../../../shared/learn-m3-capabilities'
 import {
+  M3_OAUTH_CANONICAL_ISSUER,
   M3_OAUTH_DIGEST_PURPOSES,
   m3OAuthAuthorizeRequestSchema,
   parseAndValidateOAuthScopes,
@@ -16,6 +17,7 @@ import {
   enforceM3RateLimit,
   extractClientIpKey,
   readBoundedJsonRequestBody,
+  verifyM3OAuthConsentToken,
 } from '../../../utils/m3-mcp-transport'
 import { definePilotRoute } from '../../../utils/pilot-space-route'
 
@@ -84,6 +86,24 @@ export default definePilotRoute(async (event) => {
     }
   }
 
+  // Verify short-lived HMAC-signed consent_token signature, expiry, and exact
+  // request-parameter binding BEFORE invoking Convex so tampered/replayed/expired
+  // tokens fail closed without touching the database.
+  const verifiedConsent = await verifyM3OAuthConsentToken(parsed.data.consent_token, {
+    clientId: parsed.data.client_id,
+    redirectUri: parsed.data.redirect_uri,
+    resource: parsed.data.resource,
+    issuer: parsed.data.issuer ?? M3_OAUTH_CANONICAL_ISSUER,
+    codeChallenge: parsed.data.code_challenge,
+    codeChallengeMethod: parsed.data.code_challenge_method,
+    state: parsed.data.state,
+    scopes: parsedScopes.scopes,
+  })
+  if (!verifiedConsent.ok) {
+    setResponseStatus(event, verifiedConsent.status)
+    return verifiedConsent.body
+  }
+
   // Hash the Better Auth Convex token BEFORE crossing the Convex mutation boundary
   // so raw session JWTs never appear in mutation args/traces and always stay bounded.
   const sessionBindingDigest = await computeM3TokenDigestFromEnv(
@@ -110,6 +130,7 @@ export default definePilotRoute(async (event) => {
       state: parsed.data.state,
       requestedScopes: parsedScopes.scopes,
       sessionBinding: sessionBindingDigest.digest,
+      expectedConsentOwnerDigest: verifiedConsent.payload.ownerDigest,
       ...(parsed.data.device_label !== undefined ? { deviceLabel: parsed.data.device_label } : {}),
     })
 
@@ -135,7 +156,8 @@ export default definePilotRoute(async (event) => {
     }
     const rawMessage = error instanceof Error ? error.message : 'Authorization consent failed'
     const sanitized = sanitizeOAuthLogOrError(rawMessage)
-    const status = /Learn V2 access denied|Account deletion/i.test(sanitized)
+    const isConsentAccountMismatch = /OAuth consent account mismatch/i.test(sanitized)
+    const status = isConsentAccountMismatch || /Learn V2 access denied|Account deletion/i.test(sanitized)
       ? 403
       : /Unknown or inactive|Redirect URI|scopes|state|PKCE|Invalid/i.test(sanitized)
         ? 400
@@ -143,7 +165,9 @@ export default definePilotRoute(async (event) => {
     setResponseStatus(event, status)
     return {
       error: status === 403 ? 'access_denied' : status === 400 ? 'invalid_request' : 'server_error',
-      error_description: sanitized,
+      error_description: isConsentAccountMismatch
+        ? 'Active Budds account does not match the account that initiated authorization. Please restart authorization.'
+        : sanitized,
     }
   }
   finally {
