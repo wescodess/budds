@@ -123,28 +123,28 @@ Each milestone is bounded, shippable, and gated by objective, measurable exit cr
 
 ---
 
-### Milestone M3 — The 4-Lane "Open Education Harness", Interactive Void Lab & Monetization Launch *(~4–5 Weeks)*
+### Milestone M3 — The Personal University 4-Lane "Open Education Harness" & Monetization Launch *(~4–5 Weeks)*
 
-**Goal:** Turn Budds into the flagship **Open Education Harness** where anyone can use open defaults *or* bring their own ChatGPT/Claude/API/local subscriptions, launch live interactive exploration labs, and turn on recurring revenue.
+**Goal:** Turn Budds into the flagship **Personal University 4-Lane Open Education Harness** where anyone can use open defaults *or* bring their own ChatGPT/Claude/API/local subscriptions, configure their harness in M3-B Settings, and turn on recurring revenue.
+
+> **Owner Scope Decision (`2026-12-14`, Option 1):** **Tier 3 Sandboxed "Void Lab" v1 (`sandbox.budds.app` iframe applets)** is **deferred out of Milestone M3** in favor of centering M3 cleanly on the **Personal University 4-Lane Open Education Harness** (Remote MCP `mcp.budds.app`, Local Companion `wescodess/budds-bridge`, BYOK & OpenRouter OAuth PKCE + M3-B Harness Settings, and M3-C Flagship Personal University Landing & Pricing + Billing + 10 Public CC-licensed OER Starter Tracks).
 
 **Deliverables:**
 1. **Shared Budds Harness MCP Server (`mcp.budds.app` — Lane 3):**
    - OAuth-authenticated Remote HTTPS MCP Server exposing the 8 frozen `budds.harness-mcp.v1` authoritative Convex Learn tools ([`budds-harness-mcp-and-local-bridge-spec.md`](../plans/budds-harness-mcp-and-local-bridge-spec.md), `shared/learn-m3-harness-mcp.ts`) for **ChatGPT (Apps/Connectors)** and **Claude (Remote MCP Connectors / Claude Desktop)** — zero CLI install, works on mobile/web, `$0` LLM COGS to Budds.
-2. **Budds Local Companion / ACP Bridge (`budds-bridge` — Lane 2, T3 Code Pattern):**
+2. **Budds Local Companion / ACP Bridge (`wescodess/budds-bridge` — Lane 2, T3 Code Pattern):**
    - Lightweight open-source (MIT) local bridge / desktop wrapper spawning the user's local authenticated CLI/ACP agents (`codex`, `claude`, `gemini`, `opencode`, `ollama`), injecting Budds MCP tools, syncing live to Convex, and enabling **local code-lab test verification** for technical tracks.
-3. **BYOK & OpenRouter OAuth PKCE (Lane 4):**
-   - 1-click OpenRouter OAuth PKCE + encrypted direct API keys (OpenAI/Anthropic/Gemini, reusing `server/utils/calendar-tokens.ts` AES-GCM pattern) selectable in Settings while keeping Convex authoritative for mastery & evidence.
-4. **Tier 3 Sandboxed "Void Lab" v1 (Free-Form Interactive Applets — `ADR-0010`):**
-   - Isolated separate-origin iframe host (`sandbox.budds.app`, `sandbox="allow-scripts"`, no `allow-same-origin`, strict CSP, zero auth/Convex write access) with automatic **Warm Focus CSS token injection**, **`T2 · Exploratory Simulation`** provenance badge (`ADR-0009`), one-click *"Tweak visual"* iteration, and a post-exploration `T0` transfer check bridge.
-   - Runs via code-capable open-weight models by default and unlocks frontier-quality simulations at `$0` Budds COGS on BYO Claude/ChatGPT/Local Companion lanes.
-5. **Flagship Repositioning & Billing (Stripe / Polar):**
+3. **BYOK & OpenRouter OAuth PKCE + M3-B Harness Settings (Lane 4):**
+   - 1-click OpenRouter OAuth PKCE + encrypted direct API keys (OpenAI/Anthropic/Gemini, reusing `server/utils/calendar-tokens.ts` AES-GCM pattern) selectable in M3-B Harness Settings while keeping Convex authoritative for mastery & evidence.
+4. **M3-C Flagship Personal University Landing & Pricing + Billing (Stripe / Polar) + 10 Public CC-Licensed OER Starter Tracks:**
    - Promote **Learn Anything ("Personal University")** as the primary Budds landing page & app front door (`/app/learn`), with Folders/Chat/Audio/Flashcards positioned as integrated harness surfaces.
    - Ship 3 initial tiers + metered top-ups: **Free ($0)**, **Harness Pro ($10/mo or $89/yr)**, **Studio ($22/mo or $199/yr)**.
-   - Ship **10 Flagship Public Starter Tracks** (curated CC-licensed OER paths: CS Foundations, Python, SQL & Data, Web Dev, Economics, Statistics, Linear Algebra, Technical Writing, Critical Thinking, System Design).
+   - Ship **10 Flagship Public CC-licensed OER Starter Tracks** (curated OER paths: CS Foundations, Python, SQL & Data, Web Dev, Economics, Statistics, Linear Algebra, Technical Writing, Critical Thinking, System Design).
+   - *Deferred out of M3 (`2026-12-14` Option 1):* **Tier 3 Sandboxed "Void Lab" v1 (`sandbox.budds.app` iframe applets, `ADR-0010`)** is deferred out of Milestone M3 to post-M3 / M4+ so M3 ships cleanly around the 4-lane Personal University Open Education Harness.
 
 **Measurable Exit Criteria:**
-- [ ] End-to-end verified sessions succeed across **all 4 AI lanes** (Open-Weight Default, Local Companion/ACP Bridge, Remote MCP in ChatGPT & Claude, BYOK/OpenRouter) with **identical Convex mastery & entailment authority**.
-- [ ] Tier 3 Void Lab passes separate-origin CSP & zero-state-write security verification, renders Warm Focus themed applets cleanly on desktop/mobile, and enforces the `T2` non-mastery boundary.
+- [ ] End-to-end verified sessions succeed across **all 4 AI lanes** (Open-Weight Default, Local Companion `wescodess/budds-bridge`, Remote MCP `mcp.budds.app` in ChatGPT & Claude, BYOK/OpenRouter) with **identical Convex mastery & entailment authority**.
+- [ ] **M3-B Harness Settings & M3-C Personal University Launch** pass end-to-end verification: BYOK AES-GCM encrypted keys & OpenRouter OAuth PKCE connect cleanly with Convex authoritative, Stripe/Polar billing & entitlements gate Free / Harness Pro / Studio accurately, and all **10 Public CC-licensed OER Starter Tracks** launch cold-start sessions from the flagship Personal University landing & `/app/learn` front door *(Tier 3 Sandboxed "Void Lab" v1 deferred out of M3 per `2026-12-14` Option 1 scope decision)*.
 - [ ] **Gross margin ≥85%** on Harness Pro subscribers (blended LLM COGS ≤$0.80/mo; ~$0 for MCP/Local Bridge/BYOK users) and **≥70%** on Studio subscribers.
 - [ ] Public launch targets (first 60 days): **500+ active learners**, **≥5% Free → Paid conversion**, **≥30% of paid users actively connecting BYO-AI (MCP, Local Companion, or BYOK)**.
 
@@ -206,7 +206,7 @@ flowchart LR
     M0["M0: Finish Phase E (Active Thread)\n+ Parallel Open-Weight Bench & MCP Spec"]
     M1["M1: Phase G Empty-KB OER\n+ Folderless + Open-Weight Defaults\n+ Beta Launch on main"]
     M2["M2: Personal University OS\n+ Live Session Tutor + Multi-Subject\n+ Minimum Day & Weekly Review"]
-    M3["M3: 4-Lane Harness Launch\n+ Remote MCP + Local ACP Bridge\n+ Tier 3 Void Lab + Billing ($10/$22)"]
+    M3["M3: Personal University 4-Lane Harness\n+ Remote MCP + Local Companion (budds-bridge)\n+ BYOK/M3-B + M3-C Billing & 10 OER Tracks"]
     M4["M4: Multimodal Studio\n+ Tier 2 Micro-Labs (WASM/Plotter)\n+ Phase F Adaptive Activities"]
     M5["M5: Capstones & Portfolio Defense\n+ Creator Tracks + Teams ($29/seat)"]
 
