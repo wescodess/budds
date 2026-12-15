@@ -171,6 +171,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   let lastEnabled = false
   let lastLifecycle: MultimodalStudioLifecycle = 'disabled'
   let lastRatedCardId: string | null = null
+  let lastKnownDrillCardIds = new Set<string>()
 
   function stopPlayback(): void {
     if (playbackTimer !== null) {
@@ -201,6 +202,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     ratedCards.value = {}
     lastRatingNote.value = ''
     lastRatedCardId = null
+    lastKnownDrillCardIds = new Set()
   }
 
   function wipeAllClientState(): void {
@@ -463,13 +465,22 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       lastAppliedModeFingerprints.drill = ''
     }
     else if (projectedDrillDeck.value) {
-      // Synchronously prune any previously rated card omitted from the live projected drill deck
+      // Synchronously prune any previously known or rated card omitted from the live projected drill deck
       // (e.g., partial mid-session withdrawal while another mode is active or suppressed).
       const availableCardIds = new Set(projectedDrillDeck.value.cards.map(item => item.card.cardId))
+      let anyDeckCardRemoved = false
+      for (const prevCardId of lastKnownDrillCardIds) {
+        if (!availableCardIds.has(prevCardId)) {
+          anyDeckCardRemoved = true
+          break
+        }
+      }
+      lastKnownDrillCardIds = availableCardIds
+
+      let prunedAny = false
       const currentRatedEntries = Object.entries(ratedCards.value)
       if (currentRatedEntries.length > 0) {
         const retained: Record<string, MultimodalDrillRatedEvent> = {}
-        let prunedAny = false
         for (const [cardId, event] of currentRatedEntries) {
           if (availableCardIds.has(cardId)) {
             retained[cardId] = event
@@ -480,21 +491,20 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
         }
         if (prunedAny) {
           ratedCards.value = retained
-          lastRatingNote.value = ''
-          liveAnnouncement.value = ''
-          cardRevealed.value = false
-          if (cardIndex.value >= projectedDrillDeck.value.cards.length) {
-            cardIndex.value = 0
-          }
-          lastRatedCardId = lastRatedCardId !== null && availableCardIds.has(lastRatedCardId)
-            ? lastRatedCardId
-            : null
         }
       }
-      if (lastRatedCardId !== null && !availableCardIds.has(lastRatedCardId)) {
+
+      const lastRatedWithdrawn = lastRatedCardId !== null && !availableCardIds.has(lastRatedCardId)
+      if (prunedAny || anyDeckCardRemoved || lastRatedWithdrawn) {
         lastRatingNote.value = ''
         liveAnnouncement.value = ''
-        lastRatedCardId = null
+        cardRevealed.value = false
+        if (cardIndex.value >= projectedDrillDeck.value.cards.length) {
+          cardIndex.value = 0
+        }
+        if (lastRatedWithdrawn) {
+          lastRatedCardId = null
+        }
       }
     }
 
@@ -787,6 +797,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     }
     highlightedCitation.value = null
     citationsOpen.value = false
+    liveAnnouncement.value = ''
     activeMode.value = nextMode
     options.onModeChange?.(nextMode)
   }

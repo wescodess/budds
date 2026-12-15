@@ -987,6 +987,55 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(wrapperSuppressedSlides.vm.controller.ratedCards.value[slideCaseCard1.card.cardId]).toBeUndefined()
       expect(wrapperSuppressedSlides.vm.controller.lastRatingNote.value).toBe('')
       expect(wrapperSuppressedSlides.vm.controller.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['card-odds-form'])
+
+      // Case C: Unrated revealed card withdrawn while returning to an already-visited audio mode
+      const wrapperUnratedRevealed = mountFolio({
+        initialMode: 'audio',
+        audioLecture: buildSampleAudioLecture('T2'),
+        slideGuide: buildSampleSlideGuide('T2'),
+        drillItems: buildSampleDrillItems(),
+      })
+      await wrapperUnratedRevealed.get('[data-testid="multimodal-mode-drill"]').trigger('click')
+      const unratedCard1 = wrapperUnratedRevealed.vm.controller.activeDrillItem.value!
+      await wrapperUnratedRevealed.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      expect(wrapperUnratedRevealed.vm.controller.cardRevealed.value).toBe(true)
+      expect(wrapperUnratedRevealed.vm.controller.liveAnnouncement.value).toContain(unratedCard1.conceptLabel)
+
+      // Return to already-visited audio mode -> liveAnnouncement clears immediately
+      await wrapperUnratedRevealed.get('[data-testid="multimodal-mode-audio"]').trigger('click')
+      expect(wrapperUnratedRevealed.vm.controller.liveAnnouncement.value).toBe('')
+
+      // Withdraw Card 1's source while in audio mode -> cardRevealed resets synchronously
+      await wrapperUnratedRevealed.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_1] })
+      await nextTick()
+      expect(wrapperUnratedRevealed.vm.controller.cardRevealed.value).toBe(false)
+      expect(wrapperUnratedRevealed.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wrapperUnratedRevealed.get('[data-testid="multimodal-live-region"]').text()).not.toContain(unratedCard1.conceptLabel)
+
+      // Case D: Upcoming next card (Card 2) withdrawn while in already-visited audio mode -> cardIndex clamps cleanly
+      const wrapperNextCardWithdrawn = mountFolio({
+        initialMode: 'audio',
+        audioLecture: buildSampleAudioLecture('T2'),
+        slideGuide: buildSampleSlideGuide('T2'),
+        drillItems: buildSampleDrillItems(),
+      })
+      await wrapperNextCardWithdrawn.get('[data-testid="multimodal-mode-drill"]').trigger('click')
+      await wrapperNextCardWithdrawn.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapperNextCardWithdrawn.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      expect(wrapperNextCardWithdrawn.vm.controller.cardIndex.value).toBe(1)
+
+      await wrapperNextCardWithdrawn.get('[data-testid="multimodal-mode-audio"]').trigger('click')
+      expect(wrapperNextCardWithdrawn.vm.controller.liveAnnouncement.value).toBe('')
+
+      // Withdraw Card 2's source (SOURCE_URL_2) while Card 1 remains valid
+      await wrapperNextCardWithdrawn.setProps({ withdrawnCanonicalUrls: [SOURCE_URL_2] })
+      await nextTick()
+      expect(wrapperNextCardWithdrawn.vm.controller.cardIndex.value).toBe(0)
+      expect(wrapperNextCardWithdrawn.vm.controller.cardRevealed.value).toBe(false)
+      expect(wrapperNextCardWithdrawn.vm.controller.lastRatingNote.value).toBe('')
+      expect(wrapperNextCardWithdrawn.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wrapperNextCardWithdrawn.vm.controller.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['card-base-rate'])
+      expect(wrapperNextCardWithdrawn.get('[data-testid="multimodal-live-region"]').text()).not.toContain('Odds Form Updating')
     })
   })
 
