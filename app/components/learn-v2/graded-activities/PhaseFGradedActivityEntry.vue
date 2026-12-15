@@ -27,6 +27,7 @@ const props = withDefaults(defineProps<{
   deliveredOptions?: readonly PhaseFServerOptionInput[] | null
   client?: Partial<LearnPhaseFGradedActivityClient>
   pollIntervalMs?: number
+  maxScoringPolls?: number
 }>(), {
   responseSlotId: null,
   subjectTitle: 'Study session',
@@ -38,6 +39,7 @@ const props = withDefaults(defineProps<{
   deliveredOptions: null,
   client: undefined,
   pollIntervalMs: 2000,
+  maxScoringPolls: 30,
 })
 
 const emit = defineEmits<{
@@ -62,11 +64,17 @@ const controller = useLearnPhaseFGradedActivity({
   deliveredOptions: () => props.deliveredOptions,
   client: props.client,
   pollIntervalMs: props.pollIntervalMs,
+  maxScoringPolls: props.maxScoringPolls,
 })
 
 const resolvedActivityTitle = computed(() =>
   props.activityTitle.trim().length > 0 ? props.activityTitle : 'Graded activity',
 )
+
+function handleOpenReview(): void {
+  void controller.openGuidedReview()
+  emit('open-review')
+}
 
 defineExpose({ controller })
 </script>
@@ -97,6 +105,11 @@ defineExpose({ controller })
     :excluded-by-evidence="controller.responseWork.value?.excludedByEvidence === true"
     :retryable-scoring="controller.retryableScoring.value"
     :post-seal-feedback="controller.postSealFeedback.value"
+    :post-seal-lesson="controller.postSealLesson.value"
+    :feedback-suppressed-notice="controller.feedbackSuppressedNotice.value"
+    :lesson-suppressed-notice="controller.lessonSuppressedNotice.value"
+    :guided-review-open="controller.guidedReviewOpen.value"
+    :guided-review-loading="controller.guidedReviewLoading.value"
     :feedback-publishing="controller.feedbackPublishing.value"
     :expanded-citation-ref="controller.expandedCitationRef.value"
     :citation-states="controller.citationStates.value"
@@ -113,7 +126,7 @@ defineExpose({ controller })
     @toggle-citation="void controller.toggleCitation($event)"
     @retry-citation="void controller.retryCitation($event)"
     @continue-teaching="emit('continue-teaching')"
-    @open-review="emit('open-review')"
+    @open-review="handleOpenReview"
     @leave="emit('leave')"
   />
 </template>

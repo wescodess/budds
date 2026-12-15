@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useId } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import {
   BookOpen,
   ChevronRight,
@@ -15,6 +15,7 @@ import {
   type PhaseFNextStepCopy,
   type PhaseFOpportunityMode,
   type PhaseFPostSealFeedbackDto,
+  type PhaseFPostSealLessonDto,
   type PhaseFRetryableScoringState,
   type PhaseFSafeOutcomeDto,
 } from '~/utils/learn-phase-f-graded-activity'
@@ -28,6 +29,11 @@ const props = defineProps<{
   excludedByEvidence: boolean
   retryableScoring: PhaseFRetryableScoringState | null
   postSealFeedback: PhaseFPostSealFeedbackDto | null
+  postSealLesson: PhaseFPostSealLessonDto | null
+  feedbackSuppressedNotice: string | null
+  lessonSuppressedNotice: string | null
+  guidedReviewOpen: boolean
+  guidedReviewLoading: boolean
   feedbackPublishing: boolean
   expandedCitationRef: string | null
   citationStates: Record<string, PhaseFCitationLoadState>
@@ -49,7 +55,45 @@ const emit = defineEmits<{
 
 const uid = useId()
 const verdictHeadingRef = ref<HTMLHeadingElement | null>(null)
+const feedbackWithdrawnRef = ref<HTMLParagraphElement | null>(null)
+const guidedReviewHeadingRef = ref<HTMLHeadingElement | null>(null)
+const lessonWithdrawnRef = ref<HTMLParagraphElement | null>(null)
 const isTestOnly = computed(() => props.opportunityMode === 'test_only')
+
+let benchFocusEpoch = 0
+
+watch(
+  () => props.guidedReviewOpen,
+  async (open, wasOpen) => {
+    if (!open || wasOpen || isTestOnly.value) return
+    const epoch = ++benchFocusEpoch
+    await nextTick()
+    if (epoch !== benchFocusEpoch) return
+    guidedReviewHeadingRef.value?.focus()
+  },
+)
+
+watch(
+  () => props.feedbackSuppressedNotice,
+  async (notice, prev) => {
+    if (!notice || prev) return
+    const epoch = ++benchFocusEpoch
+    await nextTick()
+    if (epoch !== benchFocusEpoch) return
+    feedbackWithdrawnRef.value?.focus()
+  },
+)
+
+watch(
+  () => props.lessonSuppressedNotice,
+  async (notice, prev) => {
+    if (!notice || prev) return
+    const epoch = ++benchFocusEpoch
+    await nextTick()
+    if (epoch !== benchFocusEpoch) return
+    lessonWithdrawnRef.value?.focus()
+  },
+)
 
 const verdictCopy = computed(() => {
   if (props.verdictView === 'sealed_pending') {
@@ -122,9 +166,9 @@ const activeCitationState = computed<PhaseFCitationLoadState | null>(() => {
   return props.citationStates[props.expandedCitationRef] ?? { status: 'idle' }
 })
 
-function citationPanelId(sourceRef: string): string {
+function citationPanelId(sourceRef: string, scope: 'feedback' | 'lesson' = 'feedback'): string {
   const safe = sourceRef.replace(/[^A-Za-z0-9_-]/g, '-')
-  return `${uid}-source-${safe}`
+  return `${uid}-${scope}-source-${safe}`
 }
 
 function handleNextStepClick(): void {
@@ -138,7 +182,11 @@ function focusVerdictHeading(): void {
   verdictHeadingRef.value?.focus()
 }
 
-defineExpose({ focusVerdictHeading })
+function focusGuidedReviewHeading(): void {
+  guidedReviewHeadingRef.value?.focus()
+}
+
+defineExpose({ focusVerdictHeading, focusGuidedReviewHeading })
 </script>
 
 <template>
@@ -238,7 +286,7 @@ defineExpose({ focusVerdictHeading })
       @click="emit('retry-scoring')"
     >
       <RotateCw class="size-4 shrink-0" aria-hidden="true" />
-      <span>{{ props.retryingScore ? 'Checking result…' : 'Try scoring again' }}</span>
+      <span>{{ props.retryingScore ? 'Checking result…' : (props.retryableScoring?.ctaLabel ?? 'Try scoring again') }}</span>
     </button>
 
     <div
@@ -267,7 +315,7 @@ defineExpose({ focusVerdictHeading })
     </div>
 
     <div
-      v-if="props.verdictView === 'scored_result' && (props.postSealFeedback || props.feedbackPublishing)"
+      v-if="props.verdictView === 'scored_result' && (props.postSealFeedback || props.feedbackSuppressedNotice || props.feedbackPublishing)"
       data-testid="phase-f-feedback-pane"
       class="flex flex-col gap-2.5 border-t border-border pt-3.5"
     >
@@ -275,7 +323,24 @@ defineExpose({ focusVerdictHeading })
         Feedback on your answer<template v-if="props.postSealFeedback?.isWebUnverified"> · <span class="text-foreground">from the web, not yet verified</span></template>
       </p>
 
-      <template v-if="props.postSealFeedback && feedbackParts">
+      <div
+        v-if="props.feedbackSuppressedNotice"
+        data-testid="phase-f-feedback-withdrawn"
+        class="rounded-r-lg border-l-2 border-primary bg-background px-3 py-2.5"
+      >
+        <p
+          ref="feedbackWithdrawnRef"
+          data-testid="phase-f-citation-withdrawn"
+          role="status"
+          tabindex="-1"
+          class="flex items-start gap-2 rounded-sm text-[13px] leading-[1.55] text-foreground focus:outline-none"
+        >
+          <TriangleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <span>{{ props.feedbackSuppressedNotice }}</span>
+        </p>
+      </div>
+
+      <template v-else-if="props.postSealFeedback && feedbackParts">
         <p
           data-testid="phase-f-feedback-prose"
           class="break-words text-sm leading-[1.65] text-foreground"
@@ -404,6 +469,165 @@ defineExpose({ focusVerdictHeading })
         <span>Getting feedback on your answer.</span>
       </p>
     </div>
+
+    <section
+      v-if="!isTestOnly && props.verdictView === 'scored_result' && props.guidedReviewOpen"
+      data-testid="phase-f-guided-review"
+      aria-label="Guided review"
+      class="flex flex-col gap-3 border-t border-border pt-4"
+    >
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h3
+          ref="guidedReviewHeadingRef"
+          data-testid="phase-f-guided-review-heading"
+          tabindex="-1"
+          class="rounded-sm font-dm-sans text-base font-semibold text-foreground focus:outline-none"
+        >
+          Guided review
+        </h3>
+        <span
+          v-if="props.postSealLesson?.isWebUnverified"
+          class="font-inter text-xs font-medium text-muted-foreground"
+        >
+          From the web, not yet verified
+        </span>
+      </div>
+
+      <p
+        v-if="props.guidedReviewLoading"
+        data-testid="phase-f-guided-review-loading"
+        role="status"
+        class="flex items-center gap-2 text-[13px] leading-[1.5] text-foreground"
+      >
+        <LoaderCircle class="size-4 shrink-0 animate-spin text-[var(--learn-attention)] motion-reduce:animate-none" aria-hidden="true" />
+        <span>Loading guided review…</span>
+      </p>
+
+      <div
+        v-else-if="props.lessonSuppressedNotice"
+        data-testid="phase-f-lesson-withdrawn-wrap"
+        class="rounded-r-lg border-l-2 border-primary bg-background px-3 py-2.5"
+      >
+        <p
+          ref="lessonWithdrawnRef"
+          data-testid="phase-f-lesson-withdrawn"
+          role="status"
+          tabindex="-1"
+          class="flex items-start gap-2 rounded-sm text-[13px] leading-[1.55] text-foreground focus:outline-none"
+        >
+          <TriangleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <span>{{ props.lessonSuppressedNotice }}</span>
+        </p>
+      </div>
+
+      <template v-else-if="props.postSealLesson">
+        <p
+          v-for="(paragraph, pIndex) in props.postSealLesson.paragraphs"
+          :key="`lesson-p-${pIndex}`"
+          data-testid="phase-f-guided-review-paragraph"
+          class="break-words text-sm leading-[1.65] text-foreground"
+        >
+          {{ paragraph }}
+        </p>
+
+        <div
+          v-for="(cite, index) in props.postSealLesson.citations"
+          :key="`lesson-source-row-${cite.sourceRef}`"
+          class="flex flex-col gap-2"
+        >
+          <button
+            type="button"
+            :data-testid="`phase-f-lesson-source-toggle-${index + 1}`"
+            :disabled="props.controlsDisabled"
+            :aria-expanded="props.expandedCitationRef === cite.sourceRef ? 'true' : 'false'"
+            :aria-controls="citationPanelId(cite.sourceRef, 'lesson')"
+            class="inline-flex min-h-11 items-center gap-2 rounded-sm text-left text-[13px] font-medium text-foreground underline decoration-primary decoration-2 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:cursor-not-allowed disabled:opacity-50"
+            @click="emit('toggle-citation', cite.sourceRef)"
+          >
+            <span
+              aria-hidden="true"
+              class="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-lg bg-primary px-1.5 font-inter text-xs font-semibold text-primary-foreground no-underline"
+            >{{ index + 1 }}</span>
+            <span class="break-words">{{ cite.label }}</span>
+          </button>
+
+          <div
+            v-if="props.expandedCitationRef === cite.sourceRef && activeCitationState"
+            :id="citationPanelId(cite.sourceRef, 'lesson')"
+            data-testid="phase-f-lesson-citation-passage"
+            class="flex flex-col gap-2 rounded-r-lg border-l-2 border-primary bg-source-highlight px-3 py-2.5"
+          >
+            <p
+              v-if="activeCitationState.status === 'loading'"
+              role="status"
+              class="flex items-center gap-2 text-[13px] text-foreground"
+            >
+              <LoaderCircle class="size-4 shrink-0 animate-spin text-[var(--learn-attention)] motion-reduce:animate-none" aria-hidden="true" />
+              <span>Loading cited source…</span>
+            </p>
+
+            <template v-else-if="activeCitationState.status === 'available'">
+              <div
+                v-for="claim in activeCitationState.claims"
+                :key="claim.claimId"
+                class="flex flex-col gap-1"
+              >
+                <p class="break-words text-[13px] leading-[1.6] text-foreground">
+                  {{ claim.claimText }}
+                </p>
+                <p
+                  v-if="claim.locator"
+                  class="break-words font-inter text-xs font-medium text-muted-foreground"
+                >
+                  {{ claim.locator }}
+                </p>
+              </div>
+            </template>
+
+            <p
+              v-else-if="activeCitationState.status === 'withdrawn'"
+              data-testid="phase-f-citation-withdrawn"
+              role="status"
+              class="flex items-start gap-2 text-[13px] leading-[1.5] text-foreground"
+            >
+              <TriangleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+              <span>{{ activeCitationState.message }}</span>
+            </p>
+
+            <div
+              v-else-if="activeCitationState.status === 'retryable'"
+              data-testid="phase-f-citation-retryable"
+              role="status"
+              class="flex flex-col gap-2"
+            >
+              <p class="flex items-start gap-2 text-[13px] leading-[1.5] text-foreground">
+                <TriangleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+                <span>{{ activeCitationState.message }}</span>
+              </p>
+              <button
+                type="button"
+                data-testid="phase-f-citation-retry-button"
+                :disabled="props.controlsDisabled || !props.isOnline"
+                class="inline-flex min-h-11 self-start items-center gap-1.5 rounded-xl border border-input bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
+                @click="emit('retry-citation', cite.sourceRef)"
+              >
+                <RotateCw class="size-3.5 shrink-0" aria-hidden="true" />
+                <span>Try again</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <p
+        v-else
+        data-testid="phase-f-guided-review-unavailable"
+        role="status"
+        class="rounded-[10px] border border-border bg-background px-3 py-2.5 text-[13px] leading-[1.55] text-muted-foreground"
+      >
+        Guided review isn’t available for this check yet. Your sealed answer and feedback remain saved.
+      </p>
+    </section>
 
     <div
       v-if="props.verdictView === 'scored_result' && props.nextStepCopy"

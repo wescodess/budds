@@ -4,7 +4,7 @@ import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQue
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch, type Component } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch, type Component, type ComputedRef, type Ref } from 'vue'
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
@@ -155,7 +155,9 @@ const {
   inSessionTutorComponent?: Component | null
   phaseFGradedActivity?: {
     readonly enabled: boolean
+    readonly format: 'numeric' | 'single_choice'
     readonly assessmentOpportunityId: string
+    readonly responseSlotId?: string | null
     readonly opportunityMode: 'standard' | 'test_only'
     readonly subjectTitle?: string
     readonly sessionTitle?: string
@@ -172,6 +174,7 @@ const emit = defineEmits<{
   leave: []
   started: []
   completed: []
+  continueNext: []
   citationSelect: [payload: LearnRichCitationSelectPayload]
   deliveryChange: [report: LearnRichDeliveryReport]
 }>()
@@ -583,21 +586,6 @@ function isPrerequisiteRecoveryActive() {
 function isReplacementRecoveryActive() {
   return Boolean(replacementRecovery?.active && (slots['replacement-recovery'] || replacementRecovery.component))
 }
-const resolvedPhaseFGradedActivityEnabled = computed(() =>
-  phaseFGradedActivity ? phaseFGradedActivity.enabled : LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED,
-)
-const resolvedPhaseFGradedActivityComponent = computed<Component | null>(() =>
-  phaseFGradedActivity?.component ?? PhaseFGradedActivityEntry,
-)
-const showPhaseFGradedActivity = computed(() => Boolean(
-  resolvedPhaseFGradedActivityEnabled.value
-  && resolvedPhaseFGradedActivityComponent.value
-  && (phaseFGradedActivity?.assessmentOpportunityId ?? assessmentOpportunityId.value)
-  && !hasActiveCanvasCheck.value
-  && !isPrerequisiteRecoveryActive()
-  && !isReplacementRecoveryActive()
-  && !candidateNonPlayable.value,
-))
 const resolvedInSessionTutorEnabled = computed(() =>
   inSessionTutorEnabled !== null ? inSessionTutorEnabled : LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
 )
@@ -639,6 +627,85 @@ const phaseDPreApplicationFormativePending = computed(() => {
     || !isFormativeStageSatisfied(proj.stageState, 'practice')
   )
 })
+const phaseFCompletedOpportunityId: Ref<string | null> | null = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED
+  ? ref<string | null>(null)
+  : null
+if (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) {
+  watch(
+    () => phaseFGradedActivity?.assessmentOpportunityId ?? null,
+    (nextId, prevId) => {
+      if (nextId !== prevId && phaseFCompletedOpportunityId) {
+        phaseFCompletedOpportunityId.value = null
+      }
+    },
+  )
+}
+const resolvedPhaseFGradedActivityComponent: ComputedRef<Component | null> | null = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED
+  ? computed<Component | null>(() => phaseFGradedActivity?.component ?? PhaseFGradedActivityEntry)
+  : null
+const showPhaseFGradedActivity: ComputedRef<boolean> | null = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED
+  ? computed(() => {
+      if (!phaseFGradedActivity || !phaseFGradedActivity.enabled) return false
+      const oppId = phaseFGradedActivity.assessmentOpportunityId?.trim()
+      if (!oppId) return false
+      if (phaseFCompletedOpportunityId?.value === oppId) return false
+      if (phaseFGradedActivity.format === 'single_choice') {
+        const opts = phaseFGradedActivity.deliveredOptions
+        if (!Array.isArray(opts) || opts.length < 2) return false
+        const seen = new Set<string>()
+        for (const opt of opts) {
+          const id = typeof opt?.optionId === 'string' ? opt.optionId.trim() : ''
+          const text = typeof opt?.text === 'string' ? opt.text.trim() : ''
+          if (!id || !text || seen.has(id)) return false
+          seen.add(id)
+        }
+      }
+      else if (phaseFGradedActivity.format !== 'numeric') {
+        return false
+      }
+      return Boolean(
+        resolvedPhaseFGradedActivityComponent?.value
+        && !hasActiveCanvasCheck.value
+        && !isPrerequisiteRecoveryActive()
+        && !isReplacementRecoveryActive()
+        && !candidateNonPlayable.value
+        && !phaseDPreApplicationFormativePending.value,
+      )
+    })
+  : null
+function isPhaseFGradedActivityVisible() {
+  if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) return false
+  return Boolean(showPhaseFGradedActivity?.value && phaseFGradedActivity)
+}
+function resolvePhaseFEntryComponent() {
+  if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) return null
+  return resolvedPhaseFGradedActivityComponent?.value ?? null
+}
+function resolvePhaseFEntryProps() {
+  if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || !phaseFGradedActivity) return {}
+  return {
+    assessmentOpportunityId: phaseFGradedActivity.assessmentOpportunityId,
+    responseSlotId: phaseFGradedActivity.responseSlotId ?? null,
+    opportunityMode: phaseFGradedActivity.opportunityMode,
+    enabled: phaseFGradedActivity.enabled,
+    checkingAccess: checkingAccess.value,
+    subjectTitle: phaseFGradedActivity.subjectTitle ?? (candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session'),
+    sessionTitle: phaseFGradedActivity.sessionTitle ?? candidate.objectiveTitle,
+    activityTitle: phaseFGradedActivity.activityTitle ?? candidate.objectiveTitle,
+    stimulusTitle: phaseFGradedActivity.stimulusTitle,
+    nextTeachingTitle: phaseFGradedActivity.nextTeachingTitle ?? null,
+    nextTeachingDescription: phaseFGradedActivity.nextTeachingDescription ?? null,
+    deliveredOptions: phaseFGradedActivity.deliveredOptions ?? null,
+    client: phaseFGradedActivity.client,
+  }
+}
+function handlePhaseFContinueNext() {
+  if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) return
+  if (phaseFCompletedOpportunityId) {
+    phaseFCompletedOpportunityId.value = phaseFGradedActivity?.assessmentOpportunityId?.trim() || null
+  }
+  emit('continueNext')
+}
 const showInSessionTutor = computed(() => Boolean(
   resolvedInSessionTutorEnabled.value
   && resolvedInSessionTutorComponent.value
@@ -2235,23 +2302,11 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
 
 <template>
   <component
-    :is="resolvedPhaseFGradedActivityComponent"
-    v-if="showPhaseFGradedActivity"
-    :assessment-opportunity-id="phaseFGradedActivity?.assessmentOpportunityId ?? assessmentOpportunityId ?? ''"
-    :opportunity-mode="phaseFGradedActivity?.opportunityMode ?? (isLockedAssessmentPurpose ? 'test_only' : 'standard')"
-    :enabled="resolvedPhaseFGradedActivityEnabled"
-    :checking-access="checkingAccess"
-    :subject-title="phaseFGradedActivity?.subjectTitle ?? (candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session')"
-    :session-title="phaseFGradedActivity?.sessionTitle ?? candidate.objectiveTitle"
-    :activity-title="phaseFGradedActivity?.activityTitle ?? candidate.objectiveTitle"
-    :stimulus-title="phaseFGradedActivity?.stimulusTitle"
-    :next-teaching-title="phaseFGradedActivity?.nextTeachingTitle ?? null"
-    :next-teaching-description="phaseFGradedActivity?.nextTeachingDescription ?? null"
-    :delivered-options="phaseFGradedActivity?.deliveredOptions ?? null"
-    :client="phaseFGradedActivity?.client"
+    :is="resolvePhaseFEntryComponent()"
+    v-if="isPhaseFGradedActivityVisible()"
+    v-bind="resolvePhaseFEntryProps()"
     @leave="emit('leave')"
-    @continue-teaching="emit('completed')"
-    @open-review="emit('completed')"
+    @continue-teaching="handlePhaseFContinueNext"
   />
   <component
     :is="resolvedInSessionTutorComponent"

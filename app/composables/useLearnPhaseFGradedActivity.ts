@@ -12,6 +12,7 @@ import {
 import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import { api } from '#convex/api'
 import type { Id } from '~~/convex/_generated/dataModel'
+import type { LearnAssessmentPhase } from '#shared/learn-v2-delayed-check'
 import type { LearnResponsePayload, LearnResponseTarget } from '#shared/learn-v2-responses'
 import {
   buildAcceptResponseRequest,
@@ -26,6 +27,7 @@ import {
   clearAllPhaseFLocalDrafts,
   clearPhaseFLocalDraft,
   clearPhaseFLocalDraftsForOpportunity,
+  createDeterministicPhaseFScoreKey,
   createPhaseFAbortError,
   createPhaseFIdempotencyKey,
   formatSealedAnswerDisplay,
@@ -52,6 +54,7 @@ import {
   type PhaseFGradedActivityViewState,
   type PhaseFNextStepCopy,
   type PhaseFOpportunityMode,
+  type PhaseFPostSealLessonDto,
   type PhaseFPostSealTeachingDto,
   type PhaseFResponseWorkDto,
   type PhaseFRetryableScoringState,
@@ -60,6 +63,14 @@ import {
   type PhaseFServerOptionInput,
   type PhaseFSubmitFailureState,
 } from '~/utils/learn-phase-f-graded-activity'
+
+const RECONCILE_SCORE_PHASES = new Set<LearnAssessmentPhase>([
+  'submitted_sealed',
+  'scoring_pending',
+  'retryable_failure',
+  'scored_pass',
+  'scored_fail',
+])
 
 export interface LearnPhaseFGradedActivityClient {
   grantAssessmentDelivery: (args: {
@@ -252,8 +263,11 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
   let pollAttempts = 0
   let grantKeyRecord: { opportunityId: string, revision: number, key: string } | null = null
   let submitKeyRecord: { fingerprint: string, key: string } | null = null
-  let scoreKeyRecord: { submissionId: string, key: string } | null = null
   let currentDraftStorageKey: string | null = null
+  // Per-citation monotonic generation counters (G-01 / G-08): every collapse or expand
+  // increments the sourceRef's generation so late responses from collapsed/prior reads
+  // can never overwrite fresher state or render withdrawn passages.
+  const citationExpandGenerations = new Map<string, number>()
 
   // Reactive state — strictly allowlisted DTOs only (Learn Standard #20)
   const loading = ref(false)
@@ -284,10 +298,37 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
   const expandedCitationRef = ref<string | null>(null)
   const citationStates = ref<Record<string, PhaseFCitationLoadState>>({})
+  const feedbackSuppressedNotice = ref<string | null>(null)
+  const lessonSuppressedNotice = ref<string | null>(null)
+  const guidedReviewOpen = ref(false)
+  const guidedReviewLoading = ref(false)
   const liveAnnouncement = ref('')
 
   function isCurrentEpoch(epoch: number): boolean {
     return !disposed && epoch === controllerEpoch
+  }
+
+  function bumpCitationGeneration(sourceRef: string): number {
+    const next = (citationExpandGenerations.get(sourceRef) ?? 0) + 1
+    citationExpandGenerations.set(sourceRef, next)
+    return next
+  }
+
+  function isCurrentCitationExpand(epoch: number, sourceRef: string, generation: number): boolean {
+    return isCurrentEpoch(epoch) && citationExpandGenerations.get(sourceRef) === generation
+  }
+
+  function collapseCitation(sourceRef: string): void {
+    bumpCitationGeneration(sourceRef)
+    if (sourceRef in citationStates.value) {
+      const next = { ...citationStates.value }
+      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+      delete next[sourceRef]
+      citationStates.value = next
+    }
+    if (expandedCitationRef.value === sourceRef) {
+      expandedCitationRef.value = null
+    }
   }
 
   function clearPollTimer(): void {
@@ -334,7 +375,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     pollAttempts = 0
     grantKeyRecord = null
     submitKeyRecord = null
-    scoreKeyRecord = null
+    citationExpandGenerations.clear()
 
     loading.value = false
     busy.value = false
@@ -357,6 +398,10 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     retryableScoring.value = null
     expandedCitationRef.value = null
     citationStates.value = {}
+    feedbackSuppressedNotice.value = null
+    lessonSuppressedNotice.value = null
+    guidedReviewOpen.value = false
+    guidedReviewLoading.value = false
     unavailableReason.value = null
 
     if (mode === 'access_denied') {
@@ -383,7 +428,20 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
   const effectiveOutcome = computed<PhaseFSafeOutcomeDto | null>(() => {
     if (responseWork.value?.result) return responseWork.value.result
-    if (scoredOutcomeOverride.value) return scoredOutcomeOverride.value
+    if (scoredOutcomeOverride.value) {
+      if (
+        responseWork.value?.currentEligibility === 'excluded'
+        || responseWork.value?.validityStatus === 'excluded'
+        || assessmentState.value?.phase === 'invalid'
+      ) {
+        return Object.freeze({
+          outcome: 'excluded_result' as const,
+          feedbackCodes: Object.freeze(['excluded_result'] as const),
+          scoreCommittedAt: scoredOutcomeOverride.value.scoreCommittedAt,
+        })
+      }
+      return scoredOutcomeOverride.value
+    }
     if (assessmentState.value?.phase === 'invalid' && effectiveSubmissionId.value) {
       return Object.freeze({
         outcome: 'excluded_result' as const,
@@ -438,14 +496,26 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
   const postSealFeedback = computed(() => {
     if (!isSealed.value || !effectiveOutcome.value) return null
     if (effectiveOutcome.value.outcome === 'excluded_result') return null
+    if (feedbackSuppressedNotice.value) return null
     if (postSealTeaching.value?.status !== 'available') return null
     return postSealTeaching.value.feedback
+  })
+
+  const postSealLesson = computed<PhaseFPostSealLessonDto | null>(() => {
+    // Strictly standard mode only — never disclose guided lesson in test_only mode.
+    if (opportunityMode.value === 'test_only') return null
+    if (!isSealed.value || !effectiveOutcome.value) return null
+    if (effectiveOutcome.value.outcome === 'excluded_result') return null
+    if (lessonSuppressedNotice.value) return null
+    if (postSealTeaching.value?.status !== 'available') return null
+    return postSealTeaching.value.lesson
   })
 
   const feedbackPublishing = computed(() =>
     isSealed.value
     && effectiveOutcome.value !== null
     && effectiveOutcome.value.outcome !== 'excluded_result'
+    && !feedbackSuppressedNotice.value
     && postSealTeaching.value?.status === 'available'
     && postSealTeaching.value.feedback === null
     && postSealTeaching.value.feedbackAvailability === 'feedback_publishing',
@@ -453,13 +523,27 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
   const nextStepCopy = computed<PhaseFNextStepCopy | null>(() => {
     if (!effectiveOutcome.value) return null
-    return resolvePhaseFNextStepCopy({
+    const base = resolvePhaseFNextStepCopy({
       mode: opportunityMode.value,
       outcome: effectiveOutcome.value.outcome,
       subjectTitle: subjectTitle.value,
       nextTeachingTitle: toValue(options.nextTeachingTitle),
       nextTeachingDescription: toValue(options.nextTeachingDescription),
     })
+    if (
+      opportunityMode.value === 'standard'
+      && guidedReviewOpen.value
+      && base.actionKind === 'open_review'
+    ) {
+      return Object.freeze({
+        caption: 'After guided review',
+        title: 'Continue today’s session',
+        description: `Move on to the next part of your ${subjectTitle.value} study plan when you’re ready.`,
+        ctaLabel: 'Continue to next part',
+        actionKind: 'continue_teaching' as const,
+      })
+    }
+    return base
   })
 
   const unavailableCopy = computed(() => resolveUnavailableCopy(unavailableReason.value))
@@ -544,6 +628,16 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         wipeHydratedState('access_denied', 'disabled')
         return
       }
+      if (projected.status === 'available' && (feedbackSuppressedNotice.value || lessonSuppressedNotice.value)) {
+        const nextLesson = lessonSuppressedNotice.value ? null : projected.lesson
+        postSealTeaching.value = Object.freeze({
+          ...projected,
+          feedback: feedbackSuppressedNotice.value ? null : projected.feedback,
+          lesson: nextLesson,
+          hasLesson: nextLesson !== null,
+        })
+        return
+      }
       postSealTeaching.value = projected
     }
     catch (cause) {
@@ -556,16 +650,180 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
   function scheduleScoringPoll(epoch: number): void {
     clearPollTimer()
-    if (!isCurrentEpoch(epoch) || !isOnline.value || pollAttempts >= maxScoringPolls) return
+    if (!isCurrentEpoch(epoch) || !isSealed.value || effectiveOutcome.value || retryableScoring.value) return
+    if (pollAttempts >= maxScoringPolls) {
+      retryableScoring.value = {
+        kind: 'polling_exhausted',
+        title: 'Still waiting on your result',
+        detail: 'Your sealed answer is safe on the server, but scoring is taking longer than expected. Check again when you’re ready.',
+        ctaLabel: 'Check result again',
+      }
+      announce('Scoring is taking longer than expected. Use Check result again to refresh your result.')
+      return
+    }
+    if (!isOnline.value) {
+      retryableScoring.value = {
+        kind: 'network',
+        title: 'You’re offline',
+        detail: 'Your sealed answer is safe on the server. Check your result again once you’re back online.',
+        ctaLabel: 'Check result again',
+      }
+      return
+    }
     pollTimer = setTimeout(() => {
       pollTimer = null
-      if (!isCurrentEpoch(epoch) || !isOnline.value || !isSealed.value || effectiveOutcome.value || retryableScoring.value) return
+      if (!isCurrentEpoch(epoch) || !isSealed.value || effectiveOutcome.value || retryableScoring.value) return
+      if (!isOnline.value) {
+        retryableScoring.value = {
+          kind: 'network',
+          title: 'You’re offline',
+          detail: 'Your sealed answer is safe on the server. Check your result again once you’re back online.',
+          ctaLabel: 'Check result again',
+        }
+        return
+      }
       pollAttempts += 1
-      void reconcileSealedState(epoch)
+      void reconcileSealedState(epoch, { allowScoreReconcile: true })
     }, pollIntervalMs)
   }
 
-  async function reconcileSealedState(epoch: number): Promise<void> {
+  type ScoreExecutionStatus =
+    | 'scored'
+    | 'invalid'
+    | 'scoring_pending'
+    | 'retryable_failure'
+    | 'reconciliation_required'
+    | 'unavailable'
+    | 'disabled'
+    | 'aborted'
+    | 'error'
+
+  async function executeScoring(
+    submissionId: string,
+    epoch: number,
+    execOptions: { readonly reconcileAfter: boolean } = { reconcileAfter: true },
+  ): Promise<ScoreExecutionStatus> {
+    if (!isCurrentEpoch(epoch)) return 'aborted'
+    if (!isOnline.value) {
+      retryableScoring.value = {
+        kind: 'network',
+        title: 'You’re offline',
+        detail: 'Your sealed answer is safe on the server. Check your result again once you’re back online.',
+        ctaLabel: 'Check result again',
+      }
+      return 'error'
+    }
+    if (!client.scoreSubmission) {
+      if (execOptions.reconcileAfter) {
+        await reconcileSealedState(epoch, { allowScoreReconcile: false })
+      }
+      return 'unavailable'
+    }
+
+    const reqBuilt = buildScoreSubmissionRequest({
+      submissionId,
+      idempotencyKey: createDeterministicPhaseFScoreKey(submissionId),
+    })
+    if (!reqBuilt.ok) return 'unavailable'
+
+    try {
+      const rawScore = await client.scoreSubmission(reqBuilt.request)
+      if (!isCurrentEpoch(epoch)) return 'aborted'
+      if (rawScore && typeof rawScore === 'object' && 'status' in rawScore) {
+        const status = (rawScore as { status?: unknown }).status
+        if (status === 'disabled') {
+          wipeHydratedState('access_denied', 'disabled')
+          return 'disabled'
+        }
+        if (status === 'scored' && 'result' in rawScore) {
+          const safe = projectSafeOutcomeDto((rawScore as { result?: unknown }).result, {
+            phase: assessmentState.value?.phase,
+            currentEligibility: responseWork.value?.currentEligibility,
+            validityStatus: responseWork.value?.validityStatus,
+          })
+          if (safe) {
+            scoredOutcomeOverride.value = safe
+            retryableScoring.value = null
+            clearPollTimer()
+            if (execOptions.reconcileAfter) {
+              await reconcileSealedState(epoch, { allowScoreReconcile: false })
+              if (!isCurrentEpoch(epoch)) return 'aborted'
+            }
+            announce(safe.outcome === 'pass' ? 'Result received: Passed.' : 'Result received.')
+            return 'scored'
+          }
+        }
+        if (status === 'scoring_pending') {
+          retryableScoring.value = null
+          if (execOptions.reconcileAfter) {
+            await reconcileSealedState(epoch, { allowScoreReconcile: false })
+            if (!isCurrentEpoch(epoch)) return 'aborted'
+          }
+          return 'scoring_pending'
+        }
+        if (status === 'retryable_failure') {
+          clearPollTimer()
+          retryableScoring.value = {
+            kind: 'retryable_failure',
+            title: 'Scoring didn’t finish',
+            detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
+            ctaLabel: 'Try scoring again',
+          }
+          announce('Scoring did not finish. Your sealed answer is safe on the server.')
+          return 'retryable_failure'
+        }
+        if (status === 'reconciliation_required') {
+          clearPollTimer()
+          retryableScoring.value = {
+            kind: 'reconciliation_required',
+            title: 'We couldn’t confirm your result yet',
+            detail: 'Budds won’t guess. Your sealed answer is safe on the server — try checking again.',
+            ctaLabel: 'Check result again',
+          }
+          announce('Could not confirm your result yet. Your sealed answer is safe on the server.')
+          return 'reconciliation_required'
+        }
+        if (status === 'invalid') {
+          scoredOutcomeOverride.value = Object.freeze({
+            outcome: 'excluded_result' as const,
+            feedbackCodes: Object.freeze(['excluded_result'] as const),
+            scoreCommittedAt: Date.now(),
+          })
+          retryableScoring.value = null
+          clearPollTimer()
+          if (execOptions.reconcileAfter) {
+            await reconcileSealedState(epoch, { allowScoreReconcile: false })
+            if (!isCurrentEpoch(epoch)) return 'aborted'
+          }
+          return 'invalid'
+        }
+      }
+      if (execOptions.reconcileAfter) {
+        await reconcileSealedState(epoch, { allowScoreReconcile: false })
+      }
+      return 'unavailable'
+    }
+    catch (cause) {
+      if (isPhaseFAbortError(cause) || !isCurrentEpoch(epoch)) return 'aborted'
+      if (isAccessDeniedOrDisabledError(cause)) {
+        wipeHydratedState('access_denied', 'unauthorized')
+        return 'disabled'
+      }
+      retryableScoring.value = {
+        kind: 'network',
+        title: 'Scoring didn’t finish',
+        detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
+        ctaLabel: 'Try scoring again',
+      }
+      announce('Scoring did not finish. Try scoring again.')
+      return 'error'
+    }
+  }
+
+  async function reconcileSealedState(
+    epoch: number,
+    reconcileOptions: { readonly allowScoreReconcile?: boolean } = {},
+  ): Promise<void> {
     if (!isCurrentEpoch(epoch)) return
     const refBuilt = buildAssessmentReferenceRequest(opportunityId.value)
     const stateBuilt = buildResponseStateRequest(resolveResponseTarget(opportunityId.value))
@@ -586,31 +844,63 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
       }
       if (nextState.status === 'available') {
         assessmentState.value = nextState
+        if (nextState.submissionId) {
+          localSubmissionId.value = nextState.submissionId
+        }
       }
       if (nextResponse.status === 'available' && nextResponse.work) {
         responseWork.value = nextResponse.work
         localSubmissionId.value = nextResponse.work.submissionId
       }
 
-      if (nextState.status === 'available') {
-        if (nextState.phase === 'retryable_failure') {
-          clearPollTimer()
-          retryableScoring.value = {
-            kind: 'retryable_failure',
-            title: 'Scoring didn’t finish',
-            detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
-          }
+      if (nextState.status === 'available' && nextState.phase === 'reconciliation_required') {
+        clearPollTimer()
+        retryableScoring.value = {
+          kind: 'reconciliation_required',
+          title: 'We couldn’t confirm your result yet',
+          detail: 'Budds won’t guess. Your sealed answer is safe on the server — try checking again.',
+          ctaLabel: 'Check result again',
+        }
+        return
+      }
+
+      // Real `getResponseState` returns `work.result: null` by contract; reconcile sealed
+      // submissions through idempotent `scoreMasterySubmission` to obtain authoritative outcome.
+      const submissionIdForScore = effectiveSubmissionId.value
+      const hasSealedPhaseOrAcceptedWork =
+        nextState.status !== 'available'
+        || RECONCILE_SCORE_PHASES.has(nextState.phase)
+        || (nextResponse.status === 'available' && nextResponse.state === 'accepted' && nextResponse.work !== null)
+      const shouldReconcileViaScore = Boolean(
+        reconcileOptions.allowScoreReconcile
+        && !effectiveOutcome.value
+        && submissionIdForScore
+        && client.scoreSubmission
+        && hasSealedPhaseOrAcceptedWork,
+      )
+      if (shouldReconcileViaScore && submissionIdForScore) {
+        const scoreStatus = await executeScoring(submissionIdForScore, epoch, { reconcileAfter: false })
+        if (!isCurrentEpoch(epoch)) return
+        if (
+          scoreStatus === 'disabled'
+          || scoreStatus === 'aborted'
+          || scoreStatus === 'retryable_failure'
+          || scoreStatus === 'reconciliation_required'
+          || scoreStatus === 'error'
+        ) {
           return
         }
-        if (nextState.phase === 'reconciliation_required') {
-          clearPollTimer()
-          retryableScoring.value = {
-            kind: 'reconciliation_required',
-            title: 'We couldn’t confirm your result yet',
-            detail: 'Budds won’t guess. Your sealed answer is safe on the server — try checking again.',
-          }
-          return
+      }
+
+      if (!effectiveOutcome.value && nextState.status === 'available' && nextState.phase === 'retryable_failure') {
+        clearPollTimer()
+        retryableScoring.value = {
+          kind: 'retryable_failure',
+          title: 'Scoring didn’t finish',
+          detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
+          ctaLabel: 'Try scoring again',
         }
+        return
       }
 
       if (effectiveOutcome.value) {
@@ -637,96 +927,8 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         kind: 'network',
         title: 'Scoring didn’t finish',
         detail: 'Could not confirm your result right now. Your sealed answer is safe on the server.',
+        ctaLabel: 'Check result again',
       }
-    }
-  }
-
-  async function executeScoring(submissionId: string, epoch: number): Promise<void> {
-    if (!isCurrentEpoch(epoch) || !isOnline.value) return
-    if (!client.scoreSubmission) {
-      await reconcileSealedState(epoch)
-      return
-    }
-    if (scoreKeyRecord?.submissionId !== submissionId) {
-      scoreKeyRecord = {
-        submissionId,
-        key: createPhaseFIdempotencyKey('phase-f-score'),
-      }
-    }
-    const reqBuilt = buildScoreSubmissionRequest({
-      submissionId,
-      idempotencyKey: scoreKeyRecord.key,
-    })
-    if (!reqBuilt.ok) return
-
-    try {
-      const rawScore = await client.scoreSubmission(reqBuilt.request)
-      if (!isCurrentEpoch(epoch)) return
-      if (rawScore && typeof rawScore === 'object' && 'status' in rawScore) {
-        const status = (rawScore as { status?: unknown }).status
-        if (status === 'disabled') {
-          wipeHydratedState('access_denied', 'disabled')
-          return
-        }
-        if (status === 'scored' && 'result' in rawScore) {
-          const safe = projectSafeOutcomeDto((rawScore as { result?: unknown }).result)
-          if (safe) {
-            scoredOutcomeOverride.value = safe
-            retryableScoring.value = null
-            clearPollTimer()
-            await reconcileSealedState(epoch)
-            if (!isCurrentEpoch(epoch)) return
-            announce(safe.outcome === 'pass' ? 'Result received: Passed.' : 'Result received.')
-            return
-          }
-        }
-        if (status === 'retryable_failure') {
-          clearPollTimer()
-          retryableScoring.value = {
-            kind: 'retryable_failure',
-            title: 'Scoring didn’t finish',
-            detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
-          }
-          announce('Scoring did not finish. Your sealed answer is safe on the server.')
-          return
-        }
-        if (status === 'reconciliation_required') {
-          clearPollTimer()
-          retryableScoring.value = {
-            kind: 'reconciliation_required',
-            title: 'We couldn’t confirm your result yet',
-            detail: 'Budds won’t guess. Your sealed answer is safe on the server — try checking again.',
-          }
-          announce('Could not confirm your result yet. Your sealed answer is safe on the server.')
-          return
-        }
-        if (status === 'invalid') {
-          scoredOutcomeOverride.value = Object.freeze({
-            outcome: 'excluded_result' as const,
-            feedbackCodes: Object.freeze(['excluded_result'] as const),
-            scoreCommittedAt: Date.now(),
-          })
-          retryableScoring.value = null
-          clearPollTimer()
-          await reconcileSealedState(epoch)
-          if (!isCurrentEpoch(epoch)) return
-          return
-        }
-      }
-      await reconcileSealedState(epoch)
-    }
-    catch (cause) {
-      if (isPhaseFAbortError(cause) || !isCurrentEpoch(epoch)) return
-      if (isAccessDeniedOrDisabledError(cause)) {
-        wipeHydratedState('access_denied', 'unauthorized')
-        return
-      }
-      retryableScoring.value = {
-        kind: 'network',
-        title: 'Scoring didn’t finish',
-        detail: 'This wasn’t your answer’s fault. Your sealed answer is safe on the server.',
-      }
-      announce('Scoring did not finish. Try scoring again.')
     }
   }
 
@@ -865,7 +1067,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           deliveryDto.activity.identity.promptDigest,
         ))
         clearPhaseFLocalDraftsForOpportunity(deliveryDto.activity.assessmentOpportunityId)
-        await reconcileSealedState(epoch)
+        await reconcileSealedState(epoch, { allowScoreReconcile: true })
         if (!isCurrentEpoch(epoch)) return
         deliveredActivity.value = deliveryDto.activity
       }
@@ -1037,7 +1239,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           clearPhaseFLocalDraft(currentDraftStorageKey)
           submitKeyRecord = null
           alreadySubmittedGate.value = true
-          await reconcileSealedState(epoch)
+          await reconcileSealedState(epoch, { allowScoreReconcile: true })
           if (!isCurrentEpoch(epoch)) return { ok: false, reason: 'stale_epoch' }
           announce('This activity was already submitted.')
           return { ok: false, reason: 'already_accepted' }
@@ -1079,7 +1281,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
       await nextTick()
       if (!isCurrentEpoch(epoch)) return { ok: false, reason: 'stale_epoch' }
 
-      await executeScoring(receipt.submissionId, epoch)
+      await executeScoring(receipt.submissionId, epoch, { reconcileAfter: true })
       if (!isCurrentEpoch(epoch)) return { ok: false, reason: 'stale_epoch' }
       submitting.value = false
       busy.value = false
@@ -1118,17 +1320,19 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
         kind: 'network',
         title: 'You’re offline',
         detail: 'Your sealed answer is safe on the server. Try scoring again once you’re back online.',
+        ctaLabel: 'Check result again',
       }
       return
     }
 
     const epoch = controllerEpoch
+    pollAttempts = 0
     busy.value = true
     retryingScore.value = true
     announce('Retrying scoring on your saved answer.')
 
     try {
-      await executeScoring(submissionId, epoch)
+      await executeScoring(submissionId, epoch, { reconcileAfter: true })
       if (!isCurrentEpoch(epoch)) return
       retryingScore.value = false
       busy.value = false
@@ -1148,7 +1352,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     const epoch = controllerEpoch
     alreadySubmittedGate.value = false
     if (!effectiveOutcome.value) {
-      await reconcileSealedState(epoch)
+      await reconcileSealedState(epoch, { allowScoreReconcile: true })
     }
     else if (!postSealTeaching.value) {
       await loadPostSealTeachingIfSealed(epoch)
@@ -1157,31 +1361,103 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     announce('Opened scored result.')
   }
 
+  async function openGuidedReview(): Promise<void> {
+    if (checkingAccess.value || !isEnabled.value || accessDenied.value) return
+    if (opportunityMode.value === 'test_only') return
+    if (!isSealed.value || !effectiveOutcome.value || effectiveOutcome.value.outcome === 'excluded_result') return
+
+    const epoch = controllerEpoch
+    guidedReviewOpen.value = true
+
+    if (!postSealLesson.value && !lessonSuppressedNotice.value) {
+      guidedReviewLoading.value = true
+      try {
+        await loadPostSealTeachingIfSealed(epoch)
+        if (!isCurrentEpoch(epoch)) return
+      }
+      finally {
+        if (isCurrentEpoch(epoch)) {
+          guidedReviewLoading.value = false
+        }
+      }
+    }
+    if (!isCurrentEpoch(epoch)) return
+    announce(postSealLesson.value ? 'Guided review opened.' : 'Guided review is not available yet.')
+  }
+
+  function suppressWithdrawnCitation(sourceRef: string): void {
+    bumpCitationGeneration(sourceRef)
+    const teaching = postSealTeaching.value
+    const feedbackDepends = Boolean(
+      teaching?.status === 'available'
+      && teaching.feedback?.citations.some(cite => cite.sourceRef === sourceRef),
+    )
+    const lessonDepends = Boolean(
+      teaching?.status === 'available'
+      && teaching.lesson?.citations.some(cite => cite.sourceRef === sourceRef),
+    )
+
+    if (teaching?.status === 'available' && (feedbackDepends || lessonDepends)) {
+      const nextLesson = lessonDepends ? null : teaching.lesson
+      postSealTeaching.value = Object.freeze({
+        ...teaching,
+        feedback: feedbackDepends ? null : teaching.feedback,
+        lesson: nextLesson,
+        hasLesson: nextLesson !== null,
+      })
+    }
+
+    if (feedbackDepends) {
+      feedbackSuppressedNotice.value = 'This feedback is no longer available because a cited source was withdrawn or changed.'
+    }
+    if (lessonDepends) {
+      lessonSuppressedNotice.value = 'This guided review is no longer available because a cited source was withdrawn or changed.'
+    }
+
+    citationStates.value = {
+      ...citationStates.value,
+      [sourceRef]: {
+        status: 'withdrawn',
+        message: 'This cited source is no longer available because it was withdrawn or changed.',
+      },
+    }
+
+    if (feedbackDepends || lessonDepends) {
+      expandedCitationRef.value = null
+    }
+    announce('A cited source was withdrawn. Dependent text has been cleared.')
+  }
+
   async function toggleCitation(sourceRef: string): Promise<void> {
     if (checkingAccess.value || !isEnabled.value || accessDenied.value) return
-    // Strictly post-seal only: never call getPostSealCitationSource before seal + scored feedback
-    const feedback = postSealFeedback.value
-    if (!isSealed.value || !feedback) return
-    if (!feedback.citations.some(cite => cite.sourceRef === sourceRef)) return
+    // Strictly post-seal only: never call getPostSealCitationSource before seal + scored teaching
+    if (!isSealed.value) return
+    const inFeedback = Boolean(postSealFeedback.value?.citations.some(cite => cite.sourceRef === sourceRef))
+    const inLesson = Boolean(
+      opportunityMode.value === 'standard'
+      && guidedReviewOpen.value
+      && postSealLesson.value?.citations.some(cite => cite.sourceRef === sourceRef),
+    )
+    if (!inFeedback && !inLesson) return
 
     if (expandedCitationRef.value === sourceRef) {
-      expandedCitationRef.value = null
+      collapseCitation(sourceRef)
       return
     }
 
+    if (expandedCitationRef.value !== null) {
+      collapseCitation(expandedCitationRef.value)
+    }
+
+    const generation = bumpCitationGeneration(sourceRef)
     expandedCitationRef.value = sourceRef
-    const existing = citationStates.value[sourceRef]
-    if (existing?.status === 'loading') return
 
     const reqBuilt = buildPostSealCitationRequest({
       assessmentOpportunityId: opportunityId.value,
       sourceRef,
     })
     if (!reqBuilt.ok) {
-      citationStates.value = {
-        ...citationStates.value,
-        [sourceRef]: { status: 'withdrawn', message: 'This cited source is no longer available.' },
-      }
+      suppressWithdrawnCitation(sourceRef)
       return
     }
 
@@ -1193,7 +1469,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
     try {
       const raw = await client.getPostSealCitationSource(reqBuilt.request)
-      if (!isCurrentEpoch(epoch)) return
+      if (!isCurrentCitationExpand(epoch, sourceRef, generation)) return
       const projected = projectPostSealCitationSourceDto(raw)
 
       if (projected.status === 'unavailable') {
@@ -1208,10 +1484,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
           }
           return
         }
-        citationStates.value = {
-          ...citationStates.value,
-          [sourceRef]: { status: 'withdrawn', message: 'This cited source is no longer available because it was withdrawn or changed.' },
-        }
+        suppressWithdrawnCitation(sourceRef)
         return
       }
 
@@ -1221,7 +1494,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
       }
     }
     catch (cause) {
-      if (isPhaseFAbortError(cause) || !isCurrentEpoch(epoch)) return
+      if (isPhaseFAbortError(cause) || !isCurrentCitationExpand(epoch, sourceRef, generation)) return
       if (isAccessDeniedOrDisabledError(cause)) {
         wipeHydratedState('access_denied', 'unauthorized')
         return
@@ -1234,10 +1507,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
   }
 
   async function retryCitation(sourceRef: string): Promise<void> {
-    expandedCitationRef.value = null
-    const next = { ...citationStates.value }
-    next[sourceRef] = { status: 'idle' }
-    citationStates.value = next
+    collapseCitation(sourceRef)
     await toggleCitation(sourceRef)
   }
 
@@ -1317,6 +1587,11 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     retryableScoring,
     postSealTeaching,
     postSealFeedback,
+    postSealLesson,
+    feedbackSuppressedNotice,
+    lessonSuppressedNotice,
+    guidedReviewOpen,
+    guidedReviewLoading,
     feedbackPublishing,
     expandedCitationRef,
     citationStates,
@@ -1330,6 +1605,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
     submitAnswer,
     retryScoring,
     openScoredResult,
+    openGuidedReview,
     toggleCitation,
     retryCitation,
     wipeHydratedState,

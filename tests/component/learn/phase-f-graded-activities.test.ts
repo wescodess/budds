@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { defineComponent, h, markRaw, nextTick } from 'vue'
+import { computed, defineComponent, h, markRaw, nextTick, ref } from 'vue'
 import { mount } from '@vue/test-utils'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import { getFunctionName } from 'convex/server'
 import ts from 'typescript'
@@ -40,7 +41,11 @@ import {
   buildPostSealTeachingRequest,
   buildResponseStateRequest,
   buildScoreSubmissionRequest,
+  clearAllPhaseFLocalDrafts,
+  clearPhaseFLocalDraft,
+  clearPhaseFLocalDraftsForOpportunity,
   containsLearnStandard20Leak,
+  createDeterministicPhaseFScoreKey,
   createPhaseFAbortError,
   createPhaseFIdempotencyKey,
   isPhaseFAbortError,
@@ -49,12 +54,39 @@ import {
   projectPostSealCitationSourceDto,
   projectPostSealTeachingDto,
   projectResponseStateDto,
+  readPhaseFLocalDraft,
   scanClientStateForStandard20Leaks,
   validatePhaseFKeyedSelection,
   validatePhaseFNumericInput,
   writePhaseFLocalDraft,
   type PhaseFServerOptionInput,
 } from '~/utils/learn-phase-f-graded-activity'
+
+const todayRouteState = vi.hoisted(() => ({
+  active: false,
+  allowed: true,
+  checkingAccess: false,
+  todayData: null as unknown,
+}))
+const todayRouteAllowedRef = ref(true)
+const todayRouteCheckingRef = ref(false)
+const todayRouteDataRef = ref<unknown>(null)
+
+mockNuxtImport('useLearnV2Access', () => () => ({
+  allowed: computed(() => todayRouteState.active ? todayRouteAllowedRef.value : false),
+  checkingAccess: computed(() => todayRouteState.active ? todayRouteCheckingRef.value : false),
+  treatmentContract: ref(null),
+}))
+
+mockNuxtImport('useConvexQuery', () => () => ({
+  data: computed(() => todayRouteState.active ? todayRouteDataRef.value : null),
+  pending: ref(false),
+  status: ref('success'),
+}))
+
+mockNuxtImport('useConvexMutation', () => () => ({
+  mutate: vi.fn(async () => ({})),
+}))
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const OPP_ID = 'opp_phase_f_001'
@@ -783,7 +815,7 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Not yet')
       expect(wrapper.get('[data-testid="phase-f-sealed-answer-primary"]').text()).toBe('4 mmol/L per min')
 
-      // Expand citation first time -> shows excerpt; collapse & re-expand after withdrawal -> wipes excerpt fail-closed (G-01)
+      // Expand citation first time -> shows excerpt; collapse & re-expand after withdrawal -> wipes excerpt & dependent feedback fail-closed (G-01)
       await wrapper.get('[data-testid="phase-f-source-toggle-1"]').trigger('click')
       await flushAsync()
       expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).toContain('collision frequency')
@@ -792,12 +824,132 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       await flushAsync(2)
       await wrapper.get('[data-testid="phase-f-source-toggle-1"]').trigger('click')
       await flushAsync()
+      expect(wrapper.get('[data-testid="phase-f-feedback-withdrawn"]').exists()).toBe(true)
       expect(wrapper.get('[data-testid="phase-f-citation-withdrawn"]').text()).toContain('withdrawn or changed')
-      expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).not.toContain('collision frequency')
+      expect(wrapper.find('[data-testid="phase-f-feedback-prose"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('collision frequency')
+      expect(wrapper.text()).not.toContain('active-site unfolding')
 
       await wrapper.get('[data-testid="phase-f-next-step-cta"]').trigger('click')
       expect(wrapper.emitted('open-review')).toHaveLength(1)
       wrapper.unmount()
+    })
+
+    it('invalidates in-flight citation reads on collapse so reopening after withdrawal fires a fresh live read and never renders stale passages (G-01, G-08)', async () => {
+      let resolveFirstCite!: (value: unknown) => void
+      let resolveSecondCite!: (value: unknown) => void
+      let citeCalls = 0
+
+      const client = createMockClient({
+        getPostSealCitationSource: vi.fn(async () => {
+          citeCalls += 1
+          if (citeCalls === 1) {
+            return await new Promise((resolveFn) => {
+              resolveFirstCite = resolveFn
+            })
+          }
+          return await new Promise((resolveFn) => {
+            resolveSecondCite = resolveFn
+          })
+        }),
+      })
+
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client,
+        },
+      })
+      await flushAsync()
+
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+      await flushAsync()
+
+      expect(wrapper.get('[data-testid="phase-f-feedback-prose"]').text()).toContain('active-site unfolding')
+
+      // Expand #1 while read stays pending
+      await wrapper.get('[data-testid="phase-f-cite-inline-1"]').trigger('click')
+      await flushAsync(2)
+      expect(client.getPostSealCitationSource).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).toContain('Loading cited source')
+
+      // Collapse while first read is still pending
+      await wrapper.get('[data-testid="phase-f-cite-inline-1"]').trigger('click')
+      await flushAsync(2)
+      expect(wrapper.find('[data-testid="phase-f-citation-passage"]').exists()).toBe(false)
+
+      // Source is withdrawn on server; learner reopens -> MUST fire a 2nd live read (never short-circuiting on stale loading)
+      await wrapper.get('[data-testid="phase-f-cite-inline-1"]').trigger('click')
+      await flushAsync(2)
+      expect(client.getPostSealCitationSource).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).toContain('Loading cited source')
+
+      // First delayed read resolves with the OLD passage -> MUST be discarded by per-citation expandGeneration!
+      resolveFirstCite(makeCitationSource())
+      await flushAsync()
+      expect(wrapper.text()).not.toContain('non-covalent active-site bonds break')
+      expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).not.toContain('collision frequency')
+      expect(wrapper.get('[data-testid="phase-f-citation-passage"]').text()).toContain('Loading cited source')
+
+      // Second read resolves withdrawn -> withdrawal notice renders, old passage never renders, dependent feedback is suppressed!
+      resolveSecondCite({
+        version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
+        status: 'unavailable',
+        reasonCode: 'evidence_unavailable',
+      })
+      await flushAsync()
+      expect(wrapper.text()).not.toContain('non-covalent active-site bonds break')
+      expect(wrapper.text()).not.toContain('active-site unfolding')
+      expect(wrapper.find('[data-testid="phase-f-feedback-prose"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="phase-f-feedback-withdrawn"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="phase-f-citation-withdrawn"]').text()).toContain('withdrawn or changed')
+      expect(wrapper.vm.controller.postSealFeedback.value).toBeNull()
+      wrapper.unmount()
+    })
+
+    it('immediately suppresses dependent feedback text in PhaseFVerdictBench on confirmed citation withdrawal (unavailable / evidence_unavailable / null)', async () => {
+      for (const withdrawnPayload of [
+        { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'unavailable', reasonCode: 'unavailable' },
+        { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'unavailable', reasonCode: 'evidence_unavailable' },
+        null,
+      ]) {
+        const client = createMockClient({
+          getPostSealCitationSource: vi.fn(async () => withdrawnPayload),
+        })
+        const wrapper = mount(PhaseFGradedActivityEntry, {
+          props: {
+            assessmentOpportunityId: OPP_ID,
+            opportunityMode: 'standard',
+            enabled: true,
+            checkingAccess: false,
+            deliveredOptions: SERVER_KEYED_OPTIONS,
+            client,
+          },
+        })
+        await flushAsync()
+
+        await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+        await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+        await flushAsync()
+
+        expect(wrapper.get('[data-testid="phase-f-feedback-prose"]').text()).toContain('active-site unfolding')
+
+        await wrapper.get('[data-testid="phase-f-cite-inline-1"]').trigger('click')
+        await flushAsync()
+
+        expect(wrapper.find('[data-testid="phase-f-feedback-prose"]').exists()).toBe(false)
+        expect(wrapper.get('[data-testid="phase-f-feedback-withdrawn"]').exists()).toBe(true)
+        expect(wrapper.get('[data-testid="phase-f-citation-withdrawn"]').text()).toContain('withdrawn or changed')
+        expect(wrapper.text()).not.toContain('active-site unfolding')
+        expect(wrapper.text()).not.toContain('rising thermal energy')
+        expect(wrapper.vm.controller.postSealFeedback.value).toBeNull()
+        wrapper.unmount()
+      }
     })
 
     it('enforces test_only border-input visual treatment and strips teaching hints, step strip, and later-teaching transitions', async () => {
@@ -866,31 +1018,42 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       wrapper.unmount()
     })
 
-    it('polls scoring_pending on an epoch-scoped timer and settles cleanly to scored_result (Learn Standards #14 & #15)', async () => {
+    it('polls scoring_pending on an epoch-scoped timer and settles cleanly via scoreMasterySubmission when getResponseState returns work.result: null (Learn Standards #14 & #15)', async () => {
       vi.useFakeTimers()
-      let responseCalls = 0
+      let scoreCalls = 0
       const client = createMockClient({
-        scoreSubmission: vi.fn(async () => ({
-          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
-          status: 'scoring_pending',
-          submissionId: SUBMISSION_ID,
-          reasonCodes: [],
-        })),
+        scoreSubmission: vi.fn(async () => {
+          scoreCalls += 1
+          if (scoreCalls === 1) {
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'scoring_pending',
+              submissionId: SUBMISSION_ID,
+              reasonCodes: [],
+            }
+          }
+          return {
+            version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+            status: 'scored',
+            submissionId: SUBMISSION_ID,
+            result: {
+              attemptId: 'attempt_polled_001',
+              scorePercent: 100,
+              thresholdPercent: 80,
+              scoreCommittedAt: COMMITTED_AT,
+              feedbackCodes: ['pass'],
+            },
+          }
+        }),
         getAssessmentState: vi.fn(async () => {
-          if (responseCalls >= 2) {
+          if (scoreCalls >= 2) {
             return makeAvailableState({ revision: 3, phase: 'scored_pass', submissionId: SUBMISSION_ID })
           }
           return makeAvailableState({ revision: 2, phase: 'test_open' })
         }),
-        getResponseState: vi.fn(async () => {
-          responseCalls += 1
-          if (responseCalls < 2) {
-            return makeResponseState({
-              work: { ...makeResponseState().work, result: null },
-            })
-          }
-          return makeResponseState()
-        }),
+        getResponseState: vi.fn(async () => makeResponseState({
+          work: { ...makeResponseState().work, result: null },
+        })),
       })
 
       const wrapper = mount(PhaseFGradedActivityEntry, {
@@ -916,6 +1079,185 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       await vi.advanceTimersByTimeAsync(120)
       await flushAsync()
 
+      expect(client.scoreSubmission).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
+      expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Passed')
+      expect(wrapper.get('[data-testid="phase-f-feedback-prose"]').text()).toContain('active-site unfolding')
+      wrapper.unmount()
+    })
+
+    it('reconciles a reloaded already-scored numeric submission via deterministic scoreMasterySubmission when real getResponseState returns work.result: null', async () => {
+      vi.useFakeTimers()
+      const expectedKey = createDeterministicPhaseFScoreKey(SUBMISSION_ID)
+      expect(scoreMasterySubmissionSchema.safeParse({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        submissionId: SUBMISSION_ID,
+        idempotencyKey: expectedKey,
+      }).success).toBe(true)
+
+      const scoreSubmission = vi.fn(async () => ({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        status: 'scored',
+        submissionId: SUBMISSION_ID,
+        result: {
+          attemptId: 'attempt_reload_num_1',
+          scorePercent: 100,
+          thresholdPercent: 80,
+          scoreCommittedAt: COMMITTED_AT,
+          feedbackCodes: ['pass'],
+        },
+      }))
+      const getResponseState = vi.fn(async () => makeResponseState({
+        work: {
+          ...makeResponseState().work,
+          body: { bodyAvailability: 'available', payload: { kind: 'numeric', value: 4, unit: 'mmol/L per min' } },
+          // Strictly matches real convex/lib/learnV2Responses.ts:1178-1184 which ALWAYS returns result: null
+          result: null,
+        },
+      }))
+      const getPostSealTeaching = vi.fn(async () => makePostSealTeaching())
+
+      const client = createMockClient({
+        getAssessmentState: vi.fn(async () => makeAvailableState({
+          revision: 3,
+          phase: 'scored_pass',
+          submissionId: SUBMISSION_ID,
+          capabilities: {
+            version: LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION,
+            status: 'available',
+            canDeliver: false,
+            canSubmit: false,
+            canRequestAssistance: true,
+            canTeachSeparateCase: true,
+            canReadFeedback: true,
+            reasonCodes: [],
+          },
+        })),
+        getAssessment: vi.fn(async () => makeDeliveredNumeric({ phase: 'scored_pass' })),
+        getResponseState,
+        scoreSubmission,
+        getPostSealTeaching,
+      })
+
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          pollIntervalMs: 100,
+          client,
+        },
+      })
+      await flushAsync()
+
+      expect(scoreSubmission).toHaveBeenCalledTimes(1)
+      expect(scoreSubmission).toHaveBeenCalledWith({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        submissionId: SUBMISSION_ID,
+        idempotencyKey: expectedKey,
+      })
+      expect(getPostSealTeaching).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
+      expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Passed')
+      expect(wrapper.get('[data-testid="phase-f-sealed-answer-primary"]').text()).toBe('4 mmol/L per min')
+      expect(wrapper.get('[data-testid="phase-f-feedback-prose"]').text()).toContain('active-site unfolding')
+      expect(wrapper.text()).not.toContain('100%')
+      expect(wrapper.text()).not.toContain('80%')
+
+      // Verify zero stray polling timers remain after authoritative reload settlement
+      const callsBefore = scoreSubmission.mock.calls.length
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushAsync()
+      expect(scoreSubmission).toHaveBeenCalledTimes(callsBefore)
+      wrapper.unmount()
+    })
+
+    it('surfaces an explicit Check result again recovery CTA when scoring_pending polling exhausts max attempts and recovers cleanly on click', async () => {
+      vi.useFakeTimers()
+      let scoreCalls = 0
+      const scoreSubmission = vi.fn(async () => {
+        scoreCalls += 1
+        if (scoreCalls <= 3) {
+          return {
+            version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+            status: 'scoring_pending',
+            submissionId: SUBMISSION_ID,
+            reasonCodes: [],
+          }
+        }
+        return {
+          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+          status: 'scored',
+          submissionId: SUBMISSION_ID,
+          result: {
+            attemptId: 'attempt_after_exhaust',
+            scorePercent: 100,
+            thresholdPercent: 80,
+            scoreCommittedAt: COMMITTED_AT,
+            feedbackCodes: ['pass'],
+          },
+        }
+      })
+
+      const client = createMockClient({
+        getAssessmentState: vi.fn(async () => makeAvailableState({
+          revision: 3,
+          phase: scoreCalls >= 4 ? 'scored_pass' : 'scoring_pending',
+          submissionId: SUBMISSION_ID,
+        })),
+        getAssessment: vi.fn(async () => makeDeliveredNumeric({ phase: 'scoring_pending' })),
+        // Real backend always returns work.result: null
+        getResponseState: vi.fn(async () => makeResponseState({
+          work: {
+            ...makeResponseState().work,
+            body: { bodyAvailability: 'available', payload: { kind: 'numeric', value: 4, unit: 'mmol/L per min' } },
+            result: null,
+          },
+        })),
+        scoreSubmission,
+      })
+
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          pollIntervalMs: 50,
+          maxScoringPolls: 2,
+          client,
+        },
+      })
+      await flushAsync()
+
+      // Initial hydrate reconciled once (scoring_pending) -> sealed_pending
+      expect(scoreCalls).toBe(1)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('sealed_pending')
+
+      // Poll #1
+      await vi.advanceTimersByTimeAsync(60)
+      await flushAsync()
+      expect(scoreCalls).toBe(2)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('sealed_pending')
+
+      // Poll #2 hits maxScoringPolls -> transitions cleanly to explicit user-actionable recovery banner!
+      await vi.advanceTimersByTimeAsync(60)
+      await flushAsync()
+      expect(scoreCalls).toBe(3)
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('retryable_error')
+      expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Still waiting on your result')
+      expect(wrapper.get('[data-testid="phase-f-retry-scoring"]').text()).toContain('Check result again')
+
+      // Clicking Check result again preserves submissionId and settles cleanly to Passed
+      await wrapper.get('[data-testid="phase-f-retry-scoring"]').trigger('click')
+      await flushAsync()
+      expect(scoreCalls).toBe(4)
+      expect(scoreSubmission).toHaveBeenLastCalledWith({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        submissionId: SUBMISSION_ID,
+        idempotencyKey: createDeterministicPhaseFScoreKey(SUBMISSION_ID),
+      })
       expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
       expect(wrapper.get('[data-testid="phase-f-verdict-heading"]').text()).toBe('Passed')
       wrapper.unmount()
@@ -1572,8 +1914,175 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       slotWrapper.unmount()
     })
 
-    it('stays 100% absent in TodaySession default off-mode and mounts cleanly when enabled via the explicit TodaySession seam', async () => {
-      const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    it('handles throwing window.sessionStorage getters cleanly during draft helpers, hydration, and wipe (hardened browsers)', async () => {
+      const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'sessionStorage')
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Storage access blocked by browser privacy policy', 'SecurityError')
+        },
+      })
+
+      try {
+        const key = buildLocalDraftStorageKey(OPP_ID, GRANT_ID, PROMPT_DIGEST)
+        expect(readPhaseFLocalDraft(key)).toBeNull()
+        expect(() => writePhaseFLocalDraft(key, {
+          format: 'numeric',
+          selectedOptionId: null,
+          numericText: '4.0',
+          savedAt: Date.now(),
+        })).not.toThrow()
+        expect(() => clearPhaseFLocalDraft(key)).not.toThrow()
+        expect(() => clearPhaseFLocalDraftsForOpportunity(OPP_ID)).not.toThrow()
+        expect(() => clearAllPhaseFLocalDrafts()).not.toThrow()
+
+        const client = createMockClient({
+          getAssessment: vi.fn(async () => makeDeliveredNumeric()),
+        })
+        const wrapper = mount(PhaseFGradedActivityEntry, {
+          props: {
+            assessmentOpportunityId: OPP_ID,
+            opportunityMode: 'standard',
+            enabled: true,
+            checkingAccess: false,
+            client,
+          },
+        })
+        await flushAsync()
+
+        expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('entry_fresh')
+        await wrapper.get('[data-testid="phase-f-numeric-input"]').setValue('4.0')
+        await flushAsync(2)
+        expect(wrapper.get('[data-testid="phase-f-commitment-echo"]').text()).toContain('4.0 mmol/L per min')
+        expect(() => wrapper.vm.controller.wipeHydratedState('access_denied', 'disabled')).not.toThrow()
+        await flushAsync(2)
+        expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('access_denied')
+        wrapper.unmount()
+      }
+      finally {
+        if (originalDescriptor) {
+          Object.defineProperty(window, 'sessionStorage', originalDescriptor)
+        }
+      }
+    })
+
+    it('opens authorized postSealTeaching.lesson on Open guided review in standard mode, moves focus, and strips guided review in test_only mode', async () => {
+      const lessonPayload = {
+        tier: 'T0',
+        paragraphs: [
+          'Reaction rate across a linear interval divides net product change by elapsed minutes.',
+          'Subtract the starting concentration from the ending concentration before dividing by six minutes.',
+        ],
+        citations: [
+          { sourceRef: 'src_lesson_notes_1', label: 'Enzyme kinetics lecture notes, Section 2' },
+        ],
+      }
+      const client = createMockClient({
+        getAssessmentState: vi.fn(async () => makeAvailableState({ revision: 3, phase: 'scored_fail', submissionId: SUBMISSION_ID })),
+        getAssessment: vi.fn(async () => makeDeliveredNumeric({ phase: 'scored_fail' })),
+        getResponseState: vi.fn(async () => makeResponseState({
+          work: {
+            ...makeResponseState().work,
+            body: { bodyAvailability: 'available', payload: { kind: 'numeric', value: 6, unit: 'mmol/L per min' } },
+            result: null,
+          },
+        })),
+        scoreSubmission: vi.fn(async () => ({
+          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+          status: 'scored',
+          submissionId: SUBMISSION_ID,
+          result: {
+            attemptId: 'attempt_review_1',
+            scorePercent: 0,
+            thresholdPercent: 80,
+            scoreCommittedAt: COMMITTED_AT,
+            feedbackCodes: ['needs_review'],
+          },
+        })),
+        getPostSealTeaching: vi.fn(async () => makePostSealTeaching({ lesson: lessonPayload })),
+      })
+
+      // Standard mode: clicking Open guided review reveals authorized lesson + citations & moves focus to heading
+      const standardWrapper = mount(PhaseFGradedActivityEntry, {
+        attachTo: document.body,
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          client,
+        },
+      })
+      await flushAsync()
+
+      expect(standardWrapper.find('[data-testid="phase-f-guided-review"]').exists()).toBe(false)
+      expect(standardWrapper.get('[data-testid="phase-f-next-step-cta"]').text()).toBe('Open guided review')
+
+      await standardWrapper.get('[data-testid="phase-f-next-step-cta"]').trigger('click')
+      await flushAsync()
+
+      expect(standardWrapper.find('[data-testid="phase-f-guided-review"]').exists()).toBe(true)
+      const heading = standardWrapper.get('[data-testid="phase-f-guided-review-heading"]').element
+      expect(document.activeElement).toBe(heading)
+      const paragraphs = standardWrapper.findAll('[data-testid="phase-f-guided-review-paragraph"]')
+      expect(paragraphs).toHaveLength(2)
+      expect(paragraphs[0]!.text()).toContain('net product change by elapsed minutes')
+      expect(standardWrapper.get('[data-testid="phase-f-lesson-source-toggle-1"]').text()).toContain('Enzyme kinetics lecture notes')
+      expect(standardWrapper.text()).not.toMatch(/\bT[0-2]\b/)
+      // Once guided review is open, CTA advances to Continue to next part
+      expect(standardWrapper.get('[data-testid="phase-f-next-step-cta"]').text()).toBe('Continue to next part')
+      standardWrapper.unmount()
+
+      // Standard mode when lesson is null: calm unavailable notice renders
+      const noLessonClient = createMockClient({
+        getAssessmentState: vi.fn(async () => makeAvailableState({ revision: 3, phase: 'scored_fail', submissionId: SUBMISSION_ID })),
+        getAssessment: vi.fn(async () => makeDeliveredNumeric({ phase: 'scored_fail' })),
+        getResponseState: vi.fn(async () => makeResponseState({
+          work: { ...makeResponseState().work, body: { bodyAvailability: 'available', payload: { kind: 'numeric', value: 6, unit: 'mmol/L per min' } }, result: null },
+        })),
+        scoreSubmission: vi.fn(async () => ({
+          version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+          status: 'scored',
+          submissionId: SUBMISSION_ID,
+          result: { attemptId: 'attempt_review_2', scorePercent: 0, thresholdPercent: 80, scoreCommittedAt: COMMITTED_AT, feedbackCodes: ['needs_review'] },
+        })),
+        getPostSealTeaching: vi.fn(async () => makePostSealTeaching({ lesson: null })),
+      })
+      const unavailableLessonWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          client: noLessonClient,
+        },
+      })
+      await flushAsync()
+      await unavailableLessonWrapper.get('[data-testid="phase-f-next-step-cta"]').trigger('click')
+      await flushAsync()
+      expect(unavailableLessonWrapper.get('[data-testid="phase-f-guided-review-unavailable"]').text()).toContain('isn’t available')
+      unavailableLessonWrapper.unmount()
+
+      // Test-only mode: guided review is strictly absent and cannot be opened
+      const testOnlyWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'test_only',
+          enabled: true,
+          checkingAccess: false,
+          client,
+        },
+      })
+      await flushAsync()
+      expect(testOnlyWrapper.vm.controller.postSealLesson.value).toBeNull()
+      expect(testOnlyWrapper.get('[data-testid="phase-f-next-step-cta"]').text()).toBe('Return to Today')
+      await testOnlyWrapper.vm.controller.openGuidedReview()
+      await flushAsync()
+      expect(testOnlyWrapper.find('[data-testid="phase-f-guided-review"]').exists()).toBe(false)
+      testOnlyWrapper.unmount()
+    })
+
+    it('enforces strict Phase F admission in TodaySession (zero diversion of bounded_rubric/formative/missing-options) and advances cleanly on Continue to next part', async () => {
       const stubConvex = {
         query: vi.fn(async () => null),
         mutation: vi.fn(async () => ({})),
@@ -1583,6 +2092,12 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
           onUpdate: () => () => {},
           localQueryResult: () => undefined,
         })),
+      }
+      const stubs = {
+        LearnV2MeasurementTodayCheckHeader: true,
+        LearnV2MeasurementTodayChecks: true,
+        LearnV2TodayPlanNotice: true,
+        LearnOpenCheckNotice: true,
       }
       const candidate = {
         studySessionId: 'sess_phase_f_001',
@@ -1600,57 +2115,259 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
         progress: { retained: 0, independent: 0, total: 1 },
       }
 
-      const offWrapper = mount(TodaySession, {
-        props: { candidate },
-        global: {
-          provide: {
-            [CONVEX_INJECTION_KEY as symbol]: stubConvex,
-          },
-          stubs: {
-            LearnV2MeasurementTodayCheckHeader: true,
-            LearnV2MeasurementTodayChecks: true,
-            LearnV2TodayPlanNotice: true,
-            LearnOpenCheckNotice: true,
+      // 1. Default off-mode: real LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED === false stays 100% off even when projection prop is passed
+      const OffTodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+      const offWrapper = mount(OffTodaySession, {
+        props: {
+          candidate,
+          phaseFGradedActivity: {
+            enabled: true,
+            format: 'numeric',
+            assessmentOpportunityId: OPP_ID,
+            opportunityMode: 'standard',
+            client: createMockClient() as unknown as Record<string, unknown>,
+            component: markRaw(PhaseFGradedActivityEntry),
           },
         },
+        global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
       })
       await flushAsync(2)
       expect(offWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
       expect(offWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
       offWrapper.unmount()
 
-      const client = createMockClient()
-      const onWrapper = mount(TodaySession, {
-        props: {
-          candidate,
-          phaseFGradedActivity: {
-            enabled: true,
-            assessmentOpportunityId: OPP_ID,
-            opportunityMode: 'standard',
-            subjectTitle: 'Biology 201',
-            sessionTitle: 'Explain enzyme temperature dynamics',
-            activityTitle: 'Enzyme activity across temperatures',
-            deliveredOptions: SERVER_KEYED_OPTIONS,
-            client: client as unknown as Record<string, unknown>,
-            component: markRaw(PhaseFGradedActivityEntry),
+      // 2. Enabled entry seam: test strict admission gating + Continue to next part + Open guided review
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      try {
+        const EnabledTodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+
+        // 2a. Ordinary bounded_rubric / formative session with candidate.assessmentOpportunityId MUST NOT divert
+        const ordinaryWrapper = mount(EnabledTodaySession, {
+          props: { candidate },
+          global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+        })
+        await flushAsync(2)
+        expect(ordinaryWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+        expect(ordinaryWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+        ordinaryWrapper.unmount()
+
+        // 2b. Unsupported bounded_rubric format MUST stay on existing TodaySession path
+        const boundedWrapper = mount(EnabledTodaySession, {
+          props: {
+            candidate,
+            phaseFGradedActivity: {
+              enabled: true,
+              format: 'bounded_rubric' as never,
+              assessmentOpportunityId: OPP_ID,
+              opportunityMode: 'standard',
+              client: createMockClient() as unknown as Record<string, unknown>,
+              component: markRaw(PhaseFGradedActivityEntry),
+            },
           },
-        },
-        global: {
-          provide: {
-            [CONVEX_INJECTION_KEY as symbol]: stubConvex,
+          global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+        })
+        await flushAsync(2)
+        expect(boundedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+        expect(boundedWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+        boundedWrapper.unmount()
+
+        // 2c. single_choice without frozen deliveredOptions (>= 2 unique) MUST fail closed to existing TodaySession path
+        for (const badOptions of [null, [], [{ optionId: 'only_one', text: 'Only option' }], [{ optionId: 'dup', text: 'A' }, { optionId: 'dup', text: 'B' }]]) {
+          const badChoiceWrapper = mount(EnabledTodaySession, {
+            props: {
+              candidate,
+              phaseFGradedActivity: {
+                enabled: true,
+                format: 'single_choice',
+                assessmentOpportunityId: OPP_ID,
+                opportunityMode: 'standard',
+                deliveredOptions: badOptions,
+                client: createMockClient() as unknown as Record<string, unknown>,
+                component: markRaw(PhaseFGradedActivityEntry),
+              },
+            },
+            global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+          })
+          await flushAsync(2)
+          expect(badChoiceWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+          expect(badChoiceWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+          badChoiceWrapper.unmount()
+        }
+
+        // 2d. Valid single_choice projection with >= 2 frozen options admits Phase F and Continue to next part exits the completed bench + emits continueNext!
+        const scoredClient = createMockClient({
+          getAssessmentState: vi.fn(async () => makeAvailableState({ revision: 3, phase: 'scored_pass', submissionId: SUBMISSION_ID })),
+          getResponseState: vi.fn(async () => makeResponseState({ work: { ...makeResponseState().work, result: null } })),
+        })
+        const admittedWrapper = mount(EnabledTodaySession, {
+          props: {
+            candidate,
+            phaseFGradedActivity: {
+              enabled: true,
+              format: 'single_choice',
+              assessmentOpportunityId: OPP_ID,
+              opportunityMode: 'standard',
+              subjectTitle: 'Biology 201',
+              sessionTitle: 'Explain enzyme temperature dynamics',
+              activityTitle: 'Enzyme activity across temperatures',
+              deliveredOptions: SERVER_KEYED_OPTIONS,
+              client: scoredClient as unknown as Record<string, unknown>,
+              component: markRaw(PhaseFGradedActivityEntry),
+            },
           },
-          stubs: {
-            LearnV2MeasurementTodayCheckHeader: true,
-            LearnV2MeasurementTodayChecks: true,
-            LearnV2TodayPlanNotice: true,
-            LearnOpenCheckNotice: true,
+          global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+        })
+        await flushAsync()
+        expect(admittedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
+        expect(admittedWrapper.get('[data-testid="phase-f-next-step-cta"]').text()).toBe('Continue to next part')
+
+        await admittedWrapper.get('[data-testid="phase-f-next-step-cta"]').trigger('click')
+        await flushAsync(2)
+        expect(admittedWrapper.emitted('continueNext')).toHaveLength(1)
+        expect(admittedWrapper.emitted('completed')).toBeUndefined()
+        // Completed graded bench closes immediately, revealing the rest of TodaySession
+        expect(admittedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+        expect(admittedWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+        admittedWrapper.unmount()
+
+        // 2e. Open guided review inside TodaySession opens lesson in place and NEVER fires no-op completed or continueNext!
+        const reviewClient = createMockClient({
+          getAssessmentState: vi.fn(async () => makeAvailableState({ revision: 3, phase: 'scored_fail', submissionId: SUBMISSION_ID })),
+          getAssessment: vi.fn(async () => makeDeliveredNumeric({ phase: 'scored_fail' })),
+          getResponseState: vi.fn(async () => makeResponseState({
+            work: { ...makeResponseState().work, body: { bodyAvailability: 'available', payload: { kind: 'numeric', value: 6, unit: 'mmol/L per min' } }, result: null },
+          })),
+          scoreSubmission: vi.fn(async () => ({
+            version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+            status: 'scored',
+            submissionId: SUBMISSION_ID,
+            result: { attemptId: 'attempt_parent_review', scorePercent: 0, thresholdPercent: 80, scoreCommittedAt: COMMITTED_AT, feedbackCodes: ['needs_review'] },
+          })),
+          getPostSealTeaching: vi.fn(async () => makePostSealTeaching({
+            lesson: {
+              tier: 'T0',
+              paragraphs: ['Compare the net concentration change over the full six-minute interval.'],
+              citations: [{ sourceRef: 'src_bio_notes_1', label: 'Biology notes: Reaction rates' }],
+            },
+          })),
+        })
+        const reviewWrapper = mount(EnabledTodaySession, {
+          props: {
+            candidate,
+            phaseFGradedActivity: {
+              enabled: true,
+              format: 'numeric',
+              assessmentOpportunityId: OPP_ID,
+              opportunityMode: 'standard',
+              client: reviewClient as unknown as Record<string, unknown>,
+              component: markRaw(PhaseFGradedActivityEntry),
+            },
           },
-        },
-      })
-      await flushAsync()
-      expect(onWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
-      expect(onWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(false)
-      onWrapper.unmount()
-    })
+          global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+        })
+        await flushAsync()
+        expect(reviewWrapper.get('[data-testid="phase-f-next-step-cta"]').text()).toBe('Open guided review')
+        await reviewWrapper.get('[data-testid="phase-f-next-step-cta"]').trigger('click')
+        await flushAsync()
+        expect(reviewWrapper.emitted('completed')).toBeUndefined()
+        expect(reviewWrapper.emitted('continueNext')).toBeUndefined()
+        expect(reviewWrapper.get('[data-testid="phase-f-guided-review"]').text()).toContain('net concentration change')
+        reviewWrapper.unmount()
+      }
+      finally {
+        vi.doUnmock('~/lib/learn-phase-f-graded-activity-entry')
+        vi.resetModules()
+      }
+    }, 30_000)
+
+    it('advances cleanly out of the completed session in app/pages/app/learn/today.vue on continue-next while preserving ordinary completed behavior', async () => {
+      todayRouteState.active = true
+      todayRouteAllowedRef.value = true
+      todayRouteCheckingRef.value = false
+      todayRouteDataRef.value = {
+        status: 'ready',
+        sessionId: 'session_phase_f_1',
+        sessionRevision: 1,
+        content: { revision: 2 },
+        plan: { recordRevision: 3, blueprintRecordRevision: 4 },
+        objective: { title: 'Enzyme activity check', estimatedMinutes: 12 },
+        scheduledStartAt: ACCEPTED_AT,
+        timezone: 'UTC',
+      }
+
+      try {
+        const TodayPage = (await import('~/pages/app/learn/today.vue')).default
+        const wrapper = await mountSuspended(TodayPage, {
+          global: {
+            stubs: {
+              LearnV2TodaySession: {
+                props: ['candidate'],
+                emits: ['started', 'completed', 'continueNext', 'leave'],
+                template: `
+                  <section data-testid="today-session-parent-stub">
+                    <h1 data-testid="today-session-stub-title">{{ candidate.objectiveTitle }}</h1>
+                    <button type="button" data-testid="today-stub-start" @click="$emit('started')">Start</button>
+                    <button type="button" data-testid="today-stub-completed" @click="$emit('completed')">Completed</button>
+                    <button type="button" data-testid="today-stub-continue-next" @click="$emit('continueNext')">Continue next</button>
+                  </section>
+                `,
+              },
+              LearnV2CalendarProjectionCard: {
+                props: ['studySessionId', 'scheduledStartAt'],
+                template: '<section data-testid="today-calendar-stub">{{ studySessionId }}</section>',
+              },
+            },
+          },
+        })
+        await flushAsync()
+
+        expect(wrapper.get('[data-testid="today-session-stub-title"]').text()).toBe('Enzyme activity check')
+
+        // Start session -> today query advances to next session in queue
+        await wrapper.get('[data-testid="today-stub-start"]').trigger('click')
+        await flushAsync(2)
+        todayRouteDataRef.value = {
+          status: 'ready',
+          sessionId: 'session_phase_f_2',
+          sessionRevision: 1,
+          content: { revision: 1 },
+          plan: { recordRevision: 3, blueprintRecordRevision: 4 },
+          objective: { title: 'Next planned study block', estimatedMinutes: 15 },
+          scheduledStartAt: ACCEPTED_AT + 3_600_000,
+          timezone: 'UTC',
+        }
+        await flushAsync(2)
+
+        // Ordinary @completed keeps the active session locked on session_1
+        await wrapper.get('[data-testid="today-stub-completed"]').trigger('click')
+        await flushAsync(2)
+        expect(wrapper.get('[data-testid="today-session-stub-title"]').text()).toBe('Enzyme activity check')
+
+        // Phase F @continue-next exits the completed graded bench and advances cleanly to session_2!
+        await wrapper.get('[data-testid="today-stub-continue-next"]').trigger('click')
+        await flushAsync(2)
+        expect(wrapper.get('[data-testid="today-session-stub-title"]').text()).toBe('Next planned study block')
+        expect(wrapper.get('[data-testid="today-calendar-stub"]').text()).toBe('session_phase_f_2')
+
+        // And when Today queue is now empty, @continue-next transitions cleanly to learn-v2-today-empty
+        await wrapper.get('[data-testid="today-stub-start"]').trigger('click')
+        await flushAsync(2)
+        todayRouteDataRef.value = { status: 'empty' }
+        await flushAsync(2)
+        await wrapper.get('[data-testid="today-stub-continue-next"]').trigger('click')
+        await flushAsync(2)
+        expect(wrapper.find('[data-testid="today-session-parent-stub"]').exists()).toBe(false)
+        expect(wrapper.get('[data-testid="learn-v2-today-empty"]').text()).toContain('Nothing is scheduled for today.')
+        wrapper.unmount()
+      }
+      finally {
+        todayRouteState.active = false
+        todayRouteDataRef.value = null
+      }
+    }, 30_000)
   })
 })

@@ -8,6 +8,7 @@ import type {
   PhaseFNextStepCopy,
   PhaseFOpportunityMode,
   PhaseFPostSealFeedbackDto,
+  PhaseFPostSealLessonDto,
   PhaseFRetryableScoringState,
   PhaseFSafeOutcomeDto,
   PhaseFSubmitFailureState,
@@ -41,6 +42,11 @@ const props = defineProps<{
   excludedByEvidence: boolean
   retryableScoring: PhaseFRetryableScoringState | null
   postSealFeedback: PhaseFPostSealFeedbackDto | null
+  postSealLesson: PhaseFPostSealLessonDto | null
+  feedbackSuppressedNotice: string | null
+  lessonSuppressedNotice: string | null
+  guidedReviewOpen: boolean
+  guidedReviewLoading: boolean
   feedbackPublishing: boolean
   expandedCitationRef: string | null
   citationStates: Record<string, PhaseFCitationLoadState>
@@ -213,6 +219,11 @@ function handleSubmitClick(): void {
         :excluded-by-evidence="props.excludedByEvidence"
         :retryable-scoring="props.retryableScoring"
         :post-seal-feedback="props.postSealFeedback"
+        :post-seal-lesson="props.postSealLesson"
+        :feedback-suppressed-notice="props.feedbackSuppressedNotice"
+        :lesson-suppressed-notice="props.lessonSuppressedNotice"
+        :guided-review-open="props.guidedReviewOpen"
+        :guided-review-loading="props.guidedReviewLoading"
         :feedback-publishing="props.feedbackPublishing"
         :expanded-citation-ref="props.expandedCitationRef"
         :citation-states="props.citationStates"

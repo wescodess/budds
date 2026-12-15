@@ -198,7 +198,7 @@ window.__phaseFBrowserTest = {
       })
     }
 
-    let retryScoreCount = 0
+    let scoreCallCount = 0
     const isSealedPreset = ['pending', 'passed', 'review', 'assisted', 'excluded', 'retry'].includes(preset)
     const phaseForPreset =
       preset === 'pending' ? 'scoring_pending'
@@ -227,7 +227,7 @@ window.__phaseFBrowserTest = {
         if (preset === 'access_denied') {
           return { version: 'learn-v2.public-api.v1', status: 'disabled', reasonCodes: ['disabled'] }
         }
-        const resolvedPhase = preset === 'retry' && retryScoreCount > 0 ? 'scored_pass' : phaseForPreset
+        const resolvedPhase = preset === 'retry' && scoreCallCount >= 2 ? 'scored_pass' : phaseForPreset
         return {
           version: 'learn-v2.public-api.v1',
           status: 'available',
@@ -242,7 +242,7 @@ window.__phaseFBrowserTest = {
             canSubmit: !isSealedPreset,
             canRequestAssistance: isSealedPreset,
             canTeachSeparateCase: isSealedPreset,
-            canReadFeedback: preset === 'passed' || preset === 'review' || preset === 'assisted' || (preset === 'retry' && retryScoreCount > 0),
+            canReadFeedback: preset === 'passed' || preset === 'review' || preset === 'assisted' || (preset === 'retry' && scoreCallCount >= 2),
             reasonCodes: [],
           },
         }
@@ -283,31 +283,48 @@ window.__phaseFBrowserTest = {
         }
       },
       async scoreSubmission() {
-        retryScoreCount += 1
+        scoreCallCount += 1
+        if (preset === 'pending') {
+          return {
+            version: 'learn-v2.public-api.v1',
+            status: 'scoring_pending',
+            submissionId: SUB_ID,
+            reasonCodes: [],
+          }
+        }
+        if (preset === 'retry' && scoreCallCount === 1) {
+          return {
+            version: 'learn-v2.public-api.v1',
+            status: 'retryable_failure',
+            submissionId: SUB_ID,
+            reasonCodes: ['provider_timeout'],
+          }
+        }
+        const codes = preset === 'already' || (preset === 'retry' && scoreCallCount >= 2)
+          ? ['pass']
+          : (feedbackCodesForPreset ?? ['pass'])
         return {
           version: 'learn-v2.public-api.v1',
           status: 'scored',
           submissionId: SUB_ID,
           result: {
-            attemptId: 'attempt_browser_retry',
-            scorePercent: 100,
+            attemptId: 'attempt_browser_score',
+            scorePercent: codes.includes('pass') ? 100 : 40,
             thresholdPercent: 80,
             scoreCommittedAt: COMMITTED_AT,
-            feedbackCodes: ['pass'],
+            feedbackCodes: codes,
           },
         }
       },
       async getResponseState() {
-        const codes = preset === 'already' || (preset === 'retry' && retryScoreCount > 0)
-          ? ['pass']
-          : feedbackCodesForPreset
+        // Real backend getResponseState ALWAYS returns work.result: null
         return {
           version: 'learn-v2.public-api.v1',
           status: 'available',
           target: { assessmentOpportunityId: OPP_ID },
           revision: 3,
           state: 'accepted',
-          work: baseWork(format, codes, { excluded: preset === 'excluded' }),
+          work: baseWork(format, null, { excluded: preset === 'excluded' }),
         }
       },
       async getPostSealTeaching() {
@@ -327,7 +344,16 @@ window.__phaseFBrowserTest = {
             text: feedbackText,
             citations: [{ sourceRef: 'src_bio_1', label: 'Biology notes: Enzymes and temperature' }],
           },
-          lesson: null,
+          lesson: preset === 'review'
+            ? {
+                tier: 'T0',
+                paragraphs: [
+                  'Average rate across a linear steady-state interval equals net concentration change divided by elapsed time.',
+                  'Check the declared concentration-per-time unit before confirming your numeric calculation.',
+                ],
+                citations: [{ sourceRef: 'src_lesson_bio_1', label: 'Biology notes: Steady-state reaction rates' }],
+              }
+            : null,
           practice: null,
           availability: {
             feedback: 'available',
@@ -669,10 +695,19 @@ describe('M4-06 Phase F Two-Column Study Bench real-browser visual & WCAG AA ver
             await window.__phaseFBrowserTest.mountScenario(opts)
           }, item)
 
-          // Expand inline citation on passed and review (review tests withdrawn citation state)
-          if (item.preset === 'passed' || item.preset === 'review') {
+          // Expand inline citation on passed (shows passage) and review (withdrawn suppresses dependent feedback + opens guided review)
+          if (item.preset === 'passed') {
             await page.click('[data-testid="phase-f-cite-inline-1"]')
             await page.waitForSelector('[data-testid="phase-f-citation-passage"]')
+          }
+          else if (item.preset === 'review') {
+            await page.click('[data-testid="phase-f-cite-inline-1"]')
+            await page.waitForSelector('[data-testid="phase-f-citation-withdrawn"]')
+            expect(await page.locator('[data-testid="phase-f-feedback-prose"]').count()).toBe(0)
+            await page.click('[data-testid="phase-f-next-step-cta"]')
+            await page.waitForSelector('[data-testid="phase-f-guided-review"]')
+            const reviewFocus = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
+            expect(reviewFocus).toBe('phase-f-guided-review-heading')
           }
 
           await auditRenderedPage(

@@ -179,11 +179,18 @@ export interface PhaseFPostSealFeedbackDto {
   readonly citations: readonly PhaseFPostSealCitationDto[]
 }
 
+export interface PhaseFPostSealLessonDto {
+  readonly paragraphs: readonly string[]
+  readonly isWebUnverified: boolean
+  readonly citations: readonly PhaseFPostSealCitationDto[]
+}
+
 export type PhaseFPostSealTeachingDto =
   | {
     readonly status: 'available'
     readonly assessmentOpportunityId: string
     readonly feedback: PhaseFPostSealFeedbackDto | null
+    readonly lesson: PhaseFPostSealLessonDto | null
     readonly feedbackAvailability: 'scoring_pending' | 'feedback_publishing' | 'available' | 'unavailable'
     readonly hasLesson: boolean
     readonly hasPractice: boolean
@@ -207,7 +214,7 @@ export type PhaseFCitationSourceDto =
   }
   | {
     readonly status: 'unavailable'
-    readonly reasonCode: 'disabled' | 'unavailable' | 'verification_incomplete'
+    readonly reasonCode: 'disabled' | 'unavailable' | 'evidence_unavailable' | 'verification_incomplete'
   }
 
 export interface PhaseFLocalDraft {
@@ -226,9 +233,10 @@ export interface PhaseFSubmitFailureState {
 }
 
 export interface PhaseFRetryableScoringState {
-  readonly kind: 'retryable_failure' | 'reconciliation_required' | 'network'
+  readonly kind: 'retryable_failure' | 'reconciliation_required' | 'polling_exhausted' | 'network'
   readonly title: string
   readonly detail: string
+  readonly ctaLabel?: string
 }
 
 export interface PhaseFNextStepCopy {
@@ -337,6 +345,17 @@ export function createPhaseFIdempotencyKey(prefix: string): string {
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 10)}`
   const candidate = `${cleanPrefix}-${randomPart}`.slice(0, 128)
+  const padded = candidate.length >= 16 ? candidate : `${candidate}-${'0'.repeat(16 - candidate.length)}`
+  return learnResponseIdempotencyKeySchema.parse(padded)
+}
+
+/**
+ * Deterministic stable idempotency key per sealed submissionId so reloads and
+ * pending-score polls reconcile idempotently against `scoreMasterySubmission`.
+ */
+export function createDeterministicPhaseFScoreKey(submissionId: string): string {
+  const cleanSub = submissionId.replace(/[^A-Za-z0-9._~-]/g, '-').slice(0, 110)
+  const candidate = `phase-f-score-${cleanSub}`.slice(0, 128)
   const padded = candidate.length >= 16 ? candidate : `${candidate}-${'0'.repeat(16 - candidate.length)}`
   return learnResponseIdempotencyKeySchema.parse(padded)
 }
@@ -916,6 +935,19 @@ export function projectAssessmentStateDto(raw: unknown): PhaseFAssessmentStateDt
   })
 }
 
+/**
+ * Projects a server `getAssessment` payload into the strict Phase F allowlisted DTO.
+ *
+ * Fail-closed admission rules:
+ * - Rejects `responseSpec.kind === 'bounded_rubric'` (and any non-`keyed`/non-`numeric`
+ *   spec) with `status: 'unavailable'` so ordinary bounded-rubric applications and
+ *   formative slots stay on the existing TodaySession path.
+ * - For `responseSpec.kind === 'keyed'`, requires `maxSelections === 1` and frozen
+ *   server-delivered options (`deliveredOptions`, >= 2 unique valid entries); fails
+ *   closed with `status: 'unavailable'` when options are absent or malformed.
+ *   Note: Backend `deliveredOptions` projection for `keyed` single-choice lands in
+ *   follow-up backend PR `M4-06B` once the shared-resource schema lock clears.
+ */
 export function projectDeliveredAssessmentDto(
   raw: unknown,
   explicitDeliveredOptions?: readonly PhaseFServerOptionInput[] | null,
@@ -1282,12 +1314,67 @@ export function projectPostSealTeachingDto(raw: unknown): PhaseFPostSealTeaching
     })
   }
 
+  let lesson: PhaseFPostSealLessonDto | null = null
+  if (raw.lesson !== null && raw.lesson !== undefined) {
+    if (!isPlainRecord(raw.lesson)) {
+      return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+    }
+    const rawTier = raw.lesson.tier
+    if (
+      (rawTier !== 'T0' && rawTier !== 'T1')
+      || !Array.isArray(raw.lesson.paragraphs)
+      || raw.lesson.paragraphs.length < 1
+      || raw.lesson.paragraphs.length > 8
+      || !Array.isArray(raw.lesson.citations)
+    ) {
+      return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+    }
+
+    const paragraphs: string[] = []
+    for (const rawParagraph of raw.lesson.paragraphs) {
+      const paragraph = readSafeString(rawParagraph, 12_000)
+      if (!paragraph || containsLearnStandard20Leak(paragraph, { allowPercentages: false })) {
+        return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+      }
+      paragraphs.push(paragraph)
+    }
+    if (containsLearnStandard20Leak(paragraphs.join(' '), { allowPercentages: false })) {
+      return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+    }
+
+    const citations: PhaseFPostSealCitationDto[] = []
+    for (const rawCite of raw.lesson.citations.slice(0, 16)) {
+      const parsedCite = learnTeachingCitationSchema.safeParse(rawCite)
+      if (!parsedCite.success) {
+        return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+      }
+      if (containsLearnStandard20Leak(parsedCite.data.label, { allowPercentages: false })) {
+        return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+      }
+      citations.push(Object.freeze({
+        sourceRef: parsedCite.data.sourceRef.trim(),
+        label: parsedCite.data.label.trim(),
+      }))
+    }
+    if (citations.length === 0) {
+      return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
+    }
+
+    // Never store raw 'T0'/'T1' tier strings in client state (Learn Standard #20)
+    lesson = Object.freeze({
+      paragraphs: Object.freeze(paragraphs),
+      isWebUnverified: rawTier === 'T1',
+      citations: Object.freeze(citations),
+    })
+  }
+
   return Object.freeze({
     status: 'available',
     assessmentOpportunityId: opportunityId.data,
     feedback,
+    lesson,
     feedbackAvailability,
-    hasLesson: raw.lesson !== null && raw.lesson !== undefined,
+    hasLesson: lesson !== null,
     hasPractice: raw.practice !== null && raw.practice !== undefined,
   })
 }
@@ -1297,7 +1384,9 @@ export function projectPostSealCitationSourceDto(raw: unknown): PhaseFCitationSo
     return { status: 'unavailable', reasonCode: 'unavailable' }
   }
   if (raw.status === 'unavailable') {
-    const reasonCode = raw.reasonCode === 'disabled' || raw.reasonCode === 'verification_incomplete'
+    const reasonCode = raw.reasonCode === 'disabled'
+      || raw.reasonCode === 'verification_incomplete'
+      || raw.reasonCode === 'evidence_unavailable'
       ? raw.reasonCode
       : 'unavailable'
     return { status: 'unavailable', reasonCode }
@@ -1407,10 +1496,21 @@ export function buildLocalDraftStorageKey(
   return `${LEARN_PHASE_F_LOCAL_DRAFT_PREFIX}${assessmentOpportunityId}:${deliveryGrantId}:${promptDigest}`
 }
 
-export function readPhaseFLocalDraft(storageKey: string): PhaseFLocalDraft | null {
-  if (typeof window === 'undefined' || !window.sessionStorage) return null
+function getSafePhaseFSessionStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
   try {
-    const raw = window.sessionStorage.getItem(storageKey)
+    return window.sessionStorage ?? null
+  }
+  catch {
+    return null
+  }
+}
+
+export function readPhaseFLocalDraft(storageKey: string): PhaseFLocalDraft | null {
+  const storage = getSafePhaseFSessionStorage()
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(storageKey)
     if (!raw) return null
     const parsed = JSON.parse(raw) as unknown
     if (!isPlainRecord(parsed)) return null
@@ -1437,9 +1537,10 @@ export function readPhaseFLocalDraft(storageKey: string): PhaseFLocalDraft | nul
 }
 
 export function writePhaseFLocalDraft(storageKey: string, draft: PhaseFLocalDraft): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) return
+  const storage = getSafePhaseFSessionStorage()
+  if (!storage) return
   try {
-    window.sessionStorage.setItem(storageKey, JSON.stringify({
+    storage.setItem(storageKey, JSON.stringify({
       format: draft.format,
       selectedOptionId: draft.selectedOptionId,
       numericText: draft.numericText.slice(0, 128),
@@ -1452,9 +1553,11 @@ export function writePhaseFLocalDraft(storageKey: string, draft: PhaseFLocalDraf
 }
 
 export function clearPhaseFLocalDraft(storageKey: string | null): void {
-  if (!storageKey || typeof window === 'undefined' || !window.sessionStorage) return
+  if (!storageKey) return
+  const storage = getSafePhaseFSessionStorage()
+  if (!storage) return
   try {
-    window.sessionStorage.removeItem(storageKey)
+    storage.removeItem(storageKey)
   }
   catch {
     // Ignore storage exceptions.
@@ -1462,18 +1565,20 @@ export function clearPhaseFLocalDraft(storageKey: string | null): void {
 }
 
 export function clearPhaseFLocalDraftsForOpportunity(assessmentOpportunityId: string | null | undefined): void {
-  if (!assessmentOpportunityId || typeof window === 'undefined' || !window.sessionStorage) return
+  if (!assessmentOpportunityId) return
+  const storage = getSafePhaseFSessionStorage()
+  if (!storage) return
   const prefix = `${LEARN_PHASE_F_LOCAL_DRAFT_PREFIX}${assessmentOpportunityId}:`
   try {
     const keysToRemove: string[] = []
-    for (let index = 0; index < window.sessionStorage.length; index += 1) {
-      const key = window.sessionStorage.key(index)
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
       if (key && key.startsWith(prefix)) {
         keysToRemove.push(key)
       }
     }
     for (const key of keysToRemove) {
-      window.sessionStorage.removeItem(key)
+      storage.removeItem(key)
     }
   }
   catch {
@@ -1482,17 +1587,18 @@ export function clearPhaseFLocalDraftsForOpportunity(assessmentOpportunityId: st
 }
 
 export function clearAllPhaseFLocalDrafts(): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) return
+  const storage = getSafePhaseFSessionStorage()
+  if (!storage) return
   try {
     const keysToRemove: string[] = []
-    for (let index = 0; index < window.sessionStorage.length; index += 1) {
-      const key = window.sessionStorage.key(index)
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
       if (key && key.startsWith(LEARN_PHASE_F_LOCAL_DRAFT_PREFIX)) {
         keysToRemove.push(key)
       }
     }
     for (const key of keysToRemove) {
-      window.sessionStorage.removeItem(key)
+      storage.removeItem(key)
     }
   }
   catch {
