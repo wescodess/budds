@@ -1,0 +1,1185 @@
+import { effectScope, ref } from 'vue'
+import { describe, expect, test } from 'vitest'
+import {
+  LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+  MICROLAB_T0_PROVENANCE_LABEL,
+  WASM_SANDBOX_FORBIDDEN_IFRAME_TOKENS,
+  WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+  WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE,
+  buildSafeWasmExecutionResult,
+  buildWasmSandboxDocumentCsp,
+  buildWasmSandboxWorkerCsp,
+  getWasmLabTemplateById,
+  utf8ByteLength,
+  validateWasmLabTemplateEnvelope,
+  type SandboxExecutionResultMessage,
+  type WasmLabTemplateEnvelope,
+  type WasmSandboxResourceLimits,
+} from '#shared/learn-m4-wasm-sandbox'
+import { LearnInputValidationError } from '#shared/learn-v2-errors'
+import {
+  createDefaultWasmSandboxDriverRegistry,
+  createWasmSandboxAbortError,
+  createWasmSandboxDriverRegistry,
+  isWasmSandboxAbortError,
+  validateAndCloneWasmSeedFixture,
+  type WasmSandboxRuntimeDriver,
+} from '../../../app/utils/learn-m4-wasm-drivers'
+import {
+  WASM_SANDBOX_DENIED_GUEST_APIS,
+  buildWasmSandboxGuestBootstrapDocument,
+  buildWasmSandboxGuestWorkerBootstrapSource,
+  createInProcessWasmSandboxTransportFactory,
+  createWasmSandboxHost,
+  createWasmSandboxIframeElement,
+  generateWasmSandboxSessionCredentials,
+  verifyOpaqueIframeBootstrapMessage,
+  type WasmSandboxTransportFactory,
+} from '../../../app/utils/learn-m4-wasm-host'
+import { useLearnM4WasmSandbox } from '../../../app/composables/useLearnM4WasmSandbox'
+
+const TEST_APP_ORIGIN = 'https://budds.app'
+const TEST_SANDBOX_ORIGIN = 'https://wasm-sandbox.budds-exec.app'
+
+function cloneTemplate(labId: string): WasmLabTemplateEnvelope {
+  const found = getWasmLabTemplateById(labId)
+  if (!found) {
+    throw new Error(`Missing reference WASM lab template: ${labId}`)
+  }
+  return structuredClone(found)
+}
+
+function buildRightsDependentSqlTemplate(): WasmLabTemplateEnvelope {
+  const base = cloneTemplate('wasm-sqlite-group-by-having') as unknown as Record<string, unknown>
+  base.provenanceTier = 'T0'
+  base.provenanceLabel = MICROLAB_T0_PROVENANCE_LABEL
+  base.rightsDependent = true
+  base.sourceDependencies = [
+    {
+      canonicalUrl: 'https://open-sql.example.org/chapters/group-by/',
+      license: 'CC-BY-4.0',
+      attribution: 'Open SQL Textbook Collective, Aggregation Chapter, CC-BY-4.0.',
+    },
+    {
+      canonicalUrl: 'https://open-sql.example.org/datasets/courses?v=2&lang=en',
+      license: 'CC0-1.0',
+      attribution: 'Open University Course Catalog Sample Dataset, CC0-1.0.',
+    },
+  ]
+  return validateWasmLabTemplateEnvelope(base)
+}
+
+function createTestHost(overrides: Partial<Parameters<typeof createWasmSandboxHost>[0]> = {}) {
+  return createWasmSandboxHost({
+    appOrigin: TEST_APP_ORIGIN,
+    sandboxOrigin: TEST_SANDBOX_ORIGIN,
+    iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+    transportFactory: createInProcessWasmSandboxTransportFactory(),
+    ...overrides,
+  })
+}
+
+describe('M4-04B end-to-end host <-> MessageChannel <-> guest protocol for all 3 reference templates', () => {
+  test('executes wasm-python-moving-average (python_pyodide) over real MessageChannel with ungraded invariants and learner edits', async () => {
+    const template = cloneTemplate('wasm-python-moving-average')
+    const host = createTestHost()
+
+    try {
+      const outcome = await host.execute({
+        runtime: template.runtime,
+        code: template.starterCode,
+      })
+
+      expect(outcome.kind).toBe('result')
+      if (outcome.kind === 'result') {
+        expect(outcome.result.status).toBe('completed')
+        expect(outcome.result.stdout).toBe('Smoothed: [19.5, 21.5, 21.83, 22.17]\n')
+        expect(outcome.result.stderr).toBe('')
+        expect(outcome.result.tables).toEqual([])
+        expect(outcome.result.graded).toBe(false)
+        expect(outcome.result.awardsMastery).toBe(false)
+        expect(outcome.result.provenanceTier).toBe('T2')
+        expect(outcome.workerRecycled).toBe(true)
+      }
+
+      // Learner modifies window size to 2 and re-runs cleanly on a fresh single_run worker
+      const modified = await host.execute({
+        runtime: 'python_pyodide',
+        code: template.starterCode.replace('window = 3', 'window = 2'),
+      })
+      expect(modified.kind).toBe('result')
+      if (modified.kind === 'result') {
+        expect(modified.result.status).toBe('completed')
+        expect(modified.result.stdout).toBe('Smoothed: [19.75, 20.25, 21.5, 23.25, 21.25]\n')
+        expect(modified.workerId).toBe(2)
+      }
+
+      // Network / host-module escape attempt inside Python fails closed as sandboxed runtime_error
+      const blocked = await host.execute({
+        runtime: 'python_pyodide',
+        code: 'import urllib\nprint("should not run")',
+      })
+      expect(blocked.kind).toBe('result')
+      if (blocked.kind === 'result') {
+        expect(blocked.result.status).toBe('runtime_error')
+        expect(blocked.result.stderr).toMatch(/PermissionError/i)
+        expect(blocked.result.stdout).toBe('')
+      }
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('executes wasm-sqlite-group-by-having (sqlite_wasm) over real MessageChannel with read-only seedFixture and structured tables', async () => {
+    const template = cloneTemplate('wasm-sqlite-group-by-having')
+    const originalFixtureSnapshot = structuredClone(template.seedFixture)
+    const host = createTestHost()
+
+    try {
+      const outcome = await host.execute({
+        runtime: template.runtime,
+        code: template.starterCode,
+        seedFixture: template.seedFixture,
+      })
+
+      expect(outcome.kind).toBe('result')
+      if (outcome.kind === 'result') {
+        expect(outcome.result.status).toBe('completed')
+        expect(outcome.result.graded).toBe(false)
+        expect(outcome.result.awardsMastery).toBe(false)
+        expect(outcome.result.provenanceTier).toBe('T2')
+        expect(outcome.result.tables).toEqual([
+          {
+            name: 'query_result',
+            columns: ['department', 'course_count', 'total_enrolled'],
+            rows: [
+              ['Computer Science', 2, 77],
+            ],
+          },
+        ])
+      }
+
+      // Learner lowers HAVING threshold to 20 -> returns 2 departments ordered DESC
+      const lowered = await host.execute({
+        runtime: 'sqlite_wasm',
+        code: template.starterCode.replace('>= 40', '>= 20'),
+        seedFixture: template.seedFixture,
+      })
+      expect(lowered.kind).toBe('result')
+      if (lowered.kind === 'result') {
+        expect(lowered.result.status).toBe('completed')
+        expect(lowered.result.tables[0]?.rows).toEqual([
+          ['Computer Science', 2, 77],
+          ['Mathematics', 1, 28],
+        ])
+      }
+
+      // Mutating SQL statements fail closed with SQLITE_READONLY
+      const writeAttempt = await host.execute({
+        runtime: 'sqlite_wasm',
+        code: 'DELETE FROM courses;',
+        seedFixture: template.seedFixture,
+      })
+      expect(writeAttempt.kind).toBe('result')
+      if (writeAttempt.kind === 'result') {
+        expect(writeAttempt.result.status).toBe('runtime_error')
+        expect(writeAttempt.result.stderr).toMatch(/SQLITE_READONLY/i)
+        expect(writeAttempt.result.tables).toEqual([])
+      }
+
+      // Caller's original seedFixture was never mutated
+      expect(template.seedFixture).toEqual(originalFixtureSnapshot)
+
+      // Non-readOnly seedFixture is strictly rejected before execution
+      const nonReadOnly = {
+        ...(structuredClone(template.seedFixture) as Record<string, unknown>),
+        readOnly: false,
+      }
+      await expect(host.execute({
+        runtime: 'sqlite_wasm',
+        code: template.starterCode,
+        seedFixture: nonReadOnly as unknown as WasmLabTemplateEnvelope['seedFixture'],
+      })).rejects.toThrow(LearnInputValidationError)
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('executes wasm-js-recursion-trace (js_sandbox) over real MessageChannel and denies credential/storage/network globals', async () => {
+    const template = cloneTemplate('wasm-js-recursion-trace')
+    const host = createTestHost()
+
+    try {
+      const outcome = await host.execute({
+        runtime: template.runtime,
+        code: template.starterCode,
+      })
+
+      expect(outcome.kind).toBe('result')
+      if (outcome.kind === 'result') {
+        expect(outcome.result.status).toBe('completed')
+        expect(outcome.result.stdout).toBe([
+          'enter n=4',
+          '  enter n=3',
+          '    enter n=2',
+          '      enter n=1',
+          '    return 2',
+          '  return 6',
+          'return 24',
+          'Result: 24',
+          '',
+        ].join('\n'))
+        expect(outcome.result.stderr).toBe('')
+        expect(outcome.result.graded).toBe(false)
+        expect(outcome.result.awardsMastery).toBe(false)
+        expect(outcome.result.provenanceTier).toBe('T2')
+      }
+
+      // Learner changes factorial(4) -> factorial(5)
+      const modified = await host.execute({
+        runtime: 'js_sandbox',
+        code: template.starterCode.replace('factorial(4)', 'factorial(5)'),
+      })
+      expect(modified.kind).toBe('result')
+      if (modified.kind === 'result') {
+        expect(modified.result.status).toBe('completed')
+        expect(modified.result.stdout).toContain('Result: 120')
+      }
+
+      // Attempting to access denied browser/network/storage APIs fails closed
+      for (const deniedExpr of [
+        'console.log(fetch("https://budds.app"))',
+        'console.log(localStorage.getItem("jwt"))',
+        'console.log(document.cookie)',
+      ]) {
+        const deniedOutcome = await host.execute({
+          runtime: 'js_sandbox',
+          code: deniedExpr,
+        })
+        expect(deniedOutcome.kind).toBe('result')
+        if (deniedOutcome.kind === 'result') {
+          expect(deniedOutcome.result.status).toBe('runtime_error')
+          expect(deniedOutcome.result.stderr).toMatch(/SecurityError|denied/i)
+        }
+      }
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('validates deep-frozen read-only seedFixture cloning and bounded table/cell limits', () => {
+    const template = cloneTemplate('wasm-sqlite-group-by-having')
+    const tightLimits: WasmSandboxResourceLimits = {
+      maxCodeInputBytes: 4096,
+      timeoutMs: 2000,
+      memoryLimitBytes: 16 * 1024 * 1024,
+      maxOutputBytes: 4096,
+      maxTableRows: 2,
+      maxTableColumns: 3,
+      maxTableCellChars: 64,
+      workerLifetime: 'single_run',
+      maxFaultsBeforeRecycle: 1,
+    }
+
+    // 4 rows > maxTableRows (2) fails closed
+    expect(() => validateAndCloneWasmSeedFixture('sqlite_wasm', template.seedFixture, tightLimits)).toThrow(
+      /exceed session maxTableRows/i,
+    )
+
+    // sqlite_wasm seedFixture with files only (no tables) fails closed
+    expect(() => validateAndCloneWasmSeedFixture('sqlite_wasm', {
+      readOnly: true,
+      files: [{ filename: 'data.txt', content: 'hello' }],
+    }, { ...tightLimits, maxTableRows: 10 })).toThrow(/requires at least one read-only table/i)
+
+    // Cloned valid fixture is deeply frozen and detached from caller input
+    const cloned = validateAndCloneWasmSeedFixture('sqlite_wasm', template.seedFixture, {
+      ...tightLimits,
+      maxTableRows: 10,
+    })
+    expect(cloned).toBeDefined()
+    expect(Object.isFrozen(cloned)).toBe(true)
+    expect(Object.isFrozen(cloned!.tables)).toBe(true)
+    expect(Object.isFrozen(cloned!.tables![0])).toBe(true)
+    expect(Object.isFrozen(cloned!.tables![0]!.rows[0])).toBe(true)
+  })
+})
+
+describe('M4-04B negative security boundaries: iframe sandbox, CSP, origins, bootstrap templates & envelopes', () => {
+  test('rejects every forbidden iframe sandbox token and malformed sandbox attribute', () => {
+    for (const forbidden of WASM_SANDBOX_FORBIDDEN_IFRAME_TOKENS) {
+      expect(() => createTestHost({ iframeSandbox: `allow-scripts ${forbidden}` })).toThrow(LearnInputValidationError)
+      expect(() => createTestHost({ iframeSandbox: forbidden })).toThrow(LearnInputValidationError)
+      expect(() => buildWasmSandboxGuestBootstrapDocument({
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        iframeSandbox: `allow-scripts ${forbidden}`,
+      })).toThrow(LearnInputValidationError)
+    }
+
+    for (const bad of ['', ' ', ' allow-scripts', 'allow-scripts allow-unknown']) {
+      expect(() => createTestHost({ iframeSandbox: bad })).toThrow(LearnInputValidationError)
+    }
+  })
+
+  test('rejects invalid Document and Worker CSPs and same-origin execution configs', () => {
+    const validDoc = buildWasmSandboxDocumentCsp(TEST_APP_ORIGIN)
+    const validWorker = buildWasmSandboxWorkerCsp()
+
+    const badDocCsps = [
+      validDoc.replace('; connect-src \'none\'', ''),
+      validDoc.replace('connect-src \'none\'', 'connect-src \'self\''),
+      validDoc.replace('\'wasm-unsafe-eval\'', '\'unsafe-eval\''),
+      validDoc.replace('\'wasm-unsafe-eval\'', '\'wasm-unsafe-eval\' \'unsafe-inline\''),
+      validDoc.replace(`frame-ancestors ${TEST_APP_ORIGIN}`, 'frame-ancestors *'),
+      validDoc.replace(`frame-ancestors ${TEST_APP_ORIGIN}`, 'frame-ancestors https://other.example'),
+    ]
+    for (const badCsp of badDocCsps) {
+      expect(() => createTestHost({ documentCsp: badCsp })).toThrow(LearnInputValidationError)
+    }
+
+    const badWorkerCsps = [
+      validWorker.replace('connect-src \'none\'', 'connect-src https://exfil.example'),
+      validWorker.replace('\'wasm-unsafe-eval\'', '\'unsafe-eval\''),
+      'default-src *',
+    ]
+    for (const badCsp of badWorkerCsps) {
+      expect(() => createTestHost({ workerCsp: badCsp })).toThrow(LearnInputValidationError)
+    }
+
+    // Same-origin or non-HTTPS origins rejected
+    expect(() => createTestHost({ sandboxOrigin: TEST_APP_ORIGIN })).toThrow(LearnInputValidationError)
+    expect(() => createTestHost({ sandboxOrigin: 'http://wasm-sandbox.budds-exec.app' })).toThrow(LearnInputValidationError)
+    expect(() => createTestHost({ sandboxOrigin: 'null' })).toThrow(LearnInputValidationError)
+  })
+
+  test('emits deterministic credential-free guest bootstrap HTML, worker lockdown script, and allow-scripts-only iframe element', () => {
+    const doc = buildWasmSandboxGuestBootstrapDocument({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+    })
+
+    expect(doc.iframeSandbox).toBe('allow-scripts')
+    expect(doc.headers['Content-Security-Policy']).toContain('connect-src \'none\'')
+    expect(doc.headers['Content-Security-Policy']).toContain(`frame-ancestors ${TEST_APP_ORIGIN}`)
+    expect(doc.headers['Cache-Control']).toBe('no-store')
+    expect(doc.headers['Referrer-Policy']).toBe('no-referrer')
+    expect(doc.html).not.toContain('\'unsafe-inline\'')
+    expect(doc.html).not.toContain('\'unsafe-eval\'')
+    expect(doc.html).toContain(`<script src="${doc.bootstrapScriptPath}" defer></script>`)
+    expect(doc.html).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/iu)
+
+    const workerBootstrap = buildWasmSandboxGuestWorkerBootstrapSource()
+    expect(workerBootstrap.headers['Content-Security-Policy']).toBe(
+      'default-src \'none\'; script-src \'self\' \'wasm-unsafe-eval\'; connect-src \'none\'',
+    )
+    expect(workerBootstrap.headers['Cache-Control']).toBe('no-store')
+    for (const apiName of WASM_SANDBOX_DENIED_GUEST_APIS) {
+      expect(workerBootstrap.source).toContain(apiName)
+    }
+
+    // Verify iframe element creation enforces sandbox="allow-scripts" strictly
+    const attrs = new Map<string, string>()
+    const fakeIframe = {
+      style: { display: '' },
+      src: '',
+      setAttribute(name: string, value: string) {
+        attrs.set(name, value)
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null
+      },
+    }
+    const fakeDoc = {
+      createElement(tag: string) {
+        expect(tag).toBe('iframe')
+        return fakeIframe
+      },
+    } as unknown as Document
+
+    const host = createTestHost()
+    try {
+      const iframe = createWasmSandboxIframeElement({
+        documentRef: fakeDoc,
+        policy: host.policy,
+      })
+      expect(iframe.getAttribute('sandbox')).toBe('allow-scripts')
+      expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer')
+      expect(iframe.getAttribute('allow')).toBe('')
+      expect(iframe.src).toBe(`${TEST_SANDBOX_ORIGIN}/wasm-sandbox/index.html`)
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('enforces maxEnvelopeBytes on both outbound and inbound envelopes fail-closed', async () => {
+    // 1. Outbound envelope cap rejection before posting
+    const smallCapHost = createTestHost({ maxEnvelopeBytes: 512 })
+    try {
+      await expect(smallCapHost.execute({
+        runtime: 'python_pyodide',
+        code: `print("${'x'.repeat(600)}")`,
+      })).rejects.toThrow(/maxEnvelopeBytes/i)
+    }
+    finally {
+      smallCapHost.dispose()
+    }
+
+    // 2. Inbound oversized envelope from rogue guest fails closed and recycles worker
+    const rogueOversizedTransport: WasmSandboxTransportFactory = (req) => {
+      req.guestPort.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Record<string, unknown>
+        if (msg.type === 'init_session') {
+          req.guestPort.postMessage({
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'sandbox_to_host',
+            type: 'sandbox_ready',
+            runId: msg.runId,
+            channelToken: req.channelToken,
+            runtime: req.runtime,
+            bloat: 'z'.repeat(1_024),
+          })
+        }
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+
+    const inboundCapHost = createTestHost({
+      maxEnvelopeBytes: 512,
+      transportFactory: rogueOversizedTransport,
+    })
+    try {
+      await expect(inboundCapHost.execute({
+        runtime: 'python_pyodide',
+        code: 'print(1)',
+      })).rejects.toThrow(/pre-parse byte cap|serialized payload/i)
+      expect(inboundCapHost.getDiagnostics().activeWorkerId).toBeNull()
+      expect(inboundCapHost.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      inboundCapHost.dispose()
+    }
+  })
+
+  test('fails closed on mismatched, replayed, duplicate, out-of-order handshake nonces, unexpected sources, and unexpected ports', async () => {
+    const creds1 = generateWasmSandboxSessionCredentials()
+    const creds2 = generateWasmSandboxSessionCredentials()
+    expect(creds1.runId).not.toBe(creds2.runId)
+    expect(creds1.channelToken).not.toBe(creds2.channelToken)
+
+    // 1. Mismatched guest handshake channelToken
+    const badTokenTransport: WasmSandboxTransportFactory = (req) => {
+      req.guestPort.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Record<string, unknown>
+        if (msg.type === 'init_session') {
+          req.guestPort.postMessage({
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'sandbox_to_host',
+            type: 'sandbox_ready',
+            runId: msg.runId,
+            channelToken: `${req.channelToken.slice(0, -1)}${req.channelToken.endsWith('0') ? '1' : '0'}`,
+            runtime: req.runtime,
+          })
+        }
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+    const hostBadToken = createTestHost({ transportFactory: badTokenTransport })
+    try {
+      await expect(hostBadToken.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log(1);',
+      })).rejects.toThrow(/constant-time handshake token verification/i)
+      expect(hostBadToken.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      hostBadToken.dispose()
+    }
+
+    // 2. Replayed retired channelToken from session #1 rejected in session #2
+    let capturedFirstChannelToken: string | null = null
+    const replayTransport: WasmSandboxTransportFactory = (req) => {
+      if (capturedFirstChannelToken === null) {
+        capturedFirstChannelToken = req.channelToken
+        return createInProcessWasmSandboxTransportFactory()(req)
+      }
+      req.guestPort.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Record<string, unknown>
+        if (msg.type === 'init_session') {
+          req.guestPort.postMessage({
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'sandbox_to_host',
+            type: 'sandbox_ready',
+            runId: msg.runId,
+            channelToken: capturedFirstChannelToken,
+            runtime: req.runtime,
+          })
+        }
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+    const replayHost = createTestHost({ transportFactory: replayTransport })
+    try {
+      const first = await replayHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("ok");',
+      })
+      expect(first.kind).toBe('result')
+
+      await expect(replayHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("replayed");',
+      })).rejects.toThrow(/replayed retired channelToken/i)
+    }
+    finally {
+      replayHost.dispose()
+    }
+
+    // 3. Unexpected transferred MessagePort on inbound message fails closed
+    const roguePortTransport: WasmSandboxTransportFactory = (req) => {
+      req.guestPort.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Record<string, unknown>
+        if (msg.type === 'init_session') {
+          const extra = new MessageChannel()
+          req.guestPort.postMessage(
+            {
+              contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+              direction: 'sandbox_to_host',
+              type: 'sandbox_ready',
+              runId: msg.runId,
+              channelToken: req.channelToken,
+              runtime: req.runtime,
+            },
+            [extra.port1],
+          )
+          extra.port2.close()
+        }
+      }
+      if (typeof req.guestPort.start === 'function') req.guestPort.start()
+      return {
+        workerId: req.workerId,
+        runtime: req.runtime,
+        terminate: () => req.guestPort.close(),
+      }
+    }
+    const roguePortHost = createTestHost({ transportFactory: roguePortTransport })
+    try {
+      await expect(roguePortHost.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log(1);',
+      })).rejects.toThrow(/unexpected transferred ports/i)
+    }
+    finally {
+      roguePortHost.dispose()
+    }
+
+    // 4. Opaque iframe bootstrap event verification rejects wrong source, wrong origin, extra ports, and retired token
+    const iframeWindow = { id: 'sandbox-frame' }
+    const otherWindow = { id: 'unrelated-frame' }
+    const readyPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'sandbox_to_host' as const,
+      type: 'sandbox_ready' as const,
+      runId: creds1.runId,
+      channelToken: creds1.channelToken,
+      runtime: 'python_pyodide' as const,
+    }
+
+    const okBootstrap = verifyOpaqueIframeBootstrapMessage({
+      event: { origin: 'null', source: iframeWindow as unknown as MessageEventSource, data: readyPayload, ports: [] },
+      expectedIframeWindow: iframeWindow,
+      expectedRunId: creds1.runId,
+      expectedChannelToken: creds1.channelToken,
+    })
+    expect(okBootstrap.type).toBe('sandbox_ready')
+
+    expect(() => verifyOpaqueIframeBootstrapMessage({
+      event: { origin: 'null', source: otherWindow as unknown as MessageEventSource, data: readyPayload, ports: [] },
+      expectedIframeWindow: iframeWindow,
+      expectedRunId: creds1.runId,
+      expectedChannelToken: creds1.channelToken,
+    })).toThrow(/unexpected event\.source/i)
+
+    expect(() => verifyOpaqueIframeBootstrapMessage({
+      event: { origin: TEST_APP_ORIGIN, source: iframeWindow as unknown as MessageEventSource, data: readyPayload, ports: [] },
+      expectedIframeWindow: iframeWindow,
+      expectedRunId: creds1.runId,
+      expectedChannelToken: creds1.channelToken,
+    })).toThrow(/expected eventOrigin "null"/i)
+
+    expect(() => verifyOpaqueIframeBootstrapMessage({
+      event: { origin: 'null', source: iframeWindow as unknown as MessageEventSource, data: readyPayload, ports: [] },
+      expectedIframeWindow: iframeWindow,
+      expectedRunId: creds1.runId,
+      expectedChannelToken: creds1.channelToken,
+      retiredTokens: new Set([creds1.channelToken]),
+    })).toThrow(/retired channelToken/i)
+  })
+})
+
+describe('M4-04B watchdog, AbortError cancellation, worker recycling, UTF-8 truncation & Learn #20 output isolation', () => {
+  test('enforces hard wall-clock timeout watchdog and immediately terminates hung workers', async () => {
+    let guestTerminated = false
+    const hungDriver: WasmSandboxRuntimeDriver = {
+      runtime: 'python_pyodide',
+      displayName: 'Hung Test Python Driver',
+      supportsStructuredTables: false,
+      execute(request) {
+        return new Promise((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => {
+            guestTerminated = true
+            reject(createWasmSandboxAbortError())
+          }, { once: true })
+        })
+      },
+    }
+
+    const registry = createWasmSandboxDriverRegistry([hungDriver])
+    const host = createTestHost({
+      transportFactory: createInProcessWasmSandboxTransportFactory(registry),
+      resourceLimits: { timeoutMs: 120 },
+    })
+
+    try {
+      const outcome = await host.execute({
+        runtime: 'python_pyodide',
+        code: 'print("hanging...")',
+      })
+
+      expect(outcome.kind).toBe('fault')
+      if (outcome.kind === 'fault') {
+        expect(outcome.fault.faultCode).toBe('timeout')
+        expect(outcome.fault.workerRecycled).toBe(true)
+        expect(outcome.fault.graded).toBe(false)
+        expect(outcome.fault.awardsMastery).toBe(false)
+        expect(outcome.fault.provenanceTier).toBe('T2')
+        expect(outcome.workerRecycled).toBe(true)
+      }
+      expect(host.getDiagnostics().activeWorkerId).toBeNull()
+      expect(host.getDiagnostics().totalWorkersRecycled).toBe(1)
+      // Give guest abort microtask a tick to observe terminate_run / port close
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(guestTerminated).toBe(true)
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('cancels in-flight and pre-aborted runs with DOMException(name === "AbortError") and terminates active worker', async () => {
+    const slowDriver: WasmSandboxRuntimeDriver = {
+      runtime: 'js_sandbox',
+      displayName: 'Slow Test JS Driver',
+      supportsStructuredTables: false,
+      execute(request) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve({ status: 'completed', stdout: 'too late', stderr: '', tables: [], elapsedMs: 500 })
+          }, 500)
+          request.signal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(createWasmSandboxAbortError())
+          }, { once: true })
+        })
+      },
+    }
+
+    const registry = createWasmSandboxDriverRegistry([slowDriver])
+    const host = createTestHost({
+      transportFactory: createInProcessWasmSandboxTransportFactory(registry),
+      resourceLimits: { timeoutMs: 2_000 },
+    })
+
+    try {
+      // 1. Pre-aborted signal rejects immediately without spawning any worker
+      const preAborted = new AbortController()
+      preAborted.abort()
+      let preAbortError: unknown = null
+      try {
+        await host.execute({
+          runtime: 'js_sandbox',
+          code: 'console.log(1);',
+          signal: preAborted.signal,
+        })
+      }
+      catch (err) {
+        preAbortError = err
+      }
+      expect(preAbortError).toBeInstanceOf(DOMException)
+      expect((preAbortError as DOMException).name).toBe('AbortError')
+      expect(isWasmSandboxAbortError(preAbortError)).toBe(true)
+      expect(host.getDiagnostics().totalWorkersSpawned).toBe(0)
+
+      // 2. Mid-flight AbortController cancellation rejects with exact AbortError and recycles worker
+      const liveAbort = new AbortController()
+      const promise = host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("working");',
+        signal: liveAbort.signal,
+      })
+
+      setTimeout(() => liveAbort.abort(), 30)
+
+      let liveAbortError: unknown = null
+      try {
+        await promise
+      }
+      catch (err) {
+        liveAbortError = err
+      }
+      expect(liveAbortError).toBeInstanceOf(DOMException)
+      expect((liveAbortError as DOMException).name).toBe('AbortError')
+      expect(host.getDiagnostics().activeWorkerId).toBeNull()
+      expect(host.getDiagnostics().totalWorkersRecycled).toBe(1)
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('enforces worker recycling policy via shouldRecycleSandboxWorker for single_run and recycle_on_fault', async () => {
+    // 1. single_run always recycles after every run
+    const singleRunHost = createTestHost({
+      resourceLimits: { workerLifetime: 'single_run' },
+    })
+    try {
+      const r1 = await singleRunHost.execute({ runtime: 'js_sandbox', code: 'console.log(1);' })
+      const r2 = await singleRunHost.execute({ runtime: 'js_sandbox', code: 'console.log(2);' })
+      expect(r1.workerId).toBe(1)
+      expect(r1.workerRecycled).toBe(true)
+      expect(r2.workerId).toBe(2)
+      expect(r2.workerRecycled).toBe(true)
+      expect(singleRunHost.getDiagnostics().totalWorkersSpawned).toBe(2)
+      expect(singleRunHost.getDiagnostics().totalWorkersRecycled).toBe(2)
+    }
+    finally {
+      singleRunHost.dispose()
+    }
+
+    // 2. recycle_on_fault reuses clean worker until first runtime_error, then recycles immediately
+    const recycleOnFaultHost = createTestHost({
+      resourceLimits: { workerLifetime: 'recycle_on_fault' },
+    })
+    try {
+      const clean1 = await recycleOnFaultHost.execute({ runtime: 'js_sandbox', code: 'console.log("a");' })
+      const clean2 = await recycleOnFaultHost.execute({ runtime: 'js_sandbox', code: 'console.log("b");' })
+      expect(clean1.workerId).toBe(1)
+      expect(clean1.workerRecycled).toBe(false)
+      expect(clean2.workerId).toBe(1)
+      expect(clean2.workerRecycled).toBe(false)
+
+      const faulted = await recycleOnFaultHost.execute({ runtime: 'js_sandbox', code: 'console.log(missingVar);' })
+      expect(faulted.kind).toBe('result')
+      if (faulted.kind === 'result') {
+        expect(faulted.result.status).toBe('runtime_error')
+      }
+      expect(faulted.workerId).toBe(1)
+      expect(faulted.workerRecycled).toBe(true)
+
+      const afterRecycle = await recycleOnFaultHost.execute({ runtime: 'js_sandbox', code: 'console.log("fresh");' })
+      expect(afterRecycle.workerId).toBe(2)
+      expect(afterRecycle.workerRecycled).toBe(false)
+    }
+    finally {
+      recycleOnFaultHost.dispose()
+    }
+  })
+
+  test('enforces UTF-8 safe stream truncation without splitting multi-byte chars or surrogate pairs', async () => {
+    const emojiDriver: WasmSandboxRuntimeDriver = {
+      runtime: 'python_pyodide',
+      displayName: 'UTF-8 Heavy Python Driver',
+      supportsStructuredTables: false,
+      async execute() {
+        return {
+          status: 'completed',
+          stdout: 'abé中🚀'.repeat(20),
+          stderr: 'trailing warning',
+          tables: [],
+          elapsedMs: 12,
+        }
+      },
+    }
+
+    const registry = createWasmSandboxDriverRegistry([emojiDriver])
+    const host = createTestHost({
+      transportFactory: createInProcessWasmSandboxTransportFactory(registry),
+      resourceLimits: {
+        maxOutputBytes: 25,
+        workerLifetime: 'recycle_on_fault',
+      },
+    })
+
+    try {
+      const outcome = await host.execute({
+        runtime: 'python_pyodide',
+        code: 'print("utf8")',
+      })
+
+      expect(outcome.kind).toBe('result')
+      if (outcome.kind === 'result') {
+        expect(outcome.result.status).toBe('output_truncated')
+        expect(outcome.result.truncated).toBe(true)
+        const totalBytes = utf8ByteLength(outcome.result.stdout) + utf8ByteLength(outcome.result.stderr)
+        expect(totalBytes).toBeLessThanOrEqual(25)
+        // Confirm zero unpaired UTF-16 surrogates remain after truncation
+        expect(outcome.result.stdout).not.toMatch(/[\uD800-\uDFFF](?![\uDC00-\uDFFF])/u)
+        // Output truncation must recycle worker under recycle_on_fault
+        expect(outcome.workerRecycled).toBe(true)
+      }
+    }
+    finally {
+      host.dispose()
+    }
+  })
+
+  test('blocks Learn Standard #20 disclosure leaks in code inputs, guest stdout, guest tables, and guest faults', async () => {
+    const host = createTestHost()
+    try {
+      // Input code containing forbidden rubric / answer key fails closed before worker boot
+      await expect(host.execute({
+        runtime: 'js_sandbox',
+        code: 'const answerKey = "B"; console.log(answerKey);',
+      })).rejects.toThrow(/Learn Standard #20/i)
+      expect(host.getDiagnostics().totalWorkersSpawned).toBe(0)
+    }
+    finally {
+      host.dispose()
+    }
+
+    // Rogue guest attempting to leak rubric/answerKey in stdout or table cells fails closed & recycles worker
+    const leakingOutputs: Array<{ stdout: string, stderr: string, tables: SandboxExecutionResultMessage['tables'] }> = [
+      { stdout: 'The correct answer is Option B', stderr: '', tables: [] },
+      { stdout: '', stderr: '{"rubricCriteria":["must mention index"]}', tables: [] },
+      {
+        stdout: 'ok',
+        stderr: '',
+        tables: [{ name: 'out', columns: ['note'], rows: [['tolerances: 0.05']] }],
+      },
+    ]
+
+    for (const leak of leakingOutputs) {
+      const rogueDriver: WasmSandboxRuntimeDriver = {
+        runtime: 'sqlite_wasm',
+        displayName: 'Rogue Leak Driver',
+        supportsStructuredTables: true,
+        async execute() {
+          return {
+            status: 'completed',
+            stdout: leak.stdout,
+            stderr: leak.stderr,
+            tables: leak.tables,
+            elapsedMs: 5,
+          }
+        },
+      }
+      const rogueHost = createTestHost({
+        transportFactory: createInProcessWasmSandboxTransportFactory(createWasmSandboxDriverRegistry([rogueDriver])),
+      })
+      try {
+        await expect(rogueHost.execute({
+          runtime: 'sqlite_wasm',
+          code: 'SELECT 1;',
+        })).rejects.toThrow(/Learn Standard #20/i)
+        expect(rogueHost.getDiagnostics().activeWorkerId).toBeNull()
+        expect(rogueHost.getDiagnostics().totalWorkersRecycled).toBe(1)
+      }
+      finally {
+        rogueHost.dispose()
+      }
+    }
+  })
+})
+
+describe('M4-04B reactive controller composable (useLearnM4WasmSandbox)', () => {
+  test('enforces default-off capability guard, pending checkingAccess CTA disable, and full state-machine execution', async () => {
+    const scope = effectScope()
+    const template = ref<WasmLabTemplateEnvelope>(cloneTemplate('wasm-python-moving-average'))
+    const enabled = ref<boolean | undefined>(undefined)
+    const checkingAccess = ref(false)
+
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled,
+      checkingAccess,
+      template,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        transportFactory: createInProcessWasmSandboxTransportFactory(),
+      },
+    }))!
+
+    // Default-off: undefined enabled fails closed with zero hydrated starter code
+    expect(sandbox.isEnabled.value).toBe(false)
+    expect(sandbox.status.value).toBe('suppressed')
+    expect(sandbox.canRun.value).toBe(false)
+    expect(sandbox.code.value).toBe('')
+    expect(sandbox.seedFixture.value).toBeNull()
+    expect(await sandbox.run()).toBeNull()
+    expect(sandbox.getHostDiagnostics()).toBeNull()
+
+    // Enable capability while checkingAccess is still pending -> CTA stays disabled (G-06/G-08)
+    checkingAccess.value = true
+    enabled.value = true
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.code.value).toContain('readings =')
+    expect(sandbox.canRun.value).toBe(false)
+    expect(await sandbox.run()).toBeNull()
+
+    // Access confirmed -> boot & run execute end-to-end
+    checkingAccess.value = false
+    expect(sandbox.canRun.value).toBe(true)
+    expect(sandbox.boot()).toBe(true)
+    expect(sandbox.status.value).toBe('ready')
+
+    const outcome = await sandbox.run()
+    expect(outcome?.kind).toBe('result')
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.stdout.value).toBe('Smoothed: [19.5, 21.5, 21.83, 22.17]\n')
+    expect(sandbox.lastResult.value?.graded).toBe(false)
+    expect(sandbox.lastResult.value?.awardsMastery).toBe(false)
+
+    // Scope disposal cleans up host and transitions to terminated
+    scope.stop()
+    expect(sandbox.status.value).toBe('terminated')
+    expect(sandbox.getHostDiagnostics()).toBeNull()
+  })
+
+  test('guards against stale controllerEpoch races after rapid reset and rapid re-run', async () => {
+    let resolveFirst: ((value: SandboxExecutionResultMessage) => void) | null = null
+    let callCount = 0
+
+    const customHost = createTestHost({
+      transportFactory: createInProcessWasmSandboxTransportFactory(createDefaultWasmSandboxDriverRegistry()),
+    })
+
+    // Wrap execute so run #1 resolves late AFTER reset() / run #2
+    const stubbedHost = {
+      ...customHost,
+      execute(input: Parameters<typeof customHost.execute>[0]) {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise<Awaited<ReturnType<typeof customHost.execute>>>((resolve) => {
+            resolveFirst = (result) => resolve({
+              kind: 'result',
+              result,
+              workerId: 1,
+              workerRecycled: true,
+            })
+          })
+        }
+        return customHost.execute(input)
+      },
+    }
+
+    const scope = effectScope()
+    const template = ref(cloneTemplate('wasm-js-recursion-trace'))
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        transportFactory: createInProcessWasmSandboxTransportFactory(),
+      },
+      createHost: () => stubbedHost,
+    }))!
+
+    const epochBefore = sandbox.controllerEpoch.value
+    const firstRunPromise = sandbox.run()
+    expect(sandbox.status.value).toBe('running')
+    expect(sandbox.controllerEpoch.value).toBeGreaterThan(epochBefore)
+
+    // Rapid reset invalidates run #1's epoch before run #1 resolves
+    sandbox.reset()
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.stdout.value).toBe('')
+
+    // Rapid run #2 executes and completes cleanly
+    const secondOutcome = await sandbox.run()
+    expect(secondOutcome?.kind).toBe('result')
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.stdout.value).toContain('Result: 24')
+
+    // Now stale run #1 resolves late with stale output -> MUST be ignored completely
+    expect(resolveFirst).not.toBeNull()
+    resolveFirst!(buildSafeWasmExecutionResult({
+      runId: 'run_stale_epoch_0001',
+      channelToken: 'tok_stale_epoch_channel_0123456789abcdef',
+      status: 'completed',
+      stdout: 'STALE OUTPUT MUST NEVER APPEAR',
+      stderr: 'STALE ERR',
+      elapsedMs: 10,
+    }))
+
+    const firstResolved = await firstRunPromise
+    expect(firstResolved).toBeNull()
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.stdout.value).toContain('Result: 24')
+    expect(sandbox.stdout.value).not.toContain('STALE OUTPUT')
+    expect(sandbox.stderr.value).toBe('')
+
+    scope.stop()
+  })
+
+  test('immediately terminates worker and wipes hydrated code, seedFixture, stdout, stderr & tables on mid-session withdrawal or capability disable', async () => {
+    const scope = effectScope()
+    const enabled = ref(true)
+    const template = ref(buildRightsDependentSqlTemplate())
+    const withdrawnCanonicalUrls = ref<readonly string[]>([])
+
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled,
+      template,
+      withdrawnCanonicalUrls,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        resourceLimits: { workerLifetime: 'recycle_on_fault' },
+        transportFactory: createInProcessWasmSandboxTransportFactory(),
+      },
+    }))!
+
+    // 1. Hydrated & runs cleanly before withdrawal (worker stays warm under recycle_on_fault)
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.code.value).toContain('SELECT department')
+    expect(sandbox.seedFixture.value?.tables?.[0]?.name).toBe('courses')
+
+    const runOutcome = await sandbox.run()
+    expect(runOutcome?.kind).toBe('result')
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.tables.value).toHaveLength(1)
+    expect(sandbox.tables.value[0]?.rows).toEqual([['Computer Science', 2, 77]])
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBe(1)
+
+    // 2. Live canonical rights withdrawal (queryless normalized URL variant) arrives mid-session
+    withdrawnCanonicalUrls.value = ['HTTPS://OPEN-SQL.EXAMPLE.ORG/datasets/courses']
+
+    expect(sandbox.status.value).toBe('suppressed')
+    expect(sandbox.isSuppressed.value).toBe(true)
+    expect(sandbox.canRun.value).toBe(false)
+    expect(sandbox.suppressionNotice.value).toBe(WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(sandbox.code.value).toBe('')
+    expect(sandbox.seedFixture.value).toBeNull()
+    expect(sandbox.stdout.value).toBe('')
+    expect(sandbox.stderr.value).toBe('')
+    expect(sandbox.tables.value).toEqual([])
+    expect(sandbox.lastResult.value).toBeNull()
+    expect(sandbox.lastFault.value).toBeNull()
+    // Warm worker was immediately terminated & recycled
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBeNull()
+    expect(sandbox.workerRecycledCount.value).toBeGreaterThanOrEqual(1)
+    // Calling run() while suppressed fails closed
+    expect(await sandbox.run()).toBeNull()
+
+    // 3. Re-clearing withdrawal re-hydrates, then flipping enabled true -> false wipes everything immediately
+    withdrawnCanonicalUrls.value = []
+    expect(sandbox.status.value).toBe('idle')
+    expect(sandbox.code.value).toContain('SELECT department')
+    expect(sandbox.seedFixture.value).not.toBeNull()
+
+    await sandbox.run()
+    expect(sandbox.status.value).toBe('completed')
+    expect(sandbox.tables.value).toHaveLength(1)
+
+    enabled.value = false
+    expect(sandbox.status.value).toBe('suppressed')
+    expect(sandbox.suppressionNotice.value).toBe(WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(sandbox.code.value).toBe('')
+    expect(sandbox.seedFixture.value).toBeNull()
+    expect(sandbox.stdout.value).toBe('')
+    expect(sandbox.stderr.value).toBe('')
+    expect(sandbox.tables.value).toEqual([])
+    expect(sandbox.lastResult.value).toBeNull()
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBeNull()
+
+    scope.stop()
+  })
+
+  test('terminates an actively running worker mid-execution and discards late output when source is withdrawn in-flight', async () => {
+    let guestAborted = false
+    let markDriverStarted: (() => void) | null = null
+    const driverStarted = new Promise<void>((resolve) => {
+      markDriverStarted = resolve
+    })
+    const slowDriver: WasmSandboxRuntimeDriver = {
+      runtime: 'sqlite_wasm',
+      displayName: 'Slow SQLite Driver',
+      supportsStructuredTables: true,
+      execute(request) {
+        markDriverStarted?.()
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve({
+              status: 'completed',
+              stdout: 'Computer Science secret rows',
+              stderr: '',
+              tables: [],
+              elapsedMs: 100,
+            })
+          }, 300)
+          request.signal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            guestAborted = true
+            reject(createWasmSandboxAbortError())
+          }, { once: true })
+        })
+      },
+    }
+
+    const scope = effectScope()
+    const template = ref(buildRightsDependentSqlTemplate())
+    const withdrawnCanonicalUrls = ref<readonly string[]>([])
+
+    const sandbox = scope.run(() => useLearnM4WasmSandbox({
+      enabled: true,
+      template,
+      withdrawnCanonicalUrls,
+      hostOptions: {
+        appOrigin: TEST_APP_ORIGIN,
+        sandboxOrigin: TEST_SANDBOX_ORIGIN,
+        transportFactory: createInProcessWasmSandboxTransportFactory(createWasmSandboxDriverRegistry([slowDriver])),
+      },
+    }))!
+
+    const inFlight = sandbox.run()
+    expect(sandbox.status.value).toBe('running')
+    await driverStarted
+
+    // Withdraw source while worker is mid-execution
+    withdrawnCanonicalUrls.value = ['https://open-sql.example.org/chapters/group-by']
+
+    await expect(inFlight).rejects.toMatchObject({ name: 'AbortError' })
+    expect(sandbox.status.value).toBe('suppressed')
+    expect(sandbox.suppressionNotice.value).toBe(WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(sandbox.code.value).toBe('')
+    expect(sandbox.seedFixture.value).toBeNull()
+    expect(sandbox.stdout.value).toBe('')
+    expect(sandbox.tables.value).toEqual([])
+    expect(sandbox.getHostDiagnostics()?.activeWorkerId).toBeNull()
+
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(guestAborted).toBe(true)
+
+    scope.stop()
+  })
+})
