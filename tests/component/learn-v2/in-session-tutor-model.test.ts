@@ -15,12 +15,18 @@ import {
   buildSaveWorkingStateArgs,
   buildTutorApiRequestPayload,
   classifyTutorError,
+  clearLocalDraftBackup,
   createAbortError,
   formatTutorProvenanceBanner,
   isAbortDomException,
+  projectClientCheckReasoningResult,
   projectClientTutorApiResponse,
   projectClientTutorContext,
   projectClientTutorTurn,
+  readLocalDraftBackup,
+  shouldPreferLocalDraftBackup,
+  validateCheckReasoningInput,
+  writeLocalDraftBackup,
 } from '~/utils/learn-in-session-tutor'
 
 const VALID_SESSION_ID = 'study_session_123456'
@@ -263,5 +269,115 @@ describe('M2-A in-session tutor pure view-model & contract guards', () => {
     // Out-of-range [99] stays literal text; unreferenced verified snap_2 attaches cleanly to final paragraph
     expect(paragraphs[1]!.segments.some(seg => seg.kind === 'text' && seg.text.includes('[99]'))).toBe(true)
     expect(paragraphs[1]!.segments.some(seg => seg.kind === 'citation' && seg.displayNumber === 2 && seg.sourceSnapshotId === 'snap_2')).toBe(true)
+  })
+
+  it('validates Check my reasoning inputs against submitMasteryAttempt bounds and strips #20 forbidden feedback keys (Blocker 2, G-02/G-03)', () => {
+    expect(validateCheckReasoningInput({ draftText: '   ' }).ok).toBe(false)
+    expect(validateCheckReasoningInput({ draftText: 'x'.repeat(M2_WORKING_STATE_LIMITS.maxCheckReasoningChars + 1) }).ok).toBe(false)
+    expect(validateCheckReasoningInput({ draftText: 'Valid reasoning', confidence: 0 }).ok).toBe(false)
+    expect(validateCheckReasoningInput({ draftText: 'Valid reasoning', confidence: 6 }).ok).toBe(false)
+    expect(validateCheckReasoningInput({ draftText: 'Valid reasoning', confidence: 2.5 }).ok).toBe(false)
+
+    const validDefault = validateCheckReasoningInput({ draftText: '  19 / (19 + 59) = 24.4%  ' })
+    expect(validDefault).toEqual({ ok: true, response: '19 / (19 + 59) = 24.4%', confidence: 3 })
+
+    const validExplicit = validateCheckReasoningInput({ draftText: 'Explicit confidence check', confidence: 5 })
+    expect(validExplicit).toEqual({ ok: true, response: 'Explicit confidence check', confidence: 5 })
+
+    const projected = projectClientCheckReasoningResult({
+      status: 'completed',
+      scorePercent: 86.4,
+      state: 'independent',
+      nextReviewAt: 1_800_000_000_000,
+      replayed: false,
+      feedback: {
+        criterionResults: [{ key: 'rubric_1', label: 'SECRET_RUBRIC_CRITERION', awarded: true, message: 'SECRET_RUBRIC_MSG' }],
+        misconceptionFeedback: [{ tag: 'base_rate_neglect', message: 'Compare clean false positives against true positives.' }],
+      },
+      rubric: 'SECRET_RUBRIC',
+      answerKey: 'SECRET_KEY',
+      providerModel: 'internal-model',
+    })
+    expect(projected).not.toBeNull()
+    expect(projected?.status).toBe('completed')
+    expect(projected?.scorePercent).toBe(86)
+    expect(projected?.state).toBe('independent')
+    expect(projected?.misconceptionFeedback).toEqual([
+      { tag: 'base_rate_neglect', message: 'Compare clean false positives against true positives.' },
+    ])
+    const serialized = JSON.stringify(projected)
+    expect(serialized).not.toContain('SECRET_RUBRIC')
+    expect(serialized).not.toContain('SECRET_KEY')
+    expect(serialized).not.toContain('criterionResults')
+    expect(serialized).not.toContain('providerModel')
+
+    const pending = projectClientCheckReasoningResult({ status: 'scoring_pending' })
+    expect(pending?.status).toBe('scoring_pending')
+    expect(pending?.summaryTitle).toContain('scoring still in progress')
+  })
+
+  it('reconciles newer unsynced local sessionStorage backups against existing server working-state rows (Blocker 4)', () => {
+    window.sessionStorage.clear()
+    const serverRow = {
+      draftText: 'Draft A saved online',
+      draftRevision: 1,
+      activeStudySeconds: 600,
+      phase: 'guided_practice' as const,
+      lastSavedAt: 10_000,
+    }
+
+    // Dirty local edit at same baseDraftRevision wins even if timestamps match (fast/offline edit).
+    writeLocalDraftBackup(VALID_SESSION_ID, {
+      draftText: 'Draft B edited offline',
+      activeStudySeconds: 660,
+      phase: 'guided_practice',
+      savedAt: 10_000,
+      dirty: true,
+      baseDraftRevision: 1,
+    })
+    const dirtyBackup = readLocalDraftBackup(VALID_SESSION_ID)
+    expect(dirtyBackup).toMatchObject({
+      draftText: 'Draft B edited offline',
+      activeStudySeconds: 660,
+      dirty: true,
+      baseDraftRevision: 1,
+      hasDirtyFlag: true,
+    })
+    expect(shouldPreferLocalDraftBackup(dirtyBackup, serverRow)).toBe(true)
+
+    // Clean synced backup (dirty: false) NEVER overrides server row.
+    writeLocalDraftBackup(VALID_SESSION_ID, {
+      draftText: 'Older synced text',
+      activeStudySeconds: 600,
+      phase: 'guided_practice',
+      savedAt: 15_000,
+      dirty: false,
+      baseDraftRevision: 1,
+    })
+    expect(shouldPreferLocalDraftBackup(readLocalDraftBackup(VALID_SESSION_ID), serverRow)).toBe(false)
+
+    // Stale dirty backup from an older revision AND older/equal timestamp does not overwrite newer server row.
+    writeLocalDraftBackup(VALID_SESSION_ID, {
+      draftText: 'Stale tab edit',
+      activeStudySeconds: 600,
+      phase: 'guided_practice',
+      savedAt: 9_000,
+      dirty: true,
+      baseDraftRevision: 1,
+    })
+    expect(shouldPreferLocalDraftBackup(readLocalDraftBackup(VALID_SESSION_ID), { ...serverRow, draftRevision: 2, lastSavedAt: 12_000 })).toBe(false)
+
+    // Legacy backup without explicit `dirty` flag is preserved ONLY when savedAt > server.lastSavedAt and text/progress differs.
+    window.sessionStorage.setItem(
+      `budds:m2-tutor-draft:${VALID_SESSION_ID}`,
+      JSON.stringify({ draftText: 'Legacy offline edit', activeStudySeconds: 600, phase: 'guided_practice', savedAt: 11_000 }),
+    )
+    const legacyNewer = readLocalDraftBackup(VALID_SESSION_ID)
+    expect(legacyNewer?.hasDirtyFlag).toBe(false)
+    expect(shouldPreferLocalDraftBackup(legacyNewer, serverRow)).toBe(true)
+    expect(shouldPreferLocalDraftBackup(legacyNewer, { ...serverRow, lastSavedAt: 12_000 })).toBe(false)
+
+    clearLocalDraftBackup(VALID_SESSION_ID)
+    expect(readLocalDraftBackup(VALID_SESSION_ID)).toBeNull()
   })
 })

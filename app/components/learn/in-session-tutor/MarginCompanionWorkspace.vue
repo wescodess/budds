@@ -38,6 +38,8 @@ import {
   getHintTierUi,
   getTutorResponseHeading,
   resolveActiveResumePhase,
+  type M2TutorCheckErrorDto,
+  type M2TutorCheckResultDto,
   type M2TutorErrorState,
   type M2TutorLearnerBriefDto,
   type M2TutorPinnedSourceDto,
@@ -73,6 +75,11 @@ const props = withDefaults(defineProps<{
   revisionCheckpoints?: readonly string[]
   freshModeActive?: boolean
   freshHandoffToken?: string | null
+  freshPromptUnavailable?: boolean
+  freshPromptError?: string | null
+  checkPending?: boolean
+  checkResult?: M2TutorCheckResultDto | null
+  checkError?: M2TutorCheckErrorDto | null
   actionPending?: boolean
   pendingActionKind?: M2TutorAction | null
   tutorError?: M2TutorErrorState | null
@@ -104,6 +111,11 @@ const props = withDefaults(defineProps<{
   revisionCheckpoints: () => [],
   freshModeActive: false,
   freshHandoffToken: null,
+  freshPromptUnavailable: false,
+  freshPromptError: null,
+  checkPending: false,
+  checkResult: null,
+  checkError: null,
   actionPending: false,
   pendingActionKind: null,
   tutorError: null,
@@ -136,6 +148,7 @@ const emit = defineEmits<{
   'revise-before-answer': []
   'retry-tutor': []
   'request-fresh-problem': []
+  'retry-fresh-prompt': []
   'return-guided': []
   'check-reasoning': []
 }>()
@@ -145,7 +158,6 @@ const draftInputId = `mc-learner-draft-${uid}`
 const sourcesDrawerOpen = ref(props.initialSourcesDrawerOpen)
 const highlightedSourceId = ref<string | null>(null)
 const revisionNoteText = ref('No time limit · Draft stays saved if you pause or leave')
-const checkFeedbackVisible = ref(false)
 
 // Focus management refs (G-08: preserve keyboard focus across async swaps)
 const draftTextareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -154,6 +166,7 @@ const firstModeBtnRef = ref<HTMLButtonElement | null>(null)
 const endSessionBtnRef = ref<HTMLButtonElement | null>(null)
 const tutorResponseHeadingRef = ref<HTMLElement | null>(null)
 const freshHeadingRef = ref<HTMLElement | null>(null)
+const freshUnavailableHeadingRef = ref<HTMLElement | null>(null)
 const checkFeedbackHeadingRef = ref<HTMLElement | null>(null)
 const hintLadderRef = ref<InstanceType<typeof TutorHintLadder> | null>(null)
 const exitPanelRef = ref<InstanceType<typeof TutorSafeExitPanel> | null>(null)
@@ -191,28 +204,37 @@ const pinnedCountPhrase = computed(() => {
   return `${count} accepted ${count === 1 ? 'T0 source' : 'T0 sources'}`
 })
 
+const hasServerFreshPrompt = computed(() =>
+  props.freshPromptText.trim().length > 0,
+)
+
+const effectiveFreshModeActive = computed(() => Boolean(
+  props.freshModeActive
+  && hasServerFreshPrompt.value
+  && !props.submissionEvidenceWithdrawn
+  && !props.accessWithdrawn,
+))
+
 const promptStageLabel = computed(() => {
   if (props.submissionEvidenceWithdrawn) {
     return 'Source evidence withdrawn · Grounded tutor paused'
   }
-  if (props.freshModeActive) {
+  if (effectiveFreshModeActive.value) {
     return `Independent check · Unassisted proof · ${pinnedCountPhrase.value}`
   }
   return `Guided practice · Grounded in ${pinnedCountPhrase.value}`
 })
 
 const displayedPromptText = computed(() => {
-  if (props.freshModeActive) {
-    return props.freshPromptText.trim().length > 0
-      ? props.freshPromptText
-      : `Unseen check: Apply ${props.objectiveTitle} to a fresh problem in your own words without hints.`
+  if (effectiveFreshModeActive.value) {
+    return props.freshPromptText.trim()
   }
   return props.promptText
 })
 
 const promptCitedIds = computed(() =>
   props.pinnedSources
-    .slice(0, props.freshModeActive ? 1 : 2)
+    .slice(0, effectiveFreshModeActive.value ? 1 : 2)
     .map(src => src.sourceSnapshotId),
 )
 
@@ -221,7 +243,7 @@ const briefSummaryText = computed(() =>
 )
 
 const showAssistedPill = computed(() =>
-  !props.freshModeActive
+  !effectiveFreshModeActive.value
   && !props.stepState.sealedAssessmentLocked
   && !props.accessWithdrawn
   && props.stepState.assistedAttemptContaminated
@@ -280,6 +302,7 @@ const checkPrimaryDisabled = computed(() => Boolean(
   props.checkingAccess
   || props.accessWithdrawn
   || props.exitPending
+  || props.checkPending
   || !props.draftText.trim(),
 ))
 
@@ -321,12 +344,9 @@ function handleReviseBeforeAnswer() {
   emit('revise-before-answer')
 }
 
-async function handleCheckReasoning() {
+function handleCheckReasoning() {
   if (checkPrimaryDisabled.value) return
   emit('check-reasoning')
-  checkFeedbackVisible.value = true
-  await nextTick()
-  checkFeedbackHeadingRef.value?.focus()
 }
 
 function handleJumpToMargin() {
@@ -367,16 +387,38 @@ watch(
 )
 
 watch(
-  () => props.freshModeActive,
+  effectiveFreshModeActive,
   async (active, prev) => {
     if (active === prev) return
-    checkFeedbackVisible.value = false
     await nextTick()
     if (active) {
       freshHeadingRef.value?.focus()
     }
     else {
       draftTextareaRef.value?.focus()
+    }
+  },
+)
+
+watch(
+  () => props.freshPromptUnavailable,
+  async (unavailable, prev) => {
+    if (unavailable && !prev && !props.exitPanelOpen) {
+      await nextTick()
+      freshUnavailableHeadingRef.value?.focus()
+    }
+  },
+)
+
+watch(
+  () => [props.checkPending, props.checkResult, props.checkError] as const,
+  async ([pending, result, err], [prevPending, prevResult, prevErr]) => {
+    if (pending || props.exitPanelOpen) return
+    const resultArrived = Boolean(result) && (result !== prevResult || prevPending)
+    const errorArrived = Boolean(err) && (err !== prevErr || prevPending)
+    if (resultArrived || errorArrived) {
+      await nextTick()
+      checkFeedbackHeadingRef.value?.focus()
     }
   },
 )
@@ -565,9 +607,9 @@ watch(
           </div>
         </div>
 
-        <!-- Fresh Independent Problem Active Notice -->
+        <!-- Fresh Independent Problem Active Notice (strictly server-issued prompt only) -->
         <div
-          v-if="freshModeActive"
+          v-if="effectiveFreshModeActive"
           role="status"
           data-testid="mc-fresh-banner"
           class="flex flex-wrap items-start justify-between gap-3 rounded-[10px] border border-border border-l-2 border-l-green-700 bg-card px-3.5 py-3 dark:border-l-green-400"
@@ -595,6 +637,54 @@ watch(
             @click="emit('return-guided')"
           >
             Back to guided case
+          </button>
+        </div>
+
+        <!-- Truthful Loading / Unavailable Notice while waiting on a server-issued unseen problem -->
+        <div
+          v-else-if="freshProblemPending"
+          role="status"
+          aria-live="polite"
+          data-testid="mc-fresh-loading-notice"
+          class="flex items-center gap-2.5 rounded-[10px] border border-border border-l-2 border-l-[var(--learn-attention)] bg-card px-3.5 py-3"
+        >
+          <LoaderCircle class="size-4 shrink-0 animate-spin text-[var(--learn-attention)] motion-reduce:animate-none" aria-hidden="true" />
+          <p class="font-inter text-xs font-medium text-foreground [overflow-wrap:anywhere]">
+            Loading a server-issued unseen problem… Your guided draft stays preserved.
+          </p>
+        </div>
+
+        <div
+          v-else-if="freshPromptUnavailable || (freshModeActive && !hasServerFreshPrompt)"
+          role="status"
+          data-testid="mc-fresh-unavailable-notice"
+          class="flex flex-wrap items-start justify-between gap-3 rounded-[10px] border border-border border-l-2 border-l-[var(--learn-attention)] bg-card px-3.5 py-3"
+        >
+          <div class="flex min-w-0 flex-1 basis-[220px] items-start gap-2.5">
+            <AlertTriangle class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <div class="min-w-0">
+              <p
+                ref="freshUnavailableHeadingRef"
+                tabindex="-1"
+                data-testid="mc-fresh-unavailable-heading"
+                :class="`rounded font-inter text-xs font-medium text-foreground ${MC_FOCUS_RING}`"
+              >
+                Unseen problem not ready yet
+              </p>
+              <p class="font-inter text-xs font-medium leading-[1.45] text-muted-foreground [overflow-wrap:anywhere]">
+                {{ freshPromptError || 'No server-issued unseen problem is available yet. Your guided draft stays preserved.' }}
+              </p>
+            </div>
+          </div>
+          <button
+            v-if="freshHandoffToken"
+            type="button"
+            data-testid="mc-retry-fresh-prompt-btn"
+            :disabled="checkingAccess || accessWithdrawn || freshProblemPending || submissionEvidenceWithdrawn"
+            :class="MC_BTN_OUTLINE_SM"
+            @click="emit('retry-fresh-prompt')"
+          >
+            Retry unseen problem
           </button>
         </div>
 
@@ -723,25 +813,25 @@ watch(
               role="status"
               :data-tone="draftSaveStatus === 'local_only' || draftSaveStatus === 'error' ? undefined : 'neutral'"
               data-testid="mc-draft-status"
-              class="inline-flex items-center gap-1.5 font-inter text-xs font-medium"
+              class="inline-flex items-start gap-1.5 font-inter text-xs font-medium"
               :class="draftSaveStatus === 'local_only' || draftSaveStatus === 'error' ? 'text-foreground' : 'text-muted-foreground'"
             >
               <LoaderCircle
                 v-if="draftSaveStatus === 'saving'"
-                class="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none"
+                class="mt-[1px] size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none"
                 aria-hidden="true"
               />
               <AlertTriangle
                 v-else-if="draftSaveStatus === 'local_only' || draftSaveStatus === 'error'"
-                class="size-3.5 shrink-0 text-[var(--learn-attention)]"
+                class="mt-[1px] size-3.5 shrink-0 text-[var(--learn-attention)]"
                 aria-hidden="true"
               />
               <Check
                 v-else
-                class="size-3.5 shrink-0 text-muted-foreground"
+                class="mt-[1px] size-3.5 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-              <span data-testid="mc-draft-status-text">{{ draftStatusLabel }}</span>
+              <span data-testid="mc-draft-status-text" class="[overflow-wrap:anywhere]">{{ draftStatusLabel }}</span>
             </span>
           </div>
 
@@ -750,7 +840,7 @@ watch(
             ref="draftTextareaRef"
             data-testid="mc-learner-draft"
             :value="draftText"
-            :placeholder="freshModeActive
+            :placeholder="effectiveFreshModeActive
               ? 'Solve this unseen case on your own to demonstrate independent mastery...'
               : 'Work through the counts or formula in your own words...'"
             :class="`min-h-[148px] w-full resize-y rounded-xl border border-input bg-card px-4 py-3.5 text-sm leading-[1.62] text-foreground placeholder:text-muted-foreground ${MC_FOCUS_RING}`"
@@ -782,33 +872,148 @@ watch(
                 type="button"
                 data-testid="mc-submit-draft-btn"
                 :disabled="checkPrimaryDisabled"
+                :aria-busy="checkPending ? 'true' : undefined"
                 :class="`${exitPanelOpen ? MC_BTN_OUTLINE : MC_BTN_PRIMARY} max-[420px]:w-full`"
                 @click="handleCheckReasoning"
               >
-                Check my reasoning
+                <LoaderCircle
+                  v-if="checkPending"
+                  class="size-4 shrink-0 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span>{{ checkPending ? 'Checking reasoning…' : 'Check my reasoning' }}</span>
               </button>
             </div>
           </div>
 
+          <!-- Strictly server-confirmed Check Reasoning status, error, or feedback (G-06 / Blocker 2) -->
           <div
-            v-if="checkFeedbackVisible"
+            v-if="checkPending"
+            role="status"
+            aria-live="polite"
+            data-testid="mc-check-pending"
+            class="flex items-center gap-2.5 rounded-[10px] border border-border border-l-2 border-l-[var(--learn-attention)] bg-card px-3.5 py-3"
+          >
+            <LoaderCircle class="size-4 shrink-0 animate-spin text-[var(--learn-attention)] motion-reduce:animate-none" aria-hidden="true" />
+            <p class="font-inter text-xs font-medium text-foreground [overflow-wrap:anywhere]">
+              Checking your reasoning with the server…
+            </p>
+          </div>
+
+          <div
+            v-else-if="checkError"
+            role="alert"
+            data-testid="mc-check-error"
+            class="flex items-start gap-2.5 rounded-[10px] border border-border border-l-2 bg-card px-3.5 py-3"
+            :class="checkError.kind === 'offline' || checkError.kind === 'blocked' ? 'border-l-[var(--learn-attention)]' : 'border-l-[var(--learn-error)]'"
+          >
+            <WifiOff
+              v-if="checkError.kind === 'offline'"
+              class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]"
+              aria-hidden="true"
+            />
+            <AlertTriangle
+              v-else-if="checkError.kind === 'blocked'"
+              class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]"
+              aria-hidden="true"
+            />
+            <AlertCircle
+              v-else
+              class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]"
+              aria-hidden="true"
+            />
+            <div class="flex min-w-0 flex-col gap-2">
+              <p
+                ref="checkFeedbackHeadingRef"
+                tabindex="-1"
+                data-testid="mc-check-error-title"
+                :class="`rounded font-inter text-xs font-medium text-foreground [overflow-wrap:anywhere] ${MC_FOCUS_RING}`"
+              >
+                {{ checkError.title }}
+              </p>
+              <p
+                data-testid="mc-check-error-detail"
+                class="font-inter text-xs font-medium leading-[1.45] text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                {{ checkError.detail }}
+              </p>
+              <div v-if="checkError.retryable">
+                <button
+                  type="button"
+                  data-testid="mc-check-retry-btn"
+                  :disabled="checkPrimaryDisabled"
+                  :class="MC_BTN_OUTLINE_SM"
+                  @click="handleCheckReasoning"
+                >
+                  Try checking again
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-else-if="checkResult"
             role="status"
             data-testid="mc-check-feedback"
-            class="flex items-start gap-2.5 rounded-[10px] border border-border border-l-2 border-l-green-700 bg-background px-3.5 py-3 dark:border-l-green-400"
+            class="flex items-start gap-2.5 rounded-[10px] border border-border border-l-2 bg-card px-3.5 py-3"
+            :class="checkResult.status === 'scoring_pending' ? 'border-l-[var(--learn-attention)]' : 'border-l-green-700 dark:border-l-green-400'"
           >
-            <CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-            <div class="min-w-0">
+            <Clock
+              v-if="checkResult.status === 'scoring_pending'"
+              class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]"
+              aria-hidden="true"
+            />
+            <CheckCircle2
+              v-else
+              class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400"
+              aria-hidden="true"
+            />
+            <div class="flex min-w-0 flex-col gap-2">
               <p
                 ref="checkFeedbackHeadingRef"
                 tabindex="-1"
                 data-testid="mc-check-feedback-title"
-                :class="`rounded font-inter text-xs font-medium text-foreground ${MC_FOCUS_RING}`"
+                :class="`rounded font-inter text-xs font-medium text-foreground [overflow-wrap:anywhere] ${MC_FOCUS_RING}`"
               >
-                Draft saved and compared against your sources
+                {{ checkResult.summaryTitle }}
               </p>
-              <p class="font-inter text-xs font-medium leading-[1.45] text-muted-foreground">
-                Your reasoning is logged for this step. Use the margin tutor or try a fresh independent problem whenever you’re ready.
+              <p
+                data-testid="mc-check-feedback-detail"
+                class="font-inter text-xs font-medium leading-[1.45] text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                {{ checkResult.summaryDetail }}
               </p>
+              <p
+                v-if="checkResult.state"
+                data-testid="mc-check-feedback-state"
+                class="font-inter text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                Current capability state: <span class="text-foreground">{{ checkResult.state }}</span>
+              </p>
+              <ul
+                v-if="checkResult.misconceptionFeedback.length > 0"
+                data-testid="mc-check-misconceptions"
+                class="flex list-disc flex-col gap-1 pl-4 text-xs leading-[1.5] text-foreground"
+              >
+                <li
+                  v-for="item in checkResult.misconceptionFeedback"
+                  :key="item.tag"
+                  class="[overflow-wrap:anywhere]"
+                >
+                  {{ item.message }}
+                </li>
+              </ul>
+              <div v-if="checkResult.status === 'scoring_pending'">
+                <button
+                  type="button"
+                  data-testid="mc-check-retry-btn"
+                  :disabled="checkPrimaryDisabled"
+                  :class="MC_BTN_OUTLINE_SM"
+                  @click="handleCheckReasoning"
+                >
+                  Retry scoring
+                </button>
+              </div>
             </div>
           </div>
         </div>
