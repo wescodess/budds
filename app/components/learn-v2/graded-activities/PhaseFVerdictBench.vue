@@ -76,7 +76,7 @@ watch(
 watch(
   () => props.feedbackSuppressedNotice,
   async (notice, prev) => {
-    if (!notice || prev) return
+    if (!notice || prev || props.verdictView !== 'scored_result') return
     const epoch = ++benchFocusEpoch
     await nextTick()
     if (epoch !== benchFocusEpoch) return
@@ -87,7 +87,7 @@ watch(
 watch(
   () => props.lessonSuppressedNotice,
   async (notice, prev) => {
-    if (!notice || prev) return
+    if (!notice || prev || !props.guidedReviewOpen || isTestOnly.value || props.verdictView !== 'scored_result') return
     const epoch = ++benchFocusEpoch
     await nextTick()
     if (epoch !== benchFocusEpoch) return

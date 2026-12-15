@@ -952,6 +952,44 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       }
     })
 
+    it('retains keyboard focus on the feedback withdrawal notice when feedback and lesson share a sourceRef while Guided Review is closed', async () => {
+      const client = createMockClient({
+        getPostSealCitationSource: vi.fn(async () => ({
+          version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
+          status: 'unavailable',
+          reasonCode: 'evidence_unavailable',
+        })),
+      })
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        attachTo: document.body,
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          deliveredOptions: SERVER_KEYED_OPTIONS,
+          client,
+        },
+      })
+      await flushAsync()
+
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+      await flushAsync()
+
+      const citeBtn = wrapper.get('[data-testid="phase-f-cite-inline-1"]')
+      ;(citeBtn.element as HTMLElement).focus()
+      expect(document.activeElement).toBe(citeBtn.element)
+
+      await citeBtn.trigger('click')
+      await flushAsync(4)
+
+      const withdrawnNotice = wrapper.get('[data-testid="phase-f-citation-withdrawn"]').element
+      expect(wrapper.vm.controller.guidedReviewOpen.value).toBe(false)
+      expect(document.activeElement).toBe(withdrawnNotice)
+      wrapper.unmount()
+    })
+
     it('enforces test_only border-input visual treatment and strips teaching hints, step strip, and later-teaching transitions', async () => {
       const client = createMockClient()
       const wrapper = mount(PhaseFGradedActivityEntry, {
