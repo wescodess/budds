@@ -1,3 +1,4 @@
+import vm from 'node:vm'
 import { effectScope, ref } from 'vue'
 import { describe, expect, test } from 'vitest'
 import {
@@ -5,6 +6,8 @@ import {
   MICROLAB_T0_PROVENANCE_LABEL,
   WASM_SANDBOX_FORBIDDEN_IFRAME_TOKENS,
   WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+  WASM_SANDBOX_LIMITS,
+  WASM_SANDBOX_RUNTIMES,
   WASM_SANDBOX_WITHDRAWN_SUPPRESSION_NOTICE,
   buildSafeWasmExecutionResult,
   buildWasmSandboxDocumentCsp,
@@ -26,6 +29,7 @@ import {
   type WasmSandboxRuntimeDriver,
 } from '../../../app/utils/learn-m4-wasm-drivers'
 import {
+  WASM_SANDBOX_BOOTSTRAP_WORKER_PATH,
   WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS,
   WASM_SANDBOX_DENIED_GUEST_APIS,
   WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
@@ -2237,5 +2241,1216 @@ describe('M4-04B browser iframe transport <-> guest bootstrap receiver end-to-en
       dupCh.port1.close()
       dupCh.port2.close()
     }
+  })
+})
+
+describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + buildWasmSandboxGuestWorkerBootstrapSource in isolated VM sandboxes', () => {
+  interface VmWorkerRecord {
+    readonly scriptUrl: string
+    readonly scope: Record<string, unknown>
+    readonly dispatchMessage: (data: unknown, ports?: MessagePort[]) => void
+    readonly emitError: (error?: Error) => void
+    closedBySelf: boolean
+    terminatedByParent: boolean
+    readonly transferredPorts: MessagePort[]
+  }
+
+  interface VmGuestFrameRecord {
+    readonly attrs: Map<string, string>
+    readonly src: string
+    readonly guestScope: Record<string, unknown>
+    readonly dispatchWindowMessage: (event: {
+      origin: string
+      source?: unknown
+      data: unknown
+      ports?: MessagePort[]
+    }) => void
+    readonly workers: VmWorkerRecord[]
+    removed: boolean
+  }
+
+  function transferRealPorts(ports: readonly MessagePort[] | undefined): MessagePort[] {
+    if (!ports || ports.length === 0) return []
+    return ports.map(port => structuredClone(port, { transfer: [port] }))
+  }
+
+  function createIsolatedWorkerVm(options: {
+    readonly workerSource: string
+    readonly scriptUrl: string
+    readonly drivers?: unknown
+    readonly singleDriver?: unknown
+  }): VmWorkerRecord {
+    const messageListeners = new Set<(event: { data: unknown, ports: MessagePort[] }) => void>()
+    const errorListeners = new Set<(event: unknown) => void>()
+    const transferredPorts: MessagePort[] = []
+
+    const workerScope: Record<string, unknown> = {
+      navigator: {
+        sendBeacon: () => true,
+      },
+      fetch: () => Promise.resolve(null),
+      XMLHttpRequest: function MockXhr() {},
+      WebSocket: function MockWs() {},
+      EventSource: function MockEs() {},
+      caches: { open: () => Promise.resolve(null) },
+      indexedDB: { open: () => null },
+      localStorage: { getItem: () => 'secret-jwt' },
+      sessionStorage: { getItem: () => 'secret-session' },
+      BroadcastChannel: function MockBc() {},
+      SharedWorker: function MockSw() {},
+      document: { cookie: 'session=secret' },
+      cookie: 'session=secret',
+      AbortController,
+      DOMException,
+      TextEncoder,
+      setTimeout,
+      clearTimeout,
+      console,
+      addEventListener(type: string, listener: (event: { data: unknown, ports: MessagePort[] }) => void) {
+        if (type === 'message') {
+          messageListeners.add(listener)
+        }
+        else if (type === 'error') {
+          errorListeners.add(listener)
+        }
+      },
+      removeEventListener(type: string, listener: (event: { data: unknown, ports: MessagePort[] }) => void) {
+        if (type === 'message') {
+          messageListeners.delete(listener)
+        }
+        else if (type === 'error') {
+          errorListeners.delete(listener)
+        }
+      },
+      close() {
+        record.closedBySelf = true
+      },
+    }
+
+    if (options.drivers !== undefined) {
+      workerScope.__BUDDS_WASM_SANDBOX_DRIVERS__ = options.drivers
+    }
+    if (options.singleDriver !== undefined) {
+      workerScope.__BUDDS_WASM_SANDBOX_DRIVER__ = options.singleDriver
+    }
+    workerScope.globalThis = workerScope
+    workerScope.self = workerScope
+
+    const record: VmWorkerRecord = {
+      scriptUrl: options.scriptUrl,
+      scope: workerScope,
+      closedBySelf: false,
+      terminatedByParent: false,
+      transferredPorts,
+      dispatchMessage(data: unknown, ports: MessagePort[] = []) {
+        const clonedPorts = transferRealPorts(ports)
+        transferredPorts.push(...clonedPorts)
+        const payload = data === undefined ? undefined : structuredClone(data)
+        for (const listener of [...messageListeners]) {
+          listener({ data: payload, ports: clonedPorts })
+        }
+      },
+      emitError(error?: Error) {
+        for (const listener of [...errorListeners]) {
+          listener({ error: error ?? new Error('Worker error') })
+        }
+      },
+    }
+
+    const context = vm.createContext(workerScope)
+    vm.runInContext(options.workerSource, context, {
+      filename: WASM_SANDBOX_BOOTSTRAP_WORKER_PATH,
+    })
+
+    return record
+  }
+
+  function installGeneratedVmBrowserHarness(options: {
+    readonly maxEnvelopeBytes?: number
+    readonly getWorkerConfig?: (spawnIndex: number) => {
+      readonly drivers?: unknown
+      readonly singleDriver?: unknown
+      readonly throwOnConstruct?: Error
+      readonly emitErrorAfterPostMessage?: boolean
+    }
+  } = {}) {
+    const bootstrapScript = buildWasmSandboxGuestBootstrapScript({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      maxEnvelopeBytes: options.maxEnvelopeBytes,
+    })
+    const workerBootstrap = buildWasmSandboxGuestWorkerBootstrapSource()
+
+    const frames: VmGuestFrameRecord[] = []
+    const fakeHostWindow = { id: 'budds-host-window' }
+    let workerSpawnIndex = 0
+
+    const prevDocument = globalThis.document
+    const prevWindow = globalThis.window
+
+    const fakeBody = {
+      appendChild(iframeNode: {
+        attrs: Map<string, string>
+        src: string
+        removed: boolean
+        listeners: Map<string, Set<EventListenerOrEventListenerObject>>
+        contentWindow: { postMessage(data: unknown, targetOrigin: string, transfer?: Transferable[]): void }
+      }) {
+        const guestListeners = new Map<string, Set<(event: unknown) => void>>()
+        const workers: VmWorkerRecord[] = []
+
+        class MockGeneratedWorker {
+          readonly #errorListeners = new Set<(event: unknown) => void>()
+          readonly #workerRecord: VmWorkerRecord
+          readonly #emitErrorAfterPostMessage: boolean
+          onerror: ((event: unknown) => void) | null = null
+
+          constructor(scriptUrl: string) {
+            const idx = workerSpawnIndex++
+            const cfg = options.getWorkerConfig?.(idx) ?? {
+              drivers: createDefaultWasmSandboxDriverRegistry(),
+            }
+            if (cfg.throwOnConstruct) {
+              throw cfg.throwOnConstruct
+            }
+            this.#emitErrorAfterPostMessage = cfg.emitErrorAfterPostMessage === true
+            this.#workerRecord = createIsolatedWorkerVm({
+              workerSource: workerBootstrap.source,
+              scriptUrl,
+              drivers: cfg.drivers,
+              singleDriver: cfg.singleDriver,
+            })
+            workers.push(this.#workerRecord)
+          }
+
+          addEventListener(type: string, listener: (event: unknown) => void) {
+            if (type === 'error') {
+              this.#errorListeners.add(listener)
+            }
+          }
+
+          postMessage(data: unknown, transfer?: Transferable[]) {
+            const ports = (transfer ?? []) as unknown as MessagePort[]
+            this.#workerRecord.dispatchMessage(data, ports)
+            if (this.#emitErrorAfterPostMessage) {
+              const errEvent = { message: 'Simulated async worker failure' }
+              for (const listener of [...this.#errorListeners]) {
+                listener(errEvent)
+              }
+              this.onerror?.(errEvent)
+            }
+          }
+
+          terminate() {
+            this.#workerRecord.terminatedByParent = true
+          }
+        }
+
+        // Opaque-origin sandboxed iframe window (`origin: 'null'` per WHATWG HTML for `sandbox="allow-scripts"`)
+        const guestScope: Record<string, unknown> = {
+          origin: 'null',
+          parent: fakeHostWindow,
+          navigator: {
+            sendBeacon: () => true,
+          },
+          fetch: () => Promise.resolve(null),
+          XMLHttpRequest: function MockGuestXhr() {},
+          WebSocket: function MockGuestWs() {},
+          EventSource: function MockGuestEs() {},
+          caches: {},
+          indexedDB: {},
+          localStorage: { getItem: () => 'host-secret' },
+          sessionStorage: { getItem: () => 'host-session' },
+          BroadcastChannel: function MockGuestBc() {},
+          SharedWorker: function MockGuestSw() {},
+          document: { cookie: 'auth=secret' },
+          cookie: 'auth=secret',
+          Worker: MockGeneratedWorker,
+          addEventListener(type: string, listener: (event: unknown) => void) {
+            let set = guestListeners.get(type)
+            if (!set) {
+              set = new Set()
+              guestListeners.set(type, set)
+            }
+            set.add(listener)
+          },
+          removeEventListener(type: string, listener: (event: unknown) => void) {
+            guestListeners.get(type)?.delete(listener)
+          },
+        }
+        guestScope.globalThis = guestScope
+        guestScope.window = guestScope
+
+        const guestContext = vm.createContext(guestScope)
+        vm.runInContext(bootstrapScript.source, guestContext, {
+          filename: '/wasm-sandbox/bootstrap.js',
+        })
+
+        const dispatchWindowMessage = (event: {
+          origin: string
+          source?: unknown
+          data: unknown
+          ports?: MessagePort[]
+        }) => {
+          const transferred = transferRealPorts(event.ports)
+          const msgListeners = guestListeners.get('message')
+          if (!msgListeners) return
+          for (const listener of [...msgListeners]) {
+            listener({
+              origin: event.origin,
+              source: event.source ?? fakeHostWindow,
+              data: event.data,
+              ports: transferred,
+            })
+          }
+        }
+
+        const frameRecord: VmGuestFrameRecord = {
+          attrs: iframeNode.attrs,
+          src: iframeNode.src,
+          guestScope,
+          dispatchWindowMessage,
+          workers,
+          removed: false,
+        }
+        frames.push(frameRecord)
+
+        iframeNode.contentWindow = {
+          postMessage(data: unknown, _targetOrigin: string, transfer?: Transferable[]) {
+            dispatchWindowMessage({
+              origin: TEST_APP_ORIGIN,
+              source: fakeHostWindow,
+              data,
+              ports: (transfer ?? []) as unknown as MessagePort[],
+            })
+          },
+        }
+
+        const origRemove = (iframeNode as unknown as { remove: () => void }).remove
+        ;(iframeNode as unknown as { remove: () => void }).remove = () => {
+          origRemove()
+          frameRecord.removed = true
+          const pageHideListeners = guestListeners.get('pagehide')
+          if (pageHideListeners) {
+            for (const listener of [...pageHideListeners]) {
+              listener({ type: 'pagehide' })
+            }
+          }
+        }
+
+        queueMicrotask(() => {
+          const loadListeners = iframeNode.listeners.get('load')
+          if (loadListeners) {
+            for (const listener of [...loadListeners]) {
+              if (typeof listener === 'function') {
+                listener(new Event('load'))
+              }
+            }
+          }
+        })
+      },
+    } as unknown as HTMLElement
+
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        body: fakeBody,
+        createElement(tag: string) {
+          expect(tag).toBe('iframe')
+          const attrs = new Map<string, string>()
+          const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>()
+          const node = {
+            attrs,
+            listeners,
+            style: { display: '' },
+            src: '',
+            removed: false,
+            contentWindow: null as unknown,
+            setAttribute(name: string, value: string) {
+              attrs.set(name, value)
+            },
+            getAttribute(name: string) {
+              return attrs.get(name) ?? null
+            },
+            addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+              let set = listeners.get(type)
+              if (!set) {
+                set = new Set()
+                listeners.set(type, set)
+              }
+              set.add(listener)
+            },
+            removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+              listeners.get(type)?.delete(listener)
+            },
+            remove() {
+              node.removed = true
+            },
+          }
+          return node
+        },
+      },
+    })
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: fakeHostWindow,
+    })
+
+    return {
+      bootstrapScript,
+      workerBootstrap,
+      frames,
+      fakeHostWindow,
+      restore() {
+        for (const frame of frames) {
+          for (const worker of frame.workers) {
+            for (const port of worker.transferredPorts) {
+              try {
+                port.close()
+              }
+              catch {
+                // ignore already-closed ports
+              }
+            }
+          }
+        }
+        Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument })
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow })
+      },
+    }
+  }
+
+  test('verifies exact constant parity and zero eval/Function/inline-markup tokens across generated bootstrap & worker sources', () => {
+    const bootstrapScript = buildWasmSandboxGuestBootstrapScript({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+    })
+    const workerBootstrap = buildWasmSandboxGuestWorkerBootstrapSource()
+
+    // 100% agreement on protocol constants
+    for (const source of [bootstrapScript.source, workerBootstrap.source]) {
+      expect(source).toContain(JSON.stringify(WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE))
+      expect(source).toContain(JSON.stringify(LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION))
+      expect(source).toContain(JSON.stringify(WASM_SANDBOX_BOOTSTRAP_WORKER_PATH))
+      expect(source).toContain(String(WASM_SANDBOX_LIMITS.maxEnvelopeBytes))
+      for (const runtime of WASM_SANDBOX_RUNTIMES) {
+        expect(source).toContain(JSON.stringify(runtime))
+      }
+      for (const deniedGlobal of WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS) {
+        expect(source).toContain(JSON.stringify(deniedGlobal))
+      }
+
+      // Zero dynamic code execution or inline HTML markup tokens
+      expect(source).not.toMatch(/\beval\b/i)
+      expect(source).not.toMatch(/\bFunction\b/)
+      expect(source).not.toMatch(/<script/i)
+      expect(source).not.toMatch(/<style/i)
+    }
+
+    expect(bootstrapScript.headers['Content-Type']).toBe('application/javascript; charset=utf-8')
+    expect(workerBootstrap.headers['Content-Type']).toBe('application/javascript; charset=utf-8')
+    expect(workerBootstrap.headers['Cache-Control']).toBe('no-store')
+  })
+
+  test('runs handoff, worker global lockdown, readiness, multi-runtime execution, warm-worker reuse, truncation & #20 scrubbing through real generated bootstrap + worker scripts', async () => {
+    const defaultRegistry = createDefaultWasmSandboxDriverRegistry()
+    const customDriverCalls: Array<{
+      readonly runtime: string
+      readonly runId: string
+      readonly hasLimits: boolean
+      readonly hasSignal: boolean
+    }> = []
+
+    const harness = installGeneratedVmBrowserHarness({
+      getWorkerConfig(spawnIndex) {
+        if (spawnIndex < 3) {
+          return { drivers: defaultRegistry }
+        }
+        if (spawnIndex === 3) {
+          // Spawn #4: custom driver testing UTF-8 truncation, table caps, and #20 output scrubbing
+          return {
+            drivers: {
+              sqlite_wasm: async (req: {
+                runtime: string
+                runId: string
+                limits?: WasmSandboxResourceLimits
+                signal?: AbortSignal
+              }) => {
+                customDriverCalls.push({
+                  runtime: req.runtime,
+                  runId: req.runId,
+                  hasLimits: Boolean(req.limits && req.limits.maxOutputBytes === 48),
+                  hasSignal: Boolean(req.signal && req.signal.aborted === false),
+                })
+                return {
+                  status: 'completed',
+                  stdout: 'Clean line: "answerKey":"B" The correct answer is B — ' + '😀'.repeat(20),
+                  stderr: 'rubricCriteria: ["must mention join"]',
+                  tables: [
+                    {
+                      name: 'query_result',
+                      columns: ['dept', 'note'],
+                      rows: [
+                        ['CS', 'tolerances: 0.05 ok'],
+                        ['Math', 'row2'],
+                        ['Bio', 'row3-should-be-trimmed'],
+                      ],
+                    },
+                  ],
+                  elapsedMs: 7,
+                  // Extra #20 key on returned outcome MUST be structurally dropped by worker
+                  answerKey: 'SHOULD_NEVER_LEAK',
+                }
+              },
+            },
+          }
+        }
+        // Spawn #5: warm-worker reuse under recycle_on_fault
+        return { drivers: defaultRegistry }
+      },
+    })
+
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      transportFactory: createBrowserIframeWasmSandboxTransportFactory(),
+    })
+
+    try {
+      // 1. Python via generated bootstrap.js -> generated worker.js
+      const pyTemplate = cloneTemplate('wasm-python-moving-average')
+      const pyOutcome = await host.execute({
+        runtime: pyTemplate.runtime,
+        code: pyTemplate.starterCode,
+      })
+      expect(pyOutcome.kind).toBe('result')
+      if (pyOutcome.kind === 'result') {
+        expect(pyOutcome.result.status).toBe('completed')
+        expect(pyOutcome.result.stdout).toBe('Smoothed: [19.5, 21.5, 21.83, 22.17]\n')
+        expect(pyOutcome.result.graded).toBe(false)
+        expect(pyOutcome.result.awardsMastery).toBe(false)
+        expect(pyOutcome.result.provenanceTier).toBe('T2')
+      }
+
+      // 2. SQLite via generated bootstrap.js -> generated worker.js
+      const sqlTemplate = cloneTemplate('wasm-sqlite-group-by-having')
+      const sqlOutcome = await host.execute({
+        runtime: sqlTemplate.runtime,
+        code: sqlTemplate.starterCode,
+        seedFixture: sqlTemplate.seedFixture,
+      })
+      expect(sqlOutcome.kind).toBe('result')
+      if (sqlOutcome.kind === 'result') {
+        expect(sqlOutcome.result.status).toBe('completed')
+        expect(sqlOutcome.result.tables[0]?.rows).toEqual([['Computer Science', 2, 77]])
+      }
+
+      // 3. JS via generated bootstrap.js -> generated worker.js
+      const jsTemplate = cloneTemplate('wasm-js-recursion-trace')
+      const jsOutcome = await host.execute({
+        runtime: jsTemplate.runtime,
+        code: jsTemplate.starterCode,
+      })
+      expect(jsOutcome.kind).toBe('result')
+      if (jsOutcome.kind === 'result') {
+        expect(jsOutcome.result.status).toBe('completed')
+        expect(jsOutcome.result.stdout).toContain('Result: 24')
+      }
+
+      // 4. Custom driver: truncation + #20 scrubbing + extra-key stripping inside generated worker.js
+      const scrubbedOutcome = await host.execute({
+        runtime: 'sqlite_wasm',
+        code: 'SELECT 1;',
+        resourceLimits: {
+          maxOutputBytes: 48,
+          maxTableRows: 2,
+          maxTableCellChars: 32,
+        },
+      })
+      expect(customDriverCalls).toHaveLength(1)
+      expect(customDriverCalls[0]?.hasLimits).toBe(true)
+      expect(customDriverCalls[0]?.hasSignal).toBe(true)
+      expect(scrubbedOutcome.kind).toBe('result')
+      if (scrubbedOutcome.kind === 'result') {
+        expect(scrubbedOutcome.result.status).toBe('output_truncated')
+        expect(scrubbedOutcome.result.truncated).toBe(true)
+        expect(utf8ByteLength(scrubbedOutcome.result.stdout) + utf8ByteLength(scrubbedOutcome.result.stderr)).toBeLessThanOrEqual(48)
+        expect(scrubbedOutcome.result.stdout).not.toMatch(/answerKey|correct answer/i)
+        expect(scrubbedOutcome.result.stderr).not.toMatch(/rubricCriteria/i)
+        expect(scrubbedOutcome.result.tables[0]?.rows).toHaveLength(2)
+        expect(scrubbedOutcome.result.tables[0]?.rows[0]?.[1]).not.toMatch(/tolerances:/i)
+        expect('answerKey' in scrubbedOutcome.result).toBe(false)
+      }
+
+      // 5. Warm worker reuse under recycle_on_fault via generated bootstrap + worker
+      const warm1 = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("warm-gen-1");',
+        resourceLimits: { workerLifetime: 'recycle_on_fault' },
+      })
+      const warm2 = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("warm-gen-2");',
+        resourceLimits: { workerLifetime: 'recycle_on_fault' },
+      })
+      expect(warm1.kind).toBe('result')
+      expect(warm2.kind).toBe('result')
+      expect(warm1.workerId).toBe(warm2.workerId)
+      if (warm2.kind === 'result') {
+        expect(warm2.result.stdout).toBe('warm-gen-2\n')
+      }
+
+      // Verify EVERY spawned iframe + worker enforced allow-scripts, opaque origin, worker path, and locked down all denied globals
+      expect(harness.frames).toHaveLength(5)
+      for (const frame of harness.frames) {
+        expect(frame.attrs.get('sandbox')).toBe('allow-scripts')
+        expect(frame.guestScope.origin).toBe('null')
+        expect(frame.workers).toHaveLength(1)
+        const worker = frame.workers[0]!
+        expect(worker.scriptUrl).toBe(WASM_SANDBOX_BOOTSTRAP_WORKER_PATH)
+
+        for (const deniedGlobal of WASM_SANDBOX_DEFAULT_WORKER_LOCKDOWN_GLOBALS) {
+          expect(() => frame.guestScope[deniedGlobal]).toThrow(/Denied credential-free sandbox API/i)
+          expect(() => worker.scope[deniedGlobal]).toThrow(/Denied credential-free sandbox API/i)
+        }
+        expect(() => (frame.guestScope.navigator as Record<string, unknown>).sendBeacon).toThrow(
+          /Denied credential-free sandbox API: sendBeacon/i,
+        )
+        expect(() => (worker.scope.navigator as Record<string, unknown>).sendBeacon).toThrow(
+          /Denied credential-free sandbox API: sendBeacon/i,
+        )
+      }
+    }
+    finally {
+      host.dispose()
+      harness.restore()
+    }
+  })
+
+  test('rejects unauthorized, malformed, oversized, and duplicate handoffs on BOTH generated guest bootstrap and generated worker without hijacking', async () => {
+    const bootstrapScript = buildWasmSandboxGuestBootstrapScript({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      maxEnvelopeBytes: 1024,
+    })
+    const workerBootstrap = buildWasmSandboxGuestWorkerBootstrapSource()
+
+    const createdWorkers: VmWorkerRecord[] = []
+    const guestListeners = new Map<string, Set<(event: unknown) => void>>()
+    const fakeParent = { id: 'host-parent' }
+    const rogueParent = { id: 'rogue-parent' }
+
+    class SpyGeneratedWorker {
+      readonly #record: VmWorkerRecord
+      constructor(scriptUrl: string) {
+        this.#record = createIsolatedWorkerVm({
+          workerSource: workerBootstrap.source,
+          scriptUrl,
+          drivers: createDefaultWasmSandboxDriverRegistry(),
+        })
+        createdWorkers.push(this.#record)
+      }
+
+      addEventListener() {}
+      postMessage(data: unknown, transfer?: Transferable[]) {
+        this.#record.dispatchMessage(data, (transfer ?? []) as unknown as MessagePort[])
+      }
+
+      terminate() {
+        this.#record.terminatedByParent = true
+      }
+    }
+
+    const guestScope: Record<string, unknown> = {
+      origin: 'null',
+      parent: fakeParent,
+      navigator: { sendBeacon: () => true },
+      Worker: SpyGeneratedWorker,
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        let set = guestListeners.get(type)
+        if (!set) {
+          set = new Set()
+          guestListeners.set(type, set)
+        }
+        set.add(listener)
+      },
+    }
+    guestScope.globalThis = guestScope
+    vm.runInContext(bootstrapScript.source, vm.createContext(guestScope), { filename: '/wasm-sandbox/bootstrap.js' })
+
+    const dispatchGuest = (event: { origin: string, source: unknown, data: unknown, ports: Array<{ postMessage: () => void, close: () => void }> }) => {
+      for (const listener of [...(guestListeners.get('message') ?? [])]) {
+        listener(event)
+      }
+    }
+
+    const makeSpyPort = () => {
+      let closed = false
+      return {
+        port: {
+          postMessage() {},
+          close() {
+            closed = true
+          },
+        },
+        isClosed: () => closed,
+      }
+    }
+
+    const creds = generateWasmSandboxSessionCredentials()
+    const validGuestHandoff = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+      channelToken: creds.channelToken,
+      runtime: 'js_sandbox',
+    }
+
+    // 1. Wrong origin, opaque 'null' origin, wrong source, bad contractVersion, invalid token, bad runtime -> ALL close ports & spawn 0 workers
+    const rejectedCases = [
+      { origin: 'https://evil.example', source: fakeParent, data: validGuestHandoff },
+      { origin: 'null', source: fakeParent, data: validGuestHandoff },
+      { origin: TEST_APP_ORIGIN, source: rogueParent, data: validGuestHandoff },
+      { origin: TEST_APP_ORIGIN, source: fakeParent, data: { ...validGuestHandoff, contractVersion: 'wrong.v0' } },
+      { origin: TEST_APP_ORIGIN, source: fakeParent, data: { ...validGuestHandoff, channelToken: 'short' } },
+      { origin: TEST_APP_ORIGIN, source: fakeParent, data: { ...validGuestHandoff, runtime: 'ruby_wasm' } },
+      { origin: TEST_APP_ORIGIN, source: fakeParent, data: { ...validGuestHandoff, type: 'wrong_type' } },
+      { origin: TEST_APP_ORIGIN, source: fakeParent, data: { ...validGuestHandoff, extra: true } },
+    ]
+
+    for (const bad of rejectedCases) {
+      const spy = makeSpyPort()
+      dispatchGuest({ ...bad, ports: [spy.port] })
+      expect(spy.isClosed()).toBe(true)
+    }
+    expect(createdWorkers).toHaveLength(0)
+
+    // 2. Valid handoff binds 1 worker
+    const validChannel = new MessageChannel()
+    const dupWorkerChannel = new MessageChannel()
+    const directWorker = createIsolatedWorkerVm({
+      workerSource: workerBootstrap.source,
+      scriptUrl: WASM_SANDBOX_BOOTSTRAP_WORKER_PATH,
+      drivers: createDefaultWasmSandboxDriverRegistry(),
+    })
+
+    try {
+      for (const listener of [...(guestListeners.get('message') ?? [])]) {
+        listener({
+          origin: TEST_APP_ORIGIN,
+          source: fakeParent,
+          data: validGuestHandoff,
+          ports: transferRealPorts([validChannel.port2]),
+        })
+      }
+      expect(createdWorkers).toHaveLength(1)
+
+      // 3. Second duplicate handoff on guest bootstrap closes its port and spawns 0 additional workers
+      const dupGuestSpy = makeSpyPort()
+      dispatchGuest({
+        origin: TEST_APP_ORIGIN,
+        source: fakeParent,
+        data: {
+          ...validGuestHandoff,
+          channelToken: generateWasmSandboxSessionCredentials().channelToken,
+        },
+        ports: [dupGuestSpy.port],
+      })
+      expect(dupGuestSpy.isClosed()).toBe(true)
+      expect(createdWorkers).toHaveLength(1)
+
+      // 4. Direct duplicate handoff on the ALREADY-bound worker closes its port and does NOT hijack the bound channel
+      createdWorkers[0]!.dispatchMessage(
+        {
+          contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+          type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+          channelToken: generateWasmSandboxSessionCredentials().channelToken,
+          runtime: 'js_sandbox',
+          maxEnvelopeBytes: 1024,
+        },
+        [dupWorkerChannel.port2],
+      )
+
+      // 5. Original bound worker still responds cleanly to valid init_session + execute_code AND rejects oversized & wrong-token envelopes!
+      const receivedMessages: Array<Record<string, unknown>> = []
+      const donePromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for worker protocol responses')), 2000)
+        validChannel.port1.onmessage = (event: MessageEvent) => {
+          const msg = event.data as Record<string, unknown>
+          receivedMessages.push(msg)
+          if (msg.type === 'sandbox_ready') {
+            // Send wrong-token message first -> worker must emit protocol_violation fault without running
+            validChannel.port1.postMessage({
+              contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+              direction: 'host_to_sandbox',
+              type: 'execute_code',
+              runId: creds.runId,
+              channelToken: generateWasmSandboxSessionCredentials().channelToken,
+              code: 'console.log("rogue")',
+            })
+            // Send oversized execute_code (> 1024 bytes maxEnvelopeBytes) -> worker must emit protocol_violation fault
+            validChannel.port1.postMessage({
+              contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+              direction: 'host_to_sandbox',
+              type: 'execute_code',
+              runId: creds.runId,
+              channelToken: creds.channelToken,
+              code: `console.log("${'x'.repeat(1200)}")`,
+            })
+            // Send legitimate execute_code -> succeeds cleanly!
+            validChannel.port1.postMessage({
+              contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+              direction: 'host_to_sandbox',
+              type: 'execute_code',
+              runId: creds.runId,
+              channelToken: creds.channelToken,
+              code: 'console.log("hijack-proof-ok");',
+            })
+          }
+          else if (msg.type === 'execution_result') {
+            clearTimeout(timer)
+            resolve()
+          }
+        }
+        validChannel.port1.start()
+      })
+
+      validChannel.port1.postMessage({
+        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+        direction: 'host_to_sandbox',
+        type: 'init_session',
+        runId: creds.runId,
+        channelToken: creds.channelToken,
+        runtime: 'js_sandbox',
+        resourceLimits: {
+          maxCodeInputBytes: 4096,
+          timeoutMs: 2000,
+          memoryLimitBytes: 16 * 1024 * 1024,
+          maxOutputBytes: 4096,
+          maxTableRows: 50,
+          maxTableColumns: 10,
+          maxTableCellChars: 128,
+          workerLifetime: 'single_run',
+          maxFaultsBeforeRecycle: 1,
+        },
+      })
+
+      await donePromise
+      expect(receivedMessages.some(m => m.type === 'sandbox_ready' && m.runId === creds.runId)).toBe(true)
+      const faults = receivedMessages.filter(m => m.type === 'execution_fault')
+      expect(faults).toHaveLength(2)
+      expect(faults.every(f => f.faultCode === 'protocol_violation')).toBe(true)
+      const result = receivedMessages.find(m => m.type === 'execution_result')
+      expect(result?.status).toBe('completed')
+      expect(result?.stdout).toBe('hijack-proof-ok\n')
+
+      // 6. Direct worker rejects malformed handoffs (invalid maxEnvelopeBytes / bad contractVersion / short token)
+      const invalidWorkerHandoffs = [
+        { contractVersion: 'bad.v0', type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE, channelToken: creds.channelToken, runtime: 'js_sandbox', maxEnvelopeBytes: 2048 },
+        { contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION, type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE, channelToken: 'too-short', runtime: 'js_sandbox', maxEnvelopeBytes: 2048 },
+        { contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION, type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE, channelToken: creds.channelToken, runtime: 'js_sandbox', maxEnvelopeBytes: 64 },
+        { contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION, type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE, channelToken: creds.channelToken, runtime: 'js_sandbox', maxEnvelopeBytes: 999_999 },
+      ]
+      for (const badHandoff of invalidWorkerHandoffs) {
+        const ch = new MessageChannel()
+        try {
+          directWorker.dispatchMessage(badHandoff, [ch.port2])
+        }
+        finally {
+          ch.port1.close()
+        }
+      }
+      // After rejecting all invalid handoffs, direct worker is STILL unbound and accepts a legitimate handoff cleanly
+      const cleanDirectCh = new MessageChannel()
+      try {
+        directWorker.dispatchMessage(
+          {
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+            channelToken: creds.channelToken,
+            runtime: 'js_sandbox',
+            maxEnvelopeBytes: 4096,
+          },
+          [cleanDirectCh.port2],
+        )
+        const readyAfterRejects = await new Promise<Record<string, unknown>>((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Timed out waiting for direct worker sandbox_ready')), 1500)
+          cleanDirectCh.port1.onmessage = (e: MessageEvent) => {
+            clearTimeout(t)
+            resolve(e.data as Record<string, unknown>)
+          }
+          cleanDirectCh.port1.start()
+          cleanDirectCh.port1.postMessage({
+            contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+            direction: 'host_to_sandbox',
+            type: 'init_session',
+            runId: generateWasmSandboxSessionCredentials().runId,
+            channelToken: creds.channelToken,
+            runtime: 'js_sandbox',
+            resourceLimits: {
+              maxCodeInputBytes: 4096,
+              timeoutMs: 2000,
+              memoryLimitBytes: 16 * 1024 * 1024,
+              maxOutputBytes: 4096,
+              maxTableRows: 50,
+              maxTableColumns: 10,
+              maxTableCellChars: 128,
+              workerLifetime: 'single_run',
+              maxFaultsBeforeRecycle: 1,
+            },
+          })
+        })
+        expect(readyAfterRejects.type).toBe('sandbox_ready')
+      }
+      finally {
+        cleanDirectCh.port1.close()
+      }
+    }
+    finally {
+      validChannel.port1.close()
+      dupWorkerChannel.port1.close()
+      for (const worker of [...createdWorkers, directWorker]) {
+        for (const p of worker.transferredPorts) {
+          try {
+            p.close()
+          }
+          catch {
+            // ignore
+          }
+        }
+      }
+    }
+  })
+
+  test('cancels in-flight execution via AbortSignal -> worker AbortController, terminates cleanly, and recovers on subsequent run', async () => {
+    let resolveInFlightReady!: () => void
+    const inFlightReady = new Promise<void>((resolve) => {
+      resolveInFlightReady = resolve
+    })
+    let driverSignalAborted = false
+    let resolveAbortObserved!: () => void
+    const abortObserved = new Promise<void>((resolve) => {
+      resolveAbortObserved = resolve
+    })
+
+    const harness = installGeneratedVmBrowserHarness({
+      getWorkerConfig(spawnIndex) {
+        if (spawnIndex === 0) {
+          return {
+            singleDriver: (req: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
+              resolveInFlightReady()
+              req.signal.addEventListener('abort', () => {
+                driverSignalAborted = true
+                resolveAbortObserved()
+                reject(createWasmSandboxAbortError())
+              }, { once: true })
+            }),
+          }
+        }
+        return { drivers: createDefaultWasmSandboxDriverRegistry() }
+      },
+    })
+
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      transportFactory: createBrowserIframeWasmSandboxTransportFactory(),
+    })
+
+    try {
+      const ac = new AbortController()
+      const runPromise = host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("in-flight");',
+        signal: ac.signal,
+      })
+
+      await inFlightReady
+      ac.abort()
+
+      let caughtError: unknown = null
+      try {
+        await runPromise
+      }
+      catch (err) {
+        caughtError = err
+      }
+      expect(isWasmSandboxAbortError(caughtError)).toBe(true)
+      expect((caughtError as DOMException).name).toBe('AbortError')
+
+      // Wait for real MessagePort terminate_run delivery into generated worker.js
+      await abortObserved
+      expect(driverSignalAborted).toBe(true)
+      expect(harness.frames[0]?.removed).toBe(true)
+      expect(harness.frames[0]?.workers[0]?.terminatedByParent).toBe(true)
+      expect(harness.frames[0]?.workers[0]?.closedBySelf).toBe(true)
+
+      // Subsequent run on a fresh worker succeeds cleanly
+      const recovery = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("post-cancel-ok");',
+      })
+      expect(recovery.kind).toBe('result')
+      if (recovery.kind === 'result') {
+        expect(recovery.result.status).toBe('completed')
+        expect(recovery.result.stdout).toBe('post-cancel-ok\n')
+      }
+    }
+    finally {
+      host.dispose()
+      harness.restore()
+    }
+  })
+
+  test('fails closed on driver crash (redacting stack traces and secrets) AND missing driver, recovering cleanly on subsequent run', async () => {
+    const harness = installGeneratedVmBrowserHarness({
+      getWorkerConfig(spawnIndex) {
+        if (spawnIndex === 0) {
+          // Spawn #1: driver throws with raw stack trace and sensitive credential/cookie hints
+          return {
+            drivers: {
+              js_sandbox: async () => {
+                throw new Error('Synthetic driver crash\n    at secretInternal (/srv/app/secret.ts:99:12)')
+              },
+            },
+          }
+        }
+        if (spawnIndex === 1) {
+          // Spawn #2: driver throws with leaked #20/cookie phrase -> must fall back to safe generic fault
+          return {
+            drivers: {
+              js_sandbox: () => {
+                throw new Error('Failed reading document.cookie answerKey: secret')
+              },
+            },
+          }
+        }
+        if (spawnIndex === 2) {
+          // Spawn #3: missing driver (empty worker registry -> runtime_unavailable fail-closed)
+          return {
+            drivers: {},
+          }
+        }
+        // Spawn #4: healthy default drivers
+        return { drivers: createDefaultWasmSandboxDriverRegistry() }
+      },
+    })
+
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      transportFactory: createBrowserIframeWasmSandboxTransportFactory(),
+    })
+
+    try {
+      // 1. Async driver throw with stack trace -> structured worker_crashed fault with zero stack trace leak
+      const crashOutcome = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("crash1");',
+      })
+      expect(crashOutcome.kind).toBe('fault')
+      if (crashOutcome.kind === 'fault') {
+        expect(crashOutcome.fault.faultCode).toBe('worker_crashed')
+        expect(crashOutcome.fault.message).toBe('Synthetic driver crash')
+        expect(crashOutcome.fault.message).not.toContain('secretInternal')
+        expect(crashOutcome.fault.message).not.toContain('\n')
+        expect(crashOutcome.workerRecycled).toBe(true)
+      }
+
+      // 2. Synchronous driver throw with credential/#20 text -> redacted safe fallback message
+      const secretCrashOutcome = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("crash2");',
+      })
+      expect(secretCrashOutcome.kind).toBe('fault')
+      if (secretCrashOutcome.kind === 'fault') {
+        expect(secretCrashOutcome.fault.faultCode).toBe('worker_crashed')
+        expect(secretCrashOutcome.fault.message).toBe('WASM sandbox worker execution fault')
+        expect(secretCrashOutcome.fault.message).not.toMatch(/cookie|answerKey|secret/i)
+        expect(secretCrashOutcome.workerRecycled).toBe(true)
+      }
+
+      // 3. Missing driver -> structured runtime_unavailable fail-closed fault
+      const missingDriverOutcome = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("missing");',
+      })
+      expect(missingDriverOutcome.kind).toBe('fault')
+      if (missingDriverOutcome.kind === 'fault') {
+        expect(missingDriverOutcome.fault.faultCode).toBe('runtime_unavailable')
+        expect(missingDriverOutcome.workerRecycled).toBe(true)
+      }
+
+      // 4. Subsequent run spawns fresh worker and succeeds cleanly
+      const recovered = await host.execute({
+        runtime: 'js_sandbox',
+        code: 'console.log("recovered-after-faults");',
+      })
+      expect(recovered.kind).toBe('result')
+      if (recovered.kind === 'result') {
+        expect(recovered.result.status).toBe('completed')
+        expect(recovered.result.stdout).toBe('recovered-after-faults\n')
+      }
+    }
+    finally {
+      host.dispose()
+      harness.restore()
+    }
+  })
+
+  test('enforces wall-clock watchdog timeout against hung generated worker driver, terminates worker, and succeeds on subsequent run', async () => {
+    let hungSignalAborted = false
+    let resolveHungAbort!: () => void
+    const hungAbortObserved = new Promise<void>((resolve) => {
+      resolveHungAbort = resolve
+    })
+
+    const harness = installGeneratedVmBrowserHarness({
+      getWorkerConfig(spawnIndex) {
+        if (spawnIndex === 0) {
+          return {
+            drivers: {
+              python_pyodide: (req: { signal: AbortSignal }) => new Promise((_resolve) => {
+                req.signal.addEventListener('abort', () => {
+                  hungSignalAborted = true
+                  resolveHungAbort()
+                }, { once: true })
+              }),
+            },
+          }
+        }
+        return { drivers: createDefaultWasmSandboxDriverRegistry() }
+      },
+    })
+
+    const host = createWasmSandboxHost({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+      iframeSandbox: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
+      transportFactory: createBrowserIframeWasmSandboxTransportFactory(),
+    })
+
+    try {
+      const timeoutOutcome = await host.execute({
+        runtime: 'python_pyodide',
+        code: 'print("hang")',
+        resourceLimits: { timeoutMs: 120 },
+      })
+      expect(timeoutOutcome.kind).toBe('fault')
+      if (timeoutOutcome.kind === 'fault') {
+        expect(timeoutOutcome.fault.faultCode).toBe('timeout')
+        expect(timeoutOutcome.workerRecycled).toBe(true)
+      }
+
+      await hungAbortObserved
+      expect(hungSignalAborted).toBe(true)
+      expect(harness.frames[0]?.removed).toBe(true)
+      expect(harness.frames[0]?.workers[0]?.terminatedByParent).toBe(true)
+      expect(harness.frames[0]?.workers[0]?.closedBySelf).toBe(true)
+
+      // Fresh subsequent run succeeds cleanly
+      const freshRun = await host.execute({
+        runtime: 'python_pyodide',
+        code: 'print("after-timeout-ok")',
+      })
+      expect(freshRun.kind).toBe('result')
+      if (freshRun.kind === 'result') {
+        expect(freshRun.result.status).toBe('completed')
+        expect(freshRun.result.stdout).toBe('after-timeout-ok\n')
+      }
+    }
+    finally {
+      host.dispose()
+      harness.restore()
+    }
+  })
+
+  test('closes guestPort cleanly and terminates worker when generated bootstrap script encounters Worker construction throw or error event', () => {
+    const bootstrapScript = buildWasmSandboxGuestBootstrapScript({
+      appOrigin: TEST_APP_ORIGIN,
+      sandboxOrigin: TEST_SANDBOX_ORIGIN,
+    })
+    const creds = generateWasmSandboxSessionCredentials()
+    const validPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      type: WASM_SANDBOX_PORT_HANDOFF_MESSAGE_TYPE,
+      channelToken: creds.channelToken,
+      runtime: 'js_sandbox',
+    }
+
+    // Case A: new Worker(...) throws synchronously -> guestPort must be closed and subsequent handoffs rejected
+    const listenersA = new Map<string, Set<(event: unknown) => void>>()
+    const guestA: Record<string, unknown> = {
+      origin: 'null',
+      Worker: function ThrowingWorker() {
+        throw new Error('Blocked by CSP')
+      },
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        let set = listenersA.get(type)
+        if (!set) {
+          set = new Set()
+          listenersA.set(type, set)
+        }
+        set.add(fn)
+      },
+    }
+    guestA.globalThis = guestA
+    vm.runInContext(bootstrapScript.source, vm.createContext(guestA), { filename: '/wasm-sandbox/bootstrap.js' })
+
+    let portAClosed = false
+    const spyPortA = { postMessage() {}, close() { portAClosed = true } }
+    for (const fn of [...(listenersA.get('message') ?? [])]) {
+      fn({ origin: TEST_APP_ORIGIN, data: validPayload, ports: [spyPortA] })
+    }
+    expect(portAClosed).toBe(true)
+
+    let secondPortAClosed = false
+    const secondSpyPortA = { postMessage() {}, close() { secondPortAClosed = true } }
+    for (const fn of [...(listenersA.get('message') ?? [])]) {
+      fn({ origin: TEST_APP_ORIGIN, data: validPayload, ports: [secondSpyPortA] })
+    }
+    expect(secondPortAClosed).toBe(true)
+
+    // Case B: Worker emits 'error' event after handoff -> worker.terminate() is called cleanly
+    const listenersB = new Map<string, Set<(event: unknown) => void>>()
+    let workerBTerminated = false
+    let emitWorkerBError: (() => void) | null = null
+    const guestB: Record<string, unknown> = {
+      origin: 'null',
+      Worker: class ErroringWorker {
+        addEventListener(type: string, fn: () => void) {
+          if (type === 'error') {
+            emitWorkerBError = fn
+          }
+        }
+
+        postMessage() {}
+
+        terminate() {
+          workerBTerminated = true
+        }
+      },
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        let set = listenersB.get(type)
+        if (!set) {
+          set = new Set()
+          listenersB.set(type, set)
+        }
+        set.add(fn)
+      },
+    }
+    guestB.globalThis = guestB
+    vm.runInContext(bootstrapScript.source, vm.createContext(guestB), { filename: '/wasm-sandbox/bootstrap.js' })
+
+    const spyPortB = { postMessage() {}, close() {} }
+    for (const fn of [...(listenersB.get('message') ?? [])]) {
+      fn({ origin: TEST_APP_ORIGIN, data: validPayload, ports: [spyPortB] })
+    }
+    expect(workerBTerminated).toBe(false)
+    expect(emitWorkerBError).not.toBeNull()
+    emitWorkerBError!()
+    expect(workerBTerminated).toBe(true)
   })
 })
