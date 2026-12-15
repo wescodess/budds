@@ -272,14 +272,37 @@ interface ParsedScorerPayload {
   readonly learnerResponse: string
 }
 
+const CERTIFIED_R5_PRIMARY_MODEL = 'qwen/qwen3-32b'
+const CERTIFIED_R5_GUARD_MODEL = 'deepseek/deepseek-v3.2'
+
+interface ScorerVerdictOverride {
+  readonly criterionResults: Array<{ readonly key: string, readonly awarded: boolean }>
+  readonly misconceptionTags?: string[]
+}
+
+type ScorerLegResolver = (
+  envelope: ParsedScorerRequestEnvelope,
+  payload: ParsedScorerPayload,
+) => Response | ScorerVerdictOverride
+
+interface CertifiedM3ScorerDualLegOptions {
+  readonly primaryVerdict?: Response | ScorerVerdictOverride | ScorerLegResolver
+  readonly guardVerdict?: Response | ScorerVerdictOverride | ScorerLegResolver
+  readonly guardStatus?: number
+  readonly guardModel?: string
+}
+
+function extractRequestedScorerModels(fetchSpy: ReturnType<typeof vi.fn>): string[] {
+  return fetchSpy.mock.calls.map((call) => {
+    const init = call[1] as RequestInit | undefined
+    const rawBody = typeof init?.body === 'string' ? init.body : '{}'
+    const parsed = JSON.parse(rawBody) as { model?: string }
+    return parsed.model ?? ''
+  })
+}
+
 function stubCertifiedM3MasteryScorer(
-  resolver?: (
-    envelope: ParsedScorerRequestEnvelope,
-    payload: ParsedScorerPayload,
-  ) => Response | {
-    readonly criterionResults: Array<{ readonly key: string, readonly awarded: boolean }>
-    readonly misconceptionTags?: string[]
-  },
+  resolverOrOptions?: ScorerLegResolver | CertifiedM3ScorerDualLegOptions,
 ) {
   vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
   vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
@@ -287,32 +310,68 @@ function stubCertifiedM3MasteryScorer(
   vi.stubEnv('CF_ACCOUNT_ID', 'test-m3-cf-account')
   vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'test-m3-cf-gateway')
 
+  let callSequence = 0
   const scorerFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    callSequence += 1
     const rawBody = typeof init?.body === 'string' ? init.body : ''
     const envelope = JSON.parse(rawBody) as ParsedScorerRequestEnvelope
     const userMessage = envelope.messages.find(m => m.role === 'user')?.content ?? '{}'
     const payload = JSON.parse(userMessage) as ParsedScorerPayload
 
-    // Verify canonical buildOpenWeightMasteryScoringRequest wire contract + R5_mastery_scorer slot options
-    expect(envelope.model).toBe('qwen/qwen3-32b')
+    // Verify canonical buildOpenWeightMasteryCascadeRequests wire contract + R5_mastery_scorer slot options per leg
+    expect([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]).toContain(envelope.model)
     expect(envelope.temperature).toBe(0)
     expect(envelope.reasoning).toEqual({ enabled: false })
-    expect(envelope.provider?.order).toEqual(['DeepInfra'])
-    expect(envelope.provider?.only).toEqual(['DeepInfra'])
-    expect(envelope.provider?.max_price).toEqual({ prompt: 0.35, completion: 0.8 })
     expect(envelope.response_format?.type).toBe('json_schema')
     expect(envelope.response_format?.json_schema?.name).toBe('learn_v2_mastery_score')
     expect(envelope.response_format?.json_schema?.strict).toBe(true)
 
-    const resolved = resolver
-      ? resolver(envelope, payload)
-      : {
-          criterionResults: payload.rubric.criteria.map(criterion => ({
-            key: criterion.key,
-            awarded: true,
-          })),
-          misconceptionTags: [],
-        }
+    const isGuard = envelope.model === CERTIFIED_R5_GUARD_MODEL
+    if (isGuard) {
+      expect(envelope.provider?.order).toBeUndefined()
+      expect(envelope.provider?.only).toBeUndefined()
+      expect(envelope.provider?.max_price).toEqual({ prompt: 0.4, completion: 1 })
+    }
+    else {
+      expect(envelope.provider?.order).toEqual(['DeepInfra'])
+      expect(envelope.provider?.only).toEqual(['DeepInfra'])
+      expect(envelope.provider?.max_price).toEqual({ prompt: 0.35, completion: 0.8 })
+    }
+
+    const defaultVerdict = (): ScorerVerdictOverride => ({
+      criterionResults: payload.rubric.criteria.map(criterion => ({
+        key: criterion.key,
+        awarded: true,
+      })),
+      misconceptionTags: [],
+    })
+
+    let resolved: Response | ScorerVerdictOverride
+    let responseModel = envelope.model
+    if (typeof resolverOrOptions === 'function') {
+      resolved = resolverOrOptions(envelope, payload)
+    }
+    else if (resolverOrOptions && typeof resolverOrOptions === 'object') {
+      if (isGuard && resolverOrOptions.guardStatus !== undefined && resolverOrOptions.guardStatus !== 200) {
+        return new Response('upstream guard error', { status: resolverOrOptions.guardStatus })
+      }
+      if (isGuard && resolverOrOptions.guardModel !== undefined) {
+        responseModel = resolverOrOptions.guardModel
+      }
+      const legSpec = isGuard ? resolverOrOptions.guardVerdict : resolverOrOptions.primaryVerdict
+      if (typeof legSpec === 'function') {
+        resolved = legSpec(envelope, payload)
+      }
+      else if (legSpec !== undefined) {
+        resolved = legSpec
+      }
+      else {
+        resolved = defaultVerdict()
+      }
+    }
+    else {
+      resolved = defaultVerdict()
+    }
 
     if (resolved instanceof Response) {
       return resolved
@@ -320,8 +379,8 @@ function stubCertifiedM3MasteryScorer(
 
     return new Response(
       JSON.stringify({
-        id: 'm3-r5-score-gen-1',
-        model: envelope.model,
+        id: `m3-r5-score-gen-${isGuard ? 'guard' : 'primary'}-${callSequence}`,
+        model: responseModel,
         choices: [
           {
             index: 0,
@@ -1033,8 +1092,11 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(bridgeLabOut.awardsMastery).toBe(true)
     expect(bridgeLabOut.satisfiesT0Mastery).toBe(true)
     expect(bridgeLabOut.updatedMasteryRung).toBe('independent')
-    // Scorer invoked ONLY for the independent T0 submission (NOT guided or rejected remote_mcp lab)
-    expect(scorerFetch).toHaveBeenCalledTimes(1)
+    // Dual-family R5 cascade (primary + guard) invoked ONLY for the independent T0 submission (NOT guided or rejected remote_mcp lab)
+    expect(scorerFetch).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(scorerFetch))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
 
     // 6. budds_log_misconception (advisory Layer 2 ONLY, never mutates masteryRecords)
     const masteryBeforeMisc = await t.run(async ctx =>
@@ -3527,7 +3589,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
           key: criterion.key,
           awarded: false,
         })),
-        misconceptionTags: ['wrong_mechanism'],
+        misconceptionTags: ['evidence_mismatch'],
       }
     })
     const t = convexTest(schema, modules)
@@ -3572,7 +3634,10 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1202)
     expect(contradictoryRes.status).toBe(200)
-    expect(scorerFetch).toHaveBeenCalledTimes(1)
+    expect(scorerFetch).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(scorerFetch))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
     const out = (contradictoryRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(validateHarnessMcpToolOutput('budds_submit_attempt', out, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
     expect(out.awardsMastery).toBe(false)
@@ -3654,7 +3719,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1212)
     expect(err500Res.status).toBe(200)
-    expect(err500Fetch).toHaveBeenCalledTimes(1)
+    expect(err500Fetch).toHaveBeenCalledTimes(2)
     const err500Out = (err500Res.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(err500Out.awardsMastery).toBe(false)
     expect(err500Out.satisfiesT0Mastery).toBe(false)
@@ -3662,9 +3727,9 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     expect(err500Out.misconceptionTags).toEqual(['authoritative_scorer_unavailable'])
 
     // 3. Scorer returns malformed JSON content -> FAILS CLOSED
-    const malformedFetch = stubCertifiedM3MasteryScorer(() => new Response(JSON.stringify({
-      id: 'm3-bad-json',
-      model: 'qwen/qwen3-32b',
+    const malformedFetch = stubCertifiedM3MasteryScorer(envelope => new Response(JSON.stringify({
+      id: `m3-bad-json-${envelope.model}`,
+      model: envelope.model,
       choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '{not-valid-json' } }],
     }), { status: 200, headers: { 'content-type': 'application/json' } }))
     const malformedRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
@@ -3677,7 +3742,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1213)
     expect(malformedRes.status).toBe(200)
-    expect(malformedFetch).toHaveBeenCalledTimes(1)
+    expect(malformedFetch).toHaveBeenCalledTimes(2)
     const malformedOut = (malformedRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(malformedOut.awardsMastery).toBe(false)
     expect(malformedOut.satisfiesT0Mastery).toBe(false)
@@ -3699,7 +3764,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1214)
     expect(partialRes.status).toBe(200)
-    expect(partialFetch).toHaveBeenCalledTimes(1)
+    expect(partialFetch).toHaveBeenCalledTimes(2)
     const partialOut = (partialRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(partialOut.awardsMastery).toBe(false)
     expect(partialOut.satisfiesT0Mastery).toBe(false)
@@ -3718,7 +3783,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       expect(attempt.allEssentialCriteriaMet).toBe(false)
     }
 
-    // 5. Passing attempt calls scorer ONCE; idempotent replay MUST NOT re-call scorer!
+    // 5. Passing attempt invokes BOTH certified R5 models (primary + guard); idempotent replay MUST NOT re-call scorer!
     const passFetch = stubCertifiedM3MasteryScorer()
     const passArgs = {
       idempotencyKey: 'idem_f1_pass_replay1',
@@ -3734,14 +3799,17 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
     const passOut = (passRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(passOut.awardsMastery).toBe(true)
     expect(passOut.idempotentReplay).toBe(false)
-    expect(passFetch).toHaveBeenCalledTimes(1)
+    expect(passFetch).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(passFetch))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
 
     const replayRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', passArgs, 1216)
     expect(replayRes.status).toBe(200)
     const replayOut = (replayRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(replayOut.idempotentReplay).toBe(true)
     expect(replayOut.awardsMastery).toBe(true)
-    expect(passFetch).toHaveBeenCalledTimes(1)
+    expect(passFetch).toHaveBeenCalledTimes(2)
   })
 
   test('Finding #1 Regression C: direct internalSubmitAttempt without authoritativeCriterionEvaluation or with mismatched rubricDigest fails closed', async () => {
@@ -3967,7 +4035,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1402)
     expect(outageRes.status).toBe(200)
-    expect(outageFetch).toHaveBeenCalledTimes(1)
+    expect(outageFetch).toHaveBeenCalledTimes(2)
     const outageOut = (outageRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(outageOut.awardsMastery).toBe(false)
     expect(outageOut.satisfiesT0Mastery).toBe(false)
@@ -4049,7 +4117,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1502)
     expect(wrongModelRes.status).toBe(200)
-    expect(wrongModelFetch).toHaveBeenCalledTimes(1)
+    expect(wrongModelFetch).toHaveBeenCalledTimes(2)
     const wrongModelOut = (wrongModelRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(wrongModelOut.awardsMastery).toBe(false)
     expect(wrongModelOut.satisfiesT0Mastery).toBe(false)
@@ -4079,7 +4147,7 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       provenanceBasis: 'T0',
     }, 1503)
     expect(missingModelRes.status).toBe(200)
-    expect(missingModelFetch).toHaveBeenCalledTimes(1)
+    expect(missingModelFetch).toHaveBeenCalledTimes(2)
     const missingModelOut = (missingModelRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
     expect(missingModelOut.awardsMastery).toBe(false)
     expect(missingModelOut.satisfiesT0Mastery).toBe(false)
@@ -4175,5 +4243,241 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
 
     // Guided, T2, and withdrawn attempts never invoke the certified R5 scorer
     expect(tagCheckFetch).toHaveBeenCalledTimes(0)
+  })
+
+  test('Cycle 3 Regression A: primary-pass / guard-fail disagreement fails closed without mastery promotion and preserves already-independent mastery', async () => {
+    const contradictoryResponse = 'The base case condition does not terminate recursion and does not stop the call stack.'
+
+    // 1. Unseen learner: Primary awards true, Guard awards false -> BOTH legs run, cascade does NOT agree,
+    //    awardsMastery=false, satisfiesT0Mastery=false, misconceptionTags includes authoritative_scorer_unavailable,
+    //    and learner stays non-independent ('practising').
+    const tUnseen = convexTest(schema, modules)
+    const fxUnseen = await seedLearningWorld(tUnseen, USER_A, { includeRubricCanaries: true })
+    const grantUnseen = await issueAccessTokenDigest(tUnseen, USER_A, 'claude')
+    const indepExtIdUnseen = encodeM3ExternalId(String(fxUnseen.independentSessionId))
+
+    const disagreeFetchUnseen = stubCertifiedM3MasteryScorer({
+      primaryVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: true })),
+        misconceptionTags: [],
+      }),
+      guardVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: false })),
+        misconceptionTags: ['evidence_mismatch'],
+      }),
+    })
+
+    const unseenRes = await callMcpToolViaBridge(tUnseen, grantUnseen.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_disagree_un1',
+      studySessionId: indepExtIdUnseen,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: contradictoryResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1601)
+    expect(unseenRes.status).toBe(200)
+    expect(disagreeFetchUnseen).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(disagreeFetchUnseen))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
+    const unseenOut = (unseenRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', unseenOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(unseenOut.awardsMastery).toBe(false)
+    expect(unseenOut.satisfiesT0Mastery).toBe(false)
+    expect(unseenOut.misconceptionTags).toContain('authoritative_scorer_unavailable')
+    expect(unseenOut.updatedMasteryRung).toBe('practising')
+
+    const unseenRecord = await tUnseen.run(async (ctx) => {
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId', q => q.eq('userId', fxUnseen.userId))
+        .collect()
+      return records[0]!
+    })
+    expect(unseenRecord.state).toBe('learning')
+
+    // 2. Already-independent learner: first earn independent mastery when both legs agree, then submit under
+    //    Primary-pass / Guard-fail disagreement -> MUST fail closed while preserving independent + readinessAttemptId + nextReviewAt.
+    const tIndep = convexTest(schema, modules)
+    const fxIndep = await seedLearningWorld(tIndep, USER_A, { includeRubricCanaries: true })
+    const grantIndep = await issueAccessTokenDigest(tIndep, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fxIndep.independentSessionId))
+
+    const agreeFetch = stubCertifiedM3MasteryScorer()
+    const passRes = await callMcpToolViaBridge(tIndep, grantIndep.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_indep_pass1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition (n <= 1) terminates recursion and stops the call stack from growing.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1602)
+    expect(passRes.status).toBe(200)
+    expect(agreeFetch).toHaveBeenCalledTimes(2)
+    const passOut = (passRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(passOut.awardsMastery).toBe(true)
+    expect(passOut.updatedMasteryRung).toBe('independent')
+
+    const masteryBefore = await tIndep.run(async (ctx) => {
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId', q => q.eq('userId', fxIndep.userId))
+        .collect()
+      return records[0]!
+    })
+    expect(masteryBefore.state).toBe('independent')
+    expect(masteryBefore.readinessAttemptId).toBeDefined()
+    expect(masteryBefore.nextReviewAt).toBeDefined()
+    const preservedReadinessAttemptId = masteryBefore.readinessAttemptId!
+    const preservedNextReviewAt = masteryBefore.nextReviewAt!
+    const preservedReviewDate = localDateAtInstant(preservedNextReviewAt, CONFORMANCE_FIXTURE_IDS.timezone)
+
+    const disagreeFetchIndep = stubCertifiedM3MasteryScorer({
+      primaryVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: true })),
+        misconceptionTags: [],
+      }),
+      guardVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: false })),
+        misconceptionTags: ['evidence_mismatch'],
+      }),
+    })
+    const disagreeRes = await callMcpToolViaBridge(tIndep, grantIndep.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_disagree_in1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: passOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: contradictoryResponse,
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1603)
+    expect(disagreeRes.status).toBe(200)
+    expect(disagreeFetchIndep).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(disagreeFetchIndep))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
+    const disagreeOut = (disagreeRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', disagreeOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(disagreeOut.awardsMastery).toBe(false)
+    expect(disagreeOut.satisfiesT0Mastery).toBe(false)
+    expect(disagreeOut.misconceptionTags).toContain('authoritative_scorer_unavailable')
+    expect(disagreeOut.updatedMasteryRung).toBe('independent')
+    expect(disagreeOut.nextFsrs7ReviewDate).toBe(preservedReviewDate)
+
+    const masteryAfter = await tIndep.run(ctx => ctx.db.get(masteryBefore._id))
+    expect(masteryAfter?.state).toBe('independent')
+    expect(masteryAfter?.readinessAttemptId).toBe(preservedReadinessAttemptId)
+    expect(masteryAfter?.nextReviewAt).toBe(preservedNextReviewAt)
+  })
+
+  test('Cycle 3 Regression B: primary-pass / guard HTTP 500 outage and incompatible guard root.model fail closed with outage preservation intact', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { includeRubricCanaries: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+    const indepExtId = encodeM3ExternalId(String(fx.independentSessionId))
+
+    // 1. Earn independent mastery first with agreed dual-family cascade
+    stubCertifiedM3MasteryScorer()
+    const passRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_outage_pass1',
+      studySessionId: indepExtId,
+      expectedSessionRevision: 1,
+      expectedAssessmentRevision: 1,
+      response: 'The base case condition (n <= 1) terminates recursion and stops the call stack from growing.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1611)
+    expect(passRes.status).toBe(200)
+    const passOut = (passRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(passOut.awardsMastery).toBe(true)
+    expect(passOut.updatedMasteryRung).toBe('independent')
+
+    const masteryBefore = await t.run(async (ctx) => {
+      const records = await ctx.db
+        .query('masteryRecords')
+        .withIndex('by_userId', q => q.eq('userId', fx.userId))
+        .collect()
+      return records[0]!
+    })
+    expect(masteryBefore.state).toBe('independent')
+    const preservedReadinessAttemptId = masteryBefore.readinessAttemptId!
+    const preservedNextReviewAt = masteryBefore.nextReviewAt!
+    const preservedReviewDate = localDateAtInstant(preservedNextReviewAt, CONFORMANCE_FIXTURE_IDS.timezone)
+
+    // 2. Primary awards true, Guard returns HTTP 500 -> MUST fail closed and preserve independent state
+    const guard500Fetch = stubCertifiedM3MasteryScorer({
+      primaryVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: true })),
+        misconceptionTags: [],
+      }),
+      guardStatus: 500,
+    })
+    const guard500Res = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_guard_500_01',
+      studySessionId: indepExtId,
+      expectedSessionRevision: passOut.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: 'A terminating base case stops recursion so call stack frames unwind cleanly.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1612)
+    expect(guard500Res.status).toBe(200)
+    expect(guard500Fetch).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(guard500Fetch))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
+    const guard500Out = (guard500Res.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', guard500Out, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(guard500Out.awardsMastery).toBe(false)
+    expect(guard500Out.satisfiesT0Mastery).toBe(false)
+    expect(guard500Out.misconceptionTags).toContain('authoritative_scorer_unavailable')
+    expect(guard500Out.updatedMasteryRung).toBe('independent')
+    expect(guard500Out.nextFsrs7ReviewDate).toBe(preservedReviewDate)
+
+    const masteryAfter500 = await t.run(ctx => ctx.db.get(masteryBefore._id))
+    expect(masteryAfter500?.state).toBe('independent')
+    expect(masteryAfter500?.readinessAttemptId).toBe(preservedReadinessAttemptId)
+    expect(masteryAfter500?.nextReviewAt).toBe(preservedNextReviewAt)
+
+    // 3. Primary awards true, Guard returns HTTP 200 with incompatible root.model -> MUST fail closed and preserve independent state
+    const guardWrongModelFetch = stubCertifiedM3MasteryScorer({
+      primaryVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: true })),
+        misconceptionTags: [],
+      }),
+      guardVerdict: (_envelope, payload) => ({
+        criterionResults: payload.rubric.criteria.map(criterion => ({ key: criterion.key, awarded: true })),
+        misconceptionTags: [],
+      }),
+      guardModel: 'openai/gpt-4o-mini',
+    })
+    const guardWrongModelRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_submit_attempt', {
+      idempotencyKey: 'idem_c3_guard_mod_01',
+      studySessionId: indepExtId,
+      expectedSessionRevision: guard500Out.sessionRevision,
+      expectedAssessmentRevision: 1,
+      response: 'A terminating base case stops recursion so call stack frames unwind cleanly.',
+      confidence: 5,
+      provenanceBasis: 'T0',
+    }, 1613)
+    expect(guardWrongModelRes.status).toBe(200)
+    expect(guardWrongModelFetch).toHaveBeenCalledTimes(2)
+    expect(new Set(extractRequestedScorerModels(guardWrongModelFetch))).toEqual(
+      new Set([CERTIFIED_R5_PRIMARY_MODEL, CERTIFIED_R5_GUARD_MODEL]),
+    )
+    const guardWrongModelOut = (guardWrongModelRes.body.result as { structuredContent: BuddsHarnessMcpToolOutputMap['budds_submit_attempt'] }).structuredContent
+    expect(validateHarnessMcpToolOutput('budds_submit_attempt', guardWrongModelOut, { canaries: CONFORMANCE_CANARIES }).ok).toBe(true)
+    expect(guardWrongModelOut.awardsMastery).toBe(false)
+    expect(guardWrongModelOut.satisfiesT0Mastery).toBe(false)
+    expect(guardWrongModelOut.misconceptionTags).toContain('authoritative_scorer_unavailable')
+    expect(guardWrongModelOut.updatedMasteryRung).toBe('independent')
+    expect(guardWrongModelOut.nextFsrs7ReviewDate).toBe(preservedReviewDate)
+
+    const masteryAfterWrongModel = await t.run(ctx => ctx.db.get(masteryBefore._id))
+    expect(masteryAfterWrongModel?.state).toBe('independent')
+    expect(masteryAfterWrongModel?.readinessAttemptId).toBe(preservedReadinessAttemptId)
+    expect(masteryAfterWrongModel?.nextReviewAt).toBe(preservedNextReviewAt)
   })
 })

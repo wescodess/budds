@@ -3,18 +3,18 @@ import { internal } from '../_generated/api'
 import type { Id } from '../_generated/dataModel'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import {
-  getLearnModelSlotPolicy,
   isObservedLearnModelCompatibleWithRequested,
-  isReasoningCapableLearnModel,
   resolveCertifiedOpenWeightR5Pair,
 } from '../../shared/learn-model-routing'
 import { isLearnM3RemoteMcpEnabled } from '../../shared/learn-m3-capabilities'
-import { serializeCompletionRequest } from '../../server/utils/ai-gateway'
 import {
-  buildOpenWeightMasteryScoringRequest,
-  evaluateEssentialMasteryPass,
-  parseOpenWeightMasteryScoringResponse,
-  type EssentialCriterionSpec,
+  serializeCompletionRequest,
+  type GenerateParams,
+  type GenerateResponse,
+} from '../../server/utils/ai-gateway'
+import {
+  executeOpenWeightMasteryScoringCascade,
+  toEssentialCriteriaSpecs,
 } from '../../server/utils/learn-open-weight-scorer'
 import { buildBaselineMasteryScoringPayload } from '../../server/utils/learn-v2-mastery-scorer'
 import { readConfiguredRuntimeValue } from '../../server/utils/runtime-config'
@@ -288,11 +288,12 @@ async function readBoundedWebResponseBytes(
 }
 
 /**
- * Invokes Budds's canonical certified server-side R5 mastery scorer via `fetch`
- * using `buildOpenWeightMasteryScoringRequest` and `parseOpenWeightMasteryScoringResponse`.
- * Fails closed (`undefined`) on unconfigured env, HTTP/network/timeout error,
- * malformed JSON, or criterion key mismatch — NEVER leaking rubric details or
- * trusting caller-supplied scores.
+ * Invokes Budds's canonical certified dual-family server-side R5 mastery
+ * scoring cascade (`executeOpenWeightMasteryScoringCascade`) over bounded
+ * `fetch` transport. Fails closed (`undefined`) on unconfigured env, HTTP /
+ * network / timeout error, malformed JSON, incompatible observed model,
+ * primary/guard disagreement, guard outage, or criterion key mismatch — NEVER
+ * leaking rubric details or trusting caller-supplied scores.
  */
 export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
   readonly rubricJson: string | null
@@ -312,13 +313,7 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
   const rubric = parsePreparedM3RubricJson(prepared.rubricJson)
   if (!rubric) return undefined
 
-  const essentialKeySet = new Set<string>(rubric.essentialCriterionKeys ?? [])
-  const essentialSpecs: EssentialCriterionSpec[] = rubric.criteria.map(criterion => ({
-    key: criterion.key,
-    weightPercent: criterion.weightPercent,
-    ...(criterion.essential === true || essentialKeySet.has(criterion.key) ? { essential: true } : {}),
-  }))
-
+  const essentialSpecs = toEssentialCriteriaSpecs(rubric)
   const providerPayloadJson = buildBaselineMasteryScoringPayload({
     rubric: {
       version: rubric.version,
@@ -337,46 +332,43 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
     learnerResponse: prepared.response,
   })
 
-  const controller = new AbortController()
-  const timeoutMs = ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
-  const timeoutHandle = setTimeout(() => {
-    controller.abort(new DOMException('Aborted', 'AbortError'))
-  }, timeoutMs)
-
-  try {
-    const policy = getLearnModelSlotPolicy('R5_mastery_scorer')
-    const requestParams = buildOpenWeightMasteryScoringRequest(
-      certifiedPair.primaryModel,
-      providerPayloadJson,
-      controller.signal,
-      {
-        providerOrder: policy.providerOrder,
-        disableReasoning: policy.disableReasoning && isReasoningCapableLearnModel(certifiedPair.primaryModel),
-        maxPrice: policy.maxPricePer1M,
-      },
-    )
-    const requestBody = serializeCompletionRequest(requestParams)
-    const maxRequestBytes = requestParams.maxRequestBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes
+  const inferLeg = async (request: GenerateParams): Promise<GenerateResponse> => {
+    if (request.signal?.aborted) {
+      throw request.signal.reason ?? new DOMException('Aborted', 'AbortError')
+    }
+    const requestBody = serializeCompletionRequest(request)
+    const maxRequestBytes = request.maxRequestBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes
     if (new TextEncoder().encode(requestBody).byteLength > maxRequestBytes) {
-      return undefined
+      throw Object.assign(new Error('Mastery scorer request exceeded byte limit'), {
+        statusCode: 413,
+        aiGatewayFailureKind: 'not_dispatched' as const,
+      })
     }
 
     const response = await fetch(endpoint.url, {
       method: 'POST',
       headers: endpoint.headers,
       body: requestBody,
-      signal: controller.signal,
+      signal: request.signal,
       redirect: 'error',
     })
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
-      return undefined
+      throw Object.assign(new Error('Mastery scorer upstream request failed'), {
+        statusCode: response.status,
+        aiGatewayFailureKind: response.status >= 500 || response.status === 429
+          ? 'outcome_unknown' as const
+          : 'definitive_failure' as const,
+      })
     }
 
-    const maxResponseBytes = requestParams.maxResponseBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxResponseBytes
+    const maxResponseBytes = request.maxResponseBytes ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.maxResponseBytes
     const bounded = await readBoundedWebResponseBytes(response, maxResponseBytes)
     if (!bounded.ok) {
-      return undefined
+      throw Object.assign(new Error('Mastery scorer response exceeded byte limit'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
 
     let envelope: unknown
@@ -384,27 +376,39 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
       envelope = JSON.parse(new TextDecoder().decode(bounded.bytes))
     }
     catch {
-      return undefined
+      throw Object.assign(new Error('Mastery scorer returned invalid JSON'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
     if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
-      return undefined
+      throw Object.assign(new Error('Mastery scorer returned malformed envelope'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
+
     const root = envelope as Record<string, unknown>
-    if (
-      typeof root.model !== 'string'
-      || !isObservedLearnModelCompatibleWithRequested(certifiedPair.primaryModel, root.model)
-    ) {
-      return undefined
+    const observedModel = typeof root.model === 'string' ? root.model.trim() : ''
+    if (!observedModel || !isObservedLearnModelCompatibleWithRequested(request.model, observedModel)) {
+      throw Object.assign(new Error('Mastery scorer observed model mismatch'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
-    if (root.error !== undefined || !Array.isArray(root.choices) || root.choices.length !== 1) {
-      return undefined
+    const responseId = typeof root.id === 'string' ? root.id.trim() : ''
+    if (!responseId || root.error !== undefined || !Array.isArray(root.choices) || root.choices.length !== 1) {
+      throw Object.assign(new Error('Mastery scorer returned invalid choices envelope'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
     const firstChoice = root.choices[0] as Record<string, unknown> | null
-    if (!firstChoice || typeof firstChoice !== 'object' || firstChoice.error !== undefined) {
-      return undefined
-    }
-    if (firstChoice.finish_reason !== 'stop') {
-      return undefined
+    if (!firstChoice || typeof firstChoice !== 'object' || firstChoice.error !== undefined || firstChoice.finish_reason !== 'stop') {
+      throw Object.assign(new Error('Mastery scorer choice did not terminate cleanly'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
     }
     const message = firstChoice.message as Record<string, unknown> | null
     if (
@@ -414,35 +418,113 @@ export async function scorePreparedM3AttemptWithCertifiedScorer(prepared: {
       || (message.refusal !== undefined && message.refusal !== null && message.refusal !== '')
       || typeof message.content !== 'string'
     ) {
+      throw Object.assign(new Error('Mastery scorer assistant message missing or refused'), {
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response' as const,
+      })
+    }
+
+    const rawUsage = root.usage && typeof root.usage === 'object' && !Array.isArray(root.usage)
+      ? (root.usage as Record<string, unknown>)
+      : null
+    const promptTokens = typeof rawUsage?.prompt_tokens === 'number'
+      && Number.isFinite(rawUsage.prompt_tokens)
+      && rawUsage.prompt_tokens >= 0
+      ? rawUsage.prompt_tokens
+      : 0
+    const completionTokens = typeof rawUsage?.completion_tokens === 'number'
+      && Number.isFinite(rawUsage.completion_tokens)
+      && rawUsage.completion_tokens >= 0
+      ? rawUsage.completion_tokens
+      : 0
+    const totalTokens = typeof rawUsage?.total_tokens === 'number'
+      && Number.isFinite(rawUsage.total_tokens)
+      && rawUsage.total_tokens >= 0
+      ? rawUsage.total_tokens
+      : promptTokens + completionTokens
+    const cost = typeof rawUsage?.cost === 'number'
+      && Number.isFinite(rawUsage.cost)
+      && rawUsage.cost >= 0
+      ? rawUsage.cost
+      : undefined
+
+    return {
+      id: responseId,
+      model: observedModel,
+      choices: [
+        {
+          index: typeof firstChoice.index === 'number' && Number.isSafeInteger(firstChoice.index) ? firstChoice.index : 0,
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant',
+            content: message.content,
+          },
+        },
+      ],
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: totalTokens,
+        ...(cost !== undefined ? { cost } : {}),
+      },
+    }
+  }
+
+  try {
+    const cascade = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson,
+      criteria: essentialSpecs,
+      passingScorePercent: rubric.passingScorePercent,
+      timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
+      strictErrors: true,
+      authorizedPair: {
+        primaryModel: certifiedPair.primaryModel,
+        guardModel: certifiedPair.guardModel,
+        tieBreakerModel: null,
+      },
+      tieBreakerModel: null,
+      infer: inferLeg,
+    })
+
+    // Fail closed unless both independent R5 families reached direct agreement.
+    if (cascade.status !== 'agreed' || cascade.resolvedByTieBreaker === true) {
       return undefined
     }
 
-    const verdict = parseOpenWeightMasteryScoringResponse(message.content)
-    if (!verdict) {
+    // Strict 1:1 criterion coverage check against the pinned rubric.
+    const expectedKeys = new Set(rubric.criteria.map(criterion => criterion.key))
+    if (cascade.criterionResults.length !== expectedKeys.size) {
       return undefined
     }
-
-    // Strict fail-closed criterion key & weight verification against pinned rubric.
-    evaluateEssentialMasteryPass(
-      essentialSpecs,
-      verdict.criterionResults,
-      rubric.passingScorePercent,
-    )
+    const seenKeys = new Set<string>()
+    const normalizedCriterionResults: Array<{ readonly key: string, readonly awarded: boolean }> = []
+    for (const row of cascade.criterionResults) {
+      if (
+        typeof row.key !== 'string'
+        || typeof row.awarded !== 'boolean'
+        || !expectedKeys.has(row.key)
+        || seenKeys.has(row.key)
+      ) {
+        return undefined
+      }
+      seenKeys.add(row.key)
+      normalizedCriterionResults.push({
+        key: row.key,
+        awarded: row.awarded,
+      })
+    }
+    if (seenKeys.size !== expectedKeys.size) {
+      return undefined
+    }
 
     return {
       rubricDigest: prepared.rubricDigest,
-      scorerModel: certifiedPair.primaryModel,
-      criterionResults: verdict.criterionResults.map(row => ({
-        key: row.key,
-        awarded: row.awarded,
-      })),
+      scorerModel: `${cascade.primaryModel}+${cascade.guardModel}`,
+      criterionResults: normalizedCriterionResults,
     }
   }
   catch {
     return undefined
-  }
-  finally {
-    clearTimeout(timeoutHandle)
   }
 }
 
