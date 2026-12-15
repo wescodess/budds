@@ -24,12 +24,13 @@ import {
 import { definePilotRoute } from '../../../../utils/pilot-space-route'
 
 export default definePilotRoute(async (event) => {
+  applyBillingNoStoreHeaders(event)
+
   // 1. Fail-closed capability gate FIRST (exact +0 DB reads/writes/outbound calls while off).
   if (!isLearnM3BillingEnabled() || !isLearnM3StripeCheckoutEnabled()) {
     throw createError({ statusCode: 404, message: 'Not found' })
   }
 
-  applyBillingNoStoreHeaders(event)
   enforceBillingFirstPartyPostGuards(event)
 
   // 2. Bounded JSON read + strict pre-DB schema validation (rejects caller-supplied userId/customerId).

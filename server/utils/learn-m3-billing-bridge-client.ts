@@ -73,6 +73,7 @@ export interface BillingApplyWebhookBridgeResponse {
 }
 
 export function applyBillingNoStoreHeaders(event: H3Event): void {
+  if (typeof setResponseHeader !== 'function') return
   setResponseHeader(event, 'Cache-Control', 'no-store')
   setResponseHeader(event, 'Pragma', 'no-cache')
   setResponseHeader(event, 'X-Content-Type-Options', 'nosniff')

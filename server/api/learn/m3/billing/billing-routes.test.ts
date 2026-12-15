@@ -262,8 +262,11 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     })
 
     expect(checkoutRes.status).toBe(404)
+    expect(checkoutRes.headers.get('cache-control')).toBe('no-store')
     expect(portalRes.status).toBe(404)
+    expect(portalRes.headers.get('cache-control')).toBe('no-store')
     expect(webhookRes.status).toBe(404)
+    expect(webhookRes.headers.get('cache-control')).toBe('no-store')
     expect(fetchSpy).not.toHaveBeenCalled()
 
     // Split-flag check: billingVault=true, stripeCheckout=false blocks checkout/portal; stripeWebhooks=false blocks webhook.
@@ -460,7 +463,20 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     const t = convexTest(schema, convexModules)
     const ownerAId = await seedOwner(t, OWNER_A)
     const asA = t.withIdentity(OWNER_A)
-    const { bridgeCalls } = stubBridgeAndStripeFetch(t)
+    const { bridgeCalls, stripeCalls } = stubBridgeAndStripeFetch(t, (url) => {
+      if (url === 'https://api.stripe.com/v1/charges/ch_e2e_001?expand[]=invoice') {
+        return Response.json({
+          id: 'ch_e2e_001',
+          customer: 'cus_e2e_alice_001',
+          invoice: {
+            id: 'in_e2e_001',
+            customer: 'cus_e2e_alice_001',
+            subscription: 'sub_e2e_alice_001',
+          },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    })
 
     const checkoutPayload = JSON.stringify({
       id: 'evt_stripe_checkout_001',
@@ -657,6 +673,7 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
     })
     expect(refundRes.status).toBe(200)
     expect(await refundRes.json()).toEqual({ received: true, duplicate: false, outcome: 'applied' })
+    expect(stripeCalls.some(call => call.url === 'https://api.stripe.com/v1/charges/ch_e2e_001?expand[]=invoice')).toBe(true)
 
     const entAfterRefund = await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})
     expect(entAfterRefund).toMatchObject({
@@ -665,6 +682,158 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
         effectiveTier: 'free',
         isPaidActive: false,
         reason: 'revoked_refunded',
+      },
+    })
+  })
+
+  test('resolves unexpanded charge.dispute.created via Stripe API, fails closed 503 with 0 Convex calls on Stripe outage, and prevents superseded charge.refunded from revoking replacement subscription', async () => {
+    const t = convexTest(schema, convexModules)
+    const ownerAId = await seedOwner(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    let simulateDisputeOutage = true
+    const { bridgeCalls, stripeCalls } = stubBridgeAndStripeFetch(t, (url) => {
+      if (url === 'https://api.stripe.com/v1/charges/ch_disp_1?expand[]=invoice') {
+        if (simulateDisputeOutage) {
+          return new Response('stripe temporarily unavailable', { status: 503 })
+        }
+        return Response.json({
+          id: 'ch_disp_1',
+          customer: 'cus_assoc_alice_001',
+          invoice: {
+            id: 'in_disp_1',
+            customer: 'cus_assoc_alice_001',
+            subscription: 'sub_assoc_B',
+          },
+        })
+      }
+      if (url === 'https://api.stripe.com/v1/charges/ch_sub_a?expand[]=invoice') {
+        return Response.json({
+          id: 'ch_sub_a',
+          customer: 'cus_assoc_alice_001',
+          invoice: {
+            id: 'in_sub_a',
+            customer: 'cus_assoc_alice_001',
+            subscription: 'sub_assoc_A',
+          },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    // 1. Activate replacement Studio subscription `sub_assoc_B` for Alice.
+    const activateSubB = JSON.stringify({
+      id: 'evt_assoc_activate_sub_b',
+      type: 'customer.subscription.created',
+      created: BASE_TIMESTAMP_SEC,
+      data: {
+        object: {
+          id: 'sub_assoc_B',
+          customer: 'cus_assoc_alice_001',
+          status: 'active',
+          cancel_at_period_end: false,
+          current_period_end: FUTURE_PERIOD_END_SEC,
+          currency: 'usd',
+          metadata: { budds_owner_user_ref: String(ownerAId) },
+          items: { data: [{ price: { id: PRICE_STUDIO_ANNUAL } }] },
+        },
+      },
+    })
+    const actRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: activateSubB,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(activateSubB) },
+    })
+    expect(actRes.status).toBe(200)
+    expect(await actRes.json()).toEqual({ received: true, duplicate: false, outcome: 'applied' })
+    expect(bridgeCalls).toHaveLength(1)
+
+    // 2. Real Stripe `charge.refunded` for superseded Sub A (`subscription` omitted in webhook!)
+    // resolves `subscriptionRef: sub_assoc_A` -> Convex sees `sub_assoc_A !== sub_assoc_B`
+    // -> returns `ignored_unmatched` and leaves replacement Sub B active!
+    const supersededRefundPayload = JSON.stringify({
+      id: 'evt_assoc_refund_sub_a',
+      type: 'charge.refunded',
+      created: BASE_TIMESTAMP_SEC + 10,
+      data: {
+        object: {
+          id: 'ch_sub_a',
+          customer: 'cus_assoc_alice_001',
+          amount: 1000,
+          amount_refunded: 1000,
+          refunded: true,
+          currency: 'usd',
+        },
+      },
+    })
+    const supersededRefundRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: supersededRefundPayload,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(supersededRefundPayload) },
+    })
+    expect(supersededRefundRes.status).toBe(200)
+    expect(await supersededRefundRes.json()).toEqual({
+      received: true,
+      duplicate: false,
+      outcome: 'ignored_unmatched',
+    })
+    expect(bridgeCalls).toHaveLength(2)
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: { effectiveTier: 'studio', isPaidActive: true, reason: 'paid_active' },
+    })
+
+    // 3. Unexpanded `charge.dispute.created` (`customer: null`, `subscription: null`, `charge: ch_disp_1`)
+    // during transient Stripe lookup outage returns 503 with Cache-Control: no-store and 0 Convex bridge calls!
+    const disputePayload = JSON.stringify({
+      id: 'evt_assoc_dispute_sub_b',
+      type: 'charge.dispute.created',
+      created: BASE_TIMESTAMP_SEC + 20,
+      data: {
+        object: {
+          id: 'dp_assoc_1',
+          object: 'dispute',
+          amount: 19900,
+          currency: 'usd',
+          charge: 'ch_disp_1',
+          payment_intent: 'pi_disp_1',
+          reason: 'fraudulent',
+          status: 'needs_response',
+        },
+      },
+    })
+    const outageRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: disputePayload,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(disputePayload) },
+    })
+    expect(outageRes.status).toBe(503)
+    expect(outageRes.headers.get('cache-control')).toBe('no-store')
+    // Bridge call count did NOT increment — Convex dedupe table was NOT poisoned!
+    expect(bridgeCalls).toHaveLength(2)
+
+    // 4. Stripe retries the exact same dispute event once Stripe API recovers -> resolves customer & sub_assoc_B -> revokes immediately!
+    simulateDisputeOutage = false
+    const retryRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: disputePayload,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(disputePayload) },
+    })
+    expect(retryRes.status).toBe(200)
+    expect(await retryRes.json()).toEqual({
+      received: true,
+      duplicate: false,
+      outcome: 'applied',
+    })
+    expect(bridgeCalls).toHaveLength(3)
+    expect(stripeCalls.filter(c => c.url === 'https://api.stripe.com/v1/charges/ch_disp_1?expand[]=invoice')).toHaveLength(2)
+
+    const entAfterDispute = await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})
+    expect(entAfterDispute).toMatchObject({
+      enabled: true,
+      entitlement: {
+        effectiveTier: 'free',
+        isPaidActive: false,
+        reason: 'revoked_chargeback',
       },
     })
   })

@@ -1159,7 +1159,221 @@ describe('server/utils/learn-m3-billing-stripe', () => {
       expect(emptySubInvoice.ok).toBe(true)
       if (emptySubInvoice.ok) {
         expect(emptySubInvoice.event.subscriptionRef).toBe('sub_from_parent_01')
+        expect(emptySubInvoice.event.invoiceRef).toBe('in_empty_sub')
       }
+    })
+  })
+
+  describe('authoritative HTTPS-pinned resolveChargeAssociation lookups', () => {
+    it('resolves customerRef and subscriptionRef from expanded charge invoice, Basil parent invoice, metadata, unexpanded invoice follow-up, and PaymentIntent', async () => {
+      const requestedUrls: string[] = []
+      const fetchMock: StripeBillingFetchLike = vi.fn(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        expect(init?.method).toBe('GET')
+        expect(init?.redirect).toBe('error')
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${TEST_SECRET_KEY}`)
+
+        if (url === 'https://api.stripe.com/v1/charges/ch_expanded_1?expand[]=invoice') {
+          return Response.json({
+            id: 'ch_expanded_1',
+            customer: 'cus_assoc_1',
+            invoice: { id: 'in_assoc_1', customer: 'cus_assoc_1', subscription: 'sub_assoc_1' },
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/charges/ch_basil_1?expand[]=invoice') {
+          return Response.json({
+            id: 'ch_basil_1',
+            customer: 'cus_basil_1',
+            invoice: {
+              id: 'in_basil_1',
+              customer: 'cus_basil_1',
+              parent: { subscription_details: { subscription: 'sub_basil_1' } },
+            },
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/charges/ch_unexpanded_inv?expand[]=invoice') {
+          return Response.json({
+            id: 'ch_unexpanded_inv',
+            customer: 'cus_followup_1',
+            invoice: 'in_followup_1',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoices/in_followup_1') {
+          return Response.json({
+            id: 'in_followup_1',
+            customer: 'cus_followup_1',
+            subscription: 'sub_followup_1',
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/charges/ch_non_sub_1?expand[]=invoice') {
+          return Response.json({
+            id: 'ch_non_sub_1',
+            customer: 'cus_onetime_1',
+            invoice: null,
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/payment_intents/pi_only_1?expand[]=latest_charge.invoice') {
+          return Response.json({
+            id: 'pi_only_1',
+            customer: 'cus_pi_1',
+            latest_charge: {
+              id: 'ch_pi_1',
+              customer: 'cus_pi_1',
+              invoice: { id: 'in_pi_1', customer: 'cus_pi_1', subscription: 'sub_pi_1' },
+            },
+          })
+        }
+        if (url === 'https://api.stripe.com/v1/invoices/in_direct_1') {
+          return Response.json({
+            id: 'in_direct_1',
+            customer: 'cus_direct_1',
+            subscription: 'sub_direct_1',
+          })
+        }
+        return new Response('not found', { status: 404 })
+      })
+
+      const adapter = createStripeBillingAdapter(buildValidConfig({ fetchImpl: fetchMock }))
+
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_expanded_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_assoc_1',
+        subscriptionRef: 'sub_assoc_1',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_basil_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_basil_1',
+        subscriptionRef: 'sub_basil_1',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_unexpanded_inv' })).toEqual({
+        ok: true,
+        customerRef: 'cus_followup_1',
+        subscriptionRef: 'sub_followup_1',
+      })
+      expect(await adapter.resolveChargeAssociation({ chargeRef: 'ch_non_sub_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_onetime_1',
+        subscriptionRef: null,
+      })
+      expect(await adapter.resolveChargeAssociation({ paymentIntentRef: 'pi_only_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_pi_1',
+        subscriptionRef: 'sub_pi_1',
+      })
+      expect(await adapter.resolveChargeAssociation({ invoiceRef: 'in_direct_1' })).toEqual({
+        ok: true,
+        customerRef: 'cus_direct_1',
+        subscriptionRef: 'sub_direct_1',
+      })
+      expect(requestedUrls).toEqual([
+        'https://api.stripe.com/v1/charges/ch_expanded_1?expand[]=invoice',
+        'https://api.stripe.com/v1/charges/ch_basil_1?expand[]=invoice',
+        'https://api.stripe.com/v1/charges/ch_unexpanded_inv?expand[]=invoice',
+        'https://api.stripe.com/v1/invoices/in_followup_1',
+        'https://api.stripe.com/v1/charges/ch_non_sub_1?expand[]=invoice',
+        'https://api.stripe.com/v1/payment_intents/pi_only_1?expand[]=latest_charge.invoice',
+        'https://api.stripe.com/v1/invoices/in_direct_1',
+      ])
+    })
+
+    it('rejects path traversal, query injection, and malformed Stripe IDs with zero network calls', async () => {
+      const fetchSpy = vi.fn<StripeBillingFetchLike>()
+      const adapter = createStripeBillingAdapter(buildValidConfig({ fetchImpl: fetchSpy }))
+
+      for (const badInput of [
+        {},
+        { chargeRef: 'ch_123/../customers' },
+        { chargeRef: 'ch_123?expand=customer' },
+        { chargeRef: 'ch_123#frag' },
+        { chargeRef: 'sub_wrong_prefix' },
+        { paymentIntentRef: 'pi_123/../../v1/charges' },
+        { paymentIntentRef: 'pi_123?foo=bar' },
+        { invoiceRef: 'in_123%2f..%2fsecret' },
+        { invoiceRef: 'ch_wrong_prefix' },
+      ]) {
+        const res = await adapter.resolveChargeAssociation(badInput)
+        expect(res).toMatchObject({
+          ok: false,
+          retryable: false,
+          code: 'invalid_request',
+        })
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+    })
+
+    it('distinguishes retryable provider_unavailable (5xx, 429, timeout, network error, missing secret) from non-retryable 404 not_found', async () => {
+      // Unconfigured adapter -> retryable provider_unavailable with zero network calls
+      const unconfigFetch = vi.fn<StripeBillingFetchLike>()
+      const unconfigAdapter = createStripeBillingAdapter({ fetchImpl: unconfigFetch })
+      expect(await unconfigAdapter.resolveChargeAssociation({ chargeRef: 'ch_unconfig_1' })).toMatchObject({
+        ok: false,
+        retryable: true,
+        code: 'provider_unavailable',
+      })
+      expect(unconfigFetch).not.toHaveBeenCalled()
+
+      // Stripe 503 -> retryable provider_unavailable
+      const err503Adapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async () => new Response('upstream unavailable', { status: 503 }),
+      }))
+      expect(await err503Adapter.resolveChargeAssociation({ chargeRef: 'ch_outage_503' })).toMatchObject({
+        ok: false,
+        retryable: true,
+        code: 'provider_unavailable',
+      })
+
+      // Stripe 429 -> retryable provider_unavailable
+      const err429Adapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async () => new Response('rate limited', { status: 429 }),
+      }))
+      expect(await err429Adapter.resolveChargeAssociation({ chargeRef: 'ch_rate_429' })).toMatchObject({
+        ok: false,
+        retryable: true,
+        code: 'provider_unavailable',
+      })
+
+      // Timeout -> retryable provider_unavailable with explicit AbortError DOMException
+      let abortReason: unknown
+      const timeoutAdapter = createStripeBillingAdapter(buildValidConfig({
+        timeoutMs: 15,
+        fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortReason = init.signal?.reason
+            reject(init.signal?.reason)
+          })
+        }),
+      }))
+      expect(await timeoutAdapter.resolveChargeAssociation({ chargeRef: 'ch_timeout_1' })).toMatchObject({
+        ok: false,
+        retryable: true,
+        code: 'provider_unavailable',
+      })
+      expect(abortReason).toBeInstanceOf(DOMException)
+      expect((abortReason as DOMException).name).toBe('AbortError')
+
+      // Network error redacts secret key
+      const netErrAdapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async () => {
+          throw new Error(`connect failed using Bearer ${TEST_SECRET_KEY}`)
+        },
+      }))
+      const netErr = await netErrAdapter.resolveChargeAssociation({ chargeRef: 'ch_neterr_1' })
+      expect(netErr).toMatchObject({ ok: false, retryable: true, code: 'provider_unavailable' })
+      if (!netErr.ok) {
+        expect(netErr.message).not.toContain(TEST_SECRET_KEY)
+      }
+
+      // Stripe 404 -> non-retryable not_found
+      const notFoundAdapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'No such charge' } }), { status: 404 }),
+      }))
+      expect(await notFoundAdapter.resolveChargeAssociation({ chargeRef: 'ch_missing_404' })).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'not_found',
+      })
     })
   })
 })

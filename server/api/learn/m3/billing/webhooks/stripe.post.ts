@@ -15,12 +15,12 @@ import { sanitizeStripeDiagnosticText } from '../../../../../utils/learn-m3-bill
 import { definePilotRoute } from '../../../../../utils/pilot-space-route'
 
 export default definePilotRoute(async (event) => {
+  applyBillingNoStoreHeaders(event)
+
   // 1. Fail-closed capability gate FIRST (exact +0 DB reads/writes/outbound calls while off).
   if (!isLearnM3BillingEnabled() || !isLearnM3StripeWebhooksEnabled()) {
     throw createError({ statusCode: 404, message: 'Not found' })
   }
-
-  applyBillingNoStoreHeaders(event)
 
   // 2. Fail closed 503 if Stripe secrets/price IDs are unset BEFORE reading body or calling Convex.
   const { adapter, config } = createConfiguredStripeBillingAdapter(event)
@@ -65,12 +65,71 @@ export default definePilotRoute(async (event) => {
     })
   }
 
-  // 6. Compute SHA-256 digest of verified raw payload and forward normalized event via signed Convex bridge.
+  // 6. Enrich unexpanded Stripe charge.disputed / charge.refunded webhooks via
+  // authoritative HTTPS-pinned Stripe API lookup BEFORE calling Convex.
+  let normalizedEvent = verified.event
+  const needsChargeAssociation = (
+    normalizedEvent.eventType === 'charge.disputed'
+    || normalizedEvent.eventType === 'charge.refunded'
+  )
+    && (normalizedEvent.subscriptionRef === null || normalizedEvent.customerRef === null)
+    && (
+      normalizedEvent.chargeRef !== null
+      || normalizedEvent.paymentIntentRef !== null
+      || (normalizedEvent.invoiceRef ?? null) !== null
+    )
+
+  if (needsChargeAssociation) {
+    const association = await adapter.resolveChargeAssociation({
+      chargeRef: normalizedEvent.chargeRef,
+      paymentIntentRef: normalizedEvent.paymentIntentRef,
+      invoiceRef: normalizedEvent.invoiceRef ?? null,
+    })
+
+    if (!association.ok) {
+      if (association.retryable) {
+        throw createError({
+          statusCode: 503,
+          message: 'Billing webhook association temporarily unavailable',
+        })
+      }
+    }
+    else {
+      // Fail closed if authoritative Stripe association disagrees with webhook payload.
+      if (
+        normalizedEvent.customerRef !== null
+        && association.customerRef !== null
+        && normalizedEvent.customerRef !== association.customerRef
+      ) {
+        throw createError({
+          statusCode: 409,
+          message: 'Billing webhook customer association mismatch',
+        })
+      }
+      if (
+        normalizedEvent.subscriptionRef !== null
+        && association.subscriptionRef !== null
+        && normalizedEvent.subscriptionRef !== association.subscriptionRef
+      ) {
+        throw createError({
+          statusCode: 409,
+          message: 'Billing webhook subscription association mismatch',
+        })
+      }
+      normalizedEvent = {
+        ...normalizedEvent,
+        customerRef: normalizedEvent.customerRef ?? association.customerRef,
+        subscriptionRef: normalizedEvent.subscriptionRef ?? association.subscriptionRef,
+      }
+    }
+  }
+
+  // 7. Compute SHA-256 digest of verified raw payload and forward normalized event via signed Convex bridge.
   const payloadDigest = await computeBillingPayloadSha256Hex(rawBytesResult.bytes)
   const bridgeResult = await invokeConvexBillingBridge<BillingApplyWebhookBridgeResponse>(event, {
     operation: 'apply_webhook_event',
     payloadDigest,
-    event: verified.event,
+    event: normalizedEvent,
   }, {
     secretsToScrub: [config.secretKey, config.webhookSecret],
   })

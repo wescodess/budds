@@ -89,10 +89,12 @@ export const m3BillingNormalizedWebhookEventValidator = v.object({
   checkoutSessionRef: v.union(v.string(), v.null()),
   chargeRef: v.union(v.string(), v.null()),
   paymentIntentRef: v.union(v.string(), v.null()),
+  invoiceRef: v.optional(v.union(v.string(), v.null())),
   ownerUserRef: v.union(v.string(), v.null()),
   planTier: v.union(m3BillingPaidPlanTierValidator, v.null()),
   billingInterval: v.union(m3BillingIntervalValidator, v.null()),
   subscriptionStatus: m3BillingSubscriptionStatusValidator,
+  currentPeriodStartAt: v.optional(v.union(v.number(), v.null())),
   currentPeriodEndAt: v.union(v.number(), v.null()),
   cancelAtPeriodEnd: v.boolean(),
   revokedImmediately: v.boolean(),
@@ -786,6 +788,8 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
         || event.eventType === 'subscription.created'
         || event.eventType === 'subscription.updated'
         || event.eventType === 'subscription.deleted'
+        || event.eventType === 'charge.refunded'
+        || event.eventType === 'charge.disputed'
       if (requiresExplicitSubscriptionRef && event.subscriptionRef === null) {
         await recordWebhookAudit(ownerRow._id, 'ignored_unmatched')
         return {
@@ -825,7 +829,42 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
       }
 
       // Monotonic event ordering: strictly older events NEVER regress newer state.
+      // Exception: when `existingSub` is a period-less checkout placeholder
+      // (`currentPeriodEndMs === undefined`) and an earlier-timestamped non-revocation
+      // event arrives for the exact same subscription with a valid `currentPeriodEndAt`,
+      // enrich ONLY the missing period boundaries without regressing status, plan,
+      // interval, cancelAtPeriodEnd, or monotonic watermark.
       if (event.occurredAt < existingSub.lastEventCreatedMs) {
+        if (
+          existingSub.currentPeriodEndMs === undefined
+          && event.subscriptionRef !== null
+          && event.subscriptionRef === existingSub.providerSubscriptionId
+          && event.currentPeriodEndAt !== null
+          && !isImmediateRevocationStatus(existingSub.status)
+          && !incomingIsRevocation
+        ) {
+          const nextGeneration = existingSub.generation + 1
+          const nextCurrentPeriodStartMs = existingSub.currentPeriodStartMs
+            ?? event.currentPeriodStartAt
+            ?? undefined
+          await ctx.db.patch(existingSub._id, {
+            currentPeriodEndMs: event.currentPeriodEndAt,
+            ...(nextCurrentPeriodStartMs !== undefined ? { currentPeriodStartMs: nextCurrentPeriodStartMs } : {}),
+            generation: nextGeneration,
+            updatedAt: now,
+          })
+          await recordWebhookAudit(ownerRow._id, 'applied')
+          return {
+            enabled: true as const,
+            policyVersion: M3_BILLING_POLICY_VERSION,
+            duplicate: false as const,
+            applied: true as const,
+            outcome: 'applied' as const,
+            eventId: event.eventId,
+            generation: nextGeneration,
+          }
+        }
+
         await recordWebhookAudit(ownerRow._id, 'ignored_stale')
         return {
           enabled: true as const,
@@ -877,6 +916,11 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
       const isNewSubscription = nextSubscriptionId !== existingSub.providerSubscriptionId
       const nextPlanTier = event.planTier ?? existingSub.planTier
       const nextBillingInterval = event.billingInterval ?? existingSub.billingInterval
+      const nextCurrentPeriodStartMs = event.currentPeriodStartAt !== undefined && event.currentPeriodStartAt !== null
+        ? event.currentPeriodStartAt
+        : isNewSubscription
+          ? undefined
+          : existingSub.currentPeriodStartMs
       const nextCurrentPeriodEndMs = event.currentPeriodEndAt !== null
         ? event.currentPeriodEndAt
         : isNewSubscription
@@ -893,6 +937,7 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
         planTier: nextPlanTier,
         billingInterval: nextBillingInterval,
         status: event.subscriptionStatus,
+        currentPeriodStartMs: nextCurrentPeriodStartMs,
         currentPeriodEndMs: nextCurrentPeriodEndMs,
         cancelAtPeriodEnd: event.cancelAtPeriodEnd,
         revokedAt: nextRevokedAt,
@@ -941,6 +986,9 @@ export const internalApplyNormalizedBillingWebhookEvent = internalMutation({
       planTier: event.planTier,
       billingInterval: event.billingInterval,
       status: event.subscriptionStatus,
+      ...(event.currentPeriodStartAt !== undefined && event.currentPeriodStartAt !== null
+        ? { currentPeriodStartMs: event.currentPeriodStartAt }
+        : {}),
       ...(event.currentPeriodEndAt !== null ? { currentPeriodEndMs: event.currentPeriodEndAt } : {}),
       cancelAtPeriodEnd: event.cancelAtPeriodEnd,
       ...(incomingIsRevocation ? { revokedAt: event.occurredAt } : {}),

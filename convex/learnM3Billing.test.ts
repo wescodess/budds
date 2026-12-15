@@ -719,7 +719,28 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
       entitlement: { effectiveTier: 'studio', isPaidActive: true },
     })
 
-    // 11. charge.disputed (chargeRef only, customerRef matches) revokes immediately (generation 7)!
+    // 11. charge.disputed with null or mismatched subscriptionRef is ignored_unmatched; matching subscriptionRef revokes immediately (generation 7)!
+    const disputedNullSub = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'b'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_10a_disputed_null_sub',
+        eventType: 'charge.disputed',
+        occurredAt: PERIOD_END_30D + 18_000,
+        customerRef: 'cus_lifecycle_001',
+        subscriptionRef: null,
+        chargeRef: 'ch_test_null_sub',
+        planTier: null,
+        billingInterval: null,
+        subscriptionStatus: 'chargeback_revoked',
+        revokedImmediately: true,
+        currentPeriodEndAt: null,
+      }),
+    })
+    expect(disputedNullSub).toMatchObject({ applied: false, outcome: 'ignored_unmatched' })
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: { effectiveTier: 'studio', isPaidActive: true },
+    })
+
     const disputed = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
       payloadDigest: 'b'.repeat(64),
       event: makeNormalizedEvent({
@@ -727,7 +748,7 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
         eventType: 'charge.disputed',
         occurredAt: PERIOD_END_30D + 20_000,
         customerRef: 'cus_lifecycle_001',
-        subscriptionRef: null,
+        subscriptionRef: 'sub_lifecycle_001',
         chargeRef: 'ch_test_001',
         planTier: null,
         billingInterval: null,
@@ -1144,5 +1165,185 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
       const res = await handleM3BillingBridgeHttpRequest(fakeCtx, req)
       expect(res.status).toBe(tc.expectedStatus)
     }
+  })
+
+  test('Fix Cycle 1 regressions: requires matching subscriptionRef on charge.refunded/charge.disputed and enriches missing period on out-of-order subscription.created without regressing state', async () => {
+    const t = convexTest(schema, modules)
+    const userIdA = await seedUser(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    // 1. Reversed delivery: period-less checkout.completed arrives FIRST at BASE_TIME + 5_000.
+    const checkoutFirst = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '1'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_ooo_checkout_first',
+        eventType: 'checkout.completed',
+        occurredAt: BASE_TIME + 5_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: 'sub_ooo_1',
+        checkoutSessionRef: 'cs_test_ooo_1',
+        ownerUserRef: String(userIdA),
+        planTier: 'studio',
+        billingInterval: 'annual',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: null,
+      }),
+    })
+    expect(checkoutFirst).toMatchObject({ applied: true, outcome: 'applied', generation: 1 })
+
+    // 2. Earlier-timestamped subscription.created arrives SECOND (occurredAt: BASE_TIME + 1_000)
+    // with currentPeriodStartAt and currentPeriodEndAt -> enriches ONLY missing period boundaries
+    // without regressing planTier/billingInterval/status/lastEventCreatedMs/lastProviderEventId!
+    const subCreatedSecond = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '2'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_ooo_sub_created_second',
+        eventType: 'subscription.created',
+        occurredAt: BASE_TIME + 1_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: 'sub_ooo_1',
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'trialing',
+        currentPeriodStartAt: BASE_TIME,
+        currentPeriodEndAt: PERIOD_END_30D,
+      }),
+    })
+    expect(subCreatedSecond).toMatchObject({
+      duplicate: false,
+      applied: true,
+      outcome: 'applied',
+      generation: 2,
+    })
+
+    const subRowAfterEnrich = await t.run(async ctx =>
+      await ctx.db
+        .query('learnM3BillingSubscriptions')
+        .withIndex('by_user', q => q.eq('userId', userIdA))
+        .unique(),
+    )
+    expect(subRowAfterEnrich).toMatchObject({
+      providerSubscriptionId: 'sub_ooo_1',
+      planTier: 'studio',
+      billingInterval: 'annual',
+      status: 'active',
+      currentPeriodStartMs: BASE_TIME,
+      currentPeriodEndMs: PERIOD_END_30D,
+      lastEventCreatedMs: BASE_TIME + 5_000,
+      lastProviderEventId: 'evt_ooo_checkout_first',
+      generation: 2,
+    })
+
+    // 3. A genuinely stale event trying to downgrade an ALREADY period-populated subscription is STILL ignored_stale!
+    const staleDowngrade = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '3'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_ooo_stale_downgrade',
+        eventType: 'subscription.updated',
+        occurredAt: BASE_TIME + 2_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: 'sub_ooo_1',
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'canceled_at_period_end',
+        currentPeriodEndAt: PERIOD_END_60D,
+        cancelAtPeriodEnd: true,
+      }),
+    })
+    expect(staleDowngrade).toMatchObject({
+      duplicate: false,
+      applied: false,
+      outcome: 'ignored_stale',
+    })
+
+    // 4. charge.refunded and charge.disputed with null or mismatched subscriptionRef return ignored_unmatched
+    // and leave `sub_ooo_1` completely untouched!
+    for (const [idx, badChargeEvent] of [
+      makeNormalizedEvent({
+        eventId: 'evt_charge_refund_null_sub',
+        eventType: 'charge.refunded',
+        occurredAt: BASE_TIME + 10_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: null,
+        chargeRef: 'ch_onetime_001',
+        planTier: null,
+        billingInterval: null,
+        subscriptionStatus: 'refunded',
+        revokedImmediately: true,
+        refundScope: 'full',
+        currentPeriodEndAt: null,
+      }),
+      makeNormalizedEvent({
+        eventId: 'evt_charge_refund_wrong_sub',
+        eventType: 'charge.refunded',
+        occurredAt: BASE_TIME + 11_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: 'sub_old_superseded_a',
+        chargeRef: 'ch_old_sub_a',
+        planTier: null,
+        billingInterval: null,
+        subscriptionStatus: 'refunded',
+        revokedImmediately: true,
+        refundScope: 'full',
+        currentPeriodEndAt: null,
+      }),
+      makeNormalizedEvent({
+        eventId: 'evt_charge_dispute_null_sub',
+        eventType: 'charge.disputed',
+        occurredAt: BASE_TIME + 12_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: null,
+        chargeRef: 'ch_disp_null_sub',
+        planTier: null,
+        billingInterval: null,
+        subscriptionStatus: 'chargeback_revoked',
+        revokedImmediately: true,
+        currentPeriodEndAt: null,
+      }),
+      makeNormalizedEvent({
+        eventId: 'evt_charge_dispute_wrong_sub',
+        eventType: 'charge.disputed',
+        occurredAt: BASE_TIME + 13_000,
+        customerRef: 'cus_ooo_001',
+        subscriptionRef: 'sub_old_superseded_a',
+        chargeRef: 'ch_disp_old_sub_a',
+        planTier: null,
+        billingInterval: null,
+        subscriptionStatus: 'chargeback_revoked',
+        revokedImmediately: true,
+        currentPeriodEndAt: null,
+      }),
+    ].entries()) {
+      const res = await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: String(idx + 4).repeat(64),
+        event: badChargeEvent,
+      })
+      expect(res, badChargeEvent.eventId).toMatchObject({
+        duplicate: false,
+        applied: false,
+        outcome: 'ignored_unmatched',
+      })
+    }
+
+    // Active Studio entitlement remains intact at generation 2 BEFORE PERIOD_END_30D...
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: {
+        effectiveTier: 'studio',
+        isPaidActive: true,
+        reason: 'paid_active',
+        currentPeriodEndAt: PERIOD_END_30D,
+      },
+      subscriptionSummary: { generation: 2, planTier: 'studio', status: 'active' },
+    })
+
+    // ...and advancing clock to PERIOD_END_30D expires cleanly to Free thanks to out-of-order period enrichment!
+    vi.setSystemTime(PERIOD_END_30D)
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: {
+        effectiveTier: 'free',
+        isPaidActive: false,
+        reason: 'period_expired',
+      },
+    })
   })
 })

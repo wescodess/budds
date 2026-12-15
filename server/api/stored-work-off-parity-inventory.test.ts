@@ -180,6 +180,18 @@ const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
   body: { statusCode: 404, stack: [] },
 }
 
+const m3BillingHttp404Outcome: Sample['outcome'] = {
+  status: 404,
+  headers: {
+    'cache-control': 'no-store',
+    'content-type': 'application/json',
+    'pragma': 'no-cache',
+    'vary': 'Origin, Cookie, Authorization',
+    'x-content-type-options': 'nosniff',
+  },
+  body: { statusCode: 404, stack: [] },
+}
+
 const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -272,9 +284,9 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   },
   'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
   'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
-  'POST /api/learn/m3/billing/checkout': m3RemoteMcpHttp404Outcome,
-  'POST /api/learn/m3/billing/portal': m3RemoteMcpHttp404Outcome,
-  'POST /api/learn/m3/billing/webhooks/stripe': m3RemoteMcpHttp404Outcome,
+  'POST /api/learn/m3/billing/checkout': m3BillingHttp404Outcome,
+  'POST /api/learn/m3/billing/portal': m3BillingHttp404Outcome,
+  'POST /api/learn/m3/billing/webhooks/stripe': m3BillingHttp404Outcome,
   'POST /api/learn/m3/byok/credentials': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/m3/byok/credentials/revoke': m3RemoteMcpHttp404Outcome,
   'POST /api/learn/m3/byok/openrouter/callback': m3RemoteMcpHttp404Outcome,
