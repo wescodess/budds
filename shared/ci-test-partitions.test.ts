@@ -13,6 +13,8 @@ import {
   TODAY_POINTERS_SLICES,
   TODAY_POINTERS_TEST_FILE,
   UNIT_TEST_EXCLUDES,
+  UNIT_TEST_LONG_CONTRACT_EXCLUDES,
+  UNIT_TEST_PARITY_GOLDENS_SHARD,
   UNIT_TEST_SHARD_COUNT,
   discoverUnitTestFiles,
   estimateUnitTestWeight,
@@ -22,6 +24,7 @@ import {
   parseUnitShardIndex,
   resolveLearnV2BetaUnitPartitions,
   resolveLearnV2BetaUnitScope,
+  resolveUnitTestExcludes,
   resolveUnitTestShards,
 } from '../scripts/ci-test-partitions.mjs'
 import {
@@ -152,24 +155,29 @@ async function listVitestFiles(extraArgs: readonly string[] = []): Promise<strin
   return stdout.trim().split(/\r?\n/u).filter(Boolean).sort()
 }
 
-describe('Weighted 4-way unit test shard balancer', () => {
-  test('exact 1-to-1 completeness against all discovered Vitest unit files with zero drops, duplicates, or skew', async () => {
+describe('Weighted 3-way unit test shard balancer & combined-pipeline completeness', () => {
+  test('exact 1-to-1 completeness across test-unit, learn-v2-beta-unit, and long-contract jobs with zero drops, duplicates, or skew', async () => {
     const vitestFiles = await listVitestFiles()
     const resolved = resolveUnitTestShards(ROOT)
+    const betaScope = resolveLearnV2BetaUnitScope(ROOT)
+    const betaResolved = resolveLearnV2BetaUnitPartitions(ROOT)
 
+    expect(UNIT_TEST_SHARD_COUNT).toBe(3)
     expect(resolved.shardCount).toBe(UNIT_TEST_SHARD_COUNT)
-    expect(resolved.excludedFiles).toEqual([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE])
-    expect(UNIT_TEST_EXCLUDES).toEqual([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE])
+    expect(UNIT_TEST_LONG_CONTRACT_EXCLUDES).toEqual([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE])
+    expect(resolved.excludedFiles).toEqual([...UNIT_TEST_EXCLUDES])
+    expect(resolved.excludedFiles).toEqual(resolveUnitTestExcludes(ROOT))
+    expect(resolved.excludedFiles).toEqual([...new Set([TODAY_POINTERS_TEST_FILE, POST_SEAL_TEST_FILE, ...betaScope])].sort())
 
     // Dynamic discovery from vitest.config.ts must match real Vitest file discovery 1-to-1.
     expect(resolved.allConfigFiles).toEqual(vitestFiles)
 
-    const expectedFromVitest = vitestFiles.filter(
-      file => file !== TODAY_POINTERS_TEST_FILE && file !== POST_SEAL_TEST_FILE,
-    )
+    const excludeSet = new Set(resolved.excludedFiles)
+    const expectedFromVitest = vitestFiles.filter(file => !excludeSet.has(file))
     expect(resolved.expectedFiles).toEqual(expectedFromVitest)
 
-    // Verify all 4 shards are non-empty, disjoint, and cover every expected unit file.
+    // Verify all 3 unit shards are non-empty, disjoint, exclude deduplicated beta & long-contract files,
+    // and cover every expected non-beta unit file.
     const assignedFiles: string[] = []
     const shardWeights: number[] = []
     for (let shard = 1; shard <= UNIT_TEST_SHARD_COUNT; shard++) {
@@ -179,6 +187,8 @@ describe('Weighted 4-way unit test shard balancer', () => {
       expect(entry.totalWeight).toBeGreaterThan(0)
       expect(entry.files).not.toContain(TODAY_POINTERS_TEST_FILE)
       expect(entry.files).not.toContain(POST_SEAL_TEST_FILE)
+      expect(entry.files).not.toContain('convex/learnV2Measurement.e2e.test.ts')
+      expect(entry.files).not.toContain('convex/learnV2Separation.test.ts')
       assignedFiles.push(...entry.files)
       shardWeights.push(entry.totalWeight)
     }
@@ -187,18 +197,39 @@ describe('Weighted 4-way unit test shard balancer', () => {
     expect(new Set(assignedFiles).size).toBe(expectedFromVitest.length)
     expect([...assignedFiles].sort()).toEqual(expectedFromVitest)
 
-    // The 3 heaviest suites must land on 3 distinct shards.
-    const heavySuites = [
-      'convex/learnV2Measurement.e2e.test.ts',
-      'convex/learnV2Separation.test.ts',
-      'scripts/learn-v2-scorer-harness.test.ts',
-    ]
-    const heavyOwners = heavySuites.map(file =>
-      Object.values(resolved.shards).find(shard => shard.files.includes(file))?.shard,
-    )
-    expect(new Set(heavyOwners).size).toBe(3)
+    // Mathematical 100% union coverage across the combined mandatory pipeline:
+    // union(test-unit shards, learn-v2-beta-unit partitions, long-contract jobs) === vitestFiles
+    // with ZERO dropped files and ZERO duplicate executions across runners.
+    const betaAssignedFiles = LEARN_V2_BETA_UNIT_PARTITIONS.flatMap(name => betaResolved.partitions[name]!)
+    const longContractFiles = [...UNIT_TEST_LONG_CONTRACT_EXCLUDES]
+    const unitSet = new Set(assignedFiles)
+    const betaSet = new Set(betaAssignedFiles)
+    const longContractSet = new Set(longContractFiles)
 
-    // Balanced total weight across all 4 shards (no single shard grossly skewed).
+    for (const file of betaAssignedFiles) {
+      expect(unitSet.has(file), `beta unit file "${file}" duplicated in test-unit`).toBe(false)
+      expect(longContractSet.has(file), `beta unit file "${file}" duplicated in long-contract jobs`).toBe(false)
+    }
+    for (const file of longContractFiles) {
+      expect(unitSet.has(file), `long-contract file "${file}" duplicated in test-unit`).toBe(false)
+      expect(betaSet.has(file), `long-contract file "${file}" duplicated in learn-v2-beta-unit`).toBe(false)
+    }
+
+    const combinedPipelineFiles = [...assignedFiles, ...betaAssignedFiles, ...longContractFiles]
+    expect(combinedPipelineFiles.length).toBe(vitestFiles.length)
+    expect(new Set(combinedPipelineFiles).size).toBe(vitestFiles.length)
+    expect([...combinedPipelineFiles].sort()).toEqual(vitestFiles)
+
+    // The heaviest remaining single-file suite (`learn-v2-scorer-harness`) must not sit on
+    // the parity-goldens shard (`UNIT_TEST_PARITY_GOLDENS_SHARD`) so pinned golden replay
+    // never extends the critical path.
+    const scorerOwner = Object.values(resolved.shards).find(
+      shard => shard.files.includes('scripts/learn-v2-scorer-harness.test.ts'),
+    )?.shard
+    expect(scorerOwner).toBeDefined()
+    expect(scorerOwner).not.toBe(UNIT_TEST_PARITY_GOLDENS_SHARD)
+
+    // Balanced total weight across all 3 shards (no single shard grossly skewed).
     const minWeight = Math.min(...shardWeights)
     const maxWeight = Math.max(...shardWeights)
     expect(maxWeight / minWeight).toBeLessThanOrEqual(1.25)
@@ -219,6 +250,15 @@ describe('Weighted 4-way unit test shard balancer', () => {
       await mkdir(join(tempRoot, 'scripts'), { recursive: true })
 
       await writeFile(
+        join(tempRoot, 'package.json'),
+        JSON.stringify({
+          scripts: {
+            'test:learn-v2:unit': 'vitest run convex/learnV2*.test.ts',
+          },
+        }, null, 2),
+      )
+
+      await writeFile(
         join(tempRoot, 'vitest.config.ts'),
         `import { defineConfig } from 'vitest/config'
 export default defineConfig({
@@ -233,6 +273,7 @@ export default defineConfig({
       const syntheticFiles = [
         'convex/alpha.test.ts',
         'convex/beta.test.ts',
+        'convex/learnV2NewBeta.test.ts',
         'convex/learnV2TodayPointers.test.ts',
         'convex/learnV2PostSealTransitions.test.ts',
         'convex/brandNewFeature.test.ts',
@@ -250,6 +291,7 @@ export default defineConfig({
       const resolved = resolveUnitTestShards(tempRoot, { measuredWeights: {} })
       expect(resolved.expectedFiles).not.toContain(TODAY_POINTERS_TEST_FILE)
       expect(resolved.expectedFiles).not.toContain(POST_SEAL_TEST_FILE)
+      expect(resolved.expectedFiles).not.toContain('convex/learnV2NewBeta.test.ts')
       expect(resolved.expectedFiles).toContain('convex/brandNewFeature.test.ts')
 
       // Fallback byte-size weighting gives larger synthetic files a higher positive weight.
@@ -259,6 +301,10 @@ export default defineConfig({
       const allAssigned = Object.values(resolved.shards).flatMap(shard => shard.files)
       expect(allAssigned.sort()).toEqual(resolved.expectedFiles)
       expect(allAssigned).toContain('convex/brandNewFeature.test.ts')
+
+      // Combined synthetic union covers 100% of discovered files.
+      const betaScope = resolveLearnV2BetaUnitScope(tempRoot)
+      expect([...new Set([...allAssigned, ...betaScope])].sort()).toEqual(discovered)
     } finally {
       await rm(tempRoot, { recursive: true, force: true })
     }
@@ -282,9 +328,9 @@ export default defineConfig({
     expect(packed[4]!.totalWeight).toBe(105)
 
     expect(parseUnitShardIndex(1)).toBe(1)
-    expect(parseUnitShardIndex('4')).toBe(4)
+    expect(parseUnitShardIndex('3')).toBe(3)
     expect(() => parseUnitShardIndex(0)).toThrow(/Invalid unit shard/u)
-    expect(() => parseUnitShardIndex(5)).toThrow(/Invalid unit shard/u)
+    expect(() => parseUnitShardIndex(4)).toThrow(/Invalid unit shard/u)
     expect(() => parseUnitShardIndex('1abc')).toThrow(/Invalid unit shard/u)
     expect(() => parseUnitShardIndex('1.5')).toThrow(/Invalid unit shard/u)
     expect(() => parseUnitShardIndex('')).toThrow(/Invalid unit shard/u)
@@ -426,50 +472,76 @@ describe('Learn V2 beta gate partition and ordinary-parity inventory completenes
       expect(/^(convex|server|shared)\/.*\.test\.ts$/u.test(suite), `unexpected parity suite path: ${suite}`).toBe(true)
     }
 
-    // No ordinary-parity suite may be excluded from `test-unit` or from `learn-v2-beta` long-contract excludes.
+    // No ordinary-parity suite may be excluded into long-contract-only jobs.
     for (const excluded of LEARN_V2_BETA_UNIT_EXCLUDES) {
       expect(ordinaryParitySuites.has(excluded), `excluded long-contract file is in ordinaryParitySuites: ${excluded}`).toBe(false)
     }
 
-    // Every ordinary-parity suite must belong to exactly one weighted unit shard.
     const unitShards = resolveUnitTestShards(ROOT)
-    for (const suite of allParitySuites) {
-      const owners = Object.values(unitShards.shards).filter(shard => shard.files.includes(suite))
-      expect(owners, `ordinary-parity suite ${suite} must belong to exactly one weighted unit shard`).toHaveLength(1)
+    const betaScope = new Set(resolveLearnV2BetaUnitScope(ROOT))
+    const { partitions } = resolveLearnV2BetaUnitPartitions(ROOT)
+
+    const nonBetaParitySuites = allParitySuites.filter(suite => !betaScope.has(suite))
+    const betaParitySuites = allParitySuites.filter(suite => betaScope.has(suite))
+    expect(nonBetaParitySuites).toContain(ordinaryRegistrationSuite)
+    expect(nonBetaParitySuites.length).toBeGreaterThanOrEqual(4)
+    expect(betaParitySuites.length).toBeGreaterThanOrEqual(4)
+
+    // Every non-beta ordinary-parity suite must belong to exactly one weighted unit shard.
+    for (const suite of nonBetaParitySuites) {
+      const unitOwners = Object.values(unitShards.shards).filter(shard => shard.files.includes(suite))
+      expect(unitOwners, `non-beta ordinary-parity suite ${suite} must belong to exactly one weighted unit shard`).toHaveLength(1)
     }
 
     // Every Learn V2 beta-scoped ordinary-parity suite must belong to exactly one beta unit partition.
-    const betaScope = new Set(resolveLearnV2BetaUnitScope(ROOT))
-    const { partitions } = resolveLearnV2BetaUnitPartitions(ROOT)
-    const betaParitySuites = allParitySuites.filter(suite => betaScope.has(suite))
-    expect(betaParitySuites.length).toBeGreaterThanOrEqual(4)
-
     for (const suite of betaParitySuites) {
-      const owners = LEARN_V2_BETA_UNIT_PARTITIONS.filter(name => partitions[name]!.includes(suite))
-      expect(owners, `ordinary-parity suite ${suite} must belong to exactly one beta unit partition`).toHaveLength(1)
+      const betaOwners = LEARN_V2_BETA_UNIT_PARTITIONS.filter(name => partitions[name]!.includes(suite))
+      expect(betaOwners, `beta ordinary-parity suite ${suite} must belong to exactly one beta unit partition`).toHaveLength(1)
     }
 
-    // Verify `.github/workflows/test.yml` runs all 4 weighted unit shards via `run-unit-shard`,
-    // keeps parity golden verification on shard 1, and never passes `-t` / `testNamePattern`.
+    // Combined across the co-scheduled mandatory unit runners (`test-unit` + `learn-v2-beta-unit`),
+    // every ordinary-parity suite executes in exactly one runner with zero drops or duplicates.
+    for (const suite of allParitySuites) {
+      const unitOwners = Object.values(unitShards.shards).filter(shard => shard.files.includes(suite)).length
+      const betaOwners = LEARN_V2_BETA_UNIT_PARTITIONS.filter(name => partitions[name]!.includes(suite)).length
+      expect(unitOwners + betaOwners, `ordinary-parity suite ${suite} must belong to exactly one mandatory unit runner`).toBe(1)
+    }
+
+    // Verify `.github/workflows/test.yml` runs all 3 weighted unit shards via `run-unit-shard`,
+    // runs pinned parity golden verification on shard 3 (`UNIT_TEST_PARITY_GOLDENS_SHARD`),
+    // never passes `-t` / `testNamePattern`, and co-schedules `learn-v2-beta-unit` under the
+    // exact same `needs`/`if` gate and default checkout ref.
     const workflowText = readFileSync(WORKFLOW_PATH, 'utf8')
     const jobs = parseWorkflowJobs(workflowText)
 
     const testUnit = jobs.get('test-unit')!
     expect(testUnit).toBeDefined()
-    expect(testUnit.body).toMatch(/shard:\s*\[1,\s*2,\s*3,\s*4\]/u)
+    expect(testUnit.name).toBe('Test (unit ${{ matrix.shard }}/3)')
+    expect(testUnit.body).toMatch(/shard:\s*\[1,\s*2,\s*3\]/u)
     expect(testUnit.body).toContain('node scripts/ci-test-partitions.mjs run-unit-shard "${{ matrix.shard }}"')
     expect(testUnit.body).toContain('fetch-depth: 0')
+    expect(testUnit.body).toContain(`if: matrix.shard == ${UNIT_TEST_PARITY_GOLDENS_SHARD}`)
     expect(testUnit.body).toContain('node scripts/verify-learn-v2-parity-goldens.mjs')
     expect(testUnit.body).not.toMatch(/\s-t\s|--testNamePattern/u)
 
     const betaUnit = jobs.get('learn-v2-beta-unit')!
     expect(betaUnit).toBeDefined()
+    expect(betaUnit.needs).toEqual(testUnit.needs)
+    expect(betaUnit.ifCondition).toBe(testUnit.ifCondition)
+    expect(betaUnit.body).not.toMatch(/^\s*ref:/mu)
     expect(betaUnit.body).not.toMatch(/\s-t\s|--testNamePattern|--shard/u)
+
+    const postSealCal = jobs.get('learn-v2-post-seal-calendar')!
+    const todayShards = jobs.get('learn-v2-today-pointers-shards')!
+    expect(postSealCal.needs).toEqual(testUnit.needs)
+    expect(postSealCal.ifCondition).toBe(testUnit.ifCondition)
+    expect(todayShards.needs).toEqual(testUnit.needs)
+    expect(todayShards.ifCondition).toBe(testUnit.ifCondition)
   })
 })
 
-describe('Balanced CI workflow topology, <= 18 leaf-job cap, and branch-protection-safe inert-doc fast path', () => {
-  test('never uses workflow-level paths-ignore and caps concurrent leaf jobs at <= 18', () => {
+describe('Balanced CI workflow topology, <= 17 leaf-job cap, and branch-protection-safe inert-doc fast path', () => {
+  test('never uses workflow-level paths-ignore and caps concurrent leaf jobs at <= 17', () => {
     const workflowText = readFileSync(WORKFLOW_PATH, 'utf8')
     // Live branch protection requires `CI gate` on every PR: workflow-level path filters must never exist.
     expect(workflowText).not.toMatch(/^\s*paths-ignore:/mu)
@@ -515,9 +587,9 @@ describe('Balanced CI workflow topology, <= 18 leaf-job cap, and branch-protecti
     const workflowRaw = readFileSync(WORKFLOW_PATH, 'utf8')
     expect(workflowRaw).toMatch(/types:\s*\[[^\]]*synchronize[^\]]*labeled[^\]]*unlabeled[^\]]*\]/u)
 
-    // Strictly <= 18 concurrent leaf jobs (both Stage-1 fan-out and total leaf jobs incl. security).
-    expect(stage1RunnerCount).toBeLessThanOrEqual(18)
-    expect(stage1RunnerCount + 1).toBeLessThanOrEqual(18)
+    // Strictly <= 17 concurrent leaf jobs (16 Stage-1 fan-out + 1 security).
+    expect(stage1RunnerCount).toBeLessThanOrEqual(16)
+    expect(stage1RunnerCount + 1).toBeLessThanOrEqual(17)
   })
 
   test('consolidated test, beta component+parity, and post-seal+calendar jobs preserve every check intact', () => {
@@ -568,7 +640,7 @@ describe('Balanced CI workflow topology, <= 18 leaf-job cap, and branch-protecti
     const betaUnit = jobs.get('learn-v2-beta-unit')!
     expect(betaUnit).toBeDefined()
     expect(betaUnit.body).toContain('fail-fast: false')
-    expect(betaUnit.body).toContain('ref: ${{ github.event.pull_request.head.sha || github.sha }}')
+    expect(betaUnit.body).not.toMatch(/^\s*ref:/mu)
     expect(betaUnit.body).toContain('node scripts/ci-test-partitions.mjs run-beta-unit "${{ matrix.partition }}"')
     const partitionMatch = /partition:\s*\[([^\]]+)\]/u.exec(betaUnit.body)
     expect(partitionMatch).not.toBeNull()
