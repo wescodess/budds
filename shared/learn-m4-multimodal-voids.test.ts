@@ -1246,6 +1246,51 @@ describe('Surface 5 — Concept-Level Tier 2 Micro-Lab Cache Contract (concept_l
     expect(() => assertMultimodalStandard20Clean({ nested: { expectedResponse: 'secret' } })).toThrow(/Standard #20/)
   })
 
+  test('rejects bare singular/plural criterion disclosures and plural grading/scoring keys across public projections', () => {
+    const bareCriterionAudio = buildValidAudioLecture({
+      transcriptSegments: [
+        {
+          segmentId: 'seg-criterion-1',
+          speaker: 'host_a',
+          startSec: 0,
+          endSec: 12,
+          text: 'Criterion: Award 100% for identifying the base rate.',
+          citationIndices: [0],
+        },
+      ],
+    })
+    expect(() => projectPublicMilestoneLecture(bareCriterionAudio)).toThrow(/Standard #20/)
+
+    const pluralGradingKeysAudio = buildValidAudioLecture({
+      transcriptSegments: [
+        {
+          segmentId: 'seg-grading-keys-1',
+          speaker: 'host_b',
+          startSec: 0,
+          endSec: 10,
+          text: 'Consult the instructor grading keys before submitting your final proof.',
+          citationIndices: [0],
+        },
+      ],
+    })
+    expect(() => projectPublicMilestoneLecture(pluralGradingKeysAudio)).toThrow(/Standard #20/)
+
+    const bareCriterionOral = buildValidOralFeedback({
+      conceptCoverageNotes: ['Criterion: Award 100% for identifying the base rate.'],
+    })
+    expect(() => projectPublicOralTeachBackFeedback(bareCriterionOral)).toThrow(/Standard #20/)
+
+    const pluralScoringKeysDrill = buildValidDrillCard({
+      promptText: 'Review scoring keys and criteria: full credit requires mentioning the base rate.',
+    })
+    expect(() => projectPublicMaintenanceDrillCard(pluralScoringKeysDrill)).toThrow(/Standard #20/)
+
+    const pluralGradingKeyObject = buildValidOralFeedback({
+      followUpPrompt: 'See gradingKeys: ["base-rate"] for detail.',
+    })
+    expect(() => projectPublicOralTeachBackFeedback(pluralGradingKeyObject)).toThrow(/Standard #20/)
+  })
+
   test('invalidates and suppresses cached concept micro-lab on read across withdrawn URL variants', () => {
     const withdrawnVariants = [
       'HTTPS://ALGORITHMS-OER.EXAMPLE.ORG/graphs/bfs?a=1&b=2',

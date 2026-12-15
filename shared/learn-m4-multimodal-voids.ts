@@ -614,6 +614,12 @@ export const MULTIMODAL_EXTRA_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'oral_rubric',
   'gradingKey',
   'grading_key',
+  'gradingKeys',
+  'grading_keys',
+  'scoringKey',
+  'scoring_key',
+  'scoringKeys',
+  'scoring_keys',
   'criterion',
   'gradingCriterion',
   'grading_criterion',
@@ -643,8 +649,6 @@ const MULTIMODAL_FORBIDDEN_KEY_SET: ReadonlySet<string> = new Set(
 )
 
 const PROSE_AMBIGUOUS_COLON_KEYS: ReadonlySet<string> = new Set([
-  'criteria',
-  'criterion',
   'weights',
   'tolerances',
 ])
@@ -690,7 +694,7 @@ const SERIALIZATION_METADATA_KEYS: ReadonlySet<string> = new Set([
 
 const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
-const MULTIMODAL_FORBIDDEN_PROSE_RE = /(?:\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?(?:answers?|responses?|explanations?)|reference[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|(?:grading|scoring|oral)[\s_.:-]?rubrics?|rubric[\s_.:-]?(?:criteri(?:a|on)|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteri(?:a|on)|guide|weights?|thresholds?|tolerances?|spec|prompt|binding|key)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?(?:formula|threshold)|criteri(?:on|a)[\s_.:-]?(?:results?|weights?|keys?)|essential[\s_.:-]?criteri(?:on|a)(?:[\s_.:-]?keys?)?|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteri(?:a|on)[\s_.:-]?met)\b|\b(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
+const MULTIMODAL_FORBIDDEN_PROSE_RE = /(?:\b(?:answer[\s_.:-]?keys?|expected[\s_.:-]?(?:answers?|responses?|explanations?)|reference[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are)|rubrics?|(?:grading|scoring|oral)[\s_.:-]?rubrics?|rubric[\s_.:-]?(?:criteri(?:a|on)|snapshot)|assessment[\s_.:-]?(?:rubric(?:[\s_.:-]?snapshot)?|contract|items?)|(?:grading|scoring)[\s_.:-]?(?:criteri(?:a|on)|guides?|weights?|thresholds?|tolerances?|specs?|prompts?|bindings?|keys?)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?(?:formula|threshold)|criteri(?:on|a)[\s_.:-]?(?:results?|weights?|keys?)|essential[\s_.:-]?criteri(?:on|a)(?:[\s_.:-]?keys?)?|scorer[\s_.:-]?notes|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|h4[\s_.:-]?worked[\s_.:-]?solution|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteri(?:a|on)[\s_.:-]?met)\b|\b(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s*[:=])/iu
 
 export type MultimodalDisclosureViolation = MicroLabDisclosureViolation
 
