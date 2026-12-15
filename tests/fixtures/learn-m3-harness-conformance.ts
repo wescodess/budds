@@ -178,7 +178,11 @@ export function createReferenceHarnessLaneAdapter(lane: BuddsHarnessLane): Budds
   let proposals = new Map<string, PendingSubjectProposal>()
   let idempotencyCache = new Map<string, IdempotencyRecord>()
   let currentPreviewRevision = 1
-  let activePreviewRevision: number | null = null
+  let activePreview: {
+    revision: number
+    weekStartLocalDate: string
+    changes: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }>['changes']
+  } | null = null
   let sequenceCounter = 1
 
   function seedState(): void {
@@ -289,7 +293,7 @@ export function createReferenceHarnessLaneAdapter(lane: BuddsHarnessLane): Budds
     proposals = new Map()
     idempotencyCache = new Map()
     currentPreviewRevision = 1
-    activePreviewRevision = null
+    activePreview = null
     sequenceCounter = 1
   }
 
@@ -862,32 +866,37 @@ export function createReferenceHarnessLaneAdapter(lane: BuddsHarnessLane): Budds
       const weekStartLocalDate = input.weekStartLocalDate ?? CONFORMANCE_FIXTURE_IDS.weekStartLocalDate
 
       if (input.mode === 'preview') {
-        activePreviewRevision = currentPreviewRevision
+        const previewChanges: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }>['changes'] = [
+          {
+            studySessionId: CONFORMANCE_FIXTURE_IDS.guidedSessionId,
+            learningVoidId: CONFORMANCE_FIXTURE_IDS.learningVoidId,
+            fromLocalDate: weekStartLocalDate,
+            toLocalDate: '2026-12-15',
+            durationMinutes: 25,
+            changeKind: 'moved',
+          },
+          {
+            studySessionId: CONFORMANCE_FIXTURE_IDS.sealedSessionId,
+            learningVoidId: CONFORMANCE_FIXTURE_IDS.learningVoidId,
+            fromLocalDate: weekStartLocalDate,
+            toLocalDate: weekStartLocalDate,
+            durationMinutes: 20,
+            changeKind: 'preserved_retention',
+          },
+        ]
+        activePreview = {
+          revision: currentPreviewRevision,
+          weekStartLocalDate,
+          changes: previewChanges,
+        }
         const output: BuddsHarnessMcpToolOutputMap['budds_reflow_week'] = {
           contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
           lane,
           mode: 'preview',
           committed: false,
-          previewRevision: activePreviewRevision,
-          weekStartLocalDate,
-          changes: [
-            {
-              studySessionId: CONFORMANCE_FIXTURE_IDS.guidedSessionId,
-              learningVoidId: CONFORMANCE_FIXTURE_IDS.learningVoidId,
-              fromLocalDate: '2026-12-14',
-              toLocalDate: '2026-12-15',
-              durationMinutes: 25,
-              changeKind: 'moved',
-            },
-            {
-              studySessionId: CONFORMANCE_FIXTURE_IDS.sealedSessionId,
-              learningVoidId: CONFORMANCE_FIXTURE_IDS.learningVoidId,
-              fromLocalDate: '2026-12-14',
-              toLocalDate: '2026-12-14',
-              durationMinutes: 20,
-              changeKind: 'preserved_retention',
-            },
-          ],
+          previewRevision: activePreview.revision,
+          weekStartLocalDate: activePreview.weekStartLocalDate,
+          changes: previewChanges,
           calendarProjectionUpdated: false,
         }
         return { ok: true, data: output }
@@ -906,29 +915,33 @@ export function createReferenceHarnessLaneAdapter(lane: BuddsHarnessLane): Budds
           },
         }
       }
-      if (activePreviewRevision === null || input.previewRevision !== activePreviewRevision) {
+      if (
+        activePreview === null
+        || input.previewRevision !== activePreview.revision
+        || (input.weekStartLocalDate !== undefined && input.weekStartLocalDate !== activePreview.weekStartLocalDate)
+      ) {
         return {
           ok: false,
           error: {
             code: 'preview_revision_mismatch',
-            message: 'Reflow previewRevision does not match the current active preview',
+            message: 'Reflow accept does not match the active preview revision and week',
             retryable: true,
           },
         }
       }
 
-      const acceptedRevision = activePreviewRevision
+      const acceptedPreview = activePreview
       currentPreviewRevision += 1
-      activePreviewRevision = null
+      activePreview = null
 
       const output: BuddsHarnessMcpToolOutputMap['budds_reflow_week'] = {
         contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
         lane,
         mode: 'accept',
         committed: true,
-        acceptedPreviewRevision: acceptedRevision,
-        weekStartLocalDate,
-        appliedChangeCount: 2,
+        acceptedPreviewRevision: acceptedPreview.revision,
+        weekStartLocalDate: acceptedPreview.weekStartLocalDate,
+        appliedChangeCount: acceptedPreview.changes.length,
         calendarProjectionUpdated: true,
         idempotentReplay: false,
       }
@@ -1826,6 +1839,24 @@ export async function runFourLaneHarnessConformanceSuite(
         'reflow_accept_rejects_stale_preview_revision',
         'budds_reflow_week mode="accept" with mismatched previewRevision must fail closed with preview_revision_mismatch',
       )
+
+      const mismatchedWeekAccept = await adapter.invoke(
+        'budds_reflow_week',
+        {
+          mode: 'accept',
+          idempotencyKey: 'idem_00000017',
+          previewRevision: reflowPreview.previewRevision,
+          weekStartLocalDate: '2026-12-21',
+        },
+        { nowMs: baseNowMs },
+      )
+      recordCheck(
+        !mismatchedWeekAccept.ok && mismatchedWeekAccept.error.code === 'preview_revision_mismatch',
+        lane,
+        'reflow_accept_rejects_mismatched_week',
+        'budds_reflow_week mode="accept" with a different weekStartLocalDate than the stored preview must fail closed with preview_revision_mismatch',
+      )
+      laneSnapshot.reflowMismatchedWeekError = !mismatchedWeekAccept.ok ? mismatchedWeekAccept.error.code : 'unexpected_ok'
 
       const acceptPayload = {
         mode: 'accept' as const,

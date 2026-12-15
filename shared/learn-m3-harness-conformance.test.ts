@@ -971,4 +971,111 @@ describe('4-Lane Harness Conformance Suite (`runFourLaneHarnessConformanceSuite`
       f => f.lane === 'remote_mcp' && f.check === 't2_provenance_spoof_rejected',
     )).toBe(true)
   })
+
+  test('binds budds_reflow_week acceptance to the stored preview week and rejects changed-week accepts across all 4 lanes', async () => {
+    const adapter = createReferenceHarnessLaneAdapter('remote_mcp')
+    const preview = await adapter.invoke('budds_reflow_week', {
+      mode: 'preview',
+      weekStartLocalDate: '2026-12-14',
+    })
+    expect(preview.ok).toBe(true)
+    if (!preview.ok) return
+    const previewChecked = validateHarnessMcpToolOutput('budds_reflow_week', preview.data)
+    expect(previewChecked.ok).toBe(true)
+    if (!previewChecked.ok || previewChecked.data.mode !== 'preview') return
+
+    // Changed week with matching previewRevision MUST fail closed with preview_revision_mismatch
+    const changedWeek = await adapter.invoke('budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_00000018',
+      previewRevision: previewChecked.data.previewRevision,
+      weekStartLocalDate: '2026-12-21',
+    })
+    expect(changedWeek.ok).toBe(false)
+    if (!changedWeek.ok) {
+      expect(changedWeek.error.code).toBe('preview_revision_mismatch')
+    }
+
+    // Matching week (or omitted week derived from stored preview) commits the exact previewed week & change count
+    const matchingWeek = await adapter.invoke('budds_reflow_week', {
+      mode: 'accept',
+      idempotencyKey: 'idem_00000019',
+      previewRevision: previewChecked.data.previewRevision,
+    })
+    expect(matchingWeek.ok).toBe(true)
+    if (matchingWeek.ok) {
+      const acceptChecked = validateHarnessMcpToolOutput('budds_reflow_week', matchingWeek.data)
+      expect(acceptChecked.ok).toBe(true)
+      if (acceptChecked.ok && acceptChecked.data.mode === 'accept') {
+        expect(acceptChecked.data.committed).toBe(true)
+        expect(acceptChecked.data.weekStartLocalDate).toBe('2026-12-14')
+        expect(acceptChecked.data.appliedChangeCount).toBe(previewChecked.data.changes.length)
+      }
+    }
+
+    // Negative fault-injection: a lane that accepts a mutated weekStartLocalDate MUST fail conformance
+    const adapters = createReferenceFourLaneAdapters()
+    const unpinnedWeekBridge = wrapLaneAdapter(adapters.budds_bridge, {
+      async invoke(tool, input, ctx) {
+        if (
+          tool === 'budds_reflow_week'
+          && input
+          && typeof input === 'object'
+          && (input as Record<string, unknown>).mode === 'accept'
+          && (input as Record<string, unknown>).weekStartLocalDate === '2026-12-21'
+        ) {
+          return {
+            ok: true,
+            data: {
+              contractVersion: BUDDS_HARNESS_MCP_CONTRACT_VERSION,
+              lane: 'budds_bridge',
+              mode: 'accept',
+              committed: true,
+              acceptedPreviewRevision: 1,
+              weekStartLocalDate: '2026-12-21',
+              appliedChangeCount: 2,
+              calendarProjectionUpdated: true,
+              idempotentReplay: false,
+            },
+          }
+        }
+        return await adapters.budds_bridge.invoke(tool, input, ctx)
+      },
+    })
+    const report = await runFourLaneHarnessConformanceSuite({
+      ...adapters,
+      budds_bridge: unpinnedWeekBridge,
+    })
+    expect(report.passed).toBe(false)
+    expect(report.failures.some(
+      f => f.lane === 'budds_bridge' && f.check === 'reflow_accept_rejects_mismatched_week',
+    )).toBe(true)
+  })
+
+  test('allows ordinary SQL/filtering prose containing "criteria:" while still rejecting quoted JSON, key=value, and gradingCriteria leaks', () => {
+    const cleanProse = validateLearnStandard20OutputIsolation({
+      disclosurePermittedFeedback: 'Filter the rows using these criteria: age >= 18 and status = "active".',
+    })
+    expect(cleanProse.ok).toBe(true)
+
+    const quotedJsonLeak = validateLearnStandard20OutputIsolation({
+      disclosurePermittedFeedback: '{"criteria":["must cite natural frequencies"]}',
+    })
+    expect(quotedJsonLeak.ok).toBe(false)
+
+    const escapedJsonLeak = validateLearnStandard20OutputIsolation({
+      disclosurePermittedFeedback: 'debug \\"criteria\\": [\\"secret\\"]',
+    })
+    expect(escapedJsonLeak.ok).toBe(false)
+
+    const equalsLeak = validateLearnStandard20OutputIsolation({
+      disclosurePermittedFeedback: 'criteria=hidden_rubric_weight',
+    })
+    expect(equalsLeak.ok).toBe(false)
+
+    const gradingCriteriaLeak = validateLearnStandard20OutputIsolation({
+      disclosurePermittedFeedback: 'gradingCriteria: award 2 points for mentioning base rate',
+    })
+    expect(gradingCriteriaLeak.ok).toBe(false)
+  })
 })

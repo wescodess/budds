@@ -536,9 +536,13 @@ const FORBIDDEN_OUTPUT_KEY_NORMALIZED_SET: ReadonlySet<string> = new Set(
   M3_LEARN_STANDARD_20_FORBIDDEN_KEYS.map(normalizeForbiddenKeyName),
 )
 
+// Ordinary English words that remain forbidden as object keys, quoted JSON keys, or `key=value`,
+// but are allowed as unquoted prose before a colon (e.g., "Filter rows using these criteria: age >= 18.").
+const UNQUOTED_COLON_PROSE_ALLOWLIST: ReadonlySet<string> = new Set(['criteria'])
+
 // Detects forbidden key names embedded inside serialized JSON (including backslash-escaped quotes)
 // or unquoted `key: value` / `key=value` snippets inside string fields.
-const EMBEDDED_JSON_KEY_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*[:=]/gu
+const EMBEDDED_JSON_KEY_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_-]{2,64})\\*\1|\b([A-Za-z_][A-Za-z0-9_-]{2,64}))\s*([:=])/gu
 
 const NON_SPACE_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
 const NON_ASCII_SYMBOL_RE = /[^\x20-\x7E]/u
@@ -649,8 +653,13 @@ export function validateLearnStandard20OutputIsolation(
     EMBEDDED_JSON_KEY_RE.lastIndex = 0
     let match: RegExpExecArray | null = EMBEDDED_JSON_KEY_RE.exec(text)
     while (match !== null) {
-      const candidateKey = match[2] ?? match[3]
-      if (candidateKey && FORBIDDEN_OUTPUT_KEY_NORMALIZED_SET.has(normalizeForbiddenKeyName(candidateKey))) {
+      const quotedKey = match[2]
+      const unquotedKey = match[3]
+      const separator = match[4]
+      const candidateKey = quotedKey ?? unquotedKey
+      const normalizedCandidate = candidateKey ? normalizeForbiddenKeyName(candidateKey) : ''
+      const skipUnquotedProse = !quotedKey && separator === ':' && UNQUOTED_COLON_PROSE_ALLOWLIST.has(normalizedCandidate)
+      if (candidateKey && !skipUnquotedProse && FORBIDDEN_OUTPUT_KEY_NORMALIZED_SET.has(normalizedCandidate)) {
         violations.push({
           path,
           kind: 'forbidden_json_string_key',
