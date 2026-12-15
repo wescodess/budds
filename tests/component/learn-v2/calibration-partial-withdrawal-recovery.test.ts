@@ -1,0 +1,405 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, nextTick, provide, reactive, ref, type Ref } from 'vue'
+import { flushPromises } from '@vue/test-utils'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
+import { getFunctionName } from 'convex/server'
+import { useRouter } from '#imports'
+import { TeachingReadDeniedError } from '~/composables/useTeachingQuery'
+import LearnCalibrationPage from '~/pages/app/learn/[learningVoidId]/calibration.vue'
+
+type Listener = {
+  name: string
+  args: unknown
+  onValue: (value: unknown) => void
+  onError?: (error: Error) => void
+  alive: boolean
+}
+
+const CONTRACT = 'learn-v2.teaching.v1' as const
+
+const routeState = reactive({
+  params: { learningVoidId: 'void_cs' } as Record<string, string>,
+  query: {} as Record<string, string | undefined>,
+})
+
+const pushedRoutes: string[] = []
+const allowed = ref(true)
+const checkingAccess = ref(false)
+const treatmentContract = ref<'learn-v2.teaching.v1' | null>(null)
+const activeListeners = new Set<Listener>()
+const subscribedNames: string[] = []
+const actionCalls: Array<{ name: string, args: Record<string, unknown> }> = []
+const mutationCalls: Array<{ name: string, args: Record<string, unknown> }> = []
+
+let queryResolver: (name: string, args: unknown) => { kind: 'value', value: unknown } | { kind: 'error', error: Error } = () => ({ kind: 'value', value: null })
+let actionResolver: (name: string, args: Record<string, unknown>) => Promise<unknown> = async () => ({ ok: true })
+let mutationResolver: (name: string, args: Record<string, unknown>) => Promise<unknown> = async () => ({ ok: true })
+
+function pushQueryUpdate(targetName: string, update: { kind: 'value', value: unknown } | { kind: 'error', error: Error }) {
+  for (const listener of activeListeners) {
+    if (!listener.alive || listener.name !== targetName) continue
+    if (update.kind === 'value') listener.onValue(update.value)
+    else listener.onError?.(update.error)
+  }
+}
+
+function createMockClient() {
+  return {
+    onUpdate: (reference: never, args: unknown, onValue: (value: unknown) => void, onError?: (error: Error) => void) => {
+      const name = getFunctionName(reference)
+      subscribedNames.push(name)
+      const listener: Listener = { name, args, onValue, onError, alive: true }
+      activeListeners.add(listener)
+      queueMicrotask(() => {
+        if (!listener.alive) return
+        const resolved = queryResolver(name, args)
+        if (resolved.kind === 'value') onValue(resolved.value)
+        else onError?.(resolved.error)
+      })
+      return () => {
+        listener.alive = false
+        activeListeners.delete(listener)
+      }
+    },
+  }
+}
+
+mockNuxtImport('useRoute', () => () => routeState)
+mockNuxtImport('useLearnV2Access', () => () => ({
+  allowed,
+  checkingAccess,
+  treatmentContract: treatmentContract as Ref<'learn-v2.teaching.v1' | null>,
+}))
+mockNuxtImport('useConvexQuery', () => () => ({
+  data: ref(null),
+  pending: ref(false),
+  error: ref(null),
+  refresh: async () => {},
+}))
+mockNuxtImport('useConvex', () => () => createMockClient())
+mockNuxtImport('useConvexAction', () => (reference: never) => ({
+  mutate: vi.fn(async (args: Record<string, unknown>) => {
+    const name = getFunctionName(reference)
+    actionCalls.push({ name, args })
+    return await actionResolver(name, args)
+  }),
+}))
+mockNuxtImport('useConvexMutation', () => (reference: never) => ({
+  mutate: vi.fn(async (args: Record<string, unknown>) => {
+    const name = getFunctionName(reference)
+    mutationCalls.push({ name, args })
+    return await mutationResolver(name, args)
+  }),
+}))
+
+async function mountCalibrationPage(route = '/app/learn/void_cs/calibration') {
+  const client = createMockClient()
+  const Host = defineComponent({
+    setup() {
+      provide(CONVEX_INJECTION_KEY, client as never)
+      return () => h(LearnCalibrationPage)
+    },
+  })
+  const wrapper = await mountSuspended(Host, {
+    attachTo: document.body,
+    route,
+  })
+  await flushPromises()
+  await nextTick()
+  return wrapper
+}
+
+function makeCalibrationState(attempts: Array<{ _id: string, objectiveId: string, attemptedAt: number }> = [], overrides?: {
+  voidRevision?: number
+  blueprintRecordRevision?: number
+  objectives?: Array<{ _id: string, order: number, title: string, capability: string, coverage?: string, calibratable: boolean }>
+}) {
+  return {
+    learningVoid: { _id: 'void_cs', status: 'calibration', revision: overrides?.voidRevision ?? 2 },
+    currentBlueprint: { _id: 'bp_cs', status: 'accepted', revision: 1, recordRevision: overrides?.blueprintRecordRevision ?? 4 },
+    objectives: overrides?.objectives ?? [
+      { _id: 'obj_1', order: 0, title: 'Discrete Induction', capability: 'Withdrawn discrete math capability 1', coverage: 'strong', calibratable: false },
+      { _id: 'obj_2', order: 1, title: 'Graph Invariants', capability: 'Withdrawn discrete math capability 2', coverage: 'strong', calibratable: false },
+      { _id: 'obj_3', order: 2, title: 'Asymptotic Bounds', capability: 'Surviving algorithm analysis capability 3', coverage: 'strong', calibratable: true },
+      { _id: 'obj_4', order: 3, title: 'Recursion Trees', capability: 'Surviving recursion design capability 4', coverage: 'strong', calibratable: true },
+      { _id: 'obj_5', order: 4, title: 'Heap Operations', capability: 'Surviving priority queue capability 5', coverage: 'strong', calibratable: true },
+    ],
+    calibration: {
+      attempts: [...attempts],
+      completed: false,
+    },
+  }
+}
+
+describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/calibration)', () => {
+  beforeEach(() => {
+    routeState.params.learningVoidId = 'void_cs'
+    pushedRoutes.length = 0
+    vi.spyOn(useRouter(), 'push').mockImplementation(async (target) => {
+      pushedRoutes.push(typeof target === 'string' ? target : String(target))
+      return undefined as never
+    })
+    allowed.value = true
+    checkingAccess.value = false
+    treatmentContract.value = null
+    activeListeners.clear()
+    subscribedNames.length = 0
+    actionCalls.length = 0
+    mutationCalls.length = 0
+    queryResolver = () => ({ kind: 'value', value: null })
+    actionResolver = async () => ({ attemptId: 'att_1', result: 'provisionally_known', replayed: false })
+    mutationResolver = async () => ({ _id: 'void_cs', status: 'plan_review', revision: 3 })
+  })
+
+  afterEach(() => {
+    vi.clearAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('recovers surviving calibratable objectives from getCalibrationState when getMission denies with unavailable, submits 3 cold attempts with fresh pins, retains keyboard focus, and completes calibration', async () => {
+    const attempts: Array<{ _id: string, objectiveId: string, attemptedAt: number }> = []
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return { kind: 'value', value: makeCalibrationState(attempts) }
+      }
+      return { kind: 'value', value: null }
+    }
+    actionResolver = async (_name, args) => {
+      attempts.push({
+        _id: `att_${attempts.length + 1}`,
+        objectiveId: String(args.objectiveId),
+        attemptedAt: 1_800_000_000_000 + attempts.length,
+      })
+      pushQueryUpdate('learnV2Journey:getCalibrationState', {
+        kind: 'value',
+        value: makeCalibrationState(attempts),
+      })
+      return { attemptId: `att_${attempts.length}`, result: 'provisionally_known', replayed: false }
+    }
+
+    const wrapper = await mountCalibrationPage()
+
+    // Must render surviving calibratable objective — NOT LearnDeepLinkRecovery
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Surviving algorithm analysis capability 3'))
+    expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-read-error"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Withdrawn discrete math capability 1')
+    expect(wrapper.text()).not.toContain('Withdrawn discrete math capability 2')
+
+    // Attempt 1 -> obj_3
+    const textarea = wrapper.get('[data-testid="learn-v2-calibration-response"]')
+    await textarea.setValue('Big-O upper-bounds asymptotic growth rate.')
+    await wrapper.get('[data-testid="learn-v2-calibration-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.text()).toContain('Surviving recursion design capability 4')
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="learn-v2-calibration-response"]').element)
+
+    // Attempt 2 -> obj_4
+    await wrapper.get('[data-testid="learn-v2-calibration-response"]').setValue('Recursion trees sum work per level.')
+    await wrapper.get('[data-testid="learn-v2-calibration-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.text()).toContain('Surviving priority queue capability 5')
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="learn-v2-calibration-response"]').element)
+
+    // Attempt 3 -> obj_5
+    await wrapper.get('[data-testid="learn-v2-calibration-response"]').setValue('Binary heaps preserve parent-child order in O(log n).')
+    await wrapper.get('[data-testid="learn-v2-calibration-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(actionCalls.map(call => ({
+      name: call.name,
+      blueprintRevisionId: call.args.blueprintRevisionId,
+      objectiveId: call.args.objectiveId,
+      expectedBlueprintRecordRevision: call.args.expectedBlueprintRecordRevision,
+      expectedVoidRevision: call.args.expectedVoidRevision,
+    }))).toEqual([
+      { name: 'learnV2MapCalibration:submitCalibrationAttempt', blueprintRevisionId: 'bp_cs', objectiveId: 'obj_3', expectedBlueprintRecordRevision: 4, expectedVoidRevision: 2 },
+      { name: 'learnV2MapCalibration:submitCalibrationAttempt', blueprintRevisionId: 'bp_cs', objectiveId: 'obj_4', expectedBlueprintRecordRevision: 4, expectedVoidRevision: 2 },
+      { name: 'learnV2MapCalibration:submitCalibrationAttempt', blueprintRevisionId: 'bp_cs', objectiveId: 'obj_5', expectedBlueprintRecordRevision: 4, expectedVoidRevision: 2 },
+    ])
+
+    // Focus moves cleanly to completion CTA after the last surviving capability
+    const completeBtn = wrapper.get('[data-testid="learn-v2-calibration-complete"]')
+    expect((completeBtn.element as HTMLButtonElement).disabled).toBe(false)
+    expect(document.activeElement).toBe(completeBtn.element)
+
+    await completeBtn.trigger('click')
+    await flushPromises()
+    expect(mutationCalls).toHaveLength(1)
+    expect(mutationCalls[0]).toMatchObject({
+      name: 'learnV2MapCalibration:completeCalibration',
+      args: {
+        blueprintRevisionId: 'bp_cs',
+        expectedBlueprintRecordRevision: 4,
+        expectedVoidRevision: 2,
+      },
+    })
+    expect(pushedRoutes).toEqual(['/app/learn/void_cs?section=plan'])
+    wrapper.unmount()
+  })
+
+  it('recovers treatment cohort calibration via learnV2Teaching.getCalibrationState when learnV2Teaching.getMission returns unavailable', async () => {
+    treatmentContract.value = CONTRACT
+    const attempts: Array<{ _id: string, objectiveId: string, attemptedAt: number }> = [
+      { _id: 'att_1', objectiveId: 'obj_3', attemptedAt: 1_800_000_000_000 },
+      { _id: 'att_2', objectiveId: 'obj_4', attemptedAt: 1_800_000_000_001 },
+    ]
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') {
+        return { kind: 'value', value: { status: 'unavailable' } }
+      }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return {
+          kind: 'value',
+          value: {
+            status: 'available',
+            contract: CONTRACT,
+            calibrationState: makeCalibrationState(attempts, { voidRevision: 5, blueprintRecordRevision: 6 }),
+          },
+        }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    actionResolver = async (_name, args) => {
+      attempts.push({ _id: 'att_3', objectiveId: String(args.objectiveId), attemptedAt: 1_800_000_000_002 })
+      pushQueryUpdate('learnV2Teaching:getCalibrationState', {
+        kind: 'value',
+        value: {
+          status: 'available',
+          contract: CONTRACT,
+          calibrationState: makeCalibrationState(attempts, { voidRevision: 5, blueprintRecordRevision: 6 }),
+        },
+      })
+      return { status: 'ok', contract: CONTRACT, attempt: { attemptId: 'att_3', result: 'provisionally_known', replayed: false } }
+    }
+    mutationResolver = async () => ({ status: 'ok', contract: CONTRACT, learningVoid: { _id: 'void_cs', status: 'plan_review', revision: 6 } })
+
+    const wrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Surviving priority queue capability 5'))
+    expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="learn-v2-calibration-response"]').setValue('Heap extract-min swaps root with last leaf and sifts down.')
+    await wrapper.get('[data-testid="learn-v2-calibration-submit"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(actionCalls[0]).toMatchObject({
+      name: 'learnV2Teaching:submitCalibrationAttempt',
+      args: {
+        contract: CONTRACT,
+        blueprintRevisionId: 'bp_cs',
+        objectiveId: 'obj_5',
+        expectedBlueprintRecordRevision: 6,
+        expectedVoidRevision: 5,
+      },
+    })
+
+    await wrapper.get('[data-testid="learn-v2-calibration-complete"]').trigger('click')
+    await flushPromises()
+    expect(mutationCalls[0]).toMatchObject({
+      name: 'learnV2Teaching:completeCalibration',
+      args: {
+        contract: CONTRACT,
+        blueprintRevisionId: 'bp_cs',
+        expectedBlueprintRecordRevision: 6,
+        expectedVoidRevision: 5,
+      },
+    })
+    expect(pushedRoutes).toEqual(['/app/learn/void_cs?section=plan'])
+    wrapper.unmount()
+  })
+
+  it('still renders LearnOpenCheckNotice when paused (test_open) on getMission or on getCalibrationState', async () => {
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('test_open') }
+      }
+      return { kind: 'value', value: makeCalibrationState() }
+    }
+
+    const wrapperDirect = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapperDirect.find('[data-testid="learn-v2-calibration-read-paused"]').exists()).toBe(true))
+    expect(subscribedNames).not.toContain('learnV2Journey:getCalibrationState')
+    expect(wrapperDirect.text()).not.toContain('Surviving algorithm analysis capability 3')
+    wrapperDirect.unmount()
+
+    subscribedNames.length = 0
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return { kind: 'error', error: new TeachingReadDeniedError('test_open') }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const wrapperFallbackPaused = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapperFallbackPaused.find('[data-testid="learn-v2-calibration-read-paused"]').exists()).toBe(true))
+    expect(subscribedNames).toContain('learnV2Journey:getCalibrationState')
+    expect(wrapperFallbackPaused.text()).not.toContain('Surviving algorithm analysis capability 3')
+    wrapperFallbackPaused.unmount()
+  })
+
+  it('renders LearnDeepLinkRecovery unavailable when both getMission and getCalibrationState are unavailable', async () => {
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const wrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(true))
+    expect(wrapper.find('[data-testid="learn-v2-calibration-read-error"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Find your starting point')
+    wrapper.unmount()
+  })
+
+  it('blocks calibration completion cleanly when fewer than 3 surviving objectives remain and wipes hydrated state if access is revoked', async () => {
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return {
+          kind: 'value',
+          value: makeCalibrationState([], {
+            objectives: [
+              { _id: 'obj_1', order: 0, title: 'Withdrawn 1', capability: 'Withdrawn 1', coverage: 'strong', calibratable: false },
+              { _id: 'obj_2', order: 1, title: 'Surviving 1', capability: 'Surviving 1', coverage: 'strong', calibratable: true },
+              { _id: 'obj_3', order: 2, title: 'Surviving 2', capability: 'Surviving 2', coverage: 'strong', calibratable: true },
+            ],
+          }),
+        }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const wrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Add and accept supporting sources for at least three capabilities before calibration can finish.'))
+    expect((wrapper.get('[data-testid="learn-v2-calibration-complete"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+
+    // Pending access shows access check and never allows actions
+    checkingAccess.value = true
+    await nextTick()
+    expect(wrapper.text()).toContain('Checking learning access')
+    expect(wrapper.find('[data-testid="learn-v2-calibration-complete"]').exists()).toBe(false)
+
+    // Access revocation wipes hydrated calibration projection immediately (`G-01`)
+    checkingAccess.value = false
+    allowed.value = false
+    await nextTick()
+    expect(wrapper.text()).toContain('This learning experience is not available for this account.')
+    expect([...activeListeners].filter(listener => listener.name === 'learnV2Journey:getCalibrationState')).toHaveLength(0)
+    wrapper.unmount()
+  })
+})

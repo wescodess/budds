@@ -1369,6 +1369,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2Journey:getCalibrationState": null,
   "learnV2LearnerModelControls:clearKnowledgeEstimates": null,
   "learnV2LearnerModelControls:clearPreference": null,
   "learnV2LearnerModelControls:clearSupportObservations": null,
@@ -2216,6 +2217,7 @@
   "learnV2Teaching:getBlueprintGenerationJob": null,
   "learnV2Teaching:getBlueprintMap": null,
   "learnV2Teaching:getBlueprintRevision": null,
+  "learnV2Teaching:getCalibrationState": null,
   "learnV2Teaching:getCanvas": null,
   "learnV2Teaching:getDiagnosticCanvas": null,
   "learnV2Teaching:getFormativeFeedback": null,

@@ -538,6 +538,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Journey.getCalibrationState",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Journey.getCurrentMission",
     "handling": "delivery"
   },
@@ -660,6 +664,10 @@
   },
   {
     "path": "learnV2Teaching.getBlueprintRevision",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getCalibrationState",
     "handling": "summary_or_own_work"
   },
   {

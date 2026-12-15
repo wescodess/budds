@@ -4,6 +4,7 @@ import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { deriveCanonicalRightsUrl } from '../shared/learn-phase-g-discovery'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_M3_STARTER_TRACK_POLICY_VERSION } from '../shared/learn-m3-capabilities'
 import {
   FLAGSHIP_STARTER_TRACKS,
@@ -1541,5 +1542,549 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
       status: 'plan_review',
       revision: 3,
     })
+  })
+
+  test('recovers calibration end-to-end via content-redacted learnV2Journey.getCalibrationState after partial source withdrawal under responses: true', async () => {
+    expect(LEARN_MEASUREMENT_CAPABILITIES.responses).toBe(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    vi.stubEnv('LEARN_V2_CALIBRATION_MODEL', 'mock-calibration')
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'cs-foundations')!
+    const survivingExcerpt = 'Algorithms, data structures, recursion, and complexity analysis.'
+    const withdrawnExcerpt = 'Discrete mathematics induction and graph theory proofs.'
+    await seedVerifiedStarterSource(t, csTrack.sources[0]!, {
+      digest: '5e'.repeat(32),
+      excerpt: survivingExcerpt,
+    })
+    await seedVerifiedStarterSource(t, csTrack.sources[1]!, {
+      digest: '6f'.repeat(32),
+      excerpt: withdrawnExcerpt,
+    })
+
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cs-foundations-calibration-projection-recovery',
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected CS Foundations enrollment')
+
+    const accepted = await asLearner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedVoidRevision: 1,
+      expectedRecordRevision: 1,
+      idempotencyKey: 'cs-foundations-calibration-projection-accept',
+    })
+    expect(accepted.status).toBe('accepted')
+
+    // Withdraw discrete mathematics source (`sources[1]`) while surviving source (`sources[0]`) remains live
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [csTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 2_000,
+      })
+    })
+
+    // 1. `getMission` remains fail-closed (`unavailable`) — teaching-read scope is NOT weakened
+    await expect(
+      asLearner.query(api.learnV2Journey.getMission, {
+        learningVoidId: enrolled.learningVoidId,
+      }),
+    ).rejects.toMatchObject({ data: { admission: { status: 'denied', reasonCode: 'unavailable' } } })
+
+    // 2. Fresh registered `getCalibrationState` AFTER withdrawal exposes ONLY safe revision pins + surviving calibratable objectives
+    const initialCalibration = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(initialCalibration).not.toBeNull()
+    expect(initialCalibration!.learningVoid).toEqual({
+      _id: enrolled.learningVoidId,
+      status: 'calibration',
+      revision: 2,
+    })
+    expect(initialCalibration!.currentBlueprint).toEqual({
+      _id: enrolled.blueprintRevisionId,
+      status: 'accepted',
+      revision: 1,
+      recordRevision: accepted.recordRevision,
+    })
+    expect(initialCalibration!.calibration).toEqual({
+      attempts: [],
+      completed: false,
+    })
+
+    const withdrawnObjectives = initialCalibration!.objectives.filter(obj => !obj.calibratable)
+    const calibratableObjectives = initialCalibration!.objectives.filter(obj => obj.calibratable)
+    expect(withdrawnObjectives.length).toBeGreaterThanOrEqual(1)
+    expect(calibratableObjectives.length).toBeGreaterThanOrEqual(3)
+
+    // Strict Invariant #1 & #2 redaction: zero withdrawn/surviving source titles, locators, domains, excerpts, or rubrics/answer keys
+    const serializedInitial = JSON.stringify(initialCalibration)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedInitial, 'cs-foundations', csTrack.sources[1]!.canonicalUrl)
+    expect(scanStarterTrackStandard20(initialCalibration).ok).toBe(true)
+    for (const source of csTrack.sources) {
+      const host = new URL(source.canonicalUrl).hostname
+      expect(serializedInitial).not.toContain(source.title)
+      expect(serializedInitial).not.toContain(source.canonicalUrl)
+      expect(serializedInitial).not.toContain(source.publicLocator)
+      expect(serializedInitial).not.toContain(host)
+    }
+    expect(serializedInitial).not.toContain(withdrawnExcerpt)
+    expect(serializedInitial).not.toContain(survivingExcerpt)
+    expect(serializedInitial).not.toContain('rubric')
+    expect(serializedInitial).not.toContain('assessmentContract')
+    expect(serializedInitial).not.toContain('answerKey')
+
+    // Non-calibratable objective rejected by registered `submitCalibrationAttempt`
+    await expect(
+      asLearner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+        blueprintRevisionId: initialCalibration!.currentBlueprint._id,
+        objectiveId: withdrawnObjectives[0]!._id,
+        expectedBlueprintRecordRevision: initialCalibration!.currentBlueprint.recordRevision,
+        expectedVoidRevision: initialCalibration!.learningVoid.revision,
+        idempotencyKey: 'cal-proj-withdrawn-attempt',
+        response: 'Proof by induction.',
+        confidence: 3,
+      }),
+    ).rejects.toThrow(/Calibration evidence is unavailable/i)
+
+    // 3. Submit 3 registered `submitCalibrationAttempt` calls using ONLY IDs and revision pins from `getCalibrationState`
+    for (let i = 0; i < 3; i++) {
+      const target = calibratableObjectives[i]!
+      const scored = await asLearner.action(api.learnV2MapCalibration.submitCalibrationAttempt, {
+        blueprintRevisionId: initialCalibration!.currentBlueprint._id,
+        objectiveId: target._id,
+        expectedBlueprintRecordRevision: initialCalibration!.currentBlueprint.recordRevision,
+        expectedVoidRevision: initialCalibration!.learningVoid.revision,
+        idempotencyKey: `cal-proj-supported-${i}`,
+        response: `Structured cold response for ${target.title}.`,
+        confidence: 4,
+      })
+      expect(scored).toMatchObject({
+        result: 'provisionally_known',
+        replayed: false,
+      })
+    }
+
+    // 4. Fresh read after 3 attempts reflects projected attempts with zero private rubric/answer key, and drives `completeCalibration`
+    const afterAttempts = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(afterAttempts).not.toBeNull()
+    expect(afterAttempts!.calibration.attempts).toHaveLength(3)
+    expect(afterAttempts!.calibration.completed).toBe(false)
+    expect(afterAttempts!.calibration.attempts.map(attempt => attempt.objectiveId).sort()).toEqual(
+      calibratableObjectives.slice(0, 3).map(objective => objective._id).sort(),
+    )
+    const serializedAfterAttempts = JSON.stringify(afterAttempts)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedAfterAttempts, 'cs-foundations', csTrack.sources[1]!.canonicalUrl)
+    expect(scanStarterTrackStandard20(afterAttempts).ok).toBe(true)
+    expect(serializedAfterAttempts).not.toContain('rubric')
+    expect(serializedAfterAttempts).not.toContain('criterionResults')
+    expect(serializedAfterAttempts).not.toContain(withdrawnExcerpt)
+    expect(serializedAfterAttempts).not.toContain(survivingExcerpt)
+
+    const completed = await asLearner.mutation(api.learnV2MapCalibration.completeCalibration, {
+      blueprintRevisionId: afterAttempts!.currentBlueprint._id,
+      expectedBlueprintRecordRevision: afterAttempts!.currentBlueprint.recordRevision,
+      expectedVoidRevision: afterAttempts!.learningVoid.revision,
+      idempotencyKey: 'cs-foundations-cal-proj-complete',
+    })
+    expect(completed).toMatchObject({
+      _id: enrolled.learningVoidId,
+      status: 'plan_review',
+      revision: 3,
+    })
+
+    const afterComplete = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(afterComplete).not.toBeNull()
+    expect(afterComplete!.learningVoid).toEqual({
+      _id: enrolled.learningVoidId,
+      status: 'plan_review',
+      revision: 3,
+    })
+    expect(afterComplete!.calibration.completed).toBe(true)
+    expect(scanStarterTrackStandard20(afterComplete).ok).toBe(true)
+  })
+
+  test('fails closed on learnV2Journey.getCalibrationState for access, foreign owner, invalid/archived void, open check, < 3 surviving objectives, and treatment mirror', async () => {
+    expect(LEARN_MEASUREMENT_CAPABILITIES.responses).toBe(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    vi.stubEnv('LEARN_V2_CALIBRATION_MODEL', 'mock-calibration')
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const FOREIGN_LEARNER = {
+      tokenIdentifier: 'https://auth.example.com|starter-foreign-learner',
+      name: 'Foreign Learner',
+    }
+    const UNENTITLED_LEARNER = {
+      tokenIdentifier: 'https://auth.example.com|starter-unentitled-learner',
+      name: 'Unentitled Learner',
+    }
+    const asForeign = t.withIdentity(FOREIGN_LEARNER)
+    const asUnentitled = t.withIdentity(UNENTITLED_LEARNER)
+    await asForeign.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+      tokenIdentifier: FOREIGN_LEARNER.tokenIdentifier,
+      enabled: true,
+    })
+    await asUnentitled.mutation(api.users.upsertUser, {})
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'cs-foundations')!
+    await seedVerifiedStarterSource(t, csTrack.sources[0]!, {
+      digest: '7a'.repeat(32),
+      excerpt: 'Algorithms, data structures, recursion, and complexity analysis.',
+    })
+    await seedVerifiedStarterSource(t, csTrack.sources[1]!, {
+      digest: '8b'.repeat(32),
+      excerpt: 'Discrete mathematics induction and graph theory proofs.',
+    })
+
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cs-foundations-cal-proj-fail-closed',
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected CS Foundations enrollment')
+    await asLearner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedVoidRevision: 1,
+      expectedRecordRevision: 1,
+      idempotencyKey: 'cs-foundations-cal-proj-fail-closed-accept',
+    })
+
+    // 1. Anonymous & unentitled callers are rejected
+    await expect(
+      t.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId }),
+    ).rejects.toThrow(/Learn V2 access denied/i)
+    await expect(
+      asUnentitled.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId }),
+    ).rejects.toThrow(/Learn V2 access denied/i)
+
+    // 2. Foreign entitled owner gets `null` (zero leak)
+    expect(await asForeign.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId })).toBeNull()
+
+    // 3. Malformed, wrong-table, and null IDs return `null`
+    expect(await asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: 'not-a-valid-void-id' })).toBeNull()
+    expect(await asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: String(enrolled.folderId) })).toBeNull()
+    expect(await asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: null })).toBeNull()
+
+    // 4. Treatment mirror fails closed (`unavailable`) for ordinary void/account
+    expect(await asLearner.query(api.learnV2Teaching.getCalibrationState, {
+      contract: 'learn-v2.teaching.v1',
+      learningVoidId: enrolled.learningVoidId,
+    })).toEqual({ status: 'unavailable' })
+
+    // 5. Active `test_open` check denies `getCalibrationState` without leaking objectives
+    const openCheckId = await t.run(async (ctx) => {
+      const firstObjective = await ctx.db.query('learnObjectives')
+        .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+          q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('blueprintRevisionId', enrolled.blueprintRevisionId!))
+        .first()
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        learningVoidId: enrolled.learningVoidId!,
+        revision: 1,
+        createdAt: BASE_TIME,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        studyPlanId,
+        learningVoidId: enrolled.learningVoidId!,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        blueprintRecordRevision: 2,
+        createdAt: BASE_TIME,
+      })
+      const scoringBinding = {
+        kind: 'model' as const,
+        configurationId: 'starter-check',
+        configurationVersion: 'config.v1',
+        configurationDigest: 'a'.repeat(64),
+        requestedModel: 'mock-calibration',
+        routingMode: 'legacy_auto' as const,
+        endpoint: null,
+        scorerVersion: 'learn-v2.mastery-scorer.v1',
+        promptVersion: 'prompt.v1',
+        responseSchemaVersion: 'verdict.v1',
+        parserVersion: 'parser.v1',
+        guardVersion: 'guard.v1',
+        thresholdVersion: 'threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      const familyId = await ctx.db.insert('learnMeasurementFamilies', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyKey: 'open-check-family',
+        revision: 1,
+        recordRevision: 1,
+        equivalenceVersion: 'equivalence.v1',
+        equivalenceDescriptor: {
+          operation: 'apply',
+          contentCoverage: 'single',
+          transferDemand: 'near',
+          responseModality: 'text',
+          scoreScale: 'percent_0_100',
+          criteriaDigest: 'c'.repeat(64),
+          thresholdVersion: 'threshold.v1',
+          rationale: 'Fixture',
+          difficultyPrior: 'unknown',
+        },
+        coreFormCount: 3,
+        totalFormCount: 3,
+        validationArtifactDigest: 'v'.repeat(64),
+        status: 'quarantined',
+        reasonCode: 'fixture',
+      })
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        caseKey: 'open-check-case',
+        scenarioFingerprint: 's'.repeat(64),
+        solutionFingerprint: 't'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        usageClass: 'unknown',
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        learningVoidId: enrolled.learningVoidId!,
+        type: 'measurement_fixture',
+        status: 'succeeded',
+        revision: 1,
+        idempotencyKey: 'open-check-job',
+      })
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: 'open-check-item',
+        revision: 1,
+        caseId,
+        formLabel: 'A',
+        reserve: false,
+        prompt: 'Held-out prompt',
+        declaredStimulus: 'Held-out stimulus',
+        promptDigest: 'p'.repeat(64),
+        responseSpec: { kind: 'bounded_rubric', version: 'response.v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: 'd'.repeat(64),
+        generatorVersion: 'generator.v1',
+        generationJobId: jobId,
+        inputDigest: 'i'.repeat(64),
+        catalogRevision: 1,
+        supportManifestDigest: 'm'.repeat(64),
+        status: 'candidate',
+      })
+      const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        revision: 1,
+        digest: 'd'.repeat(64),
+        payload: { kind: 'keyed', acceptedSets: [['answer']], normalizationVersion: 'norm.v1' },
+        referenceSolution: 'ref',
+        scoringBinding,
+      })
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId },
+        subjectRevision: 1,
+        subjectDigest: 'p'.repeat(64),
+        check: 'publication',
+        decision: 'pass',
+        reasonCode: 'fixture',
+        validatorVersion: 'validator.v1',
+        validatorModel: null,
+        promptVersion: 'validation.v1',
+        harnessArtifactDigest: 'h'.repeat(64),
+        comparedCatalogRevision: 1,
+        corpusDigest: 'c'.repeat(64),
+        coverageWatermark: 'coverage',
+      })
+      await ctx.db.patch(familyId, { validationId, status: 'provisional_equivalent' })
+      await ctx.db.patch(caseId, { identityValidationId: validationId, reservedAt: BASE_TIME })
+      await ctx.db.patch(itemId, { scoringSpecId, publicationValidationId: validationId, status: 'published' })
+      const itemPins = {
+        itemId,
+        itemRevision: 1,
+        promptDigest: 'p'.repeat(64),
+        caseId,
+        familyId,
+        familyRevision: 1,
+        formLabel: 'A' as const,
+        equivalenceVersion: 'equivalence.v1',
+        noveltyPolicyVersion: 'novelty.v1',
+        scoringSpecId,
+        scoringSpecRevision: 1,
+        scoringSpecDigest: 'd'.repeat(64),
+        supportManifestDigest: 'm'.repeat(64),
+        publicationValidationId: validationId,
+      }
+      const assignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        assignmentKey: 'open-check-assignment',
+        epoch: 'fixture-epoch',
+        baselineSha: 'a'.repeat(40),
+        flow: 'v2_today',
+        entryPoint: 'today',
+        cohortVersion: 'cohort.v1',
+        historyStatus: 'prospectively_unexposed',
+        historyBasisVersion: 'history.v1',
+        instrumentationEpoch: 'fixture-epoch',
+        exclusionReasons: [],
+        status: 'admitted',
+        protocolStatus: 'frozen',
+        responseKind: 'bounded_rubric',
+        familyId,
+        familyRevision: 1,
+        allocation: { kind: 'three_case', order: 'ABC', cold: itemPins, day7: itemPins, day30: itemPins },
+        randomizationSeed: 'seed',
+        allocationVersion: 'allocation.v1',
+        sequenceIndex: 0,
+        protocolVersion: 'protocol.v1',
+        schedulingPolicyVersion: 'schedule.v1',
+        enrollmentAt: BASE_TIME,
+        enrollmentTimezone: 'UTC',
+        anchorKind: 'sealed_cold',
+        anchorEventId: null,
+        anchorAt: null,
+        windowPolicyDigest: 'w'.repeat(64),
+        scoringBinding,
+      })
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: BASE_TIME,
+        scopeKind: 'v2',
+        learningVoidId: enrolled.learningVoidId!,
+        blueprintRevisionId: enrolled.blueprintRevisionId!,
+        objectiveId: firstObjective!._id,
+        blueprintRecordRevision: 2,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: 'digest-1',
+        depth: 'working',
+        evidenceStatus: 'available',
+        delayedCheckId: 'open-check-1',
+        purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: 'protocol.v1' },
+        contextPins: {
+          kind: 'planned_measurement',
+          studyPlanId,
+          studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+        },
+        assessmentPins: { kind: 'measurement', itemPins },
+        scoringBinding,
+        assignmentId,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: BASE_TIME,
+        openAt: BASE_TIME - 1_000,
+        closeAt: BASE_TIME + 3_600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+    })
+    await expect(
+      asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId }),
+    ).rejects.toMatchObject({ data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
+
+    // Clear the open check so we can verify < 3 surviving objectives & archived void fail-closed behavior
+    await t.run(async (ctx) => {
+      await ctx.db.patch(openCheckId, { phase: 'scored_pass' })
+    })
+
+    // 6. When < 3 surviving objectives remain (both sources withdrawn), zero objectives are calibratable and zero withdrawn metadata leaks
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [csTrack.sources[0]!.canonicalUrl, csTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 5_000,
+      })
+    })
+    const insufficient = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(insufficient).not.toBeNull()
+    expect(insufficient!.objectives.filter(obj => obj.calibratable)).toHaveLength(0)
+    const serializedInsufficient = JSON.stringify(insufficient)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedInsufficient, 'cs-foundations', csTrack.sources[0]!.canonicalUrl)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedInsufficient, 'cs-foundations', csTrack.sources[1]!.canonicalUrl)
+    expect(scanStarterTrackStandard20(insufficient).ok).toBe(true)
+    await expect(
+      asLearner.mutation(api.learnV2MapCalibration.completeCalibration, {
+        blueprintRevisionId: insufficient!.currentBlueprint._id,
+        expectedBlueprintRecordRevision: insufficient!.currentBlueprint.recordRevision,
+        expectedVoidRevision: insufficient!.learningVoid.revision,
+        idempotencyKey: 'cs-foundations-insufficient-complete',
+      }),
+    ).rejects.toThrow(/Calibration requires between three and seven items/i)
+
+    // 7. Archived void returns `null`
+    await t.run(async (ctx) => {
+      await ctx.db.patch(enrolled.learningVoidId!, { status: 'archived' })
+    })
+    expect(await asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId })).toBeNull()
   })
 })
