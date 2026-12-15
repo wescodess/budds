@@ -517,15 +517,29 @@ describe('shared/learn-m3-byok-crypto', () => {
         'Error: Upper=[REDACTED] Lower=[REDACTED] Mixed=[REDACTED] PctUpper=[REDACTED] PctLower=[REDACTED] PctMixed=[REDACTED] Done',
       )
 
-      // Non-ASCII Unicode case folding fallback (e.g. Ü <-> ü)
+      // Non-ASCII Unicode case folding fallback (e.g. Ü <-> ü) preserves exact
+      // surrounding diagnostic casing and existing [REDACTED] markers
       const nonAsciiSecret = 'Ümlaut-Canary-9876'
       const nonAsciiScrubbed = redactByokSecretsFromText(
         'Leaked: ümlaut-canary-9876 and ÜMLAUT-CANARY-9876',
         [nonAsciiSecret],
       )
-      expect(nonAsciiScrubbed).not.toContain('ümlaut-canary-9876')
-      expect(nonAsciiScrubbed).not.toContain('ÜMLAUT-CANARY-9876')
-      expect(nonAsciiScrubbed).toContain('[REDACTED]')
+      expect(nonAsciiScrubbed).toBe('Leaked: [REDACTED] and [REDACTED]')
+
+      // Combined ASCII + existing [REDACTED] + non-ASCII secrets keep original casing
+      const combinedScrubbed = redactByokSecretsFromText(
+        `Error: [REDACTED] Prefix ümlaut-canary-9876 Mid ${slashSecret.toUpperCase()} Suffix`,
+        [slashSecret, nonAsciiSecret],
+      )
+      expect(combinedScrubbed).toBe('Error: [REDACTED] Prefix [REDACTED] Mid [REDACTED] Suffix')
+
+      // Length-expanding Unicode case-folding (U+0130 'İ' -> 'i\u0307') preserves surrounding casing
+      const dottedISecret = 'i\u0307stanbul-Canary-9876'
+      const dottedIScrubbed = redactByokSecretsFromText(
+        'Header İSTANBUL-CANARY-9876 Footer',
+        [dottedISecret],
+      )
+      expect(dottedIScrubbed).toBe('Header [REDACTED] Footer')
 
       // Benign text with ligatures and accents remains untouched (no false-positive change)
       const benign = 'Benign ﬁligree CAFÉ output'

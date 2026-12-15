@@ -8,12 +8,16 @@
  *   privacy downgrades, and HTTP redirects (`redirect: 'error'` + explicit 3xx).
  * - OpenRouter requests ALWAYS enforce
  *   `provider: { zdr: true, data_collection: 'deny', allow_fallbacks: false }`.
- * - When `strictZeroDataRetention` is true (default), any provider/model route
- *   not in the verified ZDR-capable allowlist fails closed (never downgrades or
- *   falls back to non-ZDR or hosted paid models).
+ * - When `strictZeroDataRetention` is true (default), dispatch requires BOTH
+ *   (a) a route with `zdrRoutingSupported: true` in the closed allowlist AND
+ *   (b) `strictZdrAccountVerified: true` proving the OpenRouter account or
+ *   guardrail excludes Safety Retention (because OpenRouter self-serve accounts
+ *   allow Safety Retention by default even with per-request `provider.zdr: true`).
+ *   Otherwise the transport fails closed before `fetch` (`0` upstream calls).
  * - Optional server-configured Cloudflare AI Gateway ALWAYS sends
  *   `cf-aig-collect-log: false`, `cf-aig-collect-log-payload: false`,
- *   `cf-aig-skip-cache: true`, and `cf-aig-max-attempts: 1`.
+ *   `cf-aig-skip-cache: true`, `cf-aig-max-attempts: 1`, and
+ *   `cf-aig-no-wholesale: true` (disabling Unified Billing wholesale fallback).
  * - Single attempt ONLY (never auto-retries billable upstream requests), strict
  *   `AbortController` timeout, bounded request & response bytes (`Content-Length`
  *   + streaming chunks), and sanitized errors with zero secret leakage.
@@ -54,37 +58,56 @@ export const BYOK_PROVIDER_ENDPOINTS = Object.freeze({
   }),
 } as const)
 
+/**
+ * Per-model transport routing policy.
+ *
+ * `zdrRoutingSupported: true` indicates ONLY that the route supports OpenRouter
+ * per-request ZDR routing (`provider: { zdr: true, data_collection: 'deny', allow_fallbacks: false }`)
+ * backed by an active `safety_retention: false` OpenRouter ZDR endpoint.
+ * Per OpenRouter's ZDR specification (`https://openrouter.ai/docs/guides/features/zdr`),
+ * self-serve OpenRouter accounts still allow Safety Retention by default unless
+ * account privacy settings or a guardrail exclude it. Strict ZDR dispatch therefore
+ * ALSO requires `strictZdrAccountVerified: true` on the request.
+ */
 export interface ByokModelRoutePolicy {
   readonly model: string
-  readonly zdrVerified: boolean
+  readonly zdrRoutingSupported: boolean
 }
 
+/**
+ * Closed allowlist of active, non-retired, non-auto-substituted provider models
+ * (verified against live OpenRouter ZDR endpoints and OpenAI / Anthropic / Gemini
+ * official active-model & deprecation docs on 2026-12-14).
+ */
 export const BYOK_PROVIDER_MODEL_CATALOG: Readonly<Record<ByokProvider, readonly ByokModelRoutePolicy[]>> = Object.freeze({
   openrouter: Object.freeze([
-    Object.freeze({ model: 'openai/gpt-4o-mini', zdrVerified: true }),
-    Object.freeze({ model: 'openai/gpt-4o', zdrVerified: true }),
-    Object.freeze({ model: 'anthropic/claude-3.5-sonnet', zdrVerified: true }),
-    Object.freeze({ model: 'anthropic/claude-3.7-sonnet', zdrVerified: true }),
-    Object.freeze({ model: 'google/gemini-2.5-flash', zdrVerified: true }),
-    Object.freeze({ model: 'google/gemini-2.5-pro', zdrVerified: true }),
-    Object.freeze({ model: 'meta-llama/llama-3.3-70b-instruct', zdrVerified: true }),
-    Object.freeze({ model: 'qwen/qwen-2.5-72b-instruct', zdrVerified: true }),
+    Object.freeze({ model: 'openai/gpt-6-luna', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'openai/gpt-6.1-sol', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'openai/gpt-5.4-mini', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'openai/gpt-5.4', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'anthropic/claude-sonnet-5.5', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'anthropic/claude-haiku-5.5', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'google/gemma-4-31b-it', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'meta-llama/llama-3.3-70b-instruct', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'qwen/qwen3-235b-a22b-2507', zdrRoutingSupported: true }),
+    Object.freeze({ model: 'deepseek/deepseek-v4.1-flash', zdrRoutingSupported: true }),
   ]),
   openai: Object.freeze([
-    Object.freeze({ model: 'gpt-4o-mini', zdrVerified: false }),
-    Object.freeze({ model: 'gpt-4o', zdrVerified: false }),
-    Object.freeze({ model: 'gpt-4.1-mini', zdrVerified: false }),
-    Object.freeze({ model: 'gpt-4.1', zdrVerified: false }),
+    Object.freeze({ model: 'gpt-6-luna', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gpt-6.1-terra', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gpt-5.4-mini', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gpt-5.4', zdrRoutingSupported: false }),
   ]),
   anthropic: Object.freeze([
-    Object.freeze({ model: 'claude-3-5-sonnet-latest', zdrVerified: false }),
-    Object.freeze({ model: 'claude-3-7-sonnet-latest', zdrVerified: false }),
-    Object.freeze({ model: 'claude-3-5-haiku-latest', zdrVerified: false }),
+    Object.freeze({ model: 'claude-sonnet-5-5', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'claude-haiku-5-5', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'claude-opus-5-5', zdrRoutingSupported: false }),
   ]),
   gemini: Object.freeze([
-    Object.freeze({ model: 'gemini-2.5-flash', zdrVerified: false }),
-    Object.freeze({ model: 'gemini-2.5-pro', zdrVerified: false }),
-    Object.freeze({ model: 'gemini-2.0-flash', zdrVerified: false }),
+    Object.freeze({ model: 'gemini-4-neon', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gemini-4-carbon', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gemini-4-hydrogen', zdrRoutingSupported: false }),
+    Object.freeze({ model: 'gemini-3.8-flash', zdrRoutingSupported: false }),
   ]),
 })
 
@@ -200,6 +223,13 @@ export interface ByokCompletionRequest {
   readonly temperature?: number
   readonly maxTokens?: number
   readonly strictZeroDataRetention?: boolean
+  /**
+   * Server-verified attestation that the OpenRouter credential's account privacy
+   * settings or guardrail exclude Safety Retention ("ZDR only"). Required (must
+   * be `true`) whenever `strictZeroDataRetention` is true (the default); defaults
+   * to `false` so unverified strict-ZDR requests fail closed before `fetch`.
+   */
+  readonly strictZdrAccountVerified?: boolean
   readonly cloudflareAiGateway?: ByokCloudflareAiGatewayConfig
   readonly timeoutMs?: number
   readonly maxRequestBytes?: number
@@ -332,10 +362,10 @@ export function isAllowlistedByokModel(provider: ByokProvider, model: string): b
   return lookupModelPolicy(provider, model) !== null
 }
 
-export function isVerifiedZdrByokRoute(provider: ByokProvider, model: string): boolean {
+export function isZdrRoutingSupportedByokRoute(provider: ByokProvider, model: string): boolean {
   if (!isByokProvider(provider)) return false
   const policy = lookupModelPolicy(provider, model)
-  return policy !== null && policy.zdrVerified
+  return policy !== null && policy.zdrRoutingSupported
 }
 
 function assertNoForbiddenCallerOverrides(rawRequest: Record<string, unknown>): void {
@@ -397,7 +427,13 @@ function assertNoPrivacyDowngradeOverrides(rawRequest: Record<string, unknown>):
   if (rawRequest.data_collection !== undefined && rawRequest.data_collection !== 'deny') {
     rejectPrivacyDowngrade()
   }
-  if (rawRequest.zdr === false || rawRequest.requireZeroDataRetention === false) {
+  if (
+    rawRequest.zdr === false
+    || rawRequest.requireZeroDataRetention === false
+    || rawRequest.allowSafetyRetention === true
+    || rawRequest.allow_safety_retention_google === true
+    || rawRequest.allow_safety_retention_other === true
+  ) {
     rejectPrivacyDowngrade()
   }
 
@@ -924,6 +960,7 @@ function buildProviderRequestPayload(
   model: string,
   messages: readonly ByokChatMessage[],
   temperature: number,
+  explicitTemperature: number | undefined,
   maxTokens: number,
 ): string {
   switch (provider) {
@@ -944,8 +981,8 @@ function buildProviderRequestPayload(
       return JSON.stringify({
         model,
         messages,
-        temperature,
-        max_tokens: maxTokens,
+        ...(explicitTemperature !== undefined ? { temperature: explicitTemperature } : {}),
+        max_completion_tokens: maxTokens,
         stream: false,
         store: false,
       })
@@ -1036,6 +1073,7 @@ function buildProviderRequestHeaders(
     headers['cf-aig-collect-log-payload'] = 'false'
     headers['cf-aig-skip-cache'] = 'true'
     headers['cf-aig-max-attempts'] = '1'
+    headers['cf-aig-no-wholesale'] = 'true'
     if (cloudflareAiGateway.gatewayApiKey) {
       headers['cf-aig-authorization'] = `Bearer ${cloudflareAiGateway.gatewayApiKey}`
     }
@@ -1197,11 +1235,28 @@ export async function executeByokCompletion(
     )
   }
 
-  if (strictZeroDataRetention && !policy.zdrVerified) {
+  const strictZdrAccountVerified = request.strictZdrAccountVerified ?? false
+  if (typeof strictZdrAccountVerified !== 'boolean') {
+    throw new ByokTransportError(
+      'INVALID_REQUEST',
+      'strictZdrAccountVerified must be a boolean',
+      { statusCode: 400, failureKind: 'not_dispatched' },
+    )
+  }
+
+  if (strictZeroDataRetention && !policy.zdrRoutingSupported) {
     throw new ByokTransportError(
       'ZDR_POLICY_VIOLATION',
-      'Requested BYOK provider/model route is not in the verified ZDR-capable allowlist',
+      'Requested BYOK provider/model route does not support OpenRouter ZDR routing',
       { statusCode: 403, failureKind: 'not_dispatched' },
+    )
+  }
+
+  if (strictZeroDataRetention && !strictZdrAccountVerified) {
+    throw new ByokTransportError(
+      'ZDR_POLICY_VIOLATION',
+      'OpenRouter strict ZDR requires verified account or guardrail zero-retention configuration (strictZdrAccountVerified: true) in addition to per-request provider.zdr',
+      { statusCode: 400, failureKind: 'not_dispatched' },
     )
   }
 
@@ -1281,6 +1336,7 @@ export async function executeByokCompletion(
     policy.model,
     request.messages,
     temperature,
+    request.temperature,
     maxTokens,
   )
 

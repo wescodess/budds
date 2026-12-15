@@ -1,13 +1,15 @@
 import { describe, expect, test, vi } from 'vitest'
 import {
   BYOK_ANTHROPIC_MESSAGES_URL,
+  BYOK_OPENAI_CHAT_COMPLETIONS_URL,
   BYOK_OPENROUTER_CHAT_COMPLETIONS_URL,
   BYOK_OPENROUTER_PKCE_EXCHANGE_URL,
+  BYOK_PROVIDER_MODEL_CATALOG,
   ByokTransportError,
   exchangeOpenRouterPkceCode,
   executeByokCompletion,
   isAllowlistedByokModel,
-  isVerifiedZdrByokRoute,
+  isZdrRoutingSupportedByokRoute,
   resolveByokProviderEndpoint,
   sanitizeByokDiagnosticText,
   type ByokFetchLike,
@@ -28,13 +30,13 @@ function jsonResponse(payload: unknown, init?: ResponseInit): Response {
 
 describe('server/utils/learn-m3-byok-transport', () => {
   describe('fixed endpoint allowlist, custom URL/header rejection, and redirect blocking', () => {
-    test('routes allowlisted OpenRouter ZDR requests strictly to canonical HTTPS endpoint with ZDR payload', async () => {
+    test('routes allowlisted OpenRouter ZDR requests strictly to canonical HTTPS endpoint with ZDR payload when strictZdrAccountVerified is true', async () => {
       const captured: Array<{ url: string; init?: RequestInit }> = []
       const fetchImpl: ByokFetchLike = async (input, init) => {
         captured.push({ url: String(input), init })
         return jsonResponse({
           id: 'gen_test_01',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           choices: [{ message: { content: 'Verified response' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
         })
@@ -42,15 +44,16 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       const result = await executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Explain recursion briefly.' }],
         fetchImpl,
       })
 
       expect(result).toEqual({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         text: 'Verified response',
         finishReason: 'stop',
         generationId: 'gen_test_01',
@@ -71,7 +74,7 @@ describe('server/utils/learn-m3-byok-transport', () => {
       })
     })
 
-    test('attaches mandatory Cloudflare AI Gateway privacy & cache-bypass headers when configured server-side', async () => {
+    test('attaches mandatory Cloudflare AI Gateway privacy, cache-bypass, and no-wholesale headers when configured server-side', async () => {
       const captured: Array<{ url: string; init?: RequestInit }> = []
       const fetchImpl: ByokFetchLike = async (input, init) => {
         captured.push({ url: String(input), init })
@@ -83,8 +86,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       const result = await executeByokCompletion({
         provider: 'openrouter',
-        model: 'anthropic/claude-3.5-sonnet',
+        model: 'anthropic/claude-sonnet-5.5',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         cloudflareAiGateway: {
           accountId: 'acct_1234567890',
@@ -105,6 +109,7 @@ describe('server/utils/learn-m3-byok-transport', () => {
       expect(headers['cf-aig-collect-log-payload']).toBe('false')
       expect(headers['cf-aig-skip-cache']).toBe('true')
       expect(headers['cf-aig-max-attempts']).toBe('1')
+      expect(headers['cf-aig-no-wholesale']).toBe('true')
       expect(headers['cf-aig-authorization']).toBe(`Bearer ${CANARY_GATEWAY_KEY}`)
     })
 
@@ -125,8 +130,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
         await expect(
           executeByokCompletion({
             provider: 'openrouter',
-            model: 'openai/gpt-4o-mini',
+            model: 'openai/gpt-6-luna',
             apiKey: CANARY_KEY,
+            strictZdrAccountVerified: true,
             messages: [{ role: 'user', content: 'Hello' }],
             fetchImpl: fetchSpy,
             ...override,
@@ -135,14 +141,14 @@ describe('server/utils/learn-m3-byok-transport', () => {
       }
 
       // Path traversal and bad Cloudflare gateway host/IDs
-      expect(() => resolveByokProviderEndpoint('gemini', '../openai/gpt-4o-mini')).toThrow(ByokTransportError)
-      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-4o-mini?key=1')).toThrow(ByokTransportError)
-      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-4o-mini', {
+      expect(() => resolveByokProviderEndpoint('gemini', '../openai/gpt-6-luna')).toThrow(ByokTransportError)
+      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-6-luna?key=1')).toThrow(ByokTransportError)
+      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-6-luna', {
         accountId: 'acct_1234567890',
         gatewayId: 'gw',
         host: 'evil.gateway.example',
       })).toThrow(ByokTransportError)
-      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-4o-mini', {
+      expect(() => resolveByokProviderEndpoint('openrouter', 'openai/gpt-6-luna', {
         accountId: '../admin',
         gatewayId: 'gw',
       })).toThrow(ByokTransportError)
@@ -162,8 +168,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
         await expect(executeByokCompletion({
           provider: 'openrouter',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           apiKey: CANARY_KEY,
+          strictZdrAccountVerified: true,
           messages: [{ role: 'user', content: 'Hello' }],
           fetchImpl: fetchSpy,
         })).rejects.toMatchObject({
@@ -181,8 +188,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       })
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: redirectThrowSpy,
       })).rejects.toMatchObject({
@@ -193,19 +201,178 @@ describe('server/utils/learn-m3-byok-transport', () => {
     })
   })
 
-  describe('strict ZDR policy enforcement and non-OpenRouter endpoints', () => {
+  describe('strict ZDR policy enforcement, account verification, and active provider catalog', () => {
+    test('fails closed with zero fetch calls when strictZeroDataRetention is active without strictZdrAccountVerified: true', async () => {
+      const fetchSpy = vi.fn<ByokFetchLike>()
+
+      // 1. Default strictZeroDataRetention (true) with strictZdrAccountVerified omitted
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-6-luna',
+        apiKey: CANARY_KEY,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: fetchSpy,
+      })).rejects.toMatchObject({
+        name: 'ByokTransportError',
+        code: 'ZDR_POLICY_VIOLATION',
+        statusCode: 400,
+        failureKind: 'not_dispatched',
+      })
+
+      // 2. Explicit strictZeroDataRetention: true with strictZdrAccountVerified: false
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'anthropic/claude-sonnet-5.5',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: true,
+        strictZdrAccountVerified: false,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: fetchSpy,
+      })).rejects.toMatchObject({
+        name: 'ByokTransportError',
+        code: 'ZDR_POLICY_VIOLATION',
+        statusCode: 400,
+        failureKind: 'not_dispatched',
+      })
+
+      // 3. Non-boolean strictZdrAccountVerified rejected before dispatch
+      await expect(executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-6-luna',
+        apiKey: CANARY_KEY,
+        strictZdrAccountVerified: 'true' as unknown as boolean,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: fetchSpy,
+      })).rejects.toMatchObject({
+        code: 'INVALID_REQUEST',
+        statusCode: 400,
+        failureKind: 'not_dispatched',
+      })
+
+      // 4. Direct non-ZDR providers still fail closed even if strictZdrAccountVerified: true
+      for (const route of [
+        { provider: 'openai' as const, model: 'gpt-6-luna' },
+        { provider: 'anthropic' as const, model: 'claude-sonnet-5-5' },
+        { provider: 'gemini' as const, model: 'gemini-4-neon' },
+      ]) {
+        await expect(executeByokCompletion({
+          ...route,
+          apiKey: CANARY_KEY,
+          strictZdrAccountVerified: true,
+          messages: [{ role: 'user', content: 'Hello' }],
+          fetchImpl: fetchSpy,
+        })).rejects.toMatchObject({
+          code: 'ZDR_POLICY_VIOLATION',
+          failureKind: 'not_dispatched',
+        })
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // 5. Verified strict-ZDR OpenRouter request succeeds with provider: { zdr: true, data_collection: 'deny', allow_fallbacks: false }
+      const capturedBodies: string[] = []
+      const okFetch: ByokFetchLike = async (_input, init) => {
+        capturedBodies.push(String(init?.body))
+        return jsonResponse({
+          id: 'gen_zdr_verified_01',
+          choices: [{ message: { content: 'Strict ZDR verified ok' }, finish_reason: 'stop' }],
+        })
+      }
+
+      const result = await executeByokCompletion({
+        provider: 'openrouter',
+        model: 'openai/gpt-6-luna',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: true,
+        strictZdrAccountVerified: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+        fetchImpl: okFetch,
+      })
+
+      expect(result.text).toBe('Strict ZDR verified ok')
+      expect(result.strictZeroDataRetention).toBe(true)
+      expect(capturedBodies).toHaveLength(1)
+      expect(JSON.parse(capturedBodies[0]!).provider).toEqual({
+        zdr: true,
+        data_collection: 'deny',
+        allow_fallbacks: false,
+      })
+    })
+
+    test('rejects retired, deprecated, and auto-substituted model identifiers across all providers', async () => {
+      const fetchSpy = vi.fn<ByokFetchLike>()
+
+      const retiredOrDeprecatedModels: Array<{ provider: 'openrouter' | 'openai' | 'anthropic' | 'gemini'; model: string }> = [
+        // Retired direct Anthropic models
+        { provider: 'anthropic', model: 'claude-3-5-sonnet-latest' },
+        { provider: 'anthropic', model: 'claude-3-5-sonnet-20241022' },
+        { provider: 'anthropic', model: 'claude-3-7-sonnet-latest' },
+        { provider: 'anthropic', model: 'claude-3-7-sonnet-20250219' },
+        { provider: 'anthropic', model: 'claude-3-5-haiku-latest' },
+        { provider: 'anthropic', model: 'claude-3-5-haiku-20241022' },
+        { provider: 'anthropic', model: 'claude-sonnet-4-5-20250929' },
+        // Retired / Dec 1, 2026 auto-substituted / imminent-shutdown direct Gemini models
+        { provider: 'gemini', model: 'gemini-2.0-flash' },
+        { provider: 'gemini', model: 'gemini-2.5-flash' },
+        { provider: 'gemini', model: 'gemini-2.5-pro' },
+        { provider: 'gemini', model: 'gemini-4-argon' },
+        // Deprecated direct OpenAI models
+        { provider: 'openai', model: 'gpt-4o' },
+        { provider: 'openai', model: 'gpt-4o-mini' },
+        { provider: 'openai', model: 'gpt-4.1' },
+        { provider: 'openai', model: 'gpt-4.1-mini' },
+        { provider: 'openai', model: 'gpt-5.4-nano' },
+        // Retired / deprecated / safety-retention-only OpenRouter slugs
+        { provider: 'openrouter', model: 'anthropic/claude-3.5-sonnet' },
+        { provider: 'openrouter', model: 'anthropic/claude-3.7-sonnet' },
+        { provider: 'openrouter', model: 'google/gemini-2.5-flash' },
+        { provider: 'openrouter', model: 'google/gemini-2.5-pro' },
+        { provider: 'openrouter', model: 'openai/gpt-4o' },
+        { provider: 'openrouter', model: 'openai/gpt-4o-mini' },
+      ]
+
+      for (const entry of retiredOrDeprecatedModels) {
+        expect(isAllowlistedByokModel(entry.provider, entry.model)).toBe(false)
+        expect(isZdrRoutingSupportedByokRoute(entry.provider, entry.model)).toBe(false)
+        await expect(executeByokCompletion({
+          provider: entry.provider,
+          model: entry.model,
+          apiKey: CANARY_KEY,
+          strictZeroDataRetention: false,
+          messages: [{ role: 'user', content: 'Hello' }],
+          fetchImpl: fetchSpy,
+        })).rejects.toMatchObject({
+          code: 'UNSUPPORTED_MODEL',
+          statusCode: 400,
+          failureKind: 'not_dispatched',
+        })
+      }
+
+      // Every provider has non-empty active models with truthful zdrRoutingSupported metadata
+      expect(BYOK_PROVIDER_MODEL_CATALOG.openrouter.length).toBeGreaterThan(0)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.openai.length).toBeGreaterThan(0)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.anthropic.length).toBeGreaterThan(0)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.gemini.length).toBeGreaterThan(0)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.openrouter.every(entry => entry.zdrRoutingSupported)).toBe(true)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.openai.every(entry => !entry.zdrRoutingSupported)).toBe(true)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.anthropic.every(entry => !entry.zdrRoutingSupported)).toBe(true)
+      expect(BYOK_PROVIDER_MODEL_CATALOG.gemini.every(entry => !entry.zdrRoutingSupported)).toBe(true)
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+    })
+
     test('fails closed on non-ZDR provider routes when strictZeroDataRetention is true and rejects privacy downgrades', async () => {
       const fetchSpy = vi.fn<ByokFetchLike>()
 
-      expect(isAllowlistedByokModel('openai', 'gpt-4o-mini')).toBe(true)
-      expect(isVerifiedZdrByokRoute('openai', 'gpt-4o-mini')).toBe(false)
-      expect(isVerifiedZdrByokRoute('openrouter', 'openai/gpt-4o-mini')).toBe(true)
+      expect(isAllowlistedByokModel('openai', 'gpt-6-luna')).toBe(true)
+      expect(isZdrRoutingSupportedByokRoute('openai', 'gpt-6-luna')).toBe(false)
+      expect(isZdrRoutingSupportedByokRoute('openrouter', 'openai/gpt-6-luna')).toBe(true)
 
       // Direct non-ZDR routes rejected under default strictZeroDataRetention: true
       for (const route of [
-        { provider: 'openai' as const, model: 'gpt-4o-mini' },
-        { provider: 'anthropic' as const, model: 'claude-3-5-sonnet-latest' },
-        { provider: 'gemini' as const, model: 'gemini-2.5-flash' },
+        { provider: 'openai' as const, model: 'gpt-6-luna' },
+        { provider: 'anthropic' as const, model: 'claude-sonnet-5-5' },
+        { provider: 'gemini' as const, model: 'gemini-4-neon' },
       ]) {
         await expect(executeByokCompletion({
           ...route,
@@ -221,8 +388,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       // Unlisted / free-tier / arbitrary OpenRouter models fail closed
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini:free',
+        model: 'openai/gpt-6-luna:free',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: fetchSpy,
       })).rejects.toMatchObject({
@@ -237,6 +405,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
         { dataCollection: 'allow' },
         { data_collection: 'allow' },
         { zdr: false },
+        { allowSafetyRetention: true },
+        { allow_safety_retention_google: true },
+        { allow_safety_retention_other: true },
         { providerRouting: { zdr: true, data_collection: 'allow', allow_fallbacks: false } },
         { openrouterProvider: { zdr: true, data_collection: 'deny', allow_fallbacks: true } },
       ]
@@ -244,8 +415,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       for (const downgrade of downgradeAttempts) {
         await expect(executeByokCompletion({
           provider: 'openrouter',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           apiKey: CANARY_KEY,
+          strictZdrAccountVerified: true,
           messages: [{ role: 'user', content: 'Hello' }],
           fetchImpl: fetchSpy,
           ...downgrade,
@@ -258,11 +430,22 @@ describe('server/utils/learn-m3-byok-transport', () => {
       expect(fetchSpy).not.toHaveBeenCalled()
     })
 
-    test('supports direct Anthropic and Gemini routes only when strictZeroDataRetention is explicitly false and keeps Gemini key out of URL', async () => {
-      const captured: Array<{ url: string; headers: Record<string, string> }> = []
+    test('supports direct OpenAI, Anthropic, and Gemini active routes only when strictZeroDataRetention is explicitly false and keeps Gemini key out of URL', async () => {
+      const captured: Array<{ url: string; headers: Record<string, string>; body: string }> = []
       const fetchImpl: ByokFetchLike = async (input, init) => {
         const url = String(input)
-        captured.push({ url, headers: (init?.headers ?? {}) as Record<string, string> })
+        captured.push({
+          url,
+          headers: (init?.headers ?? {}) as Record<string, string>,
+          body: String(init?.body ?? ''),
+        })
+        if (url === BYOK_OPENAI_CHAT_COMPLETIONS_URL) {
+          return jsonResponse({
+            id: 'chatcmpl_01',
+            choices: [{ message: { content: 'OpenAI reply' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 6, completion_tokens: 2, total_tokens: 8 },
+          })
+        }
         if (url === BYOK_ANTHROPIC_MESSAGES_URL) {
           return jsonResponse({
             id: 'msg_01',
@@ -277,9 +460,25 @@ describe('server/utils/learn-m3-byok-transport', () => {
         })
       }
 
+      const openaiResult = await executeByokCompletion({
+        provider: 'openai',
+        model: 'gpt-6-luna',
+        apiKey: CANARY_KEY,
+        strictZeroDataRetention: false,
+        messages: [{ role: 'user', content: 'Hi' }],
+        fetchImpl,
+      })
+      expect(openaiResult.text).toBe('OpenAI reply')
+      expect(captured[0]!.url).toBe(BYOK_OPENAI_CHAT_COMPLETIONS_URL)
+      expect(JSON.parse(captured[0]!.body)).toMatchObject({
+        model: 'gpt-6-luna',
+        max_completion_tokens: 1024,
+        store: false,
+      })
+
       const anthropicResult = await executeByokCompletion({
         provider: 'anthropic',
-        model: 'claude-3-5-sonnet-latest',
+        model: 'claude-sonnet-5-5',
         apiKey: CANARY_KEY,
         strictZeroDataRetention: false,
         messages: [
@@ -289,21 +488,21 @@ describe('server/utils/learn-m3-byok-transport', () => {
         fetchImpl,
       })
       expect(anthropicResult.text).toBe('Anthropic reply')
-      expect(captured[0]!.url).toBe(BYOK_ANTHROPIC_MESSAGES_URL)
-      expect(captured[0]!.headers['x-api-key']).toBe(CANARY_KEY)
+      expect(captured[1]!.url).toBe(BYOK_ANTHROPIC_MESSAGES_URL)
+      expect(captured[1]!.headers['x-api-key']).toBe(CANARY_KEY)
 
       const geminiResult = await executeByokCompletion({
         provider: 'gemini',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-neon',
         apiKey: CANARY_KEY,
         strictZeroDataRetention: false,
         messages: [{ role: 'user', content: 'Hi' }],
         fetchImpl,
       })
       expect(geminiResult.text).toBe('Gemini reply')
-      expect(captured[1]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent')
-      expect(captured[1]!.url).not.toContain(CANARY_KEY)
-      expect(captured[1]!.headers['x-goog-api-key']).toBe(CANARY_KEY)
+      expect(captured[2]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent')
+      expect(captured[2]!.url).not.toContain(CANARY_KEY)
+      expect(captured[2]!.headers['x-goog-api-key']).toBe(CANARY_KEY)
     })
   })
 
@@ -319,8 +518,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       const httpErr = await executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         cloudflareAiGateway: {
           accountId: 'acct_1234567890',
           gatewayId: 'budds-byok-gw',
@@ -344,8 +544,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       )
       const jsonErr = await executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: invalidJsonFetch,
       }).catch(error => error as ByokTransportError)
@@ -360,8 +561,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       })
       const netErr = await executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: throwingFetch,
       }).catch(error => error as ByokTransportError)
@@ -436,8 +638,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
         const err = await executeByokCompletion({
           provider: 'openrouter',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           apiKey: keyWithSlash,
+          strictZdrAccountVerified: true,
           cloudflareAiGateway: {
             accountId: 'acct_1234567890',
             gatewayId: 'budds-byok-gw',
@@ -470,7 +673,7 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       const splitErr = await executeByokCompletion({
         provider: 'anthropic',
-        model: 'claude-3-5-sonnet-latest',
+        model: 'claude-sonnet-5-5',
         apiKey: CANARY_KEY,
         strictZeroDataRetention: false,
         messages: [{ role: 'user', content: 'Hello' }],
@@ -496,8 +699,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       ]) {
         await expect(executeByokCompletion({
           provider: 'openrouter',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           apiKey: badApiKey,
+          strictZdrAccountVerified: true,
           messages: [{ role: 'user', content: 'Hello' }],
           fetchImpl: fetchSpy,
         })).rejects.toMatchObject({
@@ -515,8 +719,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       ]) {
         await expect(executeByokCompletion({
           provider: 'openrouter',
-          model: 'openai/gpt-4o-mini',
+          model: 'openai/gpt-6-luna',
           apiKey: CANARY_KEY,
+          strictZdrAccountVerified: true,
           cloudflareAiGateway: {
             accountId: 'acct_1234567890',
             gatewayId: 'budds-byok-gw',
@@ -537,8 +742,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       const oversizedField = 'x'.repeat(257)
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: async () => jsonResponse({
           id: oversizedField,
@@ -548,8 +754,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: async () => jsonResponse({
           id: 'gen_ok',
@@ -559,7 +766,7 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       await expect(executeByokCompletion({
         provider: 'anthropic',
-        model: 'claude-3-5-sonnet-latest',
+        model: 'claude-sonnet-5-5',
         apiKey: CANARY_KEY,
         strictZeroDataRetention: false,
         messages: [{ role: 'user', content: 'Hello' }],
@@ -572,7 +779,7 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       await expect(executeByokCompletion({
         provider: 'gemini',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-neon',
         apiKey: CANARY_KEY,
         strictZeroDataRetention: false,
         messages: [{ role: 'user', content: 'Hello' }],
@@ -586,8 +793,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       // Reject maxAttempts > 1
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         ...({ maxAttempts: 2 } as Record<string, unknown>),
       } as Parameters<typeof executeByokCompletion>[0])).rejects.toMatchObject({
@@ -599,8 +807,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       const fiveHundredFetch = vi.fn<ByokFetchLike>(async () => new Response('upstream busy', { status: 503 }))
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         fetchImpl: fiveHundredFetch,
       })).rejects.toMatchObject({
@@ -623,8 +832,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         timeoutMs: 25,
         fetchImpl: slowFetch,
@@ -645,8 +855,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       // 1. Request byte cap prevents dispatch
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'a'.repeat(500) }],
         maxRequestBytes: 128,
         fetchImpl: fetchSpy,
@@ -666,8 +877,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
       )
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         maxResponseBytes: 128,
         fetchImpl: declaredOversizeFetch,
@@ -695,8 +907,9 @@ describe('server/utils/learn-m3-byok-transport', () => {
 
       await expect(executeByokCompletion({
         provider: 'openrouter',
-        model: 'openai/gpt-4o-mini',
+        model: 'openai/gpt-6-luna',
         apiKey: CANARY_KEY,
+        strictZdrAccountVerified: true,
         messages: [{ role: 'user', content: 'Hello' }],
         maxResponseBytes: 100,
         fetchImpl: streamingFetch,

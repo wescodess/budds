@@ -954,6 +954,75 @@ function replaceAllAsciiCaseInsensitive(
   return out
 }
 
+function replaceAllUnicodeCaseInsensitive(
+  input: string,
+  lowerNeedle: string,
+  replacement: string,
+): string {
+  if (lowerNeedle.length === 0 || input.length === 0) return input
+
+  const quickLower = input.toLowerCase()
+  if (!quickLower.includes(lowerNeedle)) return input
+
+  // Map each UTF-16 code unit in the lowercased string back to its exact
+  // [start, end) slice in `input` so surrounding casing, existing [REDACTED]
+  // markers, and length-changing Unicode foldings (e.g. U+0130 'İ' -> 'i\u0307')
+  // are preserved verbatim.
+  let lowered = ''
+  const origStarts: number[] = []
+  const origEnds: number[] = []
+  let allSameLength = true
+
+  for (let i = 0; i < input.length;) {
+    const codePoint = input.codePointAt(i)!
+    const step = codePoint > 0xffff ? 2 : 1
+    const lowerChunk = input.slice(i, i + step).toLowerCase()
+    if (lowerChunk.length !== step) {
+      allSameLength = false
+    }
+    for (let j = 0; j < lowerChunk.length; j++) {
+      origStarts.push(i)
+      origEnds.push(i + step)
+    }
+    lowered += lowerChunk
+    i += step
+  }
+
+  // If every code point preserved UTF-16 length (including context-sensitive
+  // final sigma 'Σ' -> 'ς'), quickLower aligns 1:1 with `input`.
+  if (allSameLength && quickLower.length === input.length) {
+    let matchIndex = quickLower.indexOf(lowerNeedle, 0)
+    if (matchIndex === -1) return input
+
+    let out = ''
+    let cursor = 0
+    while (matchIndex !== -1) {
+      out += input.slice(cursor, matchIndex) + replacement
+      cursor = matchIndex + lowerNeedle.length
+      matchIndex = quickLower.indexOf(lowerNeedle, cursor)
+    }
+    out += input.slice(cursor)
+    return out
+  }
+
+  let matchIndex = lowered.indexOf(lowerNeedle, 0)
+  if (matchIndex === -1) return input
+
+  let out = ''
+  let origCursor = 0
+  while (matchIndex !== -1) {
+    const matchOrigStart = origStarts[matchIndex]!
+    const matchOrigEnd = origEnds[matchIndex + lowerNeedle.length - 1]!
+    if (matchOrigStart >= origCursor) {
+      out += input.slice(origCursor, matchOrigStart) + replacement
+      origCursor = matchOrigEnd
+    }
+    matchIndex = lowered.indexOf(lowerNeedle, matchIndex + lowerNeedle.length)
+  }
+  out += input.slice(origCursor)
+  return out
+}
+
 /**
  * Scrubs exact, trimmed, NFKC-normalized, URI-encoded (both `%XX` and `%xx`),
  * and case-folded variants of all supplied secret values before any error,
@@ -1015,12 +1084,10 @@ export function redactByokSecretsFromText(
     return current
   }
 
-  const replaceAllUnicodeLower = (lowerInput: string): string => {
-    let current = lowerInput
+  const replaceAllUnicode = (input: string): string => {
+    let current = input
     for (const lowerCandidate of unicodeLowerCandidates) {
-      if (current.includes(lowerCandidate)) {
-        current = current.split(lowerCandidate).join('[REDACTED]')
-      }
+      current = replaceAllUnicodeCaseInsensitive(current, lowerCandidate, '[REDACTED]')
     }
     return current
   }
@@ -1037,9 +1104,9 @@ export function redactByokSecretsFromText(
       unicodeLowerCandidates.length > 0
       && (hasNonAsciiFoldedCandidate || nfkcCheck.toLowerCase() !== toAsciiLower(nfkcCheck))
     ) {
-      const nfkcLower = nfkcCheck.toLowerCase()
-      if (unicodeLowerCandidates.some(candidate => nfkcLower.includes(candidate))) {
-        redacted = replaceAllUnicodeLower(nfkcLower)
+      const nfkcUnicodeRedacted = replaceAllUnicode(nfkcCheck)
+      if (nfkcUnicodeRedacted !== nfkcCheck) {
+        redacted = nfkcUnicodeRedacted
       }
     }
   }
@@ -1048,10 +1115,7 @@ export function redactByokSecretsFromText(
     unicodeLowerCandidates.length > 0
     && (hasNonAsciiFoldedCandidate || redacted.toLowerCase() !== toAsciiLower(redacted))
   ) {
-    const lowerRedacted = redacted.toLowerCase()
-    if (unicodeLowerCandidates.some(candidate => lowerRedacted.includes(candidate))) {
-      redacted = replaceAllUnicodeLower(lowerRedacted)
-    }
+    redacted = replaceAllUnicode(redacted)
   }
 
   return redacted
