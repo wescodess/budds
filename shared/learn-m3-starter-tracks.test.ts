@@ -88,8 +88,8 @@ describe('M3-8A flagship 10 starter tracks catalog integrity', () => {
       expect(serialized).not.toMatch(/\bvoid\s+lab\b/iu)
       expect(serialized).not.toMatch(/sandbox\.budds\.app/iu)
       expect(serialized).not.toMatch(/\btier\s*3\s+sandbox/iu)
-      // Zero NC / non-commercial legacy sources anywhere in serialized track.
-      expect(serialized).not.toMatch(/\b(?:cc[\s-]*by[\s-]*nc|mit\s+ocw|cs50|think\s+python)\b/iu)
+      // Zero NC / SA / OpenStax / AI-restricted legacy sources anywhere in serialized track.
+      expect(serialized).not.toMatch(/\b(?:cc[\s-]*by[\s-]*nc|cc[\s-]*by[\s-]*sa|non[\s-]?commercial|mit\s+ocw|cs50|think\s+python|openstax|no[\s-]*ai|llm[\s-]+restriction)\b/iu)
     }
   })
 
@@ -176,12 +176,39 @@ describe('Commercial license clearance fail-closed guards (Astra Spec Audit #2 T
       'Based on Think Python 3rd Edition.',
       'Distributed under GNU Free Documentation License (GFDL).',
       'Copyright Example Publisher. All rights reserved.',
+      'Published by OpenStax under noncommercial terms.',
+      'Licensed under CC BY-SA 4.0 with share-alike obligations.',
+      'Released under no-ai terms with an explicit LLM restriction.',
     ]) {
       const contaminated = cloneTrack('python-programming')
       const source = (contaminated.sources as Array<Record<string, unknown>>)[0]!
       source.attribution = forbiddenText
       expect(() => validateStarterTrackManifest(contaminated)).toThrow(LearnInputValidationError)
     }
+  })
+
+  test('rejects openstax.org canonical hosts and license contradictions in publicLocator, subtitle, and summary', () => {
+    for (const openStaxUrl of [
+      'https://openstax.org/details/books/introduction-python-programming',
+      'https://cnx.openstax.org/contents/sample-book',
+    ]) {
+      const track = cloneTrack('python-programming')
+      const source = (track.sources as Array<Record<string, unknown>>)[0]!
+      source.canonicalUrl = openStaxUrl
+      expect(() => validateStarterTrackManifest(track)).toThrow(/disallowed OER host|OpenStax/iu)
+    }
+
+    const locatorContaminated = cloneTrack('python-programming')
+    ;((locatorContaminated.sources as Array<Record<string, unknown>>)[0]!).publicLocator = 'Chapters 1-5 (by-nc noncommercial extract, no-ai)'
+    expect(() => validateStarterTrackManifest(locatorContaminated)).toThrow(LearnInputValidationError)
+
+    const subtitleContaminated = cloneTrack('python-programming')
+    subtitleContaminated.subtitle = 'Python fundamentals adapted from OpenStax with LLM restriction terms.'
+    expect(() => validateStarterTrackManifest(subtitleContaminated)).toThrow(LearnInputValidationError)
+
+    const summaryContaminated = cloneTrack('python-programming')
+    summaryContaminated.summary = 'Learn Python idioms from a by-sa textbook with noncommercial reuse rules for classroom learners.'
+    expect(() => validateStarterTrackManifest(summaryContaminated)).toThrow(LearnInputValidationError)
   })
 })
 
@@ -230,15 +257,21 @@ describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed gu
     expect(() => validateStarterTrackManifest(danglingTo)).toThrow(/unknown objective/iu)
   })
 
-  test('rejects HTTP URLs, credentials, fragments, and local/IP hosts in canonicalUrl', () => {
+  test('rejects HTTP URLs, credentials, fragments, bare query markers, trailing-dot hosts, and local/IP hosts in canonicalUrl', () => {
     const badUrls = [
-      'http://openstax.org/details/books/introduction-python-programming',
-      'https://user:secret@openstax.org/details/books/introduction-python-programming',
-      'https://user@openstax.org/details/books/introduction-python-programming',
-      'https://openstax.org/details/books/introduction-python-programming#chapter-1',
-      'https://openstax.org/details/books/introduction-python-programming#',
-      'https://localhost/openstax-python',
-      'https://127.0.0.1/openstax-python',
+      'http://example.com/books/introduction-python-programming',
+      'https://user:secret@example.com/books/introduction-python-programming',
+      'https://user@example.com/books/introduction-python-programming',
+      'https://example.com/books/introduction-python-programming#chapter-1',
+      'https://example.com/books/introduction-python-programming#',
+      'https://example.com/book?',
+      'https://localhost/python-book',
+      'https://localhost./book',
+      'https://sub.localhost./book',
+      'https://host.local./book',
+      'https://metadata.google.internal./book',
+      'https://example.com./book',
+      'https://127.0.0.1/python-book',
       'javascript:alert(1)',
     ]
 
@@ -249,6 +282,9 @@ describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed gu
       source.canonicalUrl = badUrl
       expect(() => validateStarterTrackManifest(track)).toThrow(LearnInputValidationError)
     }
+
+    // Valid query strings remain allowed.
+    expect(isValidStarterTrackHttpsUrl('https://example.com/book?edition=2')).toBe(true)
   })
 
   test('rejects verified_snapshot without required non-zero digest and snapshot pin fields', () => {
@@ -289,6 +325,12 @@ describe('DAG, URL, blueprint bounds, verification pin, and scope fail-closed gu
     pendingSource.verificationStatus = 'pending_live_ingestion'
     pendingSource.verifiedSnapshotId = 'snap_premature_01'
     expect(() => validateStarterTrackManifest(pendingWithPinnedFields)).toThrow(/pending_live_ingestion/iu)
+
+    const pendingWithNonZeroDigest = cloneTrack('python-programming')
+    const pendingDigestSource = (pendingWithNonZeroDigest.sources as Array<Record<string, unknown>>)[0]!
+    pendingDigestSource.verificationStatus = 'pending_live_ingestion'
+    pendingDigestSource.licenseEvidenceDigest = DETERMINISTIC_LICENSE_DIGEST
+    expect(() => validateStarterTrackManifest(pendingWithNonZeroDigest)).toThrow(/zero placeholder licenseEvidenceDigest/iu)
   })
 
   test('enforces learn-v2-blueprint bounds, cadence invariants, strict keys, ADR-0009 demo tags, and Option 1 scope', () => {
@@ -396,6 +438,65 @@ describe('Learn Standard #20 structural isolation guards (Astra Spec Audit #2 Te
     }
     expect(() => assertStarterTrackStandard20Clean(deeplyNested)).toThrow(LearnInputValidationError)
   })
+
+  test('rejects Unicode Cc/Cf control and zero-width characters in text fields and blocks zero-width #20 bypasses', () => {
+    for (const forbiddenChar of ['\u200B', '\u200C', '\u200D', '\uFEFF', '\t', '\n']) {
+      const contaminated = cloneTrack('python-programming')
+      contaminated.summary = `Learn clear Python programming${forbiddenChar} with structured exercises and functions.`
+      expect(() => validateStarterTrackManifest(contaminated)).toThrow(/prohibited control, format/iu)
+    }
+
+    // Direct scanner calls must still catch zero-width obfuscation in object keys, serialized JSON keys, and prose.
+    expect(() => assertStarterTrackStandard20Clean({ ['rub\u200Bric']: 'hidden' })).toThrow(LearnInputValidationError)
+    expect(() => assertStarterTrackStandard20Clean({ note: '{"answer\u200CKey": "42"}' })).toThrow(LearnInputValidationError)
+    expect(() => assertStarterTrackStandard20Clean({ note: 'Internal scorer\uFEFFNotes attached here.' })).toThrow(LearnInputValidationError)
+    expect(() => assertStarterTrackStandard20Clean({ note: 'Inspect held\u200DOutItem carefully.' })).toThrow(LearnInputValidationError)
+  })
+
+  test('fails closed with max_depth_exceeded on embedded JSON strings sitting at exact depth === maxDepth', () => {
+    // At maxDepth = 3: root (0) -> a (1) -> b (2) -> c string (3 === maxDepth).
+    // Embedded JSON object inside c recurses to depth 4 (> maxDepth) and must fail closed.
+    const exactBoundaryPayload = {
+      a: {
+        b: {
+          c: '{"\\u0061nswerKey":"secret"}',
+        },
+      },
+    }
+    const boundaryResult = scanStarterTrackStandard20(exactBoundaryPayload, { maxDepth: 3 })
+    expect(boundaryResult.ok).toBe(false)
+    if (!boundaryResult.ok) {
+      expect(boundaryResult.violations.some(v => v.kind === 'max_depth_exceeded')).toBe(true)
+    }
+
+    const benignBoundaryJson = {
+      a: {
+        b: {
+          c: '{"safe":true}',
+        },
+      },
+    }
+    const benignBoundaryResult = scanStarterTrackStandard20(benignBoundaryJson, { maxDepth: 3 })
+    expect(benignBoundaryResult.ok).toBe(false)
+    if (!benignBoundaryResult.ok) {
+      expect(benignBoundaryResult.violations[0]!.kind).toBe('max_depth_exceeded')
+    }
+
+    // One level shallower (string at depth 2 -> embedded JSON at depth 3 === maxDepth) still passes when benign.
+    const withinLimitJson = {
+      a: {
+        b: '{"safe":true}',
+      },
+    }
+    expect(scanStarterTrackStandard20(withinLimitJson, { maxDepth: 3 }).ok).toBe(true)
+
+    // Also verify at default maxObjectScanDepth (24).
+    let atDefaultMaxDepth: unknown = '{"safe":true}'
+    for (let i = 0; i < STARTER_TRACK_CADENCE_LIMITS.maxObjectScanDepth; i++) {
+      atDefaultMaxDepth = { layer: atDefaultMaxDepth }
+    }
+    expect(() => assertStarterTrackStandard20Clean(atDefaultMaxDepth)).toThrow(/max scan depth/iu)
+  })
 })
 
 describe('Public preview allowlist DTO & immediate canonical withdrawal suppression (G-01)', () => {
@@ -437,7 +538,7 @@ describe('Public preview allowlist DTO & immediate canonical withdrawal suppress
     // Test both Set and Array forms, plus uppercase host & trailing slash normalization.
     const variants: Array<ReadonlySet<string> | ReadonlyArray<string>> = [
       new Set([withdrawnUrl]),
-      [withdrawnUrl.replace('https://openstax.org', 'https://OPENSTAX.ORG') + '/'],
+      [withdrawnUrl.replace('https://link.springer.com', 'https://LINK.SPRINGER.COM') + '/'],
     ]
 
     for (const withdrawnInput of variants) {
@@ -486,7 +587,7 @@ describe('Public preview allowlist DTO & immediate canonical withdrawal suppress
 
     expect(economicsPreview.availability).toBe('available')
     expect(economicsPreview.enrollmentAllowed).toBe(true)
-    expect(economicsPreview.sourceAttributionBadges).toHaveLength(1)
+    expect(economicsPreview.sourceAttributionBadges).toHaveLength(2)
     expect(economicsPreview.publicDemonstration).not.toBeNull()
 
     // Total 8 unaffected tracks remain available, 2 sharing the withdrawn URL are suppressed.

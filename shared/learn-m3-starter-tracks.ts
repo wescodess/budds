@@ -150,9 +150,9 @@ function deepFreeze<T>(value: T): T {
   return value
 }
 
-// Prohibited C0 control chars (excluding TAB, LF, CR), DEL, C1 controls, and bidi overrides.
-// eslint-disable-next-line no-control-regex
-const PROHIBITED_CONTROL_OR_BIDI_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/u
+// Prohibited Unicode control (\p{Cc}) and format (\p{Cf}) characters, including bidi overrides
+// and zero-width characters, matching shared/learn-v2-blueprint.ts.
+const PROHIBITED_CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}]/u
 
 const IPV4_HOSTNAME_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/u
 
@@ -172,13 +172,13 @@ function hasUnpairedSurrogate(text: string): boolean {
 }
 
 export function isSafeStarterTrackText(value: string): boolean {
-  return !hasUnpairedSurrogate(value) && !PROHIBITED_CONTROL_OR_BIDI_RE.test(value)
+  return !hasUnpairedSurrogate(value) && !PROHIBITED_CONTROL_OR_FORMAT_RE.test(value)
 }
 
 function safeTextSchema(min: number, max: number) {
   return z
     .string()
-    .refine(isSafeStarterTrackText, 'Text contains prohibited control, bidi, or unpaired surrogate characters')
+    .refine(isSafeStarterTrackText, 'Text contains prohibited control, format, or unpaired surrogate characters')
     .refine(value => value.trim().length >= min, `Text must contain at least ${min} non-whitespace characters`)
     .refine(value => value.trim().length <= max, `Text must not exceed ${max} characters`)
     .refine(value => value === value.trim(), 'Text must not have leading or trailing whitespace')
@@ -194,6 +194,7 @@ export function isValidStarterTrackHttpsUrl(rawUrl: string): boolean {
   if (rawUrl !== rawUrl.trim()) return false
   if (/\s/u.test(rawUrl)) return false
   if (rawUrl.includes('#')) return false
+  if (rawUrl.endsWith('?')) return false
   if (!rawUrl.startsWith('https://')) return false
 
   // Reject any credentials/userinfo syntax in the authority segment before parsing.
@@ -213,8 +214,11 @@ export function isValidStarterTrackHttpsUrl(rawUrl: string): boolean {
   if (parsed.protocol !== 'https:') return false
   if (parsed.username !== '' || parsed.password !== '') return false
   if (parsed.hash !== '') return false
+  if (rawUrl.includes('?') && parsed.search === '') return false
 
-  const hostname = parsed.hostname.toLowerCase()
+  const rawHostname = parsed.hostname.toLowerCase()
+  if (!rawHostname || rawHostname.endsWith('.')) return false
+  const hostname = rawHostname.replace(/\.+$/u, '')
   if (!hostname || !hostname.includes('.')) return false
   if (
     hostname === 'localhost'
@@ -268,7 +272,7 @@ export function isValidLicenseUrlForLicenseId(
   return PUBLIC_DOMAIN_MARK_URLS.has(normalized)
 }
 
-// Rejects non-commercial, no-derivatives, share-alike, GFDL, or incompatible legacy OER attributions.
+// Rejects non-commercial, no-derivatives, share-alike, GFDL, AI/LLM-restricted, or incompatible legacy OER attributions.
 const FORBIDDEN_LICENSE_OR_NC_METADATA_PATTERNS: ReadonlyArray<{ readonly label: string, readonly pattern: RegExp }> = [
   { label: 'CC-BY-NC', pattern: /\b(?:cc[\s-]*by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|non[\s-]?commercial)\b/iu },
   { label: 'CC-BY-ND', pattern: /\b(?:cc[\s-]*by[\s-]*nd|by[\s-]*nd|no[\s-]?derivatives)\b/iu },
@@ -278,7 +282,33 @@ const FORBIDDEN_LICENSE_OR_NC_METADATA_PATTERNS: ReadonlyArray<{ readonly label:
   { label: 'MIT-OCW-NC', pattern: /\bmit\s+ocw\b/iu },
   { label: 'CS50-NC', pattern: /\bcs50[px]?\b/iu },
   { label: 'Think-Python-NC', pattern: /\bthink\s+python\b/iu },
+  { label: 'OpenStax-NC-SA-AI-Restricted', pattern: /\bopenstax\b/iu },
+  {
+    label: 'AI-LLM-Restriction',
+    pattern: /\b(?:no[\s-]*ai|no[\s-]*llm|llm[\s-]+restriction|ai[\s/-]*llm[\s-]+restriction|no[\s-]+generative[\s-]+ai|no[\s-]+llm[\s-]+ingestion|prohibit(?:s|ed)?\s+(?:ai|llm|generative\s+ai))\b/iu,
+  },
 ]
+
+// Canonical publishers whose current licensing imposes NC/SA or AI/LLM ingestion prohibitions
+// without prior written commercial permission.
+const DISALLOWED_COMMERCIAL_OER_HOST_SUFFIXES: ReadonlyArray<{ readonly label: string, readonly host: string }> = [
+  { label: 'OpenStax (CC BY-NC-SA 4.0 + AI/LLM ingestion restriction)', host: 'openstax.org' },
+]
+
+function detectDisallowedCommercialOerHost(rawUrl: string): string | null {
+  try {
+    const hostname = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/u, '')
+    for (const entry of DISALLOWED_COMMERCIAL_OER_HOST_SUFFIXES) {
+      if (hostname === entry.host || hostname.endsWith(`.${entry.host}`)) {
+        return entry.label
+      }
+    }
+    return null
+  }
+  catch {
+    return null
+  }
+}
 
 // Owner Option 1 scope truthfulness: deferred M3 Void Lab / Tier 3 sandbox promises are forbidden.
 const FORBIDDEN_UNSHIPPED_SCOPE_PATTERNS: ReadonlyArray<{ readonly label: string, readonly pattern: RegExp }> = [
@@ -288,15 +318,17 @@ const FORBIDDEN_UNSHIPPED_SCOPE_PATTERNS: ReadonlyArray<{ readonly label: string
 ]
 
 function detectForbiddenLicenseContradiction(text: string): string | null {
+  const sanitized = text.replace(/\p{Cf}/gu, '')
   for (const entry of FORBIDDEN_LICENSE_OR_NC_METADATA_PATTERNS) {
-    if (entry.pattern.test(text)) return entry.label
+    if (entry.pattern.test(sanitized)) return entry.label
   }
   return null
 }
 
 function detectForbiddenUnshippedScopeText(text: string): string | null {
+  const sanitized = text.replace(/\p{Cf}/gu, '')
   for (const entry of FORBIDDEN_UNSHIPPED_SCOPE_PATTERNS) {
-    if (entry.pattern.test(text)) return entry.label
+    if (entry.pattern.test(sanitized)) return entry.label
   }
   return null
 }
@@ -306,7 +338,7 @@ function detectForbiddenUnshippedScopeText(text: string): string | null {
 // ============================================================================
 
 function normalizeForbiddenKeyName(key: string): string {
-  return key.replace(/[_\-.:\s]/gu, '').toLowerCase()
+  return key.replace(/\p{Cf}/gu, '').replace(/[_\-.:\s]/gu, '').toLowerCase()
 }
 
 export const STARTER_TRACK_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
@@ -440,10 +472,14 @@ export function scanStarterTrackStandard20(
 
   function scanString(text: string, path: string, depth: number): void {
     if (text.length === 0) return
+    // Strip Unicode format characters (\p{Cf}, e.g. zero-width joiners/spaces) before scanning
+    // so hidden format code points cannot bypass Learn #20 detection.
+    const sanitized = text.replace(/\p{Cf}/gu, '')
+    if (sanitized.length === 0) return
 
     // 1. Scan for quoted/escaped/unquoted key[:=] tokens matching forbidden keys.
     EMBEDDED_KEY_TOKEN_RE.lastIndex = 0
-    let match: RegExpExecArray | null = EMBEDDED_KEY_TOKEN_RE.exec(text)
+    let match: RegExpExecArray | null = EMBEDDED_KEY_TOKEN_RE.exec(sanitized)
     while (match !== null) {
       const quotedKey = match[2]
       const unquotedKey = match[3]
@@ -458,11 +494,11 @@ export function scanStarterTrackStandard20(
           detail: `Forbidden Learn #20 key "${candidateKey}" detected in serialized string`,
         })
       }
-      match = EMBEDDED_KEY_TOKEN_RE.exec(text)
+      match = EMBEDDED_KEY_TOKEN_RE.exec(sanitized)
     }
 
     // 2. Scan for explicit Learn #20 schema identifiers in prose.
-    const schemaIdMatch = FORBIDDEN_SCHEMA_IDENTIFIER_PROSE_RE.exec(text)
+    const schemaIdMatch = FORBIDDEN_SCHEMA_IDENTIFIER_PROSE_RE.exec(sanitized)
     if (schemaIdMatch) {
       violations.push({
         path,
@@ -472,8 +508,10 @@ export function scanStarterTrackStandard20(
     }
 
     // 3. Recursively parse and inspect embedded JSON objects/arrays inside string values.
-    if (depth < maxDepth && (text.includes('{') || text.includes('['))) {
-      for (const parsed of extractEmbeddedJsonCandidates(text)) {
+    // Always recurse with depth + 1 (including at depth === maxDepth) so walk() fails closed
+    // with max_depth_exceeded rather than silently skipping embedded JSON at the depth boundary.
+    if (sanitized.includes('{') || sanitized.includes('[')) {
+      for (const parsed of extractEmbeddedJsonCandidates(sanitized)) {
         if (parsed !== null && typeof parsed === 'object') {
           walk(parsed, `${path}<json>`, depth + 1)
         }
@@ -605,7 +643,16 @@ export const starterTrackSourceSchema = z.object({
     })
   }
 
-  for (const field of ['title', 'creator', 'publisher', 'attribution', 'copyrightNotice', 'modificationNotice'] as const) {
+  const disallowedHost = detectDisallowedCommercialOerHost(source.canonicalUrl)
+  if (disallowedHost) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['canonicalUrl'],
+      message: `canonicalUrl references a disallowed OER host without written commercial clearance (${disallowedHost})`,
+    })
+  }
+
+  for (const field of ['title', 'creator', 'publisher', 'publicLocator', 'attribution', 'copyrightNotice', 'modificationNotice'] as const) {
     const contradiction = detectForbiddenLicenseContradiction(source[field])
     if (contradiction) {
       ctx.addIssue({
@@ -647,7 +694,14 @@ export const starterTrackSourceSchema = z.object({
     }
   }
   else {
-    // pending_live_ingestion MUST NOT carry verified snapshot pin metadata.
+    // pending_live_ingestion MUST keep the zero placeholder digest and MUST NOT carry verified snapshot pin metadata.
+    if (source.licenseEvidenceDigest !== STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['licenseEvidenceDigest'],
+        message: 'pending_live_ingestion source must use the zero placeholder licenseEvidenceDigest',
+      })
+    }
     if (source.snapshotContentDigest !== undefined) {
       ctx.addIssue({
         code: 'custom',
@@ -1024,7 +1078,19 @@ export const starterTrackManifestSchema = z.object({
     })
   }
 
-  // 6. Owner Option 1 scope truthfulness across all strings in manifest
+  // 6. Track-level commercial license contradiction check on title, subtitle, and summary
+  for (const field of ['title', 'subtitle', 'summary'] as const) {
+    const contradiction = detectForbiddenLicenseContradiction(track[field])
+    if (contradiction) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [field],
+        message: `Track metadata references non-commercial or disallowed license/source marker (${contradiction})`,
+      })
+    }
+  }
+
+  // 7. Owner Option 1 scope truthfulness across all strings in manifest
   const allStrings: string[] = []
   collectAllStrings(track, allStrings)
   for (const text of allStrings) {
@@ -1039,7 +1105,7 @@ export const starterTrackManifestSchema = z.object({
     }
   }
 
-  // 7. Learn Standard #20 isolation check across validated manifest
+  // 8. Learn Standard #20 isolation check across validated manifest
   const s20 = scanStarterTrackStandard20(track)
   if (!s20.ok) {
     ctx.addIssue({
@@ -1320,10 +1386,11 @@ export function projectPublicStarterTrackPreview(
 }
 
 // ============================================================================
-// 10 Flagship Commercially-Cleared CC BY 4.0 Public Starter Tracks (`budds.track.v1`)
+// 10 Flagship Commercially-Cleared Public Starter Tracks (`budds.track.v1`)
 // ============================================================================
 
 const CC_BY_4_URL = 'https://creativecommons.org/licenses/by/4.0/' as const
+const PUBLIC_DOMAIN_MARK_URL = 'https://creativecommons.org/publicdomain/mark/1.0/' as const
 
 const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
   // 1. Computer Science Foundations
@@ -1332,49 +1399,49 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     slug: 'cs-foundations',
     catalogOrder: 1,
     title: 'Computer Science Foundations',
-    subtitle: 'Computation, discrete structures, data representation, and algorithmic complexity from open university texts.',
+    subtitle: 'Discrete structures, logic, proof by induction, core data structures, and algorithmic complexity from CC BY 4.0 texts.',
     discipline: 'computer_science',
-    summary: 'Build durable mental models for how computers represent information, execute instructions, organize data in memory, and scale algorithms from small inputs to large workloads.',
+    summary: 'Build durable computer science mental models by pairing Yuliya Lierler’s Discrete Mathematics in a Nutshell with Paul W. Bible & Lucas Moser’s An Open Guide to Data Structures and Algorithms.',
     learningOutcomes: [
-      'Trace binary representation, Boolean logic, and instruction execution across abstraction layers.',
-      'Select arrays, linked structures, hash tables, trees, and graphs based on operational complexity.',
-      'Reason about asymptotic growth and recursion trees using formal discrete definitions.',
-      'Explain how operating systems isolate processes, memory, and I/O resources.',
+      'Model problems formally using sets, functions, relations, propositional logic, and mathematical induction.',
+      'Select arrays, linked structures, hash tables, search trees, and graphs based on operational complexity.',
+      'Reason about asymptotic growth, recursion trees, and dynamic programming subproblems rigorously.',
+      'Prove loop invariants and partial correctness for foundational iterative and recursive algorithms.',
     ],
     estimatedWeeks: 8,
     weeklyMinutes: 240,
     minimumDayMinutes: 15,
     sources: [
       {
-        sourceAlias: 'src-openstax-intro-cs',
-        title: 'Introduction to Computer Science',
-        creator: 'Jean-Claude Franchitti et al.',
-        publisher: 'OpenStax, Rice University',
-        edition: '1st Edition (2024)',
-        canonicalUrl: 'https://openstax.org/details/books/introduction-computer-science',
-        publicLocator: 'Chapters 1-11: Computational Thinking, Architecture, Algorithms, Data Structures, and Systems',
+        sourceAlias: 'src-palni-open-dsa',
+        title: 'An Open Guide to Data Structures and Algorithms',
+        creator: 'Paul W. Bible and Lucas Moser',
+        publisher: 'PALNI Press',
+        edition: '1st Edition (2023)',
+        canonicalUrl: 'https://pressbooks.palni.org/anopenguidetodatastructuresandalgorithms/',
+        publicLocator: 'Chapters 1-12: Algorithms, Big-O Complexity, Recursion, Linked Lists, Stacks/Queues, Hash Tables, Trees, Dynamic Programming, and Graphs',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'Jean-Claude Franchitti et al., Introduction to Computer Science, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Structured by Budds into milestone objectives and prerequisite edges; full text remains at the canonical source pending live ingestion.',
+        attribution: 'Paul W. Bible and Lucas Moser, An Open Guide to Data Structures and Algorithms, PALNI Press, CC BY 4.0.',
+        copyrightNotice: 'Copyright Paul W. Bible and Lucas Moser (PALNI Press). Licensed under CC BY 4.0.',
+        modificationNotice: 'Structured by Budds into milestone objectives and prerequisite edges; full text remains at pressbooks.palni.org pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
       },
       {
-        sourceAlias: 'src-openstax-contemporary-math',
-        title: 'Contemporary Mathematics',
-        creator: 'Donna Kirk',
-        publisher: 'OpenStax, Rice University',
-        edition: '1st Edition (2023)',
-        canonicalUrl: 'https://openstax.org/details/books/contemporary-mathematics',
-        publicLocator: 'Chapters 1, 2, and 12: Sets, Logic, Counting, and Graph Theory',
+        sourceAlias: 'src-uno-discrete-math-cs',
+        title: 'Discrete Mathematics in a Nutshell or Theoretical Foundations of Computer Science',
+        creator: 'Yuliya Lierler',
+        publisher: 'University of Nebraska at Omaha (DigitalCommons@UNO)',
+        edition: '1st Edition (2024)',
+        canonicalUrl: 'https://digitalcommons.unomaha.edu/compscifacbooks/5/',
+        publicLocator: 'Chapters 1-7: Sets, Functions, Sequences, Propositional Logic, Induction, Relations, Graphs, and Program Correctness',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'Donna Kirk, Contemporary Mathematics, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Selected sets, logic, and graph chapters mapped into prerequisite study objectives by Budds; unmodified open source pending live ingestion.',
+        attribution: 'Yuliya Lierler, Discrete Mathematics in a Nutshell or Theoretical Foundations of Computer Science, University of Nebraska at Omaha, CC BY 4.0.',
+        copyrightNotice: 'Copyright Yuliya Lierler (University of Nebraska at Omaha). Licensed under CC BY 4.0.',
+        modificationNotice: 'Selected discrete structures, logic, induction, and program correctness chapters mapped into Budds objectives; unmodified open textbook pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -1384,8 +1451,8 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
       {
         key: 'representation-and-logic',
         order: 0,
-        title: 'Information Representation & Discrete Logic',
-        description: 'Connect binary encodings, truth tables, and set operations to how digital machines store and evaluate state.',
+        title: 'Discrete Structures, Sets & Propositional Logic',
+        description: 'Connect sets, functions, truth tables, and formal induction to how algorithms specify and preserve state.',
       },
       {
         key: 'algorithms-and-complexity',
@@ -1400,32 +1467,32 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         description: 'Choose linear, associative, hierarchical, and graph structures to match real access patterns.',
       },
       {
-        key: 'systems-and-execution',
+        key: 'dynamic-programming-and-correctness',
         order: 3,
-        title: 'Architecture & Operating System Abstraction',
-        description: 'Understand how hardware execution, memory hierarchy, and OS scheduling support modern software.',
+        title: 'Dynamic Programming & Algorithmic Correctness',
+        description: 'Formulate optimal substructure recurrences and verify loop invariants and partial correctness.',
       },
     ],
     objectives: [
       {
-        key: 'binary-data-encoding',
+        key: 'sets-functions-and-relations',
         milestoneKey: 'representation-and-logic',
         order: 0,
-        title: 'Binary Representation & Character Encodings',
-        capability: 'Convert unsigned integers, two-complement values, and Unicode text across binary and hexadecimal representations.',
+        title: 'Sets, Functions, Sequences & Relations',
+        capability: 'Model discrete domains with set operations, injective/bijective mappings, and equivalence relations.',
         estimatedMinutes: 45,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-intro-cs'],
+        sourceAliases: ['src-uno-discrete-math-cs'],
       },
       {
         key: 'sets-and-boolean-logic',
         milestoneKey: 'representation-and-logic',
         order: 1,
-        title: 'Sets, Propositional Logic & Truth Tables',
-        capability: 'Simplify compound logical expressions using De Morgan laws and verify equivalence with truth tables.',
+        title: 'Propositional Logic, Truth Tables & Induction',
+        capability: 'Simplify compound logical expressions using De Morgan laws and construct inductive correctness proofs.',
         estimatedMinutes: 50,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-contemporary-math', 'src-openstax-intro-cs'],
+        sourceAliases: ['src-uno-discrete-math-cs'],
       },
       {
         key: 'asymptotic-complexity',
@@ -1435,7 +1502,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Classify search and sorting procedures by worst-case time and auxiliary space complexity.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-cs'],
+        sourceAliases: ['src-palni-open-dsa'],
       },
       {
         key: 'recursion-and-divide-conquer',
@@ -1445,7 +1512,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Verify base cases, inductive progress, and call-stack depth for recursive divide-and-conquer algorithms.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-cs'],
+        sourceAliases: ['src-palni-open-dsa', 'src-uno-discrete-math-cs'],
       },
       {
         key: 'linear-and-hashed-structures',
@@ -1455,7 +1522,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Compare contiguous arrays, linked nodes, and hash tables under lookup, insertion, and collision workloads.',
         estimatedMinutes: 65,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-cs'],
+        sourceAliases: ['src-palni-open-dsa'],
       },
       {
         key: 'trees-and-graph-traversal',
@@ -1465,27 +1532,27 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Model relationships as directed or undirected graphs and trace breadth-first and depth-first traversals.',
         estimatedMinutes: 70,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-cs', 'src-openstax-contemporary-math'],
+        sourceAliases: ['src-palni-open-dsa', 'src-uno-discrete-math-cs'],
       },
       {
-        key: 'memory-hierarchy-and-processes',
-        milestoneKey: 'systems-and-execution',
+        key: 'dynamic-programming-and-invariants',
+        milestoneKey: 'dynamic-programming-and-correctness',
         order: 6,
-        title: 'CPU Execution Cycle, Memory Hierarchy & Processes',
-        capability: 'Explain how fetch-decode-execute, caches, virtual memory, and OS process scheduling interact.',
+        title: 'Dynamic Programming, Optimal Substructure & Loop Invariants',
+        capability: 'Eliminate overlapping recursive recomputation with memoization/tabulation and prove loop invariants.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-cs'],
+        sourceAliases: ['src-palni-open-dsa', 'src-uno-discrete-math-cs'],
       },
     ],
     prerequisiteEdges: [
-      { fromObjectiveKey: 'binary-data-encoding', toObjectiveKey: 'sets-and-boolean-logic' },
+      { fromObjectiveKey: 'sets-functions-and-relations', toObjectiveKey: 'sets-and-boolean-logic' },
       { fromObjectiveKey: 'sets-and-boolean-logic', toObjectiveKey: 'asymptotic-complexity' },
       { fromObjectiveKey: 'asymptotic-complexity', toObjectiveKey: 'recursion-and-divide-conquer' },
       { fromObjectiveKey: 'asymptotic-complexity', toObjectiveKey: 'linear-and-hashed-structures' },
       { fromObjectiveKey: 'recursion-and-divide-conquer', toObjectiveKey: 'trees-and-graph-traversal' },
       { fromObjectiveKey: 'linear-and-hashed-structures', toObjectiveKey: 'trees-and-graph-traversal' },
-      { fromObjectiveKey: 'binary-data-encoding', toObjectiveKey: 'memory-hierarchy-and-processes' },
+      { fromObjectiveKey: 'recursion-and-divide-conquer', toObjectiveKey: 'dynamic-programming-and-invariants' },
     ],
     publicDemonstration: {
       title: 'Why Hash Tables Outperform Linear Scans at Scale',
@@ -1507,7 +1574,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     title: 'Python Programming',
     subtitle: 'Idiomatic Python from expressions and control flow to data structures, functions, classes, and file I/O.',
     discipline: 'computer_science',
-    summary: 'Learn to write clear, testable Python programs using OpenStax Introduction to Python Programming, moving deliberately from control flow and functions into collections, object design, and structured debugging.',
+    summary: 'Learn to write clear, testable Python programs using Joakim Sundnes’s CC BY 4.0 Introduction to Scientific Programming with Python, moving deliberately from control flow and functions into collections, object design, and structured error handling.',
     learningOutcomes: [
       'Write clean Python functions using explicit parameters, return values, and lexical scope rules.',
       'Choose lists, tuples, dictionaries, and sets appropriately while avoiding aliasing bugs.',
@@ -1519,18 +1586,18 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     minimumDayMinutes: 15,
     sources: [
       {
-        sourceAlias: 'src-openstax-intro-python',
-        title: 'Introduction to Python Programming',
-        creator: 'Udayan Das, Aubrey Lawson, Chris Mayfield, and Narges Norouzi',
-        publisher: 'OpenStax, Rice University',
-        edition: '1st Edition (2024)',
-        canonicalUrl: 'https://openstax.org/details/books/introduction-python-programming',
-        publicLocator: 'Chapters 1-14: Expressions, Control Flow, Functions, Collections, Classes, Recursion, and Files',
+        sourceAlias: 'src-springer-sundnes-python',
+        title: 'Introduction to Scientific Programming with Python',
+        creator: 'Joakim Sundnes',
+        publisher: 'Springer (Simula SpringerBriefs on Computing)',
+        edition: '1st Edition (2020)',
+        canonicalUrl: 'https://link.springer.com/book/10.1007/978-3-030-50356-7',
+        publicLocator: 'Chapters 1-8: Computing with Formulas, Loops and Lists, Functions and Branching, User Input and Error Handling, Dictionaries and Strings, Files, and Classes',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'Udayan Das, Aubrey Lawson, Chris Mayfield, and Narges Norouzi, Introduction to Python Programming, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Mapped into Budds study milestones and prerequisite links; canonical text stays unmodified at OpenStax pending live ingestion.',
+        attribution: 'Joakim Sundnes, Introduction to Scientific Programming with Python, Springer (Simula SpringerBriefs on Computing, 2020), CC BY 4.0.',
+        copyrightNotice: 'Copyright Joakim Sundnes (published open access by Springer). Licensed under CC BY 4.0.',
+        modificationNotice: 'Mapped into Budds study milestones and prerequisite links; canonical text stays unmodified at link.springer.com pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -1565,7 +1632,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Predict object references, numeric conversions, and operator precedence in Python expressions.',
         estimatedMinutes: 40,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'branching-and-loops',
@@ -1575,7 +1642,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Construct clear if/elif branches and bounded for/while loops without off-by-one defects.',
         estimatedMinutes: 50,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'functions-and-scope',
@@ -1585,7 +1652,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Design modular functions with clean input/output contracts and avoid mutable default traps.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'lists-tuples-and-aliasing',
@@ -1595,7 +1662,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Distinguish shallow copies from shared list references and use slicing cleanly.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'dictionaries-and-sets',
@@ -1605,7 +1672,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Index, group, and deduplicate records using dictionaries and sets in linear time.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'classes-and-encapsulation',
@@ -1615,7 +1682,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Define classes with explicit __init__ invariants and clean string representations.',
         estimatedMinutes: 65,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
       {
         key: 'files-exceptions-and-modules',
@@ -1625,7 +1692,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Read and write UTF-8 files using context managers while handling malformed input exceptions explicitly.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-python'],
+        sourceAliases: ['src-springer-sundnes-python'],
       },
     ],
     prerequisiteEdges: [
@@ -1949,7 +2016,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     title: 'Principles of Economics',
     subtitle: 'Scarcity, supply and demand, elasticity, market structures, GDP, inflation, and macroeconomic policy.',
     discipline: 'economics',
-    summary: 'Develop rigorous economic intuition across microeconomics and macroeconomics using OpenStax Principles of Economics 3e, connecting individual incentives to market outcomes and national accounts.',
+    summary: 'Develop rigorous economic intuition across microeconomics and macroeconomics by pairing Richard Friberg’s Microeconomics: An Open Introduction with Kenny Christianson’s Introduction to Macroeconomics.',
     learningOutcomes: [
       'Apply opportunity cost, marginal analysis, and comparative advantage to allocation decisions.',
       'Predict equilibrium price and quantity shifts from demand, supply, and price-control shocks.',
@@ -1961,18 +2028,35 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     minimumDayMinutes: 15,
     sources: [
       {
-        sourceAlias: 'src-openstax-principles-economics-3e',
-        title: 'Principles of Economics 3e',
-        creator: 'David Shapiro, Daniel MacDonald, and Steven A. Greenlaw',
-        publisher: 'OpenStax, Rice University',
-        edition: '3rd Edition (2022)',
-        canonicalUrl: 'https://openstax.org/details/books/principles-economics-3e',
-        publicLocator: 'Chapters 1-33: Microeconomics, Market Structures, Externalities, National Accounts, and Monetary/Fiscal Policy',
+        sourceAlias: 'src-friberg-microeconomics-open',
+        title: 'Microeconomics: An Open Introduction',
+        creator: 'Richard Friberg',
+        publisher: 'Routledge (Taylor & Francis)',
+        edition: '1st Edition (2025)',
+        canonicalUrl: 'https://www.taylorfrancis.com/books/oa-mono/10.4324/9781003623854/microeconomics-richard-friberg',
+        publicLocator: 'Chapters on Supply and Demand, Elasticity, Production Costs, Competition, Market Power, and Externalities',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'David Shapiro, Daniel MacDonald, and Steven A. Greenlaw, Principles of Economics 3e, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Mapped into milestone objectives and prerequisite sequencing by Budds; original open textbook stays unmodified at OpenStax pending live ingestion.',
+        attribution: 'Richard Friberg, Microeconomics: An Open Introduction, Routledge (Taylor & Francis, 2025), CC BY 4.0.',
+        copyrightNotice: 'Copyright Richard Friberg (published open access by Routledge / Taylor & Francis). Licensed under CC BY 4.0.',
+        modificationNotice: 'Mapped into microeconomics milestones and prerequisite sequencing by Budds; original open textbook stays unmodified at taylorfrancis.com pending live ingestion.',
+        licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
+        rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
+        verificationStatus: 'pending_live_ingestion',
+      },
+      {
+        sourceAlias: 'src-christianson-intro-macroeconomics',
+        title: 'Introduction to Macroeconomics',
+        creator: 'Kenny Christianson',
+        publisher: 'Binghamton University (The Open Repository @ Binghamton)',
+        edition: 'Open Edition (2022)',
+        canonicalUrl: 'https://orb.binghamton.edu/economics_fac/13/',
+        publicLocator: 'Chapters on Scarcity, Supply and Demand, Real GDP, Inflation, Unemployment, Aggregate Demand/Supply, and Monetary/Fiscal Policy',
+        licenseId: 'CC-BY-4.0',
+        licenseUrl: CC_BY_4_URL,
+        attribution: 'Kenny Christianson, Introduction to Macroeconomics, Binghamton University (The ORB, 2022), CC BY 4.0.',
+        copyrightNotice: 'Copyright Kenny Christianson (Binghamton University). Licensed under CC BY 4.0.',
+        modificationNotice: 'Mapped into macroeconomics milestones and prerequisite sequencing by Budds; original open textbook stays unmodified at orb.binghamton.edu pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -2007,7 +2091,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Distinguish sunk costs from marginal trade-offs using production possibilities frontiers.',
         estimatedMinutes: 45,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-christianson-intro-macroeconomics', 'src-friberg-microeconomics-open'],
       },
       {
         key: 'supply-demand-and-equilibrium',
@@ -2017,7 +2101,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Separate movements along a curve from curve shifts and predict shortages or surpluses under ceilings and floors.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-friberg-microeconomics-open', 'src-christianson-intro-macroeconomics'],
       },
       {
         key: 'elasticity-and-tax-incidence',
@@ -2027,7 +2111,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Compute midpoint price elasticity and explain how relative elasticities split tax burdens between buyers and sellers.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-friberg-microeconomics-open'],
       },
       {
         key: 'costs-and-market-structures',
@@ -2037,7 +2121,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Contrast marginal cost pricing in competitive markets against output restriction and deadweight loss under monopoly.',
         estimatedMinutes: 65,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-friberg-microeconomics-open'],
       },
       {
         key: 'externalities-and-public-goods',
@@ -2047,7 +2131,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Identify private vs. social costs and evaluate Pigouvian taxes, subsidies, and property-rights remedies.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-friberg-microeconomics-open'],
       },
       {
         key: 'gdp-inflation-and-unemployment',
@@ -2057,7 +2141,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Differentiate nominal vs. real GDP, CPI inflation, and frictional, structural, and cyclical unemployment.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-christianson-intro-macroeconomics'],
       },
       {
         key: 'monetary-and-fiscal-policy',
@@ -2067,7 +2151,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Trace how interest-rate adjustments and fiscal deficits influence output, inflation, and investment over time.',
         estimatedMinutes: 65,
         depth: 'working',
-        sourceAliases: ['src-openstax-principles-economics-3e'],
+        sourceAliases: ['src-christianson-intro-macroeconomics'],
       },
     ],
     prerequisiteEdges: [
@@ -2098,7 +2182,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     title: 'Introductory Statistics & Probability',
     subtitle: 'Data distributions, probability rules, sampling variability, confidence intervals, hypothesis testing, and regression.',
     discipline: 'data_and_math',
-    summary: 'Build statistical literacy you can trust in real analysis using OpenStax Introductory Statistics 2e, emphasizing sampling variability, honest interpretation of uncertainty, and linear modeling.',
+    summary: 'Build statistical literacy you can trust in real analysis using David M. Lane’s Public Domain Online Statistics Education, emphasizing sampling variability, honest interpretation of uncertainty, and linear modeling.',
     learningOutcomes: [
       'Summarize distributions with center, spread, and shape while spotting outliers and sampling bias.',
       'Compute conditional probabilities, Bayes updates, and binomial or normal probabilities accurately.',
@@ -2110,18 +2194,18 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     minimumDayMinutes: 15,
     sources: [
       {
-        sourceAlias: 'src-openstax-intro-statistics-2e',
-        title: 'Introductory Statistics 2e',
-        creator: 'Barbara Illowsky and Susan Dean',
-        publisher: 'OpenStax, Rice University',
-        edition: '2nd Edition (2023)',
-        canonicalUrl: 'https://openstax.org/details/books/introductory-statistics-2e',
-        publicLocator: 'Chapters 1-12: Sampling, Descriptive Statistics, Probability, Normal/CLT, Confidence Intervals, Hypothesis Testing, and Regression',
-        licenseId: 'CC-BY-4.0',
-        licenseUrl: CC_BY_4_URL,
-        attribution: 'Barbara Illowsky and Susan Dean, Introductory Statistics 2e, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Structured by Budds into milestone objectives and prerequisite DAG links; canonical textbook remains at OpenStax pending live ingestion.',
+        sourceAlias: 'src-lane-online-statistics-education',
+        title: 'Online Statistics Education: A Multimedia Course of Study',
+        creator: 'David M. Lane et al.',
+        publisher: 'OnlineStatBook Project (Rice University)',
+        edition: '2nd Edition (Open Living Edition)',
+        canonicalUrl: 'https://onlinestatbook.com/',
+        publicLocator: 'Chapters 1-14: Research Design, Summarizing Distributions, Probability, Normal/Sampling Distributions, Estimation, Hypothesis Testing, and Regression',
+        licenseId: 'Public-Domain',
+        licenseUrl: PUBLIC_DOMAIN_MARK_URL,
+        attribution: 'David M. Lane et al., Online Statistics Education: A Multimedia Course of Study (onlinestatbook.com), Rice University, Public Domain.',
+        copyrightNotice: 'Released into the Public Domain by the OnlineStatBook project (free to copy and reproduce without limitation).',
+        modificationNotice: 'Structured by Budds into milestone objectives and prerequisite DAG links; canonical public-domain text remains at onlinestatbook.com pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -2156,7 +2240,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Identify selection bias, confounding variables, and when causal claims are warranted.',
         estimatedMinutes: 45,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'center-spread-and-shape',
@@ -2166,7 +2250,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Choose robust vs. mean-based summaries based on skew and outliers in empirical distributions.',
         estimatedMinutes: 50,
         depth: 'foundational',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'conditional-probability-and-bayes',
@@ -2176,7 +2260,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Compute posterior probabilities from base rates and test sensitivity without base-rate neglect.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'normal-distribution-and-clt',
@@ -2186,7 +2270,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Explain how sample size reduces standard error of the sample mean under the Central Limit Theorem.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'confidence-intervals-and-margin-of-error',
@@ -2196,7 +2280,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Construct and interpret confidence intervals for means and proportions without probability misstatements.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'hypothesis-testing-and-errors',
@@ -2206,7 +2290,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Formulate null and alternative hypotheses, interpret p-values accurately, and balance error trade-offs.',
         estimatedMinutes: 65,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
       {
         key: 'correlation-and-linear-regression',
@@ -2216,7 +2300,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Interpret slope, R-squared, and residual patterns while guarding against extrapolation.',
         estimatedMinutes: 60,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-statistics-2e'],
+        sourceAliases: ['src-lane-online-statistics-education'],
       },
     ],
     prerequisiteEdges: [
@@ -2397,7 +2481,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     title: 'Technical Writing for Engineers',
     subtitle: 'Clear prose, audience scoping, RFCs, API documentation, structural editing, and evidence-backed arguments.',
     discipline: 'communication_and_reasoning',
-    summary: 'Sharpen engineering clarity across design docs, API references, and technical reports by combining Google Developers Technical Writing Courses with OpenStax Writing Guide with Handbook.',
+    summary: 'Sharpen engineering clarity across design docs, API references, and technical reports by combining Google Developers Technical Writing Courses with BCcampus Technical Writing Essentials.',
     learningOutcomes: [
       'Eliminate ambiguity, passive-voice fog, and bloated phrasing in technical sentences.',
       'Scope documentation to a concrete reader persona with explicit prerequisites and non-goals.',
@@ -2426,18 +2510,18 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         verificationStatus: 'pending_live_ingestion',
       },
       {
-        sourceAlias: 'src-openstax-writing-guide',
-        title: 'Writing Guide with Handbook',
-        creator: 'Michelle Bachelor Robinson, Maria Jerskey, and Toby Fulwiler',
-        publisher: 'OpenStax, Rice University',
-        edition: '1st Edition (2021)',
-        canonicalUrl: 'https://openstax.org/details/books/writing-guide',
-        publicLocator: 'Chapters on Rhetorical Audience, Argument Structure, Evidence Integration, and Revision',
+        sourceAlias: 'src-bccampus-technical-writing-essentials',
+        title: 'Technical Writing Essentials: Introduction to Professional Communications in the Technical Fields',
+        creator: 'Suzan Last, with Candice Neveu and Monika Smith',
+        publisher: 'University of Victoria / BCcampus Open Education',
+        edition: '1st Edition (2019)',
+        canonicalUrl: 'https://pressbooks.bccampus.ca/technicalwriting/',
+        publicLocator: 'Chapters 1-3 and 7 (CC BY 4.0 text): Audience Analysis, Professional Style, Document Design, Proposals, and Technical Reports',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'Michelle Bachelor Robinson, Maria Jerskey, and Toby Fulwiler, Writing Guide with Handbook, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Selected rhetorical structure and revision chapters linked into Budds milestones; unmodified open source pending live ingestion.',
+        attribution: 'Suzan Last, with Candice Neveu and Monika Smith, Technical Writing Essentials, University of Victoria / BCcampus Open Education, CC BY 4.0.',
+        copyrightNotice: 'Copyright Suzan Last (University of Victoria / BCcampus). Textbook prose licensed under CC BY 4.0.',
+        modificationNotice: 'Selected audience analysis, document design, and technical proposal text chapters linked into Budds milestones; unmodified open textbook pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -2502,7 +2586,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Define target reader knowledge, explicit scope boundaries, and progressive disclosure for a document.',
         estimatedMinutes: 50,
         depth: 'working',
-        sourceAliases: ['src-google-technical-writing', 'src-openstax-writing-guide'],
+        sourceAliases: ['src-google-technical-writing', 'src-bccampus-technical-writing-essentials'],
       },
       {
         key: 'evidence-and-tradeoff-arguments',
@@ -2512,7 +2596,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Present architectural alternatives, constraints, and cited evidence clearly without hand-waving.',
         estimatedMinutes: 55,
         depth: 'working',
-        sourceAliases: ['src-openstax-writing-guide', 'src-google-technical-writing'],
+        sourceAliases: ['src-bccampus-technical-writing-essentials', 'src-google-technical-writing'],
       },
       {
         key: 'multi-pass-self-editing',
@@ -2522,7 +2606,7 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Audit a draft across audience fit, structural flow, and sentence conciseness in separate revision passes.',
         estimatedMinutes: 50,
         depth: 'working',
-        sourceAliases: ['src-google-technical-writing', 'src-openstax-writing-guide'],
+        sourceAliases: ['src-google-technical-writing', 'src-bccampus-technical-writing-essentials'],
       },
     ],
     prerequisiteEdges: [
@@ -2552,12 +2636,12 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
     title: 'Critical Thinking & Formal Logic',
     subtitle: 'Argument reconstruction, validity vs. soundness, truth-functional logic, natural deduction, and informal fallacies.',
     discipline: 'communication_and_reasoning',
-    summary: 'Train disciplined analytical reasoning using the Open Logic Project’s forall x: Calgary alongside OpenStax Introduction to Philosophy, bridging everyday argument evaluation and formal proof.',
+    summary: 'Train disciplined analytical reasoning using the Open Logic Project’s forall x: Calgary alongside Rebus Community’s Introduction to Philosophy: Logic, bridging everyday argument evaluation and formal proof.',
     learningOutcomes: [
       'Reconstruct implicit premises and distinguish deductive validity, soundness, and inductive strength.',
       'Translate natural-language claims into truth-functional logic and test validity via truth tables.',
       'Construct clean natural-deduction proofs and countermodels in propositional and first-order logic.',
-      'Diagnose informal fallacies, cognitive biases, and evidence gaps in persuasive arguments.',
+      'Diagnose informal fallacies, necessary vs. sufficient confusions, and evidence gaps in persuasive arguments.',
     ],
     estimatedWeeks: 7,
     weeklyMinutes: 180,
@@ -2581,18 +2665,18 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         verificationStatus: 'pending_live_ingestion',
       },
       {
-        sourceAlias: 'src-openstax-intro-philosophy',
-        title: 'Introduction to Philosophy',
-        creator: 'Nathan Smith et al.',
-        publisher: 'OpenStax, Rice University',
-        edition: '1st Edition (2022)',
-        canonicalUrl: 'https://openstax.org/details/books/introduction-philosophy',
-        publicLocator: 'Chapter 2 and Chapter 5: Critical Thinking, Cognitive Biases, Logic, and Informal Fallacies',
+        sourceAlias: 'src-rebus-intro-phil-logic',
+        title: 'Introduction to Philosophy: Logic',
+        creator: 'Benjamin Martin (Ed.), Christina Hendricks (Series Ed.), Bahram Assadian, Matthew Knachel, Cassiano Terra Rodrigues, Michael Shaffer, and Nathan Smith',
+        publisher: 'Rebus Community',
+        edition: '1st Edition (2020)',
+        canonicalUrl: 'https://press.rebus.community/intro-to-phil-logic/',
+        publicLocator: 'Chapters 1-5: What is Logic, Evaluating Arguments, Formal Logic in Philosophy, Informal Fallacies, and Necessary and Sufficient Conditions',
         licenseId: 'CC-BY-4.0',
         licenseUrl: CC_BY_4_URL,
-        attribution: 'Nathan Smith et al., Introduction to Philosophy, OpenStax (Rice University), CC BY 4.0.',
-        copyrightNotice: 'Copyright Rice University (OpenStax). Licensed under CC BY 4.0.',
-        modificationNotice: 'Critical thinking and informal fallacy chapters mapped into Budds objectives; unmodified open textbook stays at OpenStax pending live ingestion.',
+        attribution: 'Benjamin Martin (Ed.) and Christina Hendricks (Series Ed.), Introduction to Philosophy: Logic, Rebus Community (2020), CC BY 4.0.',
+        copyrightNotice: 'Copyright Rebus Community contributors. Licensed under CC BY 4.0.',
+        modificationNotice: 'Argument evaluation, informal fallacy, and necessary/sufficient condition chapters mapped into Budds objectives; unmodified open textbook stays at press.rebus.community pending live ingestion.',
         licenseEvidenceDigest: STARTER_TRACK_PENDING_LICENSE_EVIDENCE_DIGEST,
         rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
         verificationStatus: 'pending_live_ingestion',
@@ -2627,17 +2711,17 @@ const RAW_FLAGSHIP_STARTER_TRACKS: readonly StarterTrackManifest[] = [
         capability: 'Distinguish valid-but-unsound arguments from invalid arguments with true premises and true conclusions.',
         estimatedMinutes: 45,
         depth: 'foundational',
-        sourceAliases: ['src-forallx-calgary', 'src-openstax-intro-philosophy'],
+        sourceAliases: ['src-forallx-calgary', 'src-rebus-intro-phil-logic'],
       },
       {
         key: 'informal-fallacies-and-biases',
         milestoneKey: 'arguments-and-informal-reasoning',
         order: 1,
-        title: 'Informal Fallacies, Steelmanning & Cognitive Biases',
-        capability: 'Diagnose straw-man, equivocation, false-dilemma, and confirmation-bias errors in real prose.',
+        title: 'Informal Fallacies, Steelmanning & Necessary/Sufficient Conditions',
+        capability: 'Diagnose straw-man, equivocation, false-dilemma, and necessary-vs-sufficient reasoning errors in real prose.',
         estimatedMinutes: 50,
         depth: 'working',
-        sourceAliases: ['src-openstax-intro-philosophy'],
+        sourceAliases: ['src-rebus-intro-phil-logic'],
       },
       {
         key: 'tfl-symbolization-and-conditionals',
