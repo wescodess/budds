@@ -936,4 +936,64 @@ describe('5. Ungraded output, Learn Standard #20 isolation, ADR-0009 provenance 
       expect(assertWasmSandboxStandard20Clean(suppressed)).toBeUndefined()
     }
   })
+
+  test('Stage 0 regressions: rejects non-ASCII CSP whitespace, port :0, non-loopback cross-port with allowLoopbackDev, backtick/split-field #20 literals, and accepts legal 200x24 tables', () => {
+    // 1. Non-ASCII whitespace in CSP headers must fail closed (W3C CSP3 ASCII tokenization)
+    const nbspCsp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src\u00A0'none'`
+    const lineSepCsp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval';\u2028connect-src 'none'`
+    const ideographicSpaceCsp = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src\u3000'none'`
+    expect(() => validateWasmSandboxCsp(nbspCsp, { target: 'worker' })).toThrow(/printable ASCII/i)
+    expect(() => validateWasmSandboxCsp(lineSepCsp, { target: 'worker' })).toThrow(/printable ASCII/i)
+    expect(() => validateWasmSandboxCsp(ideographicSpaceCsp, { target: 'worker' })).toThrow(/printable ASCII/i)
+
+    // 2. Legal max-size 200x24 structured table passes verifySandboxMessageEnvelope
+    const maxCols = Array.from({ length: WASM_SANDBOX_LIMITS.maxTableColumns }, (_, idx) => `c${idx}`)
+    const maxRows = Array.from({ length: WASM_SANDBOX_LIMITS.maxTableRows }, (_, r) =>
+      Array.from({ length: WASM_SANDBOX_LIMITS.maxTableColumns }, (_, c) => (r + c) % 9),
+    )
+    const maxTableEnvelope = buildSafeWasmExecutionResult({
+      runId: 'run-max-table-200x24',
+      channelToken: 'tok_max_table_verification_0123456789',
+      status: 'completed',
+      stdout: '',
+      stderr: '',
+      tables: [{ name: 'grid', columns: maxCols, rows: maxRows }],
+      elapsedMs: 120,
+    })
+    const verifiedMaxTable = verifySandboxMessageEnvelope({
+      eventOrigin: VALID_SANDBOX_ORIGIN,
+      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      expectedRunId: 'run-max-table-200x24',
+      expectedChannelToken: 'tok_max_table_verification_0123456789',
+      payload: maxTableEnvelope,
+    })
+    expect(verifiedMaxTable.type).toBe('execution_result')
+    if (verifiedMaxTable.type === 'execution_result') {
+      expect(verifiedMaxTable.tables[0]!.rows).toHaveLength(200)
+      expect(verifiedMaxTable.tables[0]!.columns).toHaveLength(24)
+    }
+
+    // 3. Invalid port :0 rejected in both production and loopback dev
+    expect(() => validateWasmSandboxOrigin('https://budds.app:0', 'appOrigin')).toThrow(/between 1 and 65535/i)
+    expect(() => validateWasmSandboxOrigin('http://localhost:0', 'sandboxOrigin', { allowLoopbackDev: true })).toThrow(/between 1 and 65535/i)
+    expect(() => validateWasmSandboxOrigin('http://127.0.0.1:0', 'sandboxOrigin', { allowLoopbackDev: true })).toThrow(/between 1 and 65535/i)
+
+    // 4. Same-hostname cross-port HTTPS still rejected even when allowLoopbackDev: true
+    expect(() => validateWasmSandboxOrigins({
+      appOrigin: 'https://budds.app',
+      sandboxOrigin: 'https://budds.app:8443',
+      allowLoopbackDev: true,
+    })).toThrow(/distinct hostname/i)
+
+    // 5. Backtick template literals and split-across-field structured literals rejected by #20 guard
+    const backtickViolations = validateWasmSandboxStandard20({
+      starterCode: 'const cfg = { criteria: `must mention eigenvalues` }',
+    })
+    expect(backtickViolations.length).toBeGreaterThan(0)
+    const splitFieldViolations = validateWasmSandboxStandard20({
+      summary: 'Review these criteria',
+      prompt: ': ["must cite natural frequencies"]',
+    })
+    expect(splitFieldViolations.length).toBeGreaterThan(0)
+  })
 })

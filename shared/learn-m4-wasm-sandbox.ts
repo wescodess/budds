@@ -135,7 +135,7 @@ export const WASM_SANDBOX_LIMITS = Object.freeze({
   maxEnvelopeBytes: 65_536,
   minEnvelopeBytesCap: 256,
   maxEnvelopeDepth: 12,
-  maxEnvelopeWalkNodes: 4_096,
+  maxEnvelopeWalkNodes: 32_768,
   maxFaultsBeforeWorkerRecycle: 1,
   maxRunsPerWorkerDefault: 1,
   maxRunsPerWorkerCeiling: 1,
@@ -529,6 +529,16 @@ export function validateWasmSandboxOrigin(
     throw new LearnInputValidationError(`${label} scheme "${protocol}" is prohibited; HTTPS is required`)
   }
 
+  // Reject invalid port 0 in both production and loopback dev origins.
+  if (parsed.port !== '') {
+    const portNumber = Number(parsed.port)
+    if (!Number.isSafeInteger(portNumber) || portNumber < 1 || portNumber > 65_535) {
+      throw new LearnInputValidationError(
+        `${label} port "${parsed.port}" must be an integer between 1 and 65535`,
+      )
+    }
+  }
+
   // Enforce exact canonical serialization (rejects redundant default ports like `:443` / `:80`,
   // empty trailing `:`, or punycode/IP normalization mismatches).
   if (rawOrigin.toLowerCase() !== parsed.origin.toLowerCase()) {
@@ -575,16 +585,16 @@ export function validateWasmSandboxOrigins(input: unknown): ValidatedWasmSandbox
     )
   }
 
-  // RFC 6265 cookies are host-scoped (not port-scoped). Outside explicit loopback dev,
-  // require distinct hostnames so production origins cannot share cookies across ports.
-  if (!allowLoopbackDev) {
-    const appHost = new URL(appOrigin).hostname.toLowerCase()
-    const sandboxHost = new URL(sandboxOrigin).hostname.toLowerCase()
-    if (appHost === sandboxHost) {
-      throw new LearnInputValidationError(
-        `WASM sandbox must use a distinct hostname from appOrigin ("${appHost}") in production to prevent cross-port cookie sharing`,
-      )
-    }
+  // RFC 6265 cookies are host-scoped (not port-scoped). Outside explicit loopback dev
+  // with both origins on loopback hosts, require distinct hostnames so non-loopback
+  // origins cannot share cookies across ports.
+  const appHost = new URL(appOrigin).hostname.toLowerCase()
+  const sandboxHost = new URL(sandboxOrigin).hostname.toLowerCase()
+  const bothLoopbackDevHosts = allowLoopbackDev && isLoopbackDevHost(appHost) && isLoopbackDevHost(sandboxHost)
+  if (!bothLoopbackDevHosts && appHost === sandboxHost) {
+    throw new LearnInputValidationError(
+      `WASM sandbox must use a distinct hostname from appOrigin ("${appHost}") to prevent cross-port cookie sharing`,
+    )
   }
 
   const iframePolicy = validateWasmSandboxIframePolicy(
@@ -746,6 +756,9 @@ export function validateWasmSandboxCsp(
   if (hasUnpairedSurrogate(cspHeader) || PROHIBITED_CONTROL_OR_FORMAT_RE.test(cspHeader)) {
     throw new LearnInputValidationError('CSP header contains prohibited control, CR/LF, format, or surrogate characters')
   }
+  if (!/^[\x20-\x7E]+$/.test(cspHeader)) {
+    throw new LearnInputValidationError('CSP header must contain printable ASCII characters only (no non-ASCII whitespace or octets)')
+  }
   if (cspHeader.includes(',')) {
     throw new LearnInputValidationError('CSP header must represent a single policy (no comma-delimited multi-policy headers)')
   }
@@ -765,7 +778,7 @@ export function validateWasmSandboxCsp(
     if (clean.length === 0) {
       throw new LearnInputValidationError('CSP header contains an empty directive segment')
     }
-    const parts = clean.split(/\s+/u)
+    const parts = clean.split(/ +/)
     const rawName = parts[0]!
     const directiveName = rawName.toLowerCase()
     const rawValues = parts.slice(1)
@@ -1168,7 +1181,7 @@ export type WasmSeedFixture = z.infer<typeof wasmSeedFixtureSchema>
 // Detects structured code literals like `{ criteria: ["..."] }`, `weights: [100]`,
 // or `tolerances: 0.05` inside starter code / seed fixtures while allowing benign
 // educational comments like `Filter rows by criteria: age > 20`.
-const CODE_LITERAL_AMBIGUOUS_KEY_RE = /\b(criteria|weights|tolerances)\s*:\s*(?:\[|\{|["']|-?\d+(?:\.\d+)?\b|true\b|false\b)/giu
+const CODE_LITERAL_AMBIGUOUS_KEY_RE = /\b(criteria|weights|tolerances)\s*:\s*(?:\[|\{|["'`]|-?\d+(?:\.\d+)?\b|true\b|false\b)/giu
 
 function collectStringsForCombinedScan(
   value: unknown,
@@ -1253,6 +1266,25 @@ export function validateWasmSandboxStandard20(
           path: '$<combined>',
         })
       }
+    }
+
+    const sanitizedJoined = joinedWithSpace.replace(/\p{Cf}/gu, '')
+    CODE_LITERAL_AMBIGUOUS_KEY_RE.lastIndex = 0
+    let combinedMatch: RegExpExecArray | null = CODE_LITERAL_AMBIGUOUS_KEY_RE.exec(sanitizedJoined)
+    while (combinedMatch !== null) {
+      const matchedKey = combinedMatch[1]!
+      const alreadyReported = violations.some(
+        existing => existing.kind === 'forbidden_embedded_key' && existing.key === matchedKey,
+      )
+      if (!alreadyReported) {
+        violations.push({
+          path: '$<combined>',
+          kind: 'forbidden_embedded_key',
+          key: matchedKey,
+          detail: `Forbidden Learn #20 structured code literal "${matchedKey}:" detected across combined fields`,
+        })
+      }
+      combinedMatch = CODE_LITERAL_AMBIGUOUS_KEY_RE.exec(sanitizedJoined)
     }
   }
 
