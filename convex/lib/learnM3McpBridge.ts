@@ -622,6 +622,7 @@ export async function handleM3McpBridgeHttpRequest(
       || rawMessage.includes('LearnAccessError')
       || rawMessage.includes('Learn V2 access denied')
       || rawMessage.includes('Resource not found or access denied')
+      || rawMessage.includes('Harness resource access denied')
     ) {
       return noStoreJsonResponse(403, {
         error: 'access_denied',

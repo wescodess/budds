@@ -2326,4 +2326,125 @@ describe('M3 PR 3: 8 Canonical budds.harness-mcp.v1 Domain Tool Adapters & Authe
       expect(await errRes.json()).toMatchObject({ error: testCase.expectedError })
     }
   })
+
+  test('Stage 0 re-check: enforces held-out #20 isolation even when publicAuthority fails and bounds mid-week reflow against next-week occupied sessions', async () => {
+    const t = convexTest(schema, modules)
+    const fx = await seedLearningWorld(t, USER_A, { missedSession: true })
+    const grant = await issueAccessTokenDigest(t, USER_A, 'claude')
+
+    // 1. Canonically withdraw the pinned web snapshot so publicAuthority.ok === false,
+    //    while sessionContentBlocks contains a held-out block overlapping priorDraft.
+    const heldOutSecretPhrase = 'Compute exact Bayesian posterior calibration under conjugate prior shift'
+    const webReprKey = (await sourceRepresentationRightsKey(fx.webSourceUrl))!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(fx.contentId, {
+        publicSourceSnapshotIds: [fx.webSnapshotId],
+        publicSourceAuditStatus: 'web_tracked',
+      })
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: webReprKey,
+        normalizedPathKey: 'authority',
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsWithdrawnAt: BASE_TIME + 1_000,
+        rightsRevision: 2,
+        observationVersion: 2,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        verifiedAt: BASE_TIME + 1_000,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: fx.userId,
+        sessionContentId: fx.contentId,
+        order: 99,
+        kind: 'guide',
+        caseRole: 'independent_application_b',
+        surfaceRole: 'retrieval_guide',
+        releaseBoundary: 'immediate',
+        provenanceTier: 'T2_illustrative_synthesis',
+        content: heldOutSecretPhrase,
+      })
+      await ctx.db.insert('learnSessionWorkingState', {
+        storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+        userId: fx.userId,
+        studySessionId: fx.guidedSessionId,
+        learningVoidId: fx.primaryVoidId,
+        phase: 'guided_practice',
+        resumePhase: 'guided_practice',
+        draftText: `My notes mention ${heldOutSecretPhrase} verbatim`,
+        draftRevision: 1,
+        activeStudySeconds: 90,
+        activeStudyMinutes: 2,
+        hintTierUsed: 0,
+        assistedHelpUsed: false,
+        timerState: 'running',
+        lastSavedAt: BASE_TIME,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    })
+
+    const ctxRes = await callMcpToolViaBridge(t, grant.tokenDigest, 'budds_get_session_context', {
+      studySessionId: encodeM3ExternalId(String(fx.guidedSessionId)),
+      includePriorDraft: true,
+    }, 501)
+    expect(ctxRes.status).toBe(200)
+    // Must never leak the held-out prompt even when sessionContent failed live canonical withdrawal!
+    expect(JSON.stringify(ctxRes.body)).not.toContain(heldOutSecretPhrase)
+
+    // 2. Mid-week Wednesday reflow (2026-12-16) with a next-week Monday (2026-12-21) occupied session
+    //    in [weekEndMs, now + 7d): reflow must load next-week occupied intervals and never overlap them.
+    const wednesdayNow = Date.parse('2026-12-16T18:00:00Z')
+    const nextMondaySlotStart = Date.parse('2026-12-21T14:00:00Z')
+    const nextMondaySlotEnd = Date.parse('2026-12-21T15:00:00Z')
+    await t.run(async (ctx) => {
+      const budgets = await ctx.db
+        .query('learnWeeklyAvailabilityBudgets')
+        .collect()
+      for (const b of budgets) {
+        await ctx.db.patch(b._id, {
+          weeklyMinutesBudget: 60,
+          availabilityWindows: [{ dayOfWeek: 1, startMinutes: 14 * 60, endMinutes: 15 * 60 }],
+        })
+      }
+      const existingGuided = await ctx.db.get(fx.guidedSessionId)
+      const { _id: _omitId, _creationTime: _omitTime, ...baseSession } = existingGuided!
+      await ctx.db.insert('studySessions', {
+        ...baseSession,
+        status: 'planned',
+        scheduledStartAt: nextMondaySlotStart,
+        scheduledEndAt: nextMondaySlotEnd,
+        revision: 1,
+      })
+    })
+
+    vi.useFakeTimers()
+    vi.setSystemTime(wednesdayNow)
+    try {
+      const wedGrant = await issueAccessTokenDigest(t, USER_A, 'claude')
+      const reflowRes = await callMcpToolViaBridge(t, wedGrant.tokenDigest, 'budds_reflow_week', {
+        mode: 'preview',
+        weekStartLocalDate: CONFORMANCE_FIXTURE_IDS.weekStartLocalDate,
+      }, 502)
+      expect(reflowRes.status).toBe(200)
+      const reflowOut = (reflowRes.body.result as {
+        structuredContent: Extract<BuddsHarnessMcpToolOutputMap['budds_reflow_week'], { mode: 'preview' }>
+      }).structuredContent
+      // The missed session MUST NOT be double-booked onto next Monday 2026-12-21!
+      const movedToOccupiedMonday = reflowOut.changes.filter(
+        c => c.changeKind === 'moved' && c.toLocalDate === '2026-12-21',
+      )
+      expect(movedToOccupiedMonday).toHaveLength(0)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
 })

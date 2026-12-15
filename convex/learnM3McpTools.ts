@@ -1384,42 +1384,41 @@ export const internalGetSessionContext = internalMutation({
           forceCanonicalCheck: true,
         },
       )
-      if (publicAuthority.ok) {
-        const blocks = await readBoundedRows(
-          takeCount => ctx.db
-            .query('sessionContentBlocks')
-            .withIndex('by_userId_and_sessionContentId_and_order', q =>
-              q.eq('userId', userId).eq('sessionContentId', latestContent._id))
-            .take(takeCount),
-          M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
-          'sessionContentBlocks',
-        )
-        for (const block of blocks) {
-          if (hasStoredPilotScope(block)) continue
-          const text = block.content?.trim()
-          if (!text) continue
-          const isHeldOut = HELD_OUT_BLOCK_KINDS.has(block.kind)
-            || block.caseRole === 'independent_application_b'
-            || (block.releaseBoundary !== undefined && block.releaseBoundary !== 'immediate')
-            || (block.surfaceRole !== undefined && HELD_OUT_SURFACE_ROLES.has(block.surfaceRole))
-          if (isHeldOut) {
-            heldOutPrompts.push(text)
-            continue
-          }
-          if (
-            SAFE_TEACHING_BLOCK_KINDS.has(block.kind)
-            && block.provenanceTier === 'T2_illustrative_synthesis'
-            && candidateT2Scaffolds.length < M3_HARNESS_LIMITS.maxT2Scaffolds
-          ) {
-            candidateT2Scaffolds.push({
-              provenanceTier: 'T2',
-              provenanceLabel: M3_HARNESS_T2_REQUIRED_LABEL,
-              t2TeachingUse: mapBlockKindToT2Use(block.kind),
-              awardsMastery: false,
-              countsAsT0Evidence: false,
-              text: sanitizeSafeText(text, 'Exploratory analogy', M3_HARNESS_LIMITS.maxT2ScaffoldChars),
-            })
-          }
+      const blocks = await readBoundedRows(
+        takeCount => ctx.db
+          .query('sessionContentBlocks')
+          .withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', latestContent._id))
+          .take(takeCount),
+        M3_MCP_TOOL_BOUNDED_LIMITS.maxContentBlocks,
+        'sessionContentBlocks',
+      )
+      for (const block of blocks) {
+        if (hasStoredPilotScope(block)) continue
+        const text = block.content?.trim()
+        if (!text) continue
+        const isHeldOut = HELD_OUT_BLOCK_KINDS.has(block.kind)
+          || block.caseRole === 'independent_application_b'
+          || (block.releaseBoundary !== undefined && block.releaseBoundary !== 'immediate')
+          || (block.surfaceRole !== undefined && HELD_OUT_SURFACE_ROLES.has(block.surfaceRole))
+        if (isHeldOut) {
+          heldOutPrompts.push(text)
+          continue
+        }
+        if (
+          publicAuthority.ok
+          && SAFE_TEACHING_BLOCK_KINDS.has(block.kind)
+          && block.provenanceTier === 'T2_illustrative_synthesis'
+          && candidateT2Scaffolds.length < M3_HARNESS_LIMITS.maxT2Scaffolds
+        ) {
+          candidateT2Scaffolds.push({
+            provenanceTier: 'T2',
+            provenanceLabel: M3_HARNESS_T2_REQUIRED_LABEL,
+            t2TeachingUse: mapBlockKindToT2Use(block.kind),
+            awardsMastery: false,
+            countsAsT0Evidence: false,
+            text: sanitizeSafeText(text, 'Exploratory analogy', M3_HARNESS_LIMITS.maxT2ScaffoldChars),
+          })
         }
       }
     }
@@ -2787,6 +2786,20 @@ async function computeDeterministicReflowPlan(
   const weekEndCal = weekStartCal.add({ days: 7 })
   const weekStartMs = resolveLocalInstant(weekStartCal, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
   const weekEndMs = resolveLocalInstant(weekEndCal, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+  const reflowStartCal = parseLocalDate(localDateAtInstant(now, validatedBudget.timezone), 'nowLocalDate')
+  const reflowEndCal = reflowStartCal.add({ days: 6 })
+  const reflowRangeStartMs = resolveLocalInstant(
+    parseLocalDate(weekStartLocalDate(reflowStartCal.toString()), 'reflowWeekStart'),
+    { hour: 0, minute: 0 },
+    validatedBudget.timezone,
+  ).instantMs
+  const reflowRangeEndMs = resolveLocalInstant(
+    parseLocalDate(weekStartLocalDate(reflowEndCal.toString()), 'reflowWeekEnd').add({ days: 7 }),
+    { hour: 0, minute: 0 },
+    validatedBudget.timezone,
+  ).instantMs
+  const scanStartMs = Math.min(weekStartMs, reflowRangeStartMs)
+  const scanEndMs = Math.max(weekEndMs, reflowRangeEndMs)
 
   const ownedSessions = await loadOwnedSessionsByStatusesBounded(
     ctx,
@@ -2795,13 +2808,13 @@ async function computeDeterministicReflowPlan(
     [
       { status: 'missed' },
       { status: 'needs_reschedule' },
-      { status: 'planned', maxStartAt: weekEndMs, maxExclusive: true },
-      { status: 'ready', maxStartAt: weekEndMs, maxExclusive: true },
-      { status: 'in_progress', maxStartAt: weekEndMs, maxExclusive: true },
+      { status: 'planned', maxStartAt: scanEndMs, maxExclusive: true },
+      { status: 'ready', maxStartAt: scanEndMs, maxExclusive: true },
+      { status: 'in_progress', maxStartAt: scanEndMs, maxExclusive: true },
       {
         status: 'completed',
-        minStartAt: weekStartMs - MAX_SESSION_DURATION_PADDING_MS,
-        maxStartAt: weekEndMs,
+        minStartAt: scanStartMs - MAX_SESSION_DURATION_PADDING_MS,
+        maxStartAt: scanEndMs,
         maxExclusive: true,
       },
     ],
@@ -2842,7 +2855,7 @@ async function computeDeterministicReflowPlan(
     }
 
     if (!entry.isCurrentPlan) {
-      if (s.status === 'completed' && s.scheduledStartAt >= weekStartMs - MAX_SESSION_DURATION_PADDING_MS && s.scheduledStartAt < weekEndMs) {
+      if (s.status === 'completed' && s.scheduledStartAt >= scanStartMs - MAX_SESSION_DURATION_PADDING_MS && s.scheduledStartAt < scanEndMs) {
         occupiedIntervals.push(interval)
       }
       continue
