@@ -1,0 +1,795 @@
+import { nextTick, ref } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
+import { M3_BILLING_PLAN_CATALOG, MAX_PORTFOLIO_SUBJECTS } from '~~/shared/learn-m3-billing'
+import {
+  FLAGSHIP_STARTER_TRACKS,
+  STARTER_TRACK_FLAGSHIP_SLUGS,
+  scanStarterTrackStandard20,
+} from '~~/shared/learn-m3-starter-tracks'
+import { buildServerProspectusTrackCatalog } from '~~/convex/lib/learnM3StarterTrackProspectus'
+import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
+import LearnCreatePage from '~/pages/app/learn/create.vue'
+import UniversityPage from '~/pages/university.vue'
+import {
+  PROSPECTUS_ACCESS_DENIED_NOTICE,
+  PROSPECTUS_AUTHORITY_PENDING_NOTICE,
+  PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE,
+  findForbiddenProspectusNcMatches,
+  findForbiddenProspectusScopeMatches,
+  getProspectusTrackBySlug,
+  type ProspectusTrackCardView,
+} from '~/utils/learn-m3-prospectus'
+
+const CLEAN_SERVER_TRACKS = buildServerProspectusTrackCatalog()
+
+const authState = {
+  loggedIn: ref(false),
+  ready: ref(true),
+  user: ref<{ id?: string, name?: string | null, email?: string | null } | null>(null),
+}
+
+const learnAccessState = {
+  allowed: ref(false),
+  checkingAccess: ref(false),
+  treatmentContract: ref(null),
+}
+
+const themeState = {
+  mode: ref<'dark' | 'light'>('dark'),
+  toggleTheme: vi.fn(() => {
+    themeState.mode.value = themeState.mode.value === 'dark' ? 'light' : 'dark'
+  }),
+}
+
+const routerPushSpy = vi.fn(async () => undefined)
+const createFoldersState = ref<Array<{ _id: string, name: string }>>([{ _id: 'folder_1', name: 'Linear Algebra' }])
+const createMissionState = ref<{
+  currentBlueprint?: { desiredOutcome?: string } | null
+  learningVoid?: { title?: string, status?: string, folderId?: string } | null
+} | null>(null)
+const createAllowedState = ref(true)
+const createCheckingState = ref(false)
+
+const catalogQueryState = {
+  data: ref<{ tracks: readonly ProspectusTrackCardView[], checkedAt: number } | null>({
+    tracks: CLEAN_SERVER_TRACKS,
+    checkedAt: 1_800_000_000_001,
+  }),
+  pending: ref(false),
+  error: ref<unknown>(null),
+}
+
+mockNuxtImport('useUserSession', () => () => authState)
+mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
+mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
+mockNuxtImport('useConvexQuery', () => () => catalogQueryState)
+mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useLearnV2Journey', () => () => ({
+  allowed: createAllowedState,
+  checkingAccess: createCheckingState,
+  createMission: vi.fn(),
+  saveOutcomeDraft: vi.fn(),
+  mission: createMissionState,
+  busy: ref(false),
+  error: ref(null),
+  readFailure: ref(null),
+  retryRead: vi.fn(),
+}))
+mockNuxtImport('useAppTheme', () => () => ({
+  mode: themeState.mode,
+  setTheme: (next: 'dark' | 'light') => {
+    themeState.mode.value = next
+  },
+  toggleTheme: themeState.toggleTheme,
+  folderThemeEnabled: ref(true),
+  toggleFolderTheme: vi.fn(),
+}))
+
+describe('M3-C Personal University Prospectus UI', () => {
+  beforeEach(() => {
+    authState.loggedIn.value = false
+    authState.ready.value = true
+    authState.user.value = null
+    learnAccessState.allowed.value = false
+    learnAccessState.checkingAccess.value = false
+    themeState.mode.value = 'dark'
+    themeState.toggleTheme.mockClear()
+    routerPushSpy.mockClear()
+    createFoldersState.value = [{ _id: 'folder_1', name: 'Linear Algebra' }]
+    createMissionState.value = null
+    createAllowedState.value = true
+    createCheckingState.value = false
+    catalogQueryState.data.value = {
+      tracks: CLEAN_SERVER_TRACKS,
+      checkedAt: 1_800_000_000_001,
+    }
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = null
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it('renders all 10 commercially cleared server-projected starter tracks, 3 pricing tiers, and zero Void Lab / NC / Standard #20 leakage', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    const html = wrapper.html()
+    const text = wrapper.text()
+
+    // Headline thesis & Warm Focus layout constraints
+    expect(text).toContain('Your personal university, built on real sources.')
+    expect(html).not.toMatch(/100d?vh|\bh-screen\b|\bmin-h-screen\b|<style/iu)
+
+    // Option 1 truthfulness: zero Void Lab / sandbox.budds.app mentions anywhere
+    expect(findForbiddenProspectusScopeMatches(text)).toEqual([])
+    expect(findForbiddenProspectusScopeMatches(html)).toEqual([])
+    expect(text).not.toMatch(/void\s+lab|sandbox\.budds\.app|tier\s*3\s+sandbox/iu)
+
+    // Commercial OER purity: zero CC BY-NC-SA or non-commercial placeholders
+    expect(findForbiddenProspectusNcMatches(text)).toEqual([])
+    expect(text).not.toMatch(/CC\s*BY-NC|MIT\s+OCW|OpenStax|CS50|Think\s+Python|GFDL/iu)
+
+    // Learn Standard #20 structural cleanliness across full rendered text
+    expect(scanStarterTrackStandard20(text)).toEqual({ ok: true, violations: [] })
+
+    // Exact 10 starter tracks rendered from server projection
+    const trackRows = wrapper.findAll('[data-testid^="prospectus-track-row-"]')
+    expect(trackRows).toHaveLength(10)
+    for (const slug of STARTER_TRACK_FLAGSHIP_SLUGS) {
+      const row = wrapper.find(`[data-testid="prospectus-track-row-${slug}"]`)
+      expect(row.exists()).toBe(true)
+      expect(row.attributes('aria-controls')).toBe('track-dossier')
+    }
+
+    // Semantic token usage in pricing checkmarks (zero raw Tailwind green classes)
+    expect(html).toContain('text-success')
+    expect(html).not.toContain('text-green-')
+
+    // Exact 3 pricing tiers rendered from shared/learn-m3-billing.ts
+    expect(wrapper.find('[data-testid="pricing-tier-free"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="pricing-tier-harness_pro"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="pricing-tier-studio"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="pricing-price-free"]').text()).toBe('$0')
+    expect(wrapper.get('[data-testid="pricing-price-harness_pro"]').text()).toBe('$10')
+    expect(wrapper.get('[data-testid="pricing-price-studio"]').text()).toBe('$22')
+    expect(text).toContain(`${MAX_PORTFOLIO_SUBJECTS}-subject portfolio ceiling`)
+    expect(text).toContain(`${M3_BILLING_PLAN_CATALOG.free.dailyHostedTutorTurns} hosted tutor turns/day`)
+    expect(text).toContain(`${M3_BILLING_PLAN_CATALOG.harness_pro.dailyHostedTutorTurns} hosted tutor turns/day`)
+    expect(text).toContain(`${M3_BILLING_PLAN_CATALOG.studio.dailyHostedTutorTurns} hosted tutor turns/day`)
+
+    // All 4 BYO-AI lanes & Convex server authority statement
+    expect(wrapper.findAll('[data-testid^="prospectus-lane-"]')).toHaveLength(4)
+    expect(wrapper.get('[data-testid="prospectus-authority-bar"]').text()).toContain('Convex remains the sole server authority')
+  })
+
+  it('fails closed to unavailable placeholders if withdrawalAuthorityStatus is resolved without serverTracks', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: null,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('switches Monthly <-> Annual pricing accurately and preserves keyboard focus across toggles', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      attachTo: document.body,
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    const annualBtn = wrapper.get('[data-testid="billing-toggle-annual"]')
+    ;(annualBtn.element as HTMLButtonElement).focus()
+    await annualBtn.trigger('click')
+    await nextTick()
+
+    expect(annualBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="billing-toggle-monthly"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.get('[data-testid="pricing-price-harness_pro"]').text()).toBe('$89')
+    expect(wrapper.get('[data-testid="pricing-period-harness_pro"]').text()).toBe('/yr')
+    expect(wrapper.get('[data-testid="pricing-note-harness_pro"]').text()).toContain('Save $31/yr')
+    expect(wrapper.get('[data-testid="pricing-price-studio"]').text()).toBe('$199')
+    expect(wrapper.get('[data-testid="pricing-note-studio"]').text()).toContain('Save $65/yr')
+    expect(document.activeElement).toBe(annualBtn.element)
+
+    const monthlyBtn = wrapper.get('[data-testid="billing-toggle-monthly"]')
+    ;(monthlyBtn.element as HTMLButtonElement).focus()
+    await monthlyBtn.trigger('click')
+    await nextTick()
+
+    expect(monthlyBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="pricing-price-harness_pro"]').text()).toBe('$10')
+    expect(wrapper.get('[data-testid="pricing-price-studio"]').text()).toBe('$22')
+    expect(document.activeElement).toBe(monthlyBtn.element)
+
+    wrapper.unmount()
+  })
+
+  it('handles interactive syllabus specimen cadence, H1-H4 hints, and track dossier switches with focus retention', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      attachTo: document.body,
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    // 1. Cadence toggle 25m -> 15m Minimum Day -> 45m
+    const minDayBtn = wrapper.get('[data-testid="specimen-cadence-15m"]')
+    ;(minDayBtn.element as HTMLButtonElement).focus()
+    await minDayBtn.trigger('click')
+    await nextTick()
+    expect(minDayBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="specimen-cadence-note"]').text()).toContain('15m Minimum Day')
+    expect(document.activeElement).toBe(minDayBtn.element)
+
+    const full45Btn = wrapper.get('[data-testid="specimen-cadence-45m"]')
+    ;(full45Btn.element as HTMLButtonElement).focus()
+    await full45Btn.trigger('click')
+    await nextTick()
+    expect(full45Btn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="specimen-cadence-note"]').text()).toContain('Full 45m')
+    expect(document.activeElement).toBe(full45Btn.element)
+
+    // 2. Progressive H1-H4 hint reveal
+    const h3Btn = wrapper.get('[data-testid="specimen-hint-h3"]')
+    ;(h3Btn.element as HTMLButtonElement).focus()
+    await h3Btn.trigger('click')
+    await nextTick()
+    expect(h3Btn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="specimen-hint-heading"]').text()).toContain('H3')
+    expect(document.activeElement).toBe(h3Btn.element)
+
+    const h4Btn = wrapper.get('[data-testid="specimen-hint-h4"]')
+    await h4Btn.trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="specimen-hint-heading"]').text()).toContain('H4')
+    expect(wrapper.get('[data-testid="specimen-provenance-disclosure"]').text()).toContain('Disjoint from scored checks')
+
+    // 3. Switch track -> updates both Dossier & Hero Specimen, resets hint to H1, retains focus on clicked track row
+    const statsTrackBtn = wrapper.get('[data-testid="prospectus-track-row-introductory-statistics"]')
+    ;(statsTrackBtn.element as HTMLButtonElement).focus()
+    await statsTrackBtn.trigger('click')
+    await nextTick()
+
+    expect(statsTrackBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Introductory Statistics & Probability')
+    expect(wrapper.get('[data-testid="dossier-license-pill"]').text()).toBe('Public-Domain')
+    expect(wrapper.get('[data-testid="specimen-track-title"]').text()).toBe('Introductory Statistics & Probability')
+    expect(wrapper.get('[data-testid="specimen-hint-h1"]').attributes('aria-pressed')).toBe('true')
+    expect(document.activeElement).toBe(statsTrackBtn.element)
+
+    wrapper.unmount()
+  })
+
+  it('disables all gated action CTAs while checkingAccess is pending and blocks form submission (G-06 / G-08)', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: true,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(wrapper.find('[data-testid="header-checking-status"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="header-pending-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-free"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    await wrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
+    await wrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+
+    expect(wrapper.emitted('navigate')).toBeUndefined()
+  })
+
+  it('routes guests cleanly to /login without dead query params and wires signed-in /app/learn/create?topic handoff', async () => {
+    const guestWrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(guestWrapper.find('[data-testid="header-signin-link"]').exists()).toBe(true)
+    expect(guestWrapper.find('[data-testid="header-guest-start-cta"]').exists()).toBe(true)
+    expect(guestWrapper.find('[data-testid="header-resume-desk-cta"]').exists()).toBe(false)
+
+    await guestWrapper.get('[data-testid="header-guest-start-cta"]').trigger('click')
+    expect(guestWrapper.emitted('navigate')?.[0]).toEqual([{ path: '/login' }])
+
+    await guestWrapper.get('[data-testid="prospectus-topic-input"]').setValue('  Distributed   Consensus  ')
+    await guestWrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(guestWrapper.emitted('navigate')?.[1]).toEqual([{ path: '/login' }])
+
+    await guestWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
+    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{ path: '/login' }])
+
+    await guestWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    expect(guestWrapper.emitted('navigate')?.[3]).toEqual([{ path: '/login' }])
+
+    // Signed-in learner parity: zero duplicate sign-up/sign-in prompts, direct desk resume + real topic handoff + honest checkout notice
+    const signedInWrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(signedInWrapper.find('[data-testid="header-signin-link"]').exists()).toBe(false)
+    expect(signedInWrapper.find('[data-testid="header-guest-start-cta"]').exists()).toBe(false)
+    expect(signedInWrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Explorer')
+    expect(signedInWrapper.find('[data-testid="header-resume-desk-cta"]').exists()).toBe(true)
+    expect((signedInWrapper.get('[data-testid="pricing-cta-free"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await signedInWrapper.get('[data-testid="prospectus-topic-input"]').setValue('Bayesian Statistics')
+    await signedInWrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(signedInWrapper.emitted('navigate')?.[0]).toEqual([
+      {
+        path: '/app/learn/create',
+        query: {
+          topic: 'Bayesian Statistics',
+        },
+      },
+    ])
+
+    // Signed-in starter track CTA forwards topic cleanly without dead track param
+    await signedInWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
+    expect(signedInWrapper.emitted('navigate')?.[1]).toEqual([
+      {
+        path: '/app/learn/create',
+        query: {
+          topic: 'Linear Algebra for Engineers & ML',
+        },
+      },
+    ])
+
+    // Signed-in empty topic submits clean /app/learn/create
+    await signedInWrapper.get('[data-testid="prospectus-topic-input"]').setValue('   ')
+    await signedInWrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(signedInWrapper.emitted('navigate')?.[2]).toEqual([
+      { path: '/app/learn/create' },
+    ])
+
+    await signedInWrapper.get('[data-testid="header-resume-desk-cta"]').trigger('click')
+    expect(signedInWrapper.emitted('navigate')?.[3]).toEqual([
+      { path: '/app/learn/today' },
+    ])
+
+    // Signed-in paid upgrade triggers calm recoverable checkout notice instead of broken dead end
+    await signedInWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    await nextTick()
+    expect(signedInWrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(true)
+    await signedInWrapper.get('[data-testid="checkout-notice-dismiss"]').trigger('click')
+    await nextTick()
+    expect(signedInWrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(false)
+  })
+
+  it('suppresses withdrawn starter tracks fail-closed across BOTH the hero specimen and the dossier UI (G-01 / Invariant #2)', async () => {
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'cs-foundations')!
+    const withdrawnUrl = csTrack.sources[0]!.canonicalUrl
+    const baselineSpecimen = getProspectusTrackBySlug('cs-foundations', CLEAN_SERVER_TRACKS).specimen!
+    const serverTracksWithWithdrawal = buildServerProspectusTrackCatalog([withdrawnUrl])
+    const suppressedCard = getProspectusTrackBySlug('cs-foundations', serverTracksWithWithdrawal)
+    expect(suppressedCard.specimen).toBeNull()
+
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: false,
+        checkingAccess: false,
+        initialTrackSlug: 'cs-foundations',
+        serverTracks: serverTracksWithWithdrawal,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    const renderedText = wrapper.text()
+    const renderedHtml = wrapper.html()
+
+    // Both hero syllabus specimen and track dossier display the fail-closed withdrawal alert
+    const specimenAlert = wrapper.find('[data-testid="specimen-withdrawal-alert"]')
+    const dossierAlert = wrapper.find('[data-testid="dossier-withdrawal-alert"]')
+    expect(specimenAlert.exists()).toBe(true)
+    expect(specimenAlert.attributes('role')).toBe('alert')
+    expect(specimenAlert.text()).toContain(suppressedCard.preview.suppressionNotice!)
+    expect(dossierAlert.exists()).toBe(true)
+    expect(dossierAlert.text()).toContain(suppressedCard.preview.suppressionNotice!)
+
+    // Specimen passage & H1-H4 hint ladder elements are completely hidden
+    expect(wrapper.find('[data-testid="specimen-passage-ref"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid^="specimen-hint-"]')).toHaveLength(0)
+
+    // Full rendered text and HTML leak ZERO passageReference, passageExcerpt, or H1-H4 hint copy
+    expect(renderedText).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    for (const step of baselineSpecimen.hintSteps) {
+      expect(renderedText).not.toContain(step.stepHeading)
+      expect(renderedHtml).not.toContain(step.stepHeading)
+      expect(renderedText).not.toContain(step.guidanceText)
+      expect(renderedHtml).not.toContain(step.guidanceText)
+    }
+
+    // Dossier demo & enrollment remain fail-closed
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="dossier-start-track-btn"]').text()).toContain('Temporarily paused')
+
+    // Switching to an untouched track and back via initialTrackSlug prop updates selection cleanly without throwing
+    await wrapper.setProps({ initialTrackSlug: 'python-programming' })
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Python Programming')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="specimen-withdrawal-alert"]').exists()).toBe(false)
+
+    await wrapper.setProps({ initialTrackSlug: 'cs-foundations' })
+    await nextTick()
+    expect(wrapper.find('[data-testid="specimen-withdrawal-alert"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+  })
+
+  it('handles worst-case unbreakable input, control-char input, omitted optional props, and rapid clicks cleanly', async () => {
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+      },
+    })
+
+    expect(wrapper.get('[data-testid="prospectus-topic-input"]').attributes('maxlength')).toBe('160')
+
+    // Control-chars-only input surfaces inline error without navigating
+    await wrapper.get('[data-testid="prospectus-topic-input"]').setValue('\u202E\u200B\u0007')
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    await nextTick()
+    expect(wrapper.find('[data-testid="prospectus-topic-error"]').exists()).toBe(true)
+    expect(wrapper.emitted('navigate')).toBeUndefined()
+
+    // Long unbreakable stress topic is sanitized & truncated to <= 160 chars matching /app/learn/create
+    const stressTopic = `DistributedConsensusAlgorithmsAndByzantineFaultTolerance_${'X'.repeat(300)}`
+    await wrapper.get('[data-testid="prospectus-topic-input"]').setValue(stressTopic)
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    const navCall = wrapper.emitted('navigate')?.[0]?.[0] as { path: string, query?: Record<string, string> }
+    expect(navCall.path).toBe('/app/learn/create')
+    expect(navCall.query?.topic?.length).toBe(160)
+
+    // Rapid clicks settle monotonically on final selection without throwing
+    await Promise.all([
+      wrapper.get('[data-testid="prospectus-track-row-python-programming"]').trigger('click'),
+      wrapper.get('[data-testid="prospectus-track-row-sql-data-modeling"]').trigger('click'),
+      wrapper.get('[data-testid="prospectus-track-row-distributed-systems-design"]').trigger('click'),
+      wrapper.get('[data-testid="specimen-cadence-15m"]').trigger('click'),
+      wrapper.get('[data-testid="specimen-cadence-45m"]').trigger('click'),
+      wrapper.get('[data-testid="billing-toggle-annual"]').trigger('click'),
+    ])
+    await nextTick()
+
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Systems & Distributed Architecture')
+    expect(wrapper.get('[data-testid="specimen-cadence-45m"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-testid="billing-toggle-annual"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('wires the real /university Nuxt page with auth session pending lock, signed-in parity, and theme toggle', async () => {
+    // 1. Session pending (`ready: false`) -> checkingAccess locks gated CTAs
+    authState.ready.value = false
+    authState.loggedIn.value = false
+    const wrapper = await mountSuspended(UniversityPage)
+    const router = wrapper.vm.$router
+    const pushSpy = vi.spyOn(router, 'push').mockImplementation(routerPushSpy as never)
+
+    expect(wrapper.find('[data-testid="header-checking-status"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 2. Guest resolved (`ready: true, loggedIn: false`) -> enabled guest CTAs navigate via real router
+    authState.ready.value = true
+    await nextTick()
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.get('[data-testid="prospectus-topic-input"]').setValue('SQL & Relational Data Modeling')
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(pushSpy).toHaveBeenCalledWith({
+      path: '/login',
+    })
+
+    // 3. Signed-in with Learn V2 access still checking -> CTAs stay disabled until confirmed
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_1', name: 'Ada Lovelace' }
+    learnAccessState.checkingAccess.value = true
+    await nextTick()
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 4. Signed-in access confirmed -> swaps cleanly to signed-in learner desk CTAs & sends ?topic= to /app/learn/create
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = true
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('Ada Lovelace · Explorer')
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(pushSpy).toHaveBeenCalledWith({
+      path: '/app/learn/create',
+      query: {
+        topic: 'SQL & Relational Data Modeling',
+      },
+    })
+
+    // 5. Theme toggle wires directly to useAppTheme().toggleTheme
+    await wrapper.get('[data-testid="prospectus-theme-toggle"]').trigger('click')
+    expect(themeState.toggleTheme).toHaveBeenCalledTimes(1)
+
+    pushSpy.mockRestore()
+  })
+
+  it('fails closed on /university while server catalog authority is pending or unavailable, then unlocks on clean resolution (G-01 / Invariant #2)', async () => {
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra', CLEAN_SERVER_TRACKS)
+    const baselineSpecimen = baselineLinear.specimen!
+    const baselineSource = baselineLinear.preview.sourceAttributionBadges[0]!
+    const baselineDemo = baselineLinear.preview.publicDemonstration!
+
+    // 1. Pending state renders lightweight placeholders only; zero OER passages, attributions, or demos
+    catalogQueryState.pending.value = true
+    catalogQueryState.data.value = null
+    catalogQueryState.error.value = null
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const pendingHtml = wrapper.html()
+    const pendingText = wrapper.text()
+
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('status')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_PENDING_NOTICE)
+    expect(wrapper.get('[data-testid="dossier-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_PENDING_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-milestones-list"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    expect(pendingText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(pendingHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(pendingText).not.toContain(baselineSpecimen.passageReference)
+    expect(pendingText).not.toContain(baselineSource.attribution)
+    expect(pendingText).not.toContain(baselineDemo.prompt)
+
+    // Non-OER overview, 4-lane architecture, pricing ledger, and FAQ remain readable
+    expect(wrapper.find('[data-testid="prospectus-hero-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-lanes-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-pricing-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="prospectus-faq-section"]').exists()).toBe(true)
+
+    // 2. Query error transitions to 'unavailable' and remains fail-closed
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = new Error('Convex network unreachable')
+    await nextTick()
+
+    const errorHtml = wrapper.html()
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="specimen-authority-notice"]').text()).toContain(PROSPECTUS_AUTHORITY_UNAVAILABLE_NOTICE)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(errorHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(errorHtml).not.toContain(baselineDemo.prompt)
+
+    // 3. Clean server catalog resolution restores specimen, attributions, milestones, public demo, and enrollment CTA
+    catalogQueryState.error.value = null
+    catalogQueryState.data.value = {
+      tracks: CLEAN_SERVER_TRACKS,
+      checkedAt: 1_800_000_000_500,
+    }
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="specimen-authority-notice"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="specimen-passage-excerpt"]').text()).toContain(baselineSpecimen.passageExcerpt)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-milestones-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('projects server-redacted canonical withdrawals through /university and suppresses both hero specimen and track dossier with zero leaked strings (G-01 / Invariant #2)', async () => {
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    const withdrawnUrl = linearTrack.sources[0]!.canonicalUrl
+    const baselineLinear = getProspectusTrackBySlug('linear-algebra', CLEAN_SERVER_TRACKS)
+    const baselineSpecimen = baselineLinear.specimen!
+    const baselineDemo = baselineLinear.preview.publicDemonstration!
+
+    catalogQueryState.pending.value = false
+    catalogQueryState.error.value = null
+    catalogQueryState.data.value = {
+      tracks: buildServerProspectusTrackCatalog([withdrawnUrl]),
+      checkedAt: 1_800_000_001_000,
+    }
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const renderedHtml = wrapper.html()
+    const renderedText = wrapper.text()
+
+    expect(wrapper.get('[data-testid="specimen-withdrawal-alert"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="dossier-withdrawal-alert"]').attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    expect(renderedText).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineDemo.prompt)
+    for (const step of baselineSpecimen.hintSteps) {
+      expect(renderedHtml).not.toContain(step.stepHeading)
+      expect(renderedHtml).not.toContain(step.guidanceText)
+    }
+
+    // Switching to an unaffected track still renders its specimen and attributions normally
+    await wrapper.get('[data-testid="prospectus-track-row-python-programming"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Python Programming')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="dossier-sources-list"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('handles resolved-denied signed-in users on /university without /app/learn dead-ends while keeping prospectus browsable (Invariant #4)', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_denied', name: 'Grace Hopper' }
+    learnAccessState.checkingAccess.value = false
+    learnAccessState.allowed.value = false
+
+    const wrapper = await mountSuspended(UniversityPage)
+    const router = wrapper.vm.$router
+    const pushSpy = vi.spyOn(router, 'push').mockImplementation(routerPushSpy as never)
+
+    // Accessible status notice rendered and topbar routes safely to /app (not /app/learn/*)
+    const deniedNotice = wrapper.get('[data-testid="prospectus-access-denied-notice"]')
+    expect(deniedNotice.attributes('role')).toBe('status')
+    expect(deniedNotice.text()).toContain(PROSPECTUS_ACCESS_DENIED_NOTICE)
+
+    const workspaceLink = wrapper.get('[data-testid="header-workspace-link"]')
+    expect(workspaceLink.text()).toContain('Return to workspace')
+    expect(workspaceLink.attributes('href')).toBe('/app')
+    expect(wrapper.find('[data-testid="header-resume-desk-cta"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="hero-signed-in-shortcuts"]').exists()).toBe(false)
+
+    // All /app/learn/* creation, track-enrollment, and pricing plan CTAs are disabled
+    expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-free"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Submitting form or clicking disabled CTAs never navigates to /app/learn/*
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    await wrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
+    await wrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    expect(pushSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(false)
+
+    // Public prospectus browsing (track switching, cadence toggles, billing switch) stays fully interactive
+    await wrapper.get('[data-testid="prospectus-track-row-cs-foundations"]').trigger('click')
+    await wrapper.get('[data-testid="billing-toggle-annual"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Computer Science Foundations')
+    expect(wrapper.get('[data-testid="pricing-price-harness_pro"]').text()).toBe('$89')
+
+    pushSpy.mockRestore()
+  })
+
+  it('pre-fills /app/learn/create outcome from sanitized ?topic= query as lowest-priority fallback', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_1', name: 'Ada Lovelace' }
+
+    const OutcomeCanvasStub = {
+      name: 'LearnV2OutcomeCanvas',
+      props: ['draft'],
+      template: '<div data-testid="outcome-canvas-stub">{{ draft.outcome }}</div>',
+    }
+
+    // 1. Signed-in folder-mode prefill with whitespace & >160-char truncation
+    const longTopic = `  Bayesian Inference ${'Z'.repeat(200)}  `
+    const folderWrapper = await mountSuspended(LearnCreatePage, {
+      route: `/app/learn/create?folderId=folder_1&topic=${encodeURIComponent(longTopic)}`,
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const folderOutcomeText = folderWrapper.get('[data-testid="outcome-canvas-stub"]').text()
+    expect(folderOutcomeText.startsWith('Bayesian Inference ZZZ')).toBe(true)
+    expect(folderOutcomeText.length).toBe(160)
+    folderWrapper.unmount()
+
+    // 2. Signed-in Empty KB cold-start prefill receives ?topic= cleanly in the real EmptyKbCreateEntry input
+    const emptyKbWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?topic=Linear%20Algebra%20for%20Engineers%20%26%20ML',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const emptyKbInput = emptyKbWrapper.find('[data-testid="empty-kb-topic-input"]')
+    if (emptyKbInput.exists()) {
+      expect((emptyKbInput.element as HTMLInputElement).value).toBe('Linear Algebra for Engineers & ML')
+    }
+    else {
+      expect(emptyKbWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('Linear Algebra for Engineers & ML')
+    }
+    emptyKbWrapper.unmount()
+
+    // 3. Saved mission outcome / void title takes strict precedence over ?topic=
+    createMissionState.value = {
+      currentBlueprint: { desiredOutcome: 'Saved Blueprint Outcome' },
+      learningVoid: { title: 'Saved Void Title', status: 'draft', folderId: 'folder_1' },
+    }
+    const missionWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?folderId=folder_1&topic=Ignored%20Query%20Topic',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(missionWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('Saved Blueprint Outcome')
+    missionWrapper.unmount()
+
+    // 4. Absent ?topic= preserves empty string behavior
+    createMissionState.value = null
+    const absentWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?folderId=folder_1',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(absentWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('')
+    absentWrapper.unmount()
+  })
+})

@@ -393,6 +393,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM3StarterTracks.getPublicStarterTrackCatalog",
+    "handling": "public_catalog_rights_status"
+  },
+  {
     "path": "learnPhaseGEmptyKb.getFolderlessVoidWorkspace",
     "handling": "summary_or_own_work"
   },
