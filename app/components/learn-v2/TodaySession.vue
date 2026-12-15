@@ -227,6 +227,7 @@ const tutorOpportunityScoreKey = ref<string | null>(null)
 let tutorCheckUnwrittenPayload: string | null = null
 let tutorCheckGeneration = 0
 const tutorLoadedFreshPrompt = ref<string | null>(null)
+const tutorLoadedFreshPromptOppId = ref<string | null>(null)
 const tutorIndependentPromptActivation = shallowRef<M2TutorIndependentPromptActivation | null>(null)
 let tutorIndependentPromptActivationSeq = 0
 const tutorFreshPromptCache = ref<{ sessionId: string, handoffToken: string, attemptCycle: number, prompt: string } | null>(null)
@@ -261,6 +262,7 @@ watch(() => candidate.studySessionId, () => {
   tutorCheckUnwrittenPayload = null
   tutorFreshPromptGeneration += 1
   tutorLoadedFreshPrompt.value = null
+  tutorLoadedFreshPromptOppId.value = null
   tutorIndependentPromptActivation.value = null
   tutorFreshPromptCache.value = null
   tutorLastDeliveredFreshPrompt.value = null
@@ -381,6 +383,7 @@ watch(contentRevoked, (revoked) => {
   tutorOpportunityScoreKey.value = null
   tutorFreshPromptGeneration += 1
   tutorLoadedFreshPrompt.value = null
+  tutorLoadedFreshPromptOppId.value = null
   tutorIndependentPromptActivation.value = null
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
@@ -433,6 +436,7 @@ watch(
     tutorOpportunityScoreKey.value = null
     tutorFreshPromptGeneration += 1
     tutorLoadedFreshPrompt.value = null
+    tutorLoadedFreshPromptOppId.value = null
     tutorIndependentPromptActivation.value = null
     tutorFreshPromptCache.value = null
     tutorLastDeliveredFreshPrompt.value = null
@@ -535,6 +539,7 @@ watch(
     tutorCheckPending.value = false
     tutorFreshPromptGeneration += 1
     tutorLoadedFreshPrompt.value = null
+    tutorLoadedFreshPromptOppId.value = null
     tutorIndependentPromptActivation.value = null
   },
   { flush: 'sync' },
@@ -570,6 +575,13 @@ const showInSessionTutor = computed(() => Boolean(
   && !phaseDActiveTestOpen.value
   && !phaseDPreApplicationFormativePending.value,
 ))
+watch(
+  showInSessionTutor,
+  (visible) => {
+    if (!visible) tutorIndependentPromptActivation.value = null
+  },
+  { flush: 'sync' },
+)
 const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
   host: 'today',
   studySessionId: candidate.studySessionId,
@@ -1201,15 +1213,19 @@ function recordGrantedOpportunityMetadata(meta: {
   }
 }
 
+type TutorPromptReadOutcome
+  = | { ok: true, result: LearnIndependentApplicationPromptResult }
+    | { ok: false, reason: 'error' | 'no_transport' }
+
 async function readTutorIndependentApplicationPrompt(
   sessionId: string,
   oppId?: string,
-): Promise<LearnIndependentApplicationPromptResult | null> {
-  const handlePromptResult = (res: LearnIndependentApplicationPromptResult | null): LearnIndependentApplicationPromptResult | null => {
-    if (!res) return null
+): Promise<TutorPromptReadOutcome> {
+  const handlePromptResult = (res: LearnIndependentApplicationPromptResult | null): TutorPromptReadOutcome => {
+    if (!res) return { ok: false, reason: 'error' }
     if (res.status === 'available') {
-      if (res.studySessionId && res.studySessionId !== sessionId) return null
-      if (oppId && res.assessmentOpportunityId !== oppId) return null
+      if (res.studySessionId && res.studySessionId !== sessionId) return { ok: false, reason: 'error' }
+      if (oppId && res.assessmentOpportunityId !== oppId) return { ok: false, reason: 'error' }
       if (res.assessmentOpportunityId) {
         recordGrantedOpportunityMetadata({
           assessmentOpportunityId: res.assessmentOpportunityId,
@@ -1218,7 +1234,7 @@ async function readTutorIndependentApplicationPrompt(
         })
       }
     }
-    return res
+    return { ok: true, result: res }
   }
 
   const promptReader = flowCommands?.readIndependentApplicationPrompt
@@ -1232,7 +1248,7 @@ async function readTutorIndependentApplicationPrompt(
       return handlePromptResult(res)
     }
     catch {
-      return null
+      return { ok: false, reason: 'error' }
     }
   }
   if (convexClient && phaseDSessionProjection.value?.status === 'available') {
@@ -1256,19 +1272,26 @@ async function readTutorIndependentApplicationPrompt(
       return handlePromptResult(res)
     }
     catch {
-      return null
+      return { ok: false, reason: 'error' }
     }
   }
-  return null
+  return { ok: false, reason: 'no_transport' }
+}
+
+function isTerminalBlockedPromptOutcome(outcome: TutorPromptReadOutcome): boolean {
+  if (!outcome.ok) return outcome.reason === 'error'
+  return outcome.result.status === 'unavailable'
+    || (outcome.result.status === 'withheld' && outcome.result.reasonCode !== 'delivery_grant_required')
 }
 
 function activateDisplayedTutorIndependentPrompt(
   promptText: string,
-  opts: { preserveDraft?: boolean, handoffKey?: string } = {},
+  opts: { preserveDraft?: boolean, handoffKey?: string, assessmentOpportunityId?: string | null } = {},
 ): boolean {
   const trimmed = promptText.trim()
   if (trimmed.length === 0) return false
   tutorLoadedFreshPrompt.value = trimmed
+  tutorLoadedFreshPromptOppId.value = opts.assessmentOpportunityId ?? assessmentOpportunityId.value ?? null
   tutorLastDeliveredFreshPrompt.value = trimmed
   if (opts.handoffKey) {
     tutorLastDeliveredHandoffKey.value = opts.handoffKey
@@ -1426,14 +1449,16 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
   const isNewHandoffCycle = tutorLastDeliveredHandoffKey.value !== null && tutorLastDeliveredHandoffKey.value !== handoffKey
   const priorPrompt = isNewHandoffCycle ? tutorLastDeliveredFreshPrompt.value : null
   tutorLoadedFreshPrompt.value = null
+  tutorLoadedFreshPromptOppId.value = null
   tutorFreshPromptCache.value = null
 
-  const acceptPrompt = (rawPrompt: string | null | undefined): string | null => {
+  const acceptPrompt = (rawPrompt: string | null | undefined, oppId?: string | null): string | null => {
     const trimmed = rawPrompt?.trim() ?? ''
     if (trimmed.length === 0) return null
     if (priorPrompt && trimmed === priorPrompt) return null
     tutorFreshPromptCache.value = { sessionId, handoffToken, attemptCycle, prompt: trimmed }
     tutorLoadedFreshPrompt.value = trimmed
+    tutorLoadedFreshPromptOppId.value = oppId ?? assessmentOpportunityId.value ?? null
     tutorLastDeliveredFreshPrompt.value = trimmed
     tutorLastDeliveredHandoffKey.value = handoffKey
     tutorCheckResult.value = null
@@ -1472,8 +1497,14 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     if (reconciledOppId) {
       const reconciledRead = await readPromptFromServer(reconciledOppId)
       if (isStale()) return null
-      if (reconciledRead?.status === 'available') {
-        const accepted = acceptPrompt(reconciledRead.prompt)
+      if (isTerminalBlockedPromptOutcome(reconciledRead)) {
+        tutorLoadedFreshPrompt.value = null
+        tutorLoadedFreshPromptOppId.value = null
+        tutorIndependentPromptActivation.value = null
+        return null
+      }
+      if (reconciledRead.ok && reconciledRead.result.status === 'available') {
+        const accepted = acceptPrompt(reconciledRead.result.prompt, reconciledRead.result.assessmentOpportunityId)
         if (accepted) return accepted
       }
     }
@@ -1482,13 +1513,19 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
   const initialOppId = assessmentOpportunityId.value ?? undefined
   const initialRead = await readPromptFromServer(initialOppId)
   if (isStale()) return null
-  if (initialRead?.status === 'available') {
-    const accepted = acceptPrompt(initialRead.prompt)
+  if (isTerminalBlockedPromptOutcome(initialRead)) {
+    tutorLoadedFreshPrompt.value = null
+    tutorLoadedFreshPromptOppId.value = null
+    tutorIndependentPromptActivation.value = null
+    return null
+  }
+  if (initialRead.ok && initialRead.result.status === 'available') {
+    const accepted = acceptPrompt(initialRead.result.prompt, initialRead.result.assessmentOpportunityId)
     if (accepted) return accepted
   }
 
-  const needsGrant = initialRead?.status === 'withheld'
-    || initialRead === null
+  const needsGrant = (initialRead.ok && initialRead.result.status === 'withheld' && initialRead.result.reasonCode === 'delivery_grant_required')
+    || (!initialRead.ok && initialRead.reason === 'no_transport')
     || !initialOppId
     || isNewHandoffCycle
   if (needsGrant) {
@@ -1497,8 +1534,14 @@ async function resolveTutorFreshProblemPrompt(handoff: { handoffToken: string, a
     if (grantedOppId) {
       const postGrantRead = await readPromptFromServer(grantedOppId)
       if (isStale()) return null
-      if (postGrantRead?.status === 'available') {
-        const accepted = acceptPrompt(postGrantRead.prompt)
+      if (isTerminalBlockedPromptOutcome(postGrantRead)) {
+        tutorLoadedFreshPrompt.value = null
+        tutorLoadedFreshPromptOppId.value = null
+        tutorIndependentPromptActivation.value = null
+        return null
+      }
+      if (postGrantRead.ok && postGrantRead.result.status === 'available') {
+        const accepted = acceptPrompt(postGrantRead.result.prompt, postGrantRead.result.assessmentOpportunityId)
         if (accepted) return accepted
       }
     }
@@ -1752,15 +1795,16 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
     }
 
     const isPhaseDSession = phaseDSessionProjection.value?.status === 'available'
+    let targetOppId = assessmentOpportunityId.value ?? null
     const hasDisplayedIndependentPrompt = Boolean(
       payload.freshModeActive
       && tutorLoadedFreshPrompt.value
-      && tutorLoadedFreshPrompt.value.trim().length > 0,
+      && tutorLoadedFreshPrompt.value.trim().length > 0
+      && (!targetOppId || !tutorLoadedFreshPromptOppId.value || tutorLoadedFreshPromptOppId.value === targetOppId),
     )
     const mustDisplayIndependentPromptFirst = isPhaseDSession
       ? !hasDisplayedIndependentPrompt
       : Boolean(!payload.freshModeActive && tutorLoadedFreshPrompt.value)
-    let targetOppId = assessmentOpportunityId.value ?? null
 
     if (isPhaseDSession || mustDisplayIndependentPromptFirst) {
       // 1. If we already know targetOppId while still outside displayed independent mode,
@@ -1783,8 +1827,40 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
 
       const openHandoffKey = `${sessionId}:check:${payload.handoffToken ?? 'direct'}`
       const hasPendingOpenCommand = tutorOpenCasePendingCommand.value?.handoffKey === openHandoffKey
-      let resolvedPromptResult: LearnIndependentApplicationPromptResult | null = null
+      let resolvedPromptOutcome: TutorPromptReadOutcome | null = null
       let openedBrandNewOpportunity = false
+
+      const failClosedForPromptOutcome = (outcome: TutorPromptReadOutcome): boolean => {
+        if (!outcome.ok) {
+          if (outcome.reason !== 'error') return false
+          tutorCheckResult.value = null
+          tutorCheckError.value = {
+            kind: 'request',
+            title: 'Could not load independent prompt',
+            detail: 'Could not reach the server to verify the authorized independent prompt. Try again.',
+            retryable: true,
+          }
+          return true
+        }
+        const res = outcome.result
+        if (res.status === 'available') return false
+        if (res.status === 'withheld' && res.reasonCode === 'delivery_grant_required') return false
+        tutorLoadedFreshPrompt.value = null
+        tutorLoadedFreshPromptOppId.value = null
+        tutorIndependentPromptActivation.value = null
+        tutorFreshPromptCache.value = null
+        const evidenceUnavailable = res.status === 'withheld' && res.reasonCode === 'evidence_unavailable'
+        tutorCheckResult.value = null
+        tutorCheckError.value = {
+          kind: 'blocked',
+          title: evidenceUnavailable ? 'Source evidence changed' : 'Independent application is unavailable',
+          detail: evidenceUnavailable
+            ? 'Checking is paused because linked source evidence is unavailable. Review your sources before trying again.'
+            : 'This independent application cannot be opened right now.',
+          retryable: false,
+        }
+        return true
+      }
 
       if (hasPendingOpenCommand && !targetOppId) {
         const reconciledOppId = await openTutorDeliveryGrant(sessionId, openHandoffKey, isStale)
@@ -1803,19 +1879,21 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
         if (reconciledOppId) {
           targetOppId = reconciledOppId
           openedBrandNewOpportunity = true
-          resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, reconciledOppId)
+          resolvedPromptOutcome = await readTutorIndependentApplicationPrompt(sessionId, reconciledOppId)
           if (isStale()) return
+          if (failClosedForPromptOutcome(resolvedPromptOutcome)) return
         }
       }
 
       // 2. Recover any already-open grant from the session-scoped prompt reader BEFORE
       //    attempting openIndependentApplication (prevents duplicate-open failure on ordinary reload).
-      if (!resolvedPromptResult && isPhaseDSession && (!targetOppId || mustDisplayIndependentPromptFirst)) {
-        resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, targetOppId ?? undefined)
+      if (!resolvedPromptOutcome && isPhaseDSession && (!targetOppId || mustDisplayIndependentPromptFirst)) {
+        resolvedPromptOutcome = await readTutorIndependentApplicationPrompt(sessionId, targetOppId ?? undefined)
         if (isStale()) return
-        if (resolvedPromptResult?.status === 'available') {
-          targetOppId = resolvedPromptResult.assessmentOpportunityId
-          if (resolvedPromptResult.phase !== 'test_open') {
+        if (failClosedForPromptOutcome(resolvedPromptOutcome)) return
+        if (resolvedPromptOutcome.ok && resolvedPromptOutcome.result.status === 'available') {
+          targetOppId = resolvedPromptOutcome.result.assessmentOpportunityId
+          if (resolvedPromptOutcome.result.phase !== 'test_open') {
             const sealedState = await readTutorOpportunityState(targetOppId)
             if (isStale()) return
             const sealedSubmissionId = sealedState?.status === 'available' ? sealedState.work?.submissionId : null
@@ -1830,7 +1908,10 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
 
       // 3. If still no open opportunity on a Phase D session, open the independent application now
       //    and fetch its authorized server prompt — NEVER sealing a guided draft against an unseen prompt.
-      if (!targetOppId && isPhaseDSession) {
+      const canOpenDeliveryGrant = !resolvedPromptOutcome
+        || (resolvedPromptOutcome.ok && resolvedPromptOutcome.result.status === 'withheld' && resolvedPromptOutcome.result.reasonCode === 'delivery_grant_required')
+        || (!resolvedPromptOutcome.ok && resolvedPromptOutcome.reason === 'no_transport')
+      if (!targetOppId && isPhaseDSession && canOpenDeliveryGrant) {
         const openedOppId = await openTutorDeliveryGrant(sessionId, openHandoffKey, isStale)
         if (isStale()) return
         if (!openedOppId) {
@@ -1845,18 +1926,22 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
         }
         targetOppId = openedOppId
         openedBrandNewOpportunity = true
-        resolvedPromptResult = await readTutorIndependentApplicationPrompt(sessionId, openedOppId)
+        resolvedPromptOutcome = await readTutorIndependentApplicationPrompt(sessionId, openedOppId)
         if (isStale()) return
+        if (failClosedForPromptOutcome(resolvedPromptOutcome)) return
       }
 
       // 4. Display the authorized independent prompt FIRST whenever the learner has not yet
       //    seen and entered independent mode for it (preserving the guided draft separately).
-      const authorizedPromptText = (resolvedPromptResult?.status === 'available' ? resolvedPromptResult.prompt.trim() : '')
+      const resolvedPromptText = resolvedPromptOutcome?.ok && resolvedPromptOutcome.result.status === 'available'
+        ? resolvedPromptOutcome.result.prompt.trim()
+        : ''
+      const authorizedPromptText = resolvedPromptText
         || (isPhaseDSession ? readCurrentServerFreshPrompt() : (tutorLoadedFreshPrompt.value?.trim() ?? ''))
       const promptChangedFromDisplayed = Boolean(
-        openedBrandNewOpportunity
-        && authorizedPromptText
-        && authorizedPromptText !== (tutorLoadedFreshPrompt.value?.trim() ?? ''),
+        (resolvedPromptText && resolvedPromptText !== (tutorLoadedFreshPrompt.value?.trim() ?? ''))
+        || (openedBrandNewOpportunity && authorizedPromptText && authorizedPromptText !== (tutorLoadedFreshPrompt.value?.trim() ?? ''))
+        || (targetOppId && tutorLoadedFreshPromptOppId.value && tutorLoadedFreshPromptOppId.value !== targetOppId),
       )
 
       if (mustDisplayIndependentPromptFirst || openedBrandNewOpportunity || promptChangedFromDisplayed) {
@@ -1865,6 +1950,7 @@ async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) 
           activateDisplayedTutorIndependentPrompt(authorizedPromptText, {
             preserveDraft: preserveIndependentDraft,
             handoffKey: openHandoffKey,
+            assessmentOpportunityId: targetOppId,
           })
           return
         }

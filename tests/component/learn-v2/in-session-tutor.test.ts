@@ -3990,4 +3990,110 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(reactiveWrapper.find('[data-testid="learn-session-test-open-paused"]').exists()).toBe(true)
     reactiveWrapper.unmount()
   })
+
+  it('PR #904 fail-closed probe: evidence_unavailable and thrown prompt-read errors never dispatch openIndependentApplication or surface stale cached prompts', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const baseProjection = {
+      ...buildAllTeachingApiFixtures().today.afterPracticeAccepted,
+      studySessionId: SESSION_ID,
+    }
+
+    const openApplicationSpy = vi.fn(async () => ({
+      status: 'opened' as const,
+      assessmentOpportunityId: 'opp_should_never_open',
+      revision: 1,
+      deliveryGrantId: 'grant_should_never_open',
+    }))
+    const acceptMutate = vi.fn()
+    const readPromptSpy = vi.fn()
+      .mockRejectedValueOnce(new Error('transient_network_failure'))
+      .mockResolvedValueOnce({
+        status: 'withheld',
+        reasonCode: 'evidence_unavailable',
+        studySessionId: SESSION_ID,
+      })
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({
+      enabled: true,
+      workingState: makeWorkingState({
+        phase: 'independent_check',
+        draftText: 'My draft response waiting for server prompt verification.',
+      }),
+    })
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) {
+        return { data: ref({ revision: 2, blocks: [], teachingProjection: baseProjection }), error: ref(null) }
+      }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name === 'learnV2Mastery:acceptMasterySubmission') return { mutate: acceptMutate }
+      if (name.includes('saveSessionWorkingState')) {
+        return {
+          mutate: vi.fn(async (args: Record<string, unknown>) => ({
+            enabled: true,
+            status: 'saved',
+            workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+          })),
+        }
+      }
+      return { mutate: vi.fn() }
+    })
+
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: {
+          studySessionId: SESSION_ID,
+          status: 'in_progress',
+          sessionRevision: 4,
+          contentRevision: 2,
+          planRecordRevision: 1,
+          blueprintRecordRevision: 1,
+          objectiveTitle: 'Bayes’ Theorem',
+          capability: 'Conditional updating',
+          estimatedMinutes: 20,
+          scheduledStartAt: 0,
+          timezone: 'UTC',
+          reason: 'today',
+          progress: { retained: 0, independent: 0, total: 1 },
+        },
+        teachingProjection: baseProjection as never,
+        flowCommands: {
+          readIndependentApplicationPrompt: readPromptSpy as never,
+          openIndependentApplication: openApplicationSpy as never,
+        },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // 1. Thrown probe error fails closed with retryable request error and ZERO openIndependentApplication calls.
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenCalledTimes(1)
+    expect(openApplicationSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Could not load independent prompt')
+    expect(wrapper.text()).not.toContain('A 5 kg railcar moving at 4 m/s')
+
+    // 2. Withheld evidence_unavailable fails closed (non-retryable blocked), clears stale prompt, and never calls openIndependentApplication.
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenCalledTimes(2)
+    expect(openApplicationSpy).not.toHaveBeenCalled()
+    expect(acceptMutate).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Source evidence changed')
+    expect(wrapper.text()).not.toContain('A 5 kg railcar moving at 4 m/s')
+
+    wrapper.unmount()
+  })
 })
