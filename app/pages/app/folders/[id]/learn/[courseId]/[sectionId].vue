@@ -7,7 +7,11 @@ import type { Doc, Id } from '~~/convex/_generated/dataModel'
 import { api } from '#convex/api'
 import { toast } from 'vue-sonner'
 import { injectFolderContext } from '~/composables/useFolderPageContext'
-import type { CachedSection } from '~/composables/useOfflineCache'
+import {
+  hasNoStoreCacheControl,
+  isRightsDependentSectionScope,
+  type CachedSection,
+} from '~/composables/useOfflineCache'
 import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 
 const route = useRoute()
@@ -19,7 +23,7 @@ const courseId = computed(() => route.params.courseId as Id<'courses'>)
 const sectionId = computed(() => route.params.sectionId as Id<'courseSections'>)
 
 const { isOnline } = useOnlineStatus()
-const { cacheSectionContent, getCachedSection, forgetCachedCourse } = useOfflineCache()
+const { cacheSectionContent, getCachedSection, removeCachedSection, forgetCachedCourse } = useOfflineCache()
 const { isSyncing, pendingCount } = useOfflineSync()
 
 const offlineData = ref<CachedSection | null>(null)
@@ -52,7 +56,7 @@ watch([revokedFailure, authorityCourseId, authoritySectionId, folderId], ([revok
   offlineRevoked.value = !!revoked
   offlineData.value = null
   usingOfflineData.value = false
-  if (revoked) void forgetCachedCourse(courseId.value).catch(() => {})
+  if (revoked) void forgetCachedCourse?.(courseId.value)?.catch(() => {})
 }, { immediate: true, flush: 'sync' })
 const course = computed(() => courseQuery.data?.value ?? null)
 const section = computed(() => sectionQuery.data?.value ?? null)
@@ -141,6 +145,36 @@ const setOfflineMutation = import.meta.client
   : createSsrMutationStub<typeof api.courseSections.setOfflineAvailable>()
 
 const isCompleting = ref(false)
+const EXPLICIT_CACHE_DENIAL_STATUS_CODES = new Set([401, 403, 404, 409])
+
+function isExplicitCacheRouteDenial(cause: unknown): boolean {
+  if (!cause || typeof cause !== 'object') return false
+  const error = cause as {
+    statusCode?: unknown
+    status?: unknown
+    response?: { status?: unknown }
+    data?: {
+      statusCode?: unknown
+      code?: unknown
+      data?: { code?: unknown }
+    }
+  }
+  const statusCode = [
+    error.statusCode,
+    error.status,
+    error.response?.status,
+    error.data?.statusCode,
+  ].find((value): value is number => typeof value === 'number' && Number.isFinite(value))
+
+  const rawCode = error.data?.code ?? error.data?.data?.code
+  const hasStructuredCode = typeof rawCode === 'string' && rawCode.trim().length > 0
+
+  if (statusCode !== undefined) {
+    if (statusCode === 0 || statusCode >= 500) return false
+    return EXPLICIT_CACHE_DENIAL_STATUS_CODES.has(statusCode)
+  }
+  return hasStructuredCode
+}
 
 async function cacheForOffline() {
   if (!import.meta.client || revokedFailure.value) return
@@ -151,16 +185,34 @@ async function cacheForOffline() {
   const superseded = () => generation !== contentGeneration || !!revokedFailure.value
     || requestedFolderId !== folderId.value || requestedCourseId !== courseId.value || requestedSectionId !== sectionId.value
   try {
-    const payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
-      query: { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId },
-    })
+    const fetchQuery = { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId }
+    let payload: Omit<CachedSection, 'cachedAt'> | null = null
+    let cacheControl: string | null = null
+    if (typeof $fetch.raw === 'function') {
+      const response = await $fetch.raw<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+        query: fetchQuery,
+      })
+      payload = response._data ?? null
+      cacheControl = response.headers?.get?.('cache-control') ?? null
+    } else {
+      payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+        query: fetchQuery,
+      })
+    }
     if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId) return
-    if (payload.scope ? payload.scope.folderId !== requestedFolderId || payload.scope.kind !== 'ordinary' : enforceTeachingAuthority) return
-
     const audioUrls: string[] = []
-    for (const block of payload.contentBlocks) {
+    for (const block of payload.contentBlocks ?? []) {
       if (block.audioUrls) audioUrls.push(...block.audioUrls)
     }
+
+    const isOrdinaryScoped = payload.scope?.folderId === requestedFolderId && payload.scope.kind === 'ordinary'
+    const isRightsDependent = isRightsDependentSectionScope(payload.scope, payload.rightsDependent)
+    const refusedByNoStore = hasNoStoreCacheControl(cacheControl) && (!isOrdinaryScoped || isRightsDependent)
+    if (isRightsDependent || refusedByNoStore) {
+      await removeCachedSection?.(requestedSectionId, audioUrls)
+      return
+    }
+    if (payload.scope ? !isOrdinaryScoped : enforceTeachingAuthority) return
 
     await cacheSectionContent(
       payload.sectionId,
@@ -178,8 +230,23 @@ async function cacheForOffline() {
       offlineAvailable: true,
     })
   } catch (cause) {
-    const failure = enforceTeachingAuthority && !superseded() ? teachingReadFailure(cause) : null
-    if (failure?.revoked) cacheFailure.value = failure
+    if (!enforceTeachingAuthority) return
+    const failure = teachingReadFailure(cause)
+    if (failure?.revoked) {
+      if (!superseded()) cacheFailure.value = failure
+      return
+    }
+    if (isExplicitCacheRouteDenial(cause)) {
+      if (!superseded()) {
+        cacheFailure.value = {
+          reason: 'unavailable',
+          retryable: true,
+          revoked: true,
+          message: null,
+        }
+      }
+      await Promise.resolve(removeCachedSection?.(requestedSectionId)).catch(() => {})
+    }
     // Transport errors leave an otherwise authorized offline copy available.
   }
 }

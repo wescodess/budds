@@ -1,6 +1,5 @@
-const CACHE_VERSION = 'budds-shell-v1'
-const SECTION_CACHE = 'budds-learn-sections-v1'
-const AUDIO_CACHE = 'budds-learn-audio-v1'
+const CACHE_VERSION = 'budds-shell-v2'
+const SECTION_CACHE = 'budds-learn-sections-v2'
 const APP_SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/offline.html',
@@ -11,7 +10,31 @@ const APP_SHELL_ASSETS = [
 ]
 
 const MAX_SECTION_CACHE_ENTRIES = 20
-const LEARN_SECTION_PATTERN = /^\/app\/(?:learn\/[^/]+\/[^/]+|folders\/[^/]+\/learn\/[^/]+\/[^/]+)/
+// Rights-dependent Learn V2 / Personal University surfaces and all API routes
+// must never be persisted to or served from CacheStorage.
+const EXCLUDED_PATH_PATTERN = /^\/(?:api|app\/learn)(?:\/|$)/i
+// Only ordinary folder course section navigations are eligible for section caching.
+const LEARN_SECTION_PATTERN = /^\/app\/folders\/[^/]+\/learn\/[^/]+\/[^/]+\/?$/
+
+function hasNoStoreCacheControl(response) {
+  if (!response || !response.headers || typeof response.headers.get !== 'function') return false
+  const header = response.headers.get('cache-control')
+  if (!header) return false
+  return header
+    .split(',')
+    .some(directive => directive.trim().toLowerCase().split('=')[0].trim() === 'no-store')
+}
+
+function isExcludedPathname(rawPathname) {
+  if (EXCLUDED_PATH_PATTERN.test(rawPathname)) return true
+  try {
+    const decoded = decodeURIComponent(rawPathname)
+    return EXCLUDED_PATH_PATTERN.test(decoded)
+  } catch {
+    // Fail closed on malformed percent-encoding so requests are never cached.
+    return true
+  }
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -25,7 +48,7 @@ self.addEventListener('activate', (event) => {
     const keys = await caches.keys()
     await Promise.all(
       keys.map(key =>
-        key === CACHE_VERSION || key === SECTION_CACHE || key === AUDIO_CACHE
+        key === CACHE_VERSION || key === SECTION_CACHE
           ? undefined
           : caches.delete(key),
       ),
@@ -41,21 +64,34 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
 
+  const isExcludedPath = isExcludedPathname(url.pathname)
+
   if (request.mode === 'navigate') {
-    const isLearnSection = LEARN_SECTION_PATTERN.test(url.pathname)
+    const isLearnSection = !isExcludedPath && LEARN_SECTION_PATTERN.test(url.pathname)
 
     event.respondWith((async () => {
       try {
         const response = await fetch(request)
 
-        if (isLearnSection && response.ok) {
-          const cache = await caches.open(SECTION_CACHE)
-          cache.put(request, response.clone())
-          const keys = await cache.keys()
-          if (keys.length > MAX_SECTION_CACHE_ENTRIES) {
-            const excess = keys.slice(0, keys.length - MAX_SECTION_CACHE_ENTRIES)
-            for (const key of excess) {
-              cache.delete(key)
+        if (isLearnSection) {
+          if (response.ok && !hasNoStoreCacheControl(response)) {
+            try {
+              const cache = await caches.open(SECTION_CACHE)
+              await cache.put(request, response.clone())
+              const keys = await cache.keys()
+              if (keys.length > MAX_SECTION_CACHE_ENTRIES) {
+                const excess = keys.slice(0, keys.length - MAX_SECTION_CACHE_ENTRIES)
+                await Promise.all(excess.map(key => cache.delete(key)))
+              }
+            } catch {
+              // Ignore CacheStorage errors so network navigation still succeeds.
+            }
+          } else if (hasNoStoreCacheControl(response)) {
+            try {
+              const cache = await caches.open(SECTION_CACHE)
+              await cache.delete(request)
+            } catch {
+              // Ignore cleanup errors.
             }
           }
         }
@@ -64,26 +100,58 @@ self.addEventListener('fetch', (event) => {
       } catch {
         if (isLearnSection) {
           const cached = await caches.match(request, { cacheName: SECTION_CACHE })
-          if (cached) return cached
+          if (cached) {
+            if (!hasNoStoreCacheControl(cached)) return cached
+            try {
+              const cache = await caches.open(SECTION_CACHE)
+              await cache.delete(request)
+            } catch {
+              // Ignore cleanup errors.
+            }
+          }
         }
 
-        const offlinePage = await caches.match('/offline.html')
+        const offlinePage = (await caches.match('/offline.html', { cacheName: CACHE_VERSION }))
+          || (await caches.match('/offline.html'))
         return offlinePage || Response.error()
       }
     })())
     return
   }
 
+  if (isExcludedPath) return
+
   const isStaticAsset = ['style', 'script', 'worker', 'image', 'font'].includes(request.destination)
   if (!isStaticAsset) return
 
   event.respondWith((async () => {
-    const cached = await caches.match(request)
-    if (cached) return cached
+    const cached = await caches.match(request, { cacheName: CACHE_VERSION })
+    if (cached) {
+      if (!hasNoStoreCacheControl(cached)) return cached
+      try {
+        const cache = await caches.open(CACHE_VERSION)
+        await cache.delete(request)
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
 
     const response = await fetch(request)
-    const cache = await caches.open(CACHE_VERSION)
-    cache.put(request, response.clone())
+    if (response.ok && !hasNoStoreCacheControl(response)) {
+      try {
+        const cache = await caches.open(CACHE_VERSION)
+        await cache.put(request, response.clone())
+      } catch {
+        // Ignore CacheStorage errors so asset fetch still succeeds.
+      }
+    } else if (hasNoStoreCacheControl(response)) {
+      try {
+        const cache = await caches.open(CACHE_VERSION)
+        await cache.delete(request)
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
     return response
   })())
 })

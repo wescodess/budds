@@ -16,13 +16,41 @@ const ATTEMPTS_STORE = 'offlineAttempts'
 const AUDIO_STORE = 'audio'
 const KEY_STORE = 'cryptoKeys'
 const LEGACY_AUDIO_CACHE_NAME = 'budds-learn-audio-v1'
+const LEGACY_SECTION_CACHE_NAME = 'budds-learn-sections-v1'
+const SECTION_CACHE_NAME = 'budds-learn-sections-v2'
 const MAX_CACHED_SECTIONS = 20
 const PRIMARY_KEY = 'primary'
+
+export interface CachedSectionScope {
+  folderId: string
+  kind: 'ordinary' | 'pilot'
+  rightsDependent?: boolean
+}
+
+export interface CacheSectionOptions {
+  rightsDependent?: boolean
+  cacheControl?: string | null
+}
+
+export function hasNoStoreCacheControl(cacheControl: string | null | undefined): boolean {
+  if (typeof cacheControl !== 'string' || cacheControl.length === 0) return false
+  return cacheControl
+    .split(',')
+    .some(directive => directive.trim().toLowerCase().split('=')[0]?.trim() === 'no-store')
+}
+
+export function isRightsDependentSectionScope(
+  scope?: CachedSectionScope | null,
+  rightsDependent?: boolean,
+): boolean {
+  return rightsDependent === true || scope?.rightsDependent === true || scope?.kind === 'pilot'
+}
 
 export interface CachedSection {
   sectionId: string
   courseId: string
-  scope?: { folderId: string, kind: 'ordinary' | 'pilot' }
+  scope?: CachedSectionScope
+  rightsDependent?: boolean
   title: string
   contentBlocks: Array<{
     type: 'text' | 'quiz' | 'flashcard' | 'audio'
@@ -99,8 +127,10 @@ let migrationPromise: Promise<void> | null = null
 let cacheRevision = 0
 let clearRevision = 0
 const courseRevisions = new Map<string, number>()
+const sectionRevisions = new Map<string, number>()
 const revokedCourses = new Set<string>()
 const courseDeletions = new Map<string, Promise<string[]>>()
+const sectionDeletions = new Map<string, Promise<void>>()
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -145,7 +175,16 @@ async function migrateLegacyRecords(db: IDBDatabase, key: CryptoKey): Promise<vo
   const legacyAttempts = (attempts as Array<OfflineAttempt | EncryptedAttemptRecord>)
     .filter((row): row is OfflineAttempt => !('payload' in row))
   if (legacySections.length > 0 || legacyAttempts.length > 0) {
-    const encryptedSections = await Promise.all(legacySections.map(async row => ({
+    const excludedLegacySectionIds: string[] = []
+    const eligibleLegacySections: CachedSection[] = []
+    for (const row of legacySections) {
+      if (row.rightsDependent === true || row.scope?.rightsDependent === true) {
+        excludedLegacySectionIds.push(row.sectionId)
+      } else {
+        eligibleLegacySections.push(row)
+      }
+    }
+    const encryptedSections = await Promise.all(eligibleLegacySections.map(async row => ({
       sectionId: row.sectionId,
       courseId: row.courseId,
       cachedAt: row.cachedAt,
@@ -161,12 +200,18 @@ async function migrateLegacyRecords(db: IDBDatabase, key: CryptoKey): Promise<vo
       payload: await encryptOfflineJson(row, key),
     })))
     const writeTx = db.transaction([SECTION_STORE, ATTEMPTS_STORE], 'readwrite')
+    for (const sectionId of excludedLegacySectionIds) writeTx.objectStore(SECTION_STORE).delete(sectionId)
     for (const row of encryptedSections) writeTx.objectStore(SECTION_STORE).put(row)
     for (const row of encryptedAttempts) writeTx.objectStore(ATTEMPTS_STORE).put(row)
     await transactionDone(writeTx)
   }
 
-  if ('caches' in globalThis) await caches.delete(LEGACY_AUDIO_CACHE_NAME)
+  if ('caches' in globalThis) {
+    await Promise.all([
+      caches.delete(LEGACY_AUDIO_CACHE_NAME),
+      caches.delete(LEGACY_SECTION_CACHE_NAME),
+    ])
+  }
 }
 
 function openDB(): Promise<IDBDatabase> {
@@ -233,6 +278,8 @@ async function storeSection(data: CachedSection, current: () => boolean): Promis
 async function getSection(sectionId: string): Promise<CachedSection | null> {
   const revision = cacheRevision
   const cleared = clearRevision
+  const sectionDeletion = sectionDeletions.get(sectionId)
+  if (sectionDeletion) await sectionDeletion
   const db = await openDB()
   const tx = db.transaction(SECTION_STORE, 'readonly')
   const record = await requestResult(tx.objectStore(SECTION_STORE).get(sectionId)) as EncryptedSectionRecord | undefined
@@ -240,16 +287,64 @@ async function getSection(sectionId: string): Promise<CachedSection | null> {
   db.close()
   if (!record) return null
   const data = await decryptOfflineJson<CachedSection>(record.payload, await offlineKey())
-  if (cleared !== clearRevision || revokedCourses.has(data.courseId) || (courseRevisions.get(data.courseId) ?? 0) > revision) return null
+  if (
+    cleared !== clearRevision
+    || revokedCourses.has(data.courseId)
+    || (courseRevisions.get(data.courseId) ?? 0) > revision
+    || (sectionRevisions.get(sectionId) ?? 0) > revision
+  ) return null
   return data
 }
 
-async function deleteSection(sectionId: string): Promise<void> {
+async function deleteSectionWithStoredAudio(sectionId: string, incomingAudioUrls: string[] = []): Promise<void> {
   const db = await openDB()
-  const tx = db.transaction(SECTION_STORE, 'readwrite')
-  tx.objectStore(SECTION_STORE).delete(sectionId)
-  await transactionDone(tx)
-  db.close()
+  try {
+    const readTx = db.transaction(SECTION_STORE, 'readonly')
+    const record = await requestResult(readTx.objectStore(SECTION_STORE).get(sectionId)) as EncryptedSectionRecord | undefined
+    await transactionDone(readTx)
+
+    const audioUrls = new Set(incomingAudioUrls.filter(Boolean))
+    if (record) {
+      try {
+        const stored = await decryptOfflineJson<CachedSection>(record.payload, await offlineKey())
+        for (const block of stored.contentBlocks) {
+          for (const url of block.audioUrls ?? []) {
+            if (url) audioUrls.add(url)
+          }
+        }
+      }
+      catch {
+        // Still remove the section record and caller-supplied audio URLs even if decryption fails.
+      }
+    }
+
+    const stores = audioUrls.size > 0 ? [SECTION_STORE, AUDIO_STORE] : [SECTION_STORE]
+    const writeTx = db.transaction(stores, 'readwrite')
+    writeTx.objectStore(SECTION_STORE).delete(sectionId)
+    if (audioUrls.size > 0) {
+      const audioStore = writeTx.objectStore(AUDIO_STORE)
+      for (const url of audioUrls) audioStore.delete(url)
+    }
+    await transactionDone(writeTx)
+  }
+  finally {
+    db.close()
+  }
+}
+
+async function excludeOrRemoveSection(sectionId: string, incomingAudioUrls: string[] = []): Promise<void> {
+  sectionRevisions.set(sectionId, ++cacheRevision)
+  const previous = sectionDeletions.get(sectionId)
+  const deletion = previous
+    ? previous.catch(() => {}).then(() => deleteSectionWithStoredAudio(sectionId, incomingAudioUrls))
+    : deleteSectionWithStoredAudio(sectionId, incomingAudioUrls)
+  sectionDeletions.set(sectionId, deletion)
+  try {
+    await deletion
+  }
+  finally {
+    if (sectionDeletions.get(sectionId) === deletion) sectionDeletions.delete(sectionId)
+  }
 }
 
 async function deleteCourseSections(courseId: string): Promise<string[]> {
@@ -274,9 +369,14 @@ async function deleteCourseSections(courseId: string): Promise<string[]> {
 async function cacheAudioUrls(urls: string[], current: () => boolean): Promise<void> {
   if (urls.length === 0 || !current()) return
   const key = await offlineKey()
+  const excludedAudioUrls: string[] = []
   const records = await Promise.all(urls.map(async (url): Promise<EncryptedAudioRecord | null> => {
     try {
       const response = await fetch(url)
+      if (hasNoStoreCacheControl(response.headers?.get?.('cache-control'))) {
+        excludedAudioUrls.push(url)
+        return null
+      }
       if (!response.ok) return null
       const bytes = new Uint8Array(await response.arrayBuffer())
       return {
@@ -293,23 +393,38 @@ async function cacheAudioUrls(urls: string[], current: () => boolean): Promise<v
     }
   }))
   if (!current()) return
+  const hasWrites = records.some(Boolean) || excludedAudioUrls.length > 0
+  if (!hasWrites) return
   const db = await openDB()
   if (!current()) { db.close(); return }
   const tx = db.transaction(AUDIO_STORE, 'readwrite')
-  for (const record of records) if (record) tx.objectStore(AUDIO_STORE).put(record)
+  const audioStore = tx.objectStore(AUDIO_STORE)
+  for (const url of excludedAudioUrls) audioStore.delete(url)
+  for (const record of records) if (record) audioStore.put(record)
   await transactionDone(tx)
   db.close()
 }
 
 async function getAudioFromCache(url: string): Promise<Response | undefined> {
   const revision = cacheRevision
-  if (courseDeletions.size) await Promise.all(courseDeletions.values())
+  if (courseDeletions.size || sectionDeletions.size) {
+    await Promise.all([...courseDeletions.values(), ...sectionDeletions.values()])
+  }
   const db = await openDB()
   const tx = db.transaction(AUDIO_STORE, 'readonly')
   const record = await requestResult(tx.objectStore(AUDIO_STORE).get(url)) as EncryptedAudioRecord | undefined
   await transactionDone(tx)
   db.close()
   if (!record) return undefined
+  const cacheControl = record.headers.find(([name]) => name.toLowerCase() === 'cache-control')?.[1]
+  if (hasNoStoreCacheControl(cacheControl)) {
+    const cleanupDb = await openDB()
+    const cleanupTx = cleanupDb.transaction(AUDIO_STORE, 'readwrite')
+    cleanupTx.objectStore(AUDIO_STORE).delete(url)
+    await transactionDone(cleanupTx)
+    cleanupDb.close()
+    return undefined
+  }
   const bytes = await decryptOfflineBytes(record.payload, await offlineKey())
   if (revision !== cacheRevision) return undefined
   return new Response(bytes, { status: record.status, statusText: record.statusText, headers: record.headers })
@@ -412,7 +527,13 @@ export async function clearOfflineData(): Promise<void> {
     }
   }
   catch { /* Storage may be disabled; continue clearing other offline data. */ }
-  if ('caches' in globalThis) await caches.delete(LEGACY_AUDIO_CACHE_NAME)
+  if ('caches' in globalThis) {
+    await Promise.all([
+      caches.delete(LEGACY_AUDIO_CACHE_NAME),
+      caches.delete(LEGACY_SECTION_CACHE_NAME),
+      caches.delete(SECTION_CACHE_NAME),
+    ])
+  }
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.deleteDatabase(DB_NAME)
     request.onsuccess = () => resolve()
@@ -449,12 +570,32 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     contentBlocks: CachedSection['contentBlocks'],
     audioUrls: string[],
     scope?: CachedSection['scope'],
+    options?: CacheSectionOptions,
   ): Promise<void> {
+    const explicitlyRightsDependent = options?.rightsDependent === true || scope?.rightsDependent === true
+    const refusedByNoStore = hasNoStoreCacheControl(options?.cacheControl)
+      && (explicitlyRightsDependent || scope?.kind !== 'ordinary')
+    if (explicitlyRightsDependent || refusedByNoStore) {
+      const incomingAudioUrls = [
+        ...audioUrls,
+        ...contentBlocks.flatMap(block => block.audioUrls ?? []),
+      ]
+      await excludeOrRemoveSection(sectionId, incomingAudioUrls)
+      cacheStatus.value.set(sectionId, false)
+      return
+    }
     const revision = courseRevisions.get(courseId)
+    const sectionRevision = sectionRevisions.get(sectionId)
     const cleared = clearRevision
-    const current = () => revision === courseRevisions.get(courseId) && cleared === clearRevision
-    const deletion = courseDeletions.get(courseId)
-    if (deletion) await deletion
+    const current = () =>
+      revision === courseRevisions.get(courseId)
+      && sectionRevision === sectionRevisions.get(sectionId)
+      && cleared === clearRevision
+    const courseDeletion = courseDeletions.get(courseId)
+    const sectionDeletion = sectionDeletions.get(sectionId)
+    if (courseDeletion || sectionDeletion) {
+      await Promise.all([courseDeletion, sectionDeletion])
+    }
     if (!current()) return
     await storeSection({ sectionId, courseId, ...(scope ? { scope } : {}), title, contentBlocks, cachedAt: Date.now() }, current)
     await cacheAudioUrls(audioUrls, current)
@@ -467,10 +608,24 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     const revision = cacheRevision
     const cached = await getSection(sectionId)
     if (!cached) return null
+    if (cached.rightsDependent === true || cached.scope?.rightsDependent === true) {
+      await excludeOrRemoveSection(sectionId, cached.contentBlocks.flatMap(block => block.audioUrls ?? [])).catch(() => {})
+      cacheStatus.value.set(sectionId, false)
+      return null
+    }
     if (routeScope && (cached.courseId !== routeScope.courseId || cached.scope && cached.scope.folderId !== routeScope.folderId)) return null
     if (cached.scope?.kind !== 'pilot') return cached
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
     const current = await authorizeReplay(sectionId).catch(() => null)
+    if (current && (current.rightsDependent === true || current.scope?.rightsDependent === true)) {
+      const audioUrls = [
+        ...cached.contentBlocks.flatMap(block => block.audioUrls ?? []),
+        ...current.contentBlocks.flatMap(block => block.audioUrls ?? []),
+      ]
+      await excludeOrRemoveSection(sectionId, audioUrls).catch(() => {})
+      cacheStatus.value.set(sectionId, false)
+      return null
+    }
     if (!current || revision !== cacheRevision || cached.sectionId !== current.sectionId || cached.courseId !== current.courseId
       || current.scope?.kind !== 'pilot' || cached.scope.folderId !== current.scope.folderId
       || cached.title !== current.title || JSON.stringify(cached.contentBlocks) !== JSON.stringify(current.contentBlocks)) return null
@@ -498,8 +653,8 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     return result
   }
 
-  async function removeCachedSection(sectionId: string): Promise<void> {
-    await deleteSection(sectionId)
+  async function removeCachedSection(sectionId: string, incomingAudioUrls: string[] = []): Promise<void> {
+    await excludeOrRemoveSection(sectionId, incomingAudioUrls)
     cacheStatus.value.set(sectionId, false)
   }
 
