@@ -581,8 +581,8 @@ describe('M4-03 Declarative Tier 2 Micro-Labs UI (Quiet Void Sheet)', () => {
       })).not.toContain('SENTINEL_SECRET_RUBRIC_9931')
     })
 
-    it('rejects split Learn Standard #20 disclosure across the subjectTitle-to-title display boundary', () => {
-      const splitAcrossSubject = cloneTemplate('quadratic-vertex-explorer')
+    it('rejects split Learn Standard #20 disclosure across the subjectTitle-to-title display boundary (even when source-withdrawn)', async () => {
+      const splitAcrossSubject = buildRightsDependentTemplate('T1', 'quadratic-vertex-explorer')
       splitAcrossSubject.title = 'is B for this exercise'
       const wrapper = mountSheet({
         template: splitAcrossSubject,
@@ -594,6 +594,15 @@ describe('M4-03 Declarative Tier 2 Micro-Labs UI (Quiet Void Sheet)', () => {
       expect(wrapper.text()).not.toContain('The correct answer')
       expect(wrapper.text()).not.toContain('is B for this exercise')
       expect(wrapper.vm.controller.templateFingerprint.value).toBe('')
+
+      // Withdrawing the backing source MUST keep it disclosure_rejected (never flip to suppressed with both heading halves exposed)
+      await wrapper.setProps({
+        withdrawnCanonicalUrls: [splitAcrossSubject.sourceDependencies[0]!.canonicalUrl],
+      })
+      expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(wrapper.get('[data-testid="microlab-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+      expect(wrapper.text()).not.toContain('The correct answer')
+      expect(wrapper.text()).not.toContain('is B for this exercise')
     })
   })
 

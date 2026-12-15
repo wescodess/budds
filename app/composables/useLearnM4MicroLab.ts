@@ -242,6 +242,29 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
       : computeMicroLabTemplateFingerprint(rawTemplate)
     const projection = projectSafeMicroLabEnvelope(rawTemplate, rawWithdrawn)
 
+    // 1b. Display-order combined #20 boundary check across subjectTitle -> title -> summary
+    //     MUST run BEFORE suppression so withdrawn templates cannot expose a split heading disclosure.
+    if (projection.template) {
+      try {
+        assertCombinedMicroLabStandard20Clean(
+          [safeSubjectTitle.value, projection.template.title, projection.template.summary],
+          'Micro-lab display heading boundary',
+        )
+      }
+      catch {
+        controllerEpoch.value += 1
+        wipeAllClientState()
+        safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
+        templateFingerprint.value = ''
+        lastAppliedFingerprint = ''
+        lifecycle.value = 'unavailable'
+        unavailableReason.value = 'disclosure_rejected'
+        unavailableMessage.value = 'This interactive lab could not be verified for safe display and has been withheld.'
+        lastLifecycle = 'unavailable'
+        return
+      }
+    }
+
     // 2. Rights-withdrawal suppression ALWAYS fails closed immediately (even during pending access)
     if (projection.status === 'suppressed' && projection.template) {
       const transitioning = lastLifecycle !== 'suppressed' || lastAppliedFingerprint !== ''
@@ -290,26 +313,6 @@ export function useLearnM4MicroLab(options: UseLearnM4MicroLabOptions) {
       lastAppliedFingerprint = ''
       lifecycle.value = checkingAccess ? 'pending_access' : 'empty'
       lastLifecycle = lifecycle.value
-      return
-    }
-
-    // 4b. Display-order combined #20 boundary check across subjectTitle -> title -> summary
-    try {
-      assertCombinedMicroLabStandard20Clean(
-        [safeSubjectTitle.value, projection.template.title, projection.template.summary],
-        'Micro-lab display heading boundary',
-      )
-    }
-    catch {
-      controllerEpoch.value += 1
-      wipeAllClientState()
-      safeSubjectTitle.value = MICROLAB_DEFAULT_SUBJECT_TITLE
-      templateFingerprint.value = ''
-      lastAppliedFingerprint = ''
-      lifecycle.value = 'unavailable'
-      unavailableReason.value = 'disclosure_rejected'
-      unavailableMessage.value = 'This interactive lab could not be verified for safe display and has been withheld.'
-      lastLifecycle = 'unavailable'
       return
     }
 
