@@ -3529,7 +3529,7 @@ describe('M4-04B generated-artifact E2E: buildWasmSandboxGuestBootstrapScript + 
               name: 'res',
               columns: ['a', 'b'],
               rows: [
-                ...Array.from({ length: 105 }, (_, i) => [`row-${i}`, `val-${i}`]),
+                ...Array.from({ length: WASM_SANDBOX_LIMITS.maxTableRows + 5 }, (_, i) => [`row-${i}`, `val-${i}`]),
                 ['answer', 'Key: "choice-beta-two"'],
               ],
             },
