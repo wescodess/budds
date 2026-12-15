@@ -13,7 +13,6 @@ import {
 } from '~~/shared/learn-m3-billing'
 import {
   FLAGSHIP_STARTER_TRACKS,
-  STARTER_TRACK_FLAGSHIP_SLUGS,
   assertStarterTrackStandard20Clean,
   listPublicStarterTrackPreviews,
   scanStarterTrackStandard20,
@@ -137,7 +136,7 @@ export interface ProspectusTrackCardView {
   readonly licenseSummaryLine: string
   readonly totalObjectives: number
   readonly verificationBadgeLabel: string
-  readonly specimen: ProspectusTrackSpecimen
+  readonly specimen: ProspectusTrackSpecimen | null
 }
 
 export interface ProspectusPricingTierView {
@@ -719,7 +718,9 @@ export function buildProspectusTrackCatalog(
   const previews = listPublicStarterTrackPreviews(withdrawnCanonicalUrls)
   return Object.freeze(previews.map((preview) => {
     const slug = preview.slug as FlagshipStarterTrackSlug
-    const specimen = TRACK_SPECIMENS[slug]
+    const specimen = preview.availability === 'source_withdrawn_suppressed'
+      ? null
+      : TRACK_SPECIMENS[slug]
     const uniqueLicenses: StarterTrackLicenseId[] = []
     const seenLicenses = new Set<StarterTrackLicenseId>()
     for (const badge of preview.sourceAttributionBadges) {
@@ -821,30 +822,18 @@ export function buildProspectusTopicRoute(params: {
   readonly topic: string
   readonly trackSlug?: string | null
 }): ProspectusRouteTarget {
+  if (!params.isSignedIn) {
+    return { path: '/login' }
+  }
+
   const normalizedTopic = normalizeProspectusTopic(params.topic)
-  const validTrackSlug = typeof params.trackSlug === 'string'
-    && (STARTER_TRACK_FLAGSHIP_SLUGS as readonly string[]).includes(params.trackSlug)
-    ? params.trackSlug
-    : null
-
-  if (params.isSignedIn) {
-    const query: Record<string, string> = {}
-    if (normalizedTopic) query.topic = normalizedTopic
-    if (validTrackSlug) query.track = validTrackSlug
-    return {
-      path: '/app/learn/create',
-      ...(Object.keys(query).length > 0 ? { query } : {}),
-    }
+  if (!normalizedTopic) {
+    return { path: '/app/learn/create' }
   }
 
-  const query: Record<string, string> = {
-    redirect: '/app/learn/create',
-  }
-  if (normalizedTopic) query.topic = normalizedTopic
-  if (validTrackSlug) query.track = validTrackSlug
   return {
-    path: '/login',
-    query,
+    path: '/app/learn/create',
+    query: { topic: normalizedTopic },
   }
 }
 
@@ -853,24 +842,11 @@ export function buildProspectusPlanRoute(params: {
   readonly tier: M3BillingPlanTier
   readonly interval: M3BillingInterval
 }): ProspectusRouteTarget {
-  if (params.isSignedIn) {
-    return {
-      path: '/app/learn',
-      ...(params.tier !== 'free' ? { query: { plan: params.tier, interval: params.interval } } : {}),
-    }
+  if (!params.isSignedIn) {
+    return { path: '/login' }
   }
 
-  const query: Record<string, string> = {
-    redirect: params.tier === 'free' ? '/app/learn/create' : '/app/learn',
-    plan: params.tier,
-  }
-  if (params.tier !== 'free') {
-    query.interval = params.interval
-  }
-  return {
-    path: '/login',
-    query,
-  }
+  return { path: '/app/learn' }
 }
 
 export function formatLearnerDisplayLabel(user?: { readonly name?: string | null, readonly email?: string | null } | null): string {

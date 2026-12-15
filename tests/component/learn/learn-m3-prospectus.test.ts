@@ -96,10 +96,11 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
     expect(scanStarterTrackStandard20(fullStaticSurface)).toEqual({ ok: true, violations: [] })
 
     for (const track of PROSPECTUS_STARTER_TRACKS) {
-      expect(track.specimen.disjointFromScoredAssessments).toBe(true)
-      expect(track.specimen.awardsMastery).toBe(false)
-      expect(track.specimen.hintSteps).toHaveLength(4)
-      expect(track.specimen.hintSteps.map(s => s.levelCode)).toEqual(['H1', 'H2', 'H3', 'H4'])
+      expect(track.specimen).not.toBeNull()
+      expect(track.specimen!.disjointFromScoredAssessments).toBe(true)
+      expect(track.specimen!.awardsMastery).toBe(false)
+      expect(track.specimen!.hintSteps).toHaveLength(4)
+      expect(track.specimen!.hintSteps.map(s => s.levelCode)).toEqual(['H1', 'H2', 'H3', 'H4'])
       expect(scanStarterTrackStandard20(track.specimen)).toEqual({ ok: true, violations: [] })
     }
   })
@@ -130,10 +131,12 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
     expect(withdrawnCard.preview.publicDemonstration).toBeNull()
     expect(withdrawnCard.preview.sourceAttributionBadges).toEqual([])
     expect(withdrawnCard.verificationBadgeLabel).toBe('Source withdrawn')
+    expect(withdrawnCard.specimen).toBeNull()
 
     expect(untouchedCard.preview.availability).toBe('available')
     expect(untouchedCard.preview.enrollmentAllowed).toBe(true)
     expect(untouchedCard.preview.publicDemonstration).not.toBeNull()
+    expect(untouchedCard.specimen).not.toBeNull()
   })
 
   it('sanitizes worst-case topic inputs and generates strict internal guest vs signed-in routes', () => {
@@ -143,28 +146,33 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
     expect(normalized.startsWith('Distributed Consensus ')).toBe(true)
     expect(/[\p{Cc}\p{Cf}]/u.test(normalized)).toBe(false)
 
+    // Signed-out routes stay clean /login without rejected redirect or dropped params
     expect(buildProspectusTopicRoute({
       isSignedIn: false,
       topic: 'Linear Algebra',
       trackSlug: 'linear-algebra',
     })).toEqual({
       path: '/login',
-      query: {
-        redirect: '/app/learn/create',
-        topic: 'Linear Algebra',
-        track: 'linear-algebra',
-      },
     })
 
+    // Signed-in topic handoff sends only the live consumed topic param (drops dead track param)
     expect(buildProspectusTopicRoute({
       isSignedIn: true,
       topic: 'Linear Algebra',
-      trackSlug: '../escape',
+      trackSlug: 'linear-algebra',
     })).toEqual({
       path: '/app/learn/create',
       query: {
         topic: 'Linear Algebra',
       },
+    })
+
+    expect(buildProspectusTopicRoute({
+      isSignedIn: true,
+      topic: '   ',
+      trackSlug: 'linear-algebra',
+    })).toEqual({
+      path: '/app/learn/create',
     })
 
     expect(buildProspectusPlanRoute({
@@ -173,11 +181,6 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
       interval: 'annual',
     })).toEqual({
       path: '/login',
-      query: {
-        redirect: '/app/learn',
-        plan: 'harness_pro',
-        interval: 'annual',
-      },
     })
 
     expect(buildProspectusPlanRoute({
@@ -186,10 +189,22 @@ describe('learn-m3-prospectus pure catalog & guardrail helpers', () => {
       interval: 'monthly',
     })).toEqual({
       path: '/login',
-      query: {
-        redirect: '/app/learn/create',
-        plan: 'free',
-      },
+    })
+
+    expect(buildProspectusPlanRoute({
+      isSignedIn: true,
+      tier: 'harness_pro',
+      interval: 'annual',
+    })).toEqual({
+      path: '/app/learn',
+    })
+
+    expect(buildProspectusPlanRoute({
+      isSignedIn: true,
+      tier: 'free',
+      interval: 'monthly',
+    })).toEqual({
+      path: '/app/learn',
     })
   })
 

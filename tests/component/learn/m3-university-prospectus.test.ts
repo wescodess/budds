@@ -8,10 +8,13 @@ import {
   scanStarterTrackStandard20,
 } from '~~/shared/learn-m3-starter-tracks'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
+import LearnCreatePage from '~/pages/app/learn/create.vue'
 import UniversityPage from '~/pages/university.vue'
 import {
+  buildProspectusTrackCatalog,
   findForbiddenProspectusNcMatches,
   findForbiddenProspectusScopeMatches,
+  getProspectusTrackBySlug,
 } from '~/utils/learn-m3-prospectus'
 
 const authState = {
@@ -34,9 +37,31 @@ const themeState = {
 }
 
 const routerPushSpy = vi.fn(async () => undefined)
+const createFoldersState = ref<Array<{ _id: string, name: string }>>([{ _id: 'folder_1', name: 'Linear Algebra' }])
+const createMissionState = ref<{
+  currentBlueprint?: { desiredOutcome?: string } | null
+  learningVoid?: { title?: string, status?: string, folderId?: string } | null
+} | null>(null)
+const createAllowedState = ref(true)
+const createCheckingState = ref(false)
 
 mockNuxtImport('useUserSession', () => () => authState)
 mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
+mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
+mockNuxtImport('useConvexQuery', () => () => ({ data: ref(null), pending: ref(false), error: ref(null) }))
+mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useLearnV2Journey', () => () => ({
+  allowed: createAllowedState,
+  checkingAccess: createCheckingState,
+  createMission: vi.fn(),
+  saveOutcomeDraft: vi.fn(),
+  mission: createMissionState,
+  busy: ref(false),
+  error: ref(null),
+  readFailure: ref(null),
+  retryRead: vi.fn(),
+}))
 mockNuxtImport('useAppTheme', () => () => ({
   mode: themeState.mode,
   setTheme: (next: 'dark' | 'light') => {
@@ -57,6 +82,10 @@ describe('M3-C Personal University Prospectus UI', () => {
     themeState.mode.value = 'dark'
     themeState.toggleTheme.mockClear()
     routerPushSpy.mockClear()
+    createFoldersState.value = [{ _id: 'folder_1', name: 'Linear Algebra' }]
+    createMissionState.value = null
+    createAllowedState.value = true
+    createCheckingState.value = false
   })
 
   afterEach(() => {
@@ -94,8 +123,14 @@ describe('M3-C Personal University Prospectus UI', () => {
     const trackRows = wrapper.findAll('[data-testid^="prospectus-track-row-"]')
     expect(trackRows).toHaveLength(10)
     for (const slug of STARTER_TRACK_FLAGSHIP_SLUGS) {
-      expect(wrapper.find(`[data-testid="prospectus-track-row-${slug}"]`).exists()).toBe(true)
+      const row = wrapper.find(`[data-testid="prospectus-track-row-${slug}"]`)
+      expect(row.exists()).toBe(true)
+      expect(row.attributes('aria-controls')).toBe('track-dossier')
     }
+
+    // Semantic token usage in pricing checkmarks (zero raw Tailwind green classes)
+    expect(html).toContain('text-success')
+    expect(html).not.toContain('text-green-')
 
     // Exact 3 pricing tiers rendered from shared/learn-m3-billing.ts
     expect(wrapper.find('[data-testid="pricing-tier-free"]').exists()).toBe(true)
@@ -230,7 +265,7 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.emitted('navigate')).toBeUndefined()
   })
 
-  it('routes guests cleanly to /login with redirect=/app/learn/create and swaps CTAs cleanly for signed-in learners', async () => {
+  it('routes guests cleanly to /login without dead query params and wires signed-in /app/learn/create?topic handoff', async () => {
     const guestWrapper = await mountSuspended(UniversityProspectusShell, {
       props: {
         isSignedIn: false,
@@ -242,32 +277,20 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(guestWrapper.find('[data-testid="header-guest-start-cta"]').exists()).toBe(true)
     expect(guestWrapper.find('[data-testid="header-resume-desk-cta"]').exists()).toBe(false)
 
+    await guestWrapper.get('[data-testid="header-guest-start-cta"]').trigger('click')
+    expect(guestWrapper.emitted('navigate')?.[0]).toEqual([{ path: '/login' }])
+
     await guestWrapper.get('[data-testid="prospectus-topic-input"]').setValue('  Distributed   Consensus  ')
     await guestWrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
-
-    expect(guestWrapper.emitted('navigate')?.[0]).toEqual([
-      {
-        path: '/login',
-        query: {
-          redirect: '/app/learn/create',
-          topic: 'Distributed Consensus',
-        },
-      },
-    ])
+    expect(guestWrapper.emitted('navigate')?.[1]).toEqual([{ path: '/login' }])
 
     await guestWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
-    expect(guestWrapper.emitted('navigate')?.[1]).toEqual([
-      {
-        path: '/login',
-        query: {
-          redirect: '/app/learn/create',
-          topic: 'Linear Algebra for Engineers & ML',
-          track: 'linear-algebra',
-        },
-      },
-    ])
+    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{ path: '/login' }])
 
-    // Signed-in learner parity: zero duplicate sign-up/sign-in prompts, direct desk resume + honest checkout notice
+    await guestWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    expect(guestWrapper.emitted('navigate')?.[3]).toEqual([{ path: '/login' }])
+
+    // Signed-in learner parity: zero duplicate sign-up/sign-in prompts, direct desk resume + real topic handoff + honest checkout notice
     const signedInWrapper = await mountSuspended(UniversityProspectusShell, {
       props: {
         isSignedIn: true,
@@ -293,8 +316,26 @@ describe('M3-C Personal University Prospectus UI', () => {
       },
     ])
 
-    await signedInWrapper.get('[data-testid="header-resume-desk-cta"]').trigger('click')
+    // Signed-in starter track CTA forwards topic cleanly without dead track param
+    await signedInWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
     expect(signedInWrapper.emitted('navigate')?.[1]).toEqual([
+      {
+        path: '/app/learn/create',
+        query: {
+          topic: 'Linear Algebra for Engineers & ML',
+        },
+      },
+    ])
+
+    // Signed-in empty topic submits clean /app/learn/create
+    await signedInWrapper.get('[data-testid="prospectus-topic-input"]').setValue('   ')
+    await signedInWrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(signedInWrapper.emitted('navigate')?.[2]).toEqual([
+      { path: '/app/learn/create' },
+    ])
+
+    await signedInWrapper.get('[data-testid="header-resume-desk-cta"]').trigger('click')
+    expect(signedInWrapper.emitted('navigate')?.[3]).toEqual([
       { path: '/app/learn/today' },
     ])
 
@@ -307,9 +348,12 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(signedInWrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(false)
   })
 
-  it('suppresses withdrawn starter tracks fail-closed in the dossier UI (G-01)', async () => {
+  it('suppresses withdrawn starter tracks fail-closed across BOTH the hero specimen and the dossier UI (G-01 / Invariant #2)', async () => {
     const csTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'cs-foundations')!
     const withdrawnUrl = csTrack.sources[0]!.canonicalUrl
+    const baselineSpecimen = getProspectusTrackBySlug('cs-foundations').specimen!
+    const suppressedCard = getProspectusTrackBySlug('cs-foundations', buildProspectusTrackCatalog([withdrawnUrl]))
+    expect(suppressedCard.specimen).toBeNull()
 
     const wrapper = await mountSuspended(UniversityProspectusShell, {
       props: {
@@ -320,16 +364,57 @@ describe('M3-C Personal University Prospectus UI', () => {
       },
     })
 
-    expect(wrapper.find('[data-testid="dossier-withdrawal-alert"]').exists()).toBe(true)
+    const renderedText = wrapper.text()
+    const renderedHtml = wrapper.html()
+
+    // Both hero syllabus specimen and track dossier display the fail-closed withdrawal alert
+    const specimenAlert = wrapper.find('[data-testid="specimen-withdrawal-alert"]')
+    const dossierAlert = wrapper.find('[data-testid="dossier-withdrawal-alert"]')
+    expect(specimenAlert.exists()).toBe(true)
+    expect(specimenAlert.attributes('role')).toBe('alert')
+    expect(specimenAlert.text()).toContain(suppressedCard.preview.suppressionNotice!)
+    expect(dossierAlert.exists()).toBe(true)
+    expect(dossierAlert.text()).toContain(suppressedCard.preview.suppressionNotice!)
+
+    // Specimen passage & H1-H4 hint ladder elements are completely hidden
+    expect(wrapper.find('[data-testid="specimen-passage-ref"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid^="specimen-hint-"]')).toHaveLength(0)
+
+    // Full rendered text and HTML leak ZERO passageReference, passageExcerpt, or H1-H4 hint copy
+    expect(renderedText).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageReference)
+    expect(renderedText).not.toContain(baselineSpecimen.passageExcerpt)
+    expect(renderedHtml).not.toContain(baselineSpecimen.passageExcerpt)
+    for (const step of baselineSpecimen.hintSteps) {
+      expect(renderedText).not.toContain(step.stepHeading)
+      expect(renderedHtml).not.toContain(step.stepHeading)
+      expect(renderedText).not.toContain(step.guidanceText)
+      expect(renderedHtml).not.toContain(step.guidanceText)
+    }
+
+    // Dossier demo & enrollment remain fail-closed
     expect(wrapper.find('[data-testid="dossier-public-demo"]').exists()).toBe(false)
     expect((wrapper.get('[data-testid="dossier-start-track-btn"]').element as HTMLButtonElement).disabled).toBe(true)
     expect(wrapper.get('[data-testid="dossier-start-track-btn"]').text()).toContain('Temporarily paused')
+
+    // Switching to an untouched track and back via initialTrackSlug prop updates selection cleanly without throwing
+    await wrapper.setProps({ initialTrackSlug: 'python-programming' })
+    await nextTick()
+    expect(wrapper.get('[data-testid="dossier-title"]').text()).toBe('Python Programming')
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="specimen-withdrawal-alert"]').exists()).toBe(false)
+
+    await wrapper.setProps({ initialTrackSlug: 'cs-foundations' })
+    await nextTick()
+    expect(wrapper.find('[data-testid="specimen-withdrawal-alert"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="specimen-passage-excerpt"]').exists()).toBe(false)
   })
 
   it('handles worst-case unbreakable input, control-char input, omitted optional props, and rapid clicks cleanly', async () => {
     const wrapper = await mountSuspended(UniversityProspectusShell, {
       props: {
-        isSignedIn: false,
+        isSignedIn: true,
         checkingAccess: false,
       },
     })
@@ -341,12 +426,12 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(wrapper.find('[data-testid="prospectus-topic-error"]').exists()).toBe(true)
     expect(wrapper.emitted('navigate')).toBeUndefined()
 
-    // Long unbreakable stress topic is sanitized & truncated to <= 200 chars
+    // Long unbreakable stress topic is sanitized & truncated to <= 200 chars on signed-in /app/learn/create handoff
     const stressTopic = `DistributedConsensusAlgorithmsAndByzantineFaultTolerance_${'X'.repeat(300)}`
     await wrapper.get('[data-testid="prospectus-topic-input"]').setValue(stressTopic)
     await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
     const navCall = wrapper.emitted('navigate')?.[0]?.[0] as { path: string, query?: Record<string, string> }
-    expect(navCall.path).toBe('/login')
+    expect(navCall.path).toBe('/app/learn/create')
     expect(navCall.query?.topic?.length).toBeLessThanOrEqual(200)
 
     // Rapid clicks settle monotonically on final selection without throwing
@@ -385,10 +470,6 @@ describe('M3-C Personal University Prospectus UI', () => {
     await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
     expect(pushSpy).toHaveBeenCalledWith({
       path: '/login',
-      query: {
-        redirect: '/app/learn/create',
-        topic: 'SQL & Relational Data Modeling',
-      },
     })
 
     // 3. Signed-in with Learn V2 access still checking -> CTAs stay disabled until confirmed
@@ -398,17 +479,103 @@ describe('M3-C Personal University Prospectus UI', () => {
     await nextTick()
     expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(true)
 
-    // 4. Signed-in access confirmed -> swaps cleanly to signed-in learner desk CTAs
+    // 4. Signed-in access confirmed -> swaps cleanly to signed-in learner desk CTAs & sends ?topic= to /app/learn/create
     learnAccessState.checkingAccess.value = false
     learnAccessState.allowed.value = true
     await nextTick()
     expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('Ada Lovelace · Explorer')
     expect((wrapper.get('[data-testid="hero-primary-cta"]').element as HTMLButtonElement).disabled).toBe(false)
 
+    await wrapper.get('[data-testid="prospectus-topic-form"]').trigger('submit')
+    expect(pushSpy).toHaveBeenCalledWith({
+      path: '/app/learn/create',
+      query: {
+        topic: 'SQL & Relational Data Modeling',
+      },
+    })
+
     // 5. Theme toggle wires directly to useAppTheme().toggleTheme
     await wrapper.get('[data-testid="prospectus-theme-toggle"]').trigger('click')
     expect(themeState.toggleTheme).toHaveBeenCalledTimes(1)
 
     pushSpy.mockRestore()
+  })
+
+  it('pre-fills /app/learn/create outcome from sanitized ?topic= query as lowest-priority fallback', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_1', name: 'Ada Lovelace' }
+
+    const OutcomeCanvasStub = {
+      name: 'LearnV2OutcomeCanvas',
+      props: ['draft'],
+      template: '<div data-testid="outcome-canvas-stub">{{ draft.outcome }}</div>',
+    }
+
+    // 1. Signed-in folder-mode prefill with whitespace & >160-char truncation
+    const longTopic = `  Bayesian Inference ${'Z'.repeat(200)}  `
+    const folderWrapper = await mountSuspended(LearnCreatePage, {
+      route: `/app/learn/create?folderId=folder_1&topic=${encodeURIComponent(longTopic)}`,
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const folderOutcomeText = folderWrapper.get('[data-testid="outcome-canvas-stub"]').text()
+    expect(folderOutcomeText.startsWith('Bayesian Inference ZZZ')).toBe(true)
+    expect(folderOutcomeText.length).toBe(160)
+    folderWrapper.unmount()
+
+    // 2. Signed-in Empty KB cold-start prefill receives ?topic= cleanly in the real EmptyKbCreateEntry input
+    const emptyKbWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?topic=Linear%20Algebra%20for%20Engineers%20%26%20ML',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const emptyKbInput = emptyKbWrapper.find('[data-testid="empty-kb-topic-input"]')
+    if (emptyKbInput.exists()) {
+      expect((emptyKbInput.element as HTMLInputElement).value).toBe('Linear Algebra for Engineers & ML')
+    }
+    else {
+      expect(emptyKbWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('Linear Algebra for Engineers & ML')
+    }
+    emptyKbWrapper.unmount()
+
+    // 3. Saved mission outcome / void title takes strict precedence over ?topic=
+    createMissionState.value = {
+      currentBlueprint: { desiredOutcome: 'Saved Blueprint Outcome' },
+      learningVoid: { title: 'Saved Void Title', status: 'draft', folderId: 'folder_1' },
+    }
+    const missionWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?folderId=folder_1&topic=Ignored%20Query%20Topic',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(missionWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('Saved Blueprint Outcome')
+    missionWrapper.unmount()
+
+    // 4. Absent ?topic= preserves empty string behavior
+    createMissionState.value = null
+    const absentWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?folderId=folder_1',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(absentWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('')
+    absentWrapper.unmount()
   })
 })

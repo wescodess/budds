@@ -9,8 +9,13 @@ const draftId = computed(() => typeof route.query.draftId === 'string' ? route.q
 const { allowed, checkingAccess, createMission, saveOutcomeDraft, mission, busy, error, readFailure, retryRead } = useLearnV2Journey(draftId)
 const selectedFolderId = ref(String(route.query.folderId ?? ''))
 const selectedFolder = computed(() => allFolders.value?.find(folder => String(folder._id) === selectedFolderId.value) ?? null)
+const initialTopicQuery = computed(() => (
+  typeof route.query.topic === 'string'
+    ? route.query.topic.replace(/[\r\n\t]+/gu, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 160).trim()
+    : ''
+))
 watch(mission, value => { if (value?.learningVoid?.status === 'draft') selectedFolderId.value = String(value.learningVoid.folderId) }, { immediate: true })
-const draft = computed<LearnOutcomeDraft>(() => ({ folderName: selectedFolder.value?.name, folderDocumentCount: 0, outcome: mission.value?.currentBlueprint?.desiredOutcome ?? mission.value?.learningVoid?.title ?? '', mode: mission.value?.currentBlueprint?.mode ?? 'understand', depth: mission.value?.currentBlueprint?.desiredDepth ?? 'working', targetDate: mission.value?.currentBlueprint?.targetLocalDate ?? undefined, sessionMinutes: mission.value?.currentBlueprint?.sessionMinutes ?? 25, sourcePolicy: mission.value?.currentBlueprint?.sourcePolicy ?? 'folder_plus_web' }))
+const draft = computed<LearnOutcomeDraft>(() => ({ folderName: selectedFolder.value?.name, folderDocumentCount: 0, outcome: mission.value?.currentBlueprint?.desiredOutcome ?? mission.value?.learningVoid?.title ?? initialTopicQuery.value, mode: mission.value?.currentBlueprint?.mode ?? 'understand', depth: mission.value?.currentBlueprint?.desiredDepth ?? 'working', targetDate: mission.value?.currentBlueprint?.targetLocalDate ?? undefined, sessionMinutes: mission.value?.currentBlueprint?.sessionMinutes ?? 25, sourcePolicy: mission.value?.currentBlueprint?.sourcePolicy ?? 'folder_plus_web' }))
 async function continueToSources(intent: LearnOutcomeDraft) { if (!selectedFolderId.value) return; const id = await createMission(selectedFolderId.value, intent); await router.push(`/app/learn/${id}?section=sources`) }
 async function saveDraft(intent: LearnOutcomeDraft) { if (!selectedFolderId.value) return; const id = await saveOutcomeDraft(selectedFolderId.value, intent); await router.replace({ query: { draftId: id } }) }
 

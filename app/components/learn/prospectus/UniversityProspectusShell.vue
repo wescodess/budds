@@ -77,6 +77,17 @@ watch(
 )
 
 watch(
+  () => props.initialTrackSlug,
+  (nextSlug) => {
+    const resolved = getProspectusTrackBySlug(nextSlug, catalog.value).preview.slug
+    if (selectedTrackSlug.value !== resolved) {
+      selectedTrackSlug.value = resolved
+      activeHintIndex.value = 0
+    }
+  },
+)
+
+watch(
   () => props.isSignedIn,
   (signedIn) => {
     if (!signedIn) {
@@ -107,7 +118,12 @@ function handleUpdateCadence(preset: ProspectusCadencePreset) {
 
 function handleUpdateHintIndex(index: number) {
   interactionGeneration += 1
-  activeHintIndex.value = Math.max(0, Math.min(index, activeTrack.value.specimen.hintSteps.length - 1))
+  const stepCount = activeTrack.value.specimen?.hintSteps.length ?? 0
+  if (stepCount === 0) {
+    activeHintIndex.value = 0
+    return
+  }
+  activeHintIndex.value = Math.max(0, Math.min(index, stepCount - 1))
 }
 
 function handleUpdateBillingInterval(interval: M3BillingInterval) {
@@ -167,9 +183,7 @@ function handleSelectPlan(tier: M3BillingPlanTier) {
 function handleNavigateDirect(path: '/login' | '/app/learn' | '/app/learn/today') {
   if (props.checkingAccess) return
   const currentGen = ++interactionGeneration
-  const target: ProspectusRouteTarget = path === '/login'
-    ? { path: '/login', query: { redirect: '/app/learn/create' } }
-    : { path }
+  const target: ProspectusRouteTarget = { path }
   if (currentGen !== interactionGeneration) return
   emit('navigate', target)
 }

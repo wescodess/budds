@@ -62,6 +62,7 @@ function handleStartTrack() {
             :key="item.preview.slug"
             type="button"
             :data-testid="`prospectus-track-row-${item.preview.slug}`"
+            aria-controls="track-dossier"
             :aria-pressed="selectedSlug === item.preview.slug"
             class="grid min-h-[56px] w-full grid-cols-[24px_minmax(0,1fr)] items-center gap-x-3 gap-y-1 border-b border-border border-l-2 px-4 py-3 text-left transition-colors last:border-b-0 sm:grid-cols-[28px_minmax(0,1fr)_auto] motion-reduce:transition-none"
             :class="[
