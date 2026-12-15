@@ -11,6 +11,7 @@ import {
   WASM_SANDBOX_FORBIDDEN_IFRAME_TOKENS,
   WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
   WASM_SANDBOX_LIMITS,
+  WASM_SANDBOX_MESSAGE_TRANSPORTS,
   WASM_SANDBOX_NO_STORE_CACHE_CONTROL,
   WASM_SANDBOX_REFERENCE_TEMPLATES,
   WASM_SANDBOX_RUNTIMES,
@@ -88,6 +89,7 @@ describe('M4-04A WASM sandbox registry, reference templates & module purity', ()
     expect(registry.contractVersion).toBe(LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION)
     expect(registry.runtimes.map(r => r.runtime)).toEqual([...WASM_SANDBOX_RUNTIMES])
     expect(registry.runtimes.every(r => r.graded === false && r.awardsMastery === false)).toBe(true)
+    expect(registry.supportedTransports).toEqual([...WASM_SANDBOX_MESSAGE_TRANSPORTS])
     expect(registry.iframeSandboxAttribute).toBe('allow-scripts')
     expect(registry.allowedIframeTokens).toEqual(['allow-scripts'])
 
@@ -490,76 +492,41 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
     expect(timingSafeEqualWasmTokens('a', '')).toBe(false)
   })
 
-  test('verifies valid host_to_sandbox and sandbox_to_host envelopes across all 6 message types', () => {
-    const initMsg = verifySandboxMessageEnvelope({
-      direction: 'host_to_sandbox',
-      eventOrigin: VALID_APP_ORIGIN,
-      expectedSandboxOrigin: VALID_APP_ORIGIN,
-      expectedRunId: VALID_RUN_ID,
-      expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: {
-        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-        direction: 'host_to_sandbox',
-        type: 'init_session',
-        runId: VALID_RUN_ID,
-        channelToken: VALID_CHANNEL_TOKEN,
-        runtime: 'sqlite_wasm',
-        resourceLimits: DEFAULT_WASM_SANDBOX_RESOURCE_LIMITS,
-      },
-    })
-    expect(initMsg.type).toBe('init_session')
-
-    const execMsg = verifySandboxMessageEnvelope({
-      direction: 'host_to_sandbox',
-      eventOrigin: VALID_APP_ORIGIN,
-      expectedSandboxOrigin: VALID_APP_ORIGIN,
-      expectedRunId: VALID_RUN_ID,
-      expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: {
-        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-        direction: 'host_to_sandbox',
-        type: 'execute_code',
-        runId: VALID_RUN_ID,
-        channelToken: VALID_CHANNEL_TOKEN,
-        code: 'SELECT * FROM courses;',
-        seedFixture: getWasmLabTemplateById('wasm-sqlite-group-by-having')!.seedFixture,
-      },
-    })
-    expect(execMsg.type).toBe('execute_code')
-
-    const termMsg = verifySandboxMessageEnvelope({
-      direction: 'host_to_sandbox',
-      eventOrigin: VALID_APP_ORIGIN,
-      expectedSandboxOrigin: VALID_APP_ORIGIN,
-      expectedRunId: VALID_RUN_ID,
-      expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: {
-        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-        direction: 'host_to_sandbox',
-        type: 'terminate_run',
-        runId: VALID_RUN_ID,
-        channelToken: VALID_CHANNEL_TOKEN,
-        reason: 'timeout',
-      },
-    })
-    expect(termMsg.type).toBe('terminate_run')
-
-    const readyMsg = verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
-      expectedRunId: VALID_RUN_ID,
-      expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: {
-        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-        direction: 'sandbox_to_host',
-        type: 'sandbox_ready',
-        runId: VALID_RUN_ID,
-        channelToken: VALID_CHANNEL_TOKEN,
-        runtime: 'sqlite_wasm',
-      },
-    })
-    expect(readyMsg.type).toBe('sandbox_ready')
-
+  test('verifies simulated real WHATWG browser handshake (opaque iframe postMessage + MessagePort) across all 6 message types', () => {
+    const initPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'host_to_sandbox' as const,
+      type: 'init_session' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      runtime: 'sqlite_wasm' as const,
+      resourceLimits: DEFAULT_WASM_SANDBOX_RESOURCE_LIMITS,
+    }
+    const execPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'host_to_sandbox' as const,
+      type: 'execute_code' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      code: 'SELECT * FROM courses;',
+      seedFixture: getWasmLabTemplateById('wasm-sqlite-group-by-having')!.seedFixture,
+    }
+    const termPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'host_to_sandbox' as const,
+      type: 'terminate_run' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      reason: 'timeout' as const,
+    }
+    const readyPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'sandbox_to_host' as const,
+      type: 'sandbox_ready' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      runtime: 'sqlite_wasm' as const,
+    }
     const resultPayload = buildSafeWasmExecutionResult({
       runId: VALID_RUN_ID,
       channelToken: VALID_CHANNEL_TOKEN,
@@ -578,10 +545,65 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
       ],
       elapsedMs: 42,
     })
+    const faultPayload = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'sandbox_to_host' as const,
+      type: 'execution_fault' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      faultCode: 'memory_limit_exceeded' as const,
+      message: 'WASM linear memory cap exceeded and worker was terminated.',
+      workerRecycled: true,
+      awardsMastery: false as const,
+      graded: false as const,
+      provenanceTier: 'T2' as const,
+    }
+
+    // 1. Real browser opaque-origin handshake (<iframe sandbox="allow-scripts"> without allow-same-origin):
+    //    Host (https://budds.app) -> iframe sees eventOrigin === 'https://budds.app'.
+    const initMsg = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: VALID_APP_ORIGIN,
+      expectedAppOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: initPayload,
+    })
+    expect(initMsg.type).toBe('init_session')
+
+    const execMsg = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: VALID_APP_ORIGIN,
+      expectedAppOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: execPayload,
+    })
+    expect(execMsg.type).toBe('execute_code')
+
+    const termMsg = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: VALID_APP_ORIGIN,
+      expectedAppOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: termPayload,
+    })
+    expect(termMsg.type).toBe('terminate_run')
+
+    //    Iframe -> host sees opaque eventOrigin === 'null' + host-verified event.source === iframe.contentWindow.
+    const readyMsg = verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: readyPayload,
+    })
+    expect(readyMsg.type).toBe('sandbox_ready')
 
     const verifiedResult = verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: resultPayload,
@@ -595,86 +617,254 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
     }
 
     const faultMsg = verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: {
-        contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-        direction: 'sandbox_to_host',
-        type: 'execution_fault',
-        runId: VALID_RUN_ID,
-        channelToken: VALID_CHANNEL_TOKEN,
-        faultCode: 'memory_limit_exceeded',
-        message: 'WASM linear memory cap exceeded and worker was terminated.',
-        workerRecycled: true,
-        awardsMastery: false,
-        graded: false,
-        provenanceTier: 'T2',
-      },
+      payload: faultPayload,
     })
     expect(faultMsg.type).toBe('execution_fault')
+
+    //    Loopback dev host_to_sandbox accepted when allowLoopbackDev: true.
+    const loopbackInit = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: 'http://localhost:3000',
+      expectedAppOrigin: 'http://localhost:3000',
+      allowLoopbackDev: true,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: initPayload,
+    })
+    expect(loopbackInit.type).toBe('init_session')
+
+    // 2. Transferred MessageChannel MessagePort transport (WHATWG MessageEvent.origin === '').
+    const portInit = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: initPayload,
+    })
+    expect(portInit.type).toBe('init_session')
+
+    const portExec = verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: execPayload,
+    })
+    expect(portExec.type).toBe('execute_code')
+
+    const portReady = verifySandboxMessageEnvelope({
+      direction: 'sandbox_to_host',
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: readyPayload,
+    })
+    expect(portReady.type).toBe('sandbox_ready')
+
+    const portResult = verifySandboxMessageEnvelope({
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: resultPayload,
+    })
+    expect(portResult.type).toBe('execution_result')
+
+    const portFault = verifySandboxMessageEnvelope({
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: faultPayload,
+    })
+    expect(portFault.type).toBe('execution_fault')
   })
 
-  test('rejects origin mismatch, opaque null origin, runId/channelToken mismatch, prototype-pollution keys, getters, oversized payloads, and grading spoofing', () => {
+  test('rejects missing/false sourceMatched, invalid origins across opaque postMessage & MessagePort, runId/channelToken mismatch, prototype-pollution keys, getters, oversized payloads, and grading spoofing', () => {
     const validReady = {
       contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
-      direction: 'sandbox_to_host',
-      type: 'sandbox_ready',
+      direction: 'sandbox_to_host' as const,
+      type: 'sandbox_ready' as const,
       runId: VALID_RUN_ID,
       channelToken: VALID_CHANNEL_TOKEN,
-      runtime: 'python_pyodide',
+      runtime: 'python_pyodide' as const,
+    }
+    const validInit = {
+      contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
+      direction: 'host_to_sandbox' as const,
+      type: 'init_session' as const,
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      runtime: 'python_pyodide' as const,
+      resourceLimits: DEFAULT_WASM_SANDBOX_RESOURCE_LIMITS,
     }
 
-    // Wrong origin & opaque 'null' origin
+    // 1. Fail-closed sandbox_to_host (opaque_iframe_post_message): sourceMatched & eventOrigin === 'null'
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: 'https://evil.example',
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: false,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: validReady,
-    })).toThrow(/origin mismatch/i)
+    })).toThrow(/sourceMatched: true/i)
 
     expect(() => verifySandboxMessageEnvelope({
       eventOrigin: 'null',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validReady,
+    } as unknown as Parameters<typeof verifySandboxMessageEnvelope>[0])).toThrow(/sourceMatched: true/i)
+
+    expect(() => verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: 'true' as unknown as boolean,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validReady,
+    })).toThrow(/sourceMatched: true/i)
+
+    for (const badSandboxOrigin of ['https://evil.example', VALID_APP_ORIGIN, VALID_SANDBOX_ORIGIN, 'NULL', '']) {
+      expect(() => verifySandboxMessageEnvelope({
+        eventOrigin: badSandboxOrigin,
+        sourceMatched: true,
+        expectedRunId: VALID_RUN_ID,
+        expectedChannelToken: VALID_CHANNEL_TOKEN,
+        payload: validReady,
+      })).toThrow(/expected eventOrigin "null"/i)
+    }
+
+    // Reject obsolete expectedSandboxOrigin option fail-closed
+    expect(() => verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: validReady,
+    } as unknown as Parameters<typeof verifySandboxMessageEnvelope>[0])).toThrow(/Unsupported verifySandboxMessageEnvelope option/i)
+
+    // 2. Fail-closed host_to_sandbox (opaque_iframe_post_message): reject 'null', wrong origin, missing/invalid expectedAppOrigin
+    expect(() => verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: 'null',
+      expectedAppOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validInit,
     })).toThrow(/opaque "null" origin/i)
 
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: 'null',
-      expectedSandboxOrigin: 'null',
+      direction: 'host_to_sandbox',
+      eventOrigin: 'https://evil.example',
+      expectedAppOrigin: VALID_APP_ORIGIN,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
-      payload: validReady,
-    })).toThrow(LearnInputValidationError)
+      payload: validInit,
+    })).toThrow(/origin mismatch/i)
 
-    // Mismatched runId and channelToken
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      direction: 'host_to_sandbox',
+      eventOrigin: '',
+      expectedAppOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validInit,
+    })).toThrow(/origin mismatch/i)
+
+    expect(() => verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: 'null',
+      expectedAppOrigin: 'null',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validInit,
+    })).toThrow(/cannot be opaque origin "null"/i)
+
+    expect(() => verifySandboxMessageEnvelope({
+      direction: 'host_to_sandbox',
+      eventOrigin: VALID_APP_ORIGIN,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validInit,
+    } as unknown as Parameters<typeof verifySandboxMessageEnvelope>[0])).toThrow(/expectedAppOrigin must be a canonical origin string/i)
+
+    // 3. Fail-closed message_port transport: requires exact eventOrigin === '' + runId/channelToken match
+    for (const nonEmptyOrigin of ['null', VALID_APP_ORIGIN, VALID_SANDBOX_ORIGIN, 'https://evil.example', ' ']) {
+      expect(() => verifySandboxMessageEnvelope({
+        direction: 'sandbox_to_host',
+        transport: 'message_port',
+        eventOrigin: nonEmptyOrigin,
+        expectedRunId: VALID_RUN_ID,
+        expectedChannelToken: VALID_CHANNEL_TOKEN,
+        payload: validReady,
+      })).toThrow(/MessagePort eventOrigin must be ""/i)
+
+      expect(() => verifySandboxMessageEnvelope({
+        direction: 'host_to_sandbox',
+        transport: 'message_port',
+        eventOrigin: nonEmptyOrigin,
+        expectedRunId: VALID_RUN_ID,
+        expectedChannelToken: VALID_CHANNEL_TOKEN,
+        payload: validInit,
+      })).toThrow(/MessagePort eventOrigin must be ""/i)
+    }
+
+    expect(() => verifySandboxMessageEnvelope({
+      transport: 'message_port',
+      eventOrigin: '',
       expectedRunId: 'run_different_99999999',
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: validReady,
     })).toThrow(/runId or channelToken/i)
 
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      direction: 'host_to_sandbox',
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: 'tok_channel_wrong_000000000000000000000',
+      payload: validInit,
+    })).toThrow(/runId or channelToken/i)
+
+    expect(() => verifySandboxMessageEnvelope({
+      transport: 'broadcast_channel' as unknown as 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validReady,
+    })).toThrow(/Envelope transport must be/i)
+
+    // 4. Mismatched runId and channelToken on opaque postMessage
+    expect(() => verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
+      expectedRunId: 'run_different_99999999',
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: validReady,
+    })).toThrow(/runId or channelToken/i)
+
+    expect(() => verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: 'tok_channel_wrong_000000000000000000000',
       payload: validReady,
     })).toThrow(/runId or channelToken/i)
 
-    // Pre-parse prototype-pollution keys (__proto__, constructor, prototype)
+    // 5. Pre-parse prototype-pollution keys (__proto__, constructor, prototype)
     const protoPolluted = JSON.parse(
       `{"__proto__":{"isAdmin":true},"contractVersion":"${LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION}","direction":"sandbox_to_host","type":"sandbox_ready","runId":"${VALID_RUN_ID}","channelToken":"${VALID_CHANNEL_TOKEN}","runtime":"js_sandbox"}`,
     )
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: protoPolluted,
@@ -685,8 +875,8 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
       extra: { constructor: { prototype: { polluted: true } } },
     }
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: nestedConstructor,
@@ -697,14 +887,14 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
       extra: { prototype: {} },
     }
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: nestedPrototype,
     })).toThrow(/Prototype-pollution key "prototype"/i)
 
-    // Pre-parse accessor/getter rejection (getter must NEVER execute)
+    // 6. Pre-parse accessor/getter rejection (getter must NEVER execute)
     let getterInvoked = false
     const withGetter: Record<string, unknown> = { ...validReady }
     Object.defineProperty(withGetter, 'trap', {
@@ -715,18 +905,18 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
       },
     })
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: withGetter,
     })).toThrow(/Accessor property/i)
     expect(getterInvoked).toBe(false)
 
-    // Pre-parse oversized payload & huge sparse array caps
+    // 7. Pre-parse oversized payload & huge sparse array caps
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: { ...validReady, bloat: 'x'.repeat(WASM_SANDBOX_LIMITS.maxEnvelopeBytes + 1) },
@@ -735,14 +925,14 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
     const hugeSparse: unknown[] = []
     hugeSparse.length = 100_000
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       payload: { ...validReady, tables: hugeSparse },
     })).toThrow(/max node count/i)
 
-    // Strictly reject graded: true, awardsMastery: true, provenanceTier: 'T0', or unknown keys
+    // 8. Strictly reject graded: true, awardsMastery: true, provenanceTier: 'T0', or unknown keys
     const baseResult = buildSafeWasmExecutionResult({
       runId: VALID_RUN_ID,
       channelToken: VALID_CHANNEL_TOKEN,
@@ -761,28 +951,152 @@ describe('4. Strict postMessage typed envelopes & pre-parse verification (verify
       { status: 'output_truncated', truncated: false },
     ]) {
       expect(() => verifySandboxMessageEnvelope({
-        eventOrigin: VALID_SANDBOX_ORIGIN,
-        expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+        eventOrigin: 'null',
+        sourceMatched: true,
         expectedRunId: VALID_RUN_ID,
         expectedChannelToken: VALID_CHANNEL_TOKEN,
         payload: { ...baseResult, ...badPatch },
       })).toThrow(LearnInputValidationError)
     }
 
-    // Session-scoped tighter resourceLimits enforcement
+    // 9. Session-scoped tighter resourceLimits enforcement
     const tightLimits = validateWasmSandboxResourceLimits({
       timeoutMs: 500,
       maxOutputBytes: 32,
       maxTableRows: 1,
     })
     expect(() => verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: VALID_RUN_ID,
       expectedChannelToken: VALID_CHANNEL_TOKEN,
       resourceLimits: tightLimits,
       payload: { ...baseResult, elapsedMs: 600 },
     })).toThrow(/exceeds session timeoutMs/i)
+  })
+
+  test('buildSafeWasmExecutionResult deterministically trims >80 KiB 200x24 SQLite tables and escaped streams to <= maxEnvelopeBytes (65_536) and round-trips through verifySandboxMessageEnvelope', () => {
+    const columns = Array.from({ length: WASM_SANDBOX_LIMITS.maxTableColumns }, (_, idx) => `col_${String(idx).padStart(2, '0')}`)
+    const rows = Array.from({ length: WASM_SANDBOX_LIMITS.maxTableRows }, (_, r) =>
+      Array.from({ length: WASM_SANDBOX_LIMITS.maxTableColumns }, (_, c) => `cell_r${String(r).padStart(3, '0')}_c${String(c).padStart(2, '0')}_payload`),
+    )
+    const oversizedTable = { name: 'sqlite_large_query', columns, rows }
+    const rawTableBytes = utf8ByteLength(JSON.stringify(oversizedTable))
+    expect(rawTableBytes).toBeGreaterThan(80_000)
+
+    // 1. Completed run with >80 KiB 200x24 table deterministically trims to <= 65_536 bytes
+    const built = buildSafeWasmExecutionResult({
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      status: 'completed',
+      stdout: '200 rows returned from sqlite_large_query',
+      stderr: '',
+      tables: [oversizedTable],
+      elapsedMs: 95,
+    })
+
+    const builtBytes = utf8ByteLength(JSON.stringify(built))
+    expect(builtBytes).toBeLessThanOrEqual(WASM_SANDBOX_LIMITS.maxEnvelopeBytes)
+    expect(built.truncated).toBe(true)
+    expect(built.status).toBe('output_truncated')
+    expect(built.graded).toBe(false)
+    expect(built.awardsMastery).toBe(false)
+    expect(built.provenanceTier).toBe('T2')
+    expect(built.tables).toHaveLength(1)
+    expect(built.tables[0]!.name).toBe('sqlite_large_query')
+    expect(built.tables[0]!.columns).toEqual(columns)
+    expect(built.tables[0]!.rows.length).toBeGreaterThan(0)
+    expect(built.tables[0]!.rows.length).toBeLessThan(WASM_SANDBOX_LIMITS.maxTableRows)
+    expect(built.tables[0]!.rows).toEqual(rows.slice(0, built.tables[0]!.rows.length))
+
+    // Confirm binary search retained the maximal fitting row prefix (+1 row would exceed 65_536)
+    const withOneExtraRow = {
+      ...built,
+      tables: [{
+        ...built.tables[0]!,
+        rows: rows.slice(0, built.tables[0]!.rows.length + 1),
+      }],
+    }
+    expect(utf8ByteLength(JSON.stringify(withOneExtraRow))).toBeGreaterThan(WASM_SANDBOX_LIMITS.maxEnvelopeBytes)
+
+    // Round-trip through verifySandboxMessageEnvelope over BOTH opaque postMessage and MessagePort
+    const verifiedOpaque = verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: built,
+    })
+    expect(verifiedOpaque.type).toBe('execution_result')
+    if (verifiedOpaque.type === 'execution_result') {
+      expect(verifiedOpaque.graded).toBe(false)
+      expect(verifiedOpaque.awardsMastery).toBe(false)
+      expect(verifiedOpaque.provenanceTier).toBe('T2')
+      expect(verifiedOpaque.truncated).toBe(true)
+      expect(verifiedOpaque.status).toBe('output_truncated')
+      expect(verifiedOpaque.tables[0]!.rows).toHaveLength(built.tables[0]!.rows.length)
+    }
+
+    const verifiedPort = verifySandboxMessageEnvelope({
+      transport: 'message_port',
+      eventOrigin: '',
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: built,
+    })
+    expect(verifiedPort.type).toBe('execution_result')
+    if (verifiedPort.type === 'execution_result') {
+      expect(verifiedPort.graded).toBe(false)
+      expect(verifiedPort.awardsMastery).toBe(false)
+      expect(verifiedPort.provenanceTier).toBe('T2')
+    }
+
+    // 2. Preserves error statuses ('runtime_error', 'timeout', 'memory_limit_exceeded') with truncated: true
+    for (const errorStatus of ['runtime_error', 'timeout', 'memory_limit_exceeded'] as const) {
+      const errorBuilt = buildSafeWasmExecutionResult({
+        runId: VALID_RUN_ID,
+        channelToken: VALID_CHANNEL_TOKEN,
+        status: errorStatus,
+        stdout: 'partial output',
+        stderr: 'execution halted',
+        tables: [oversizedTable],
+        elapsedMs: 110,
+      })
+      expect(errorBuilt.status).toBe(errorStatus)
+      expect(errorBuilt.truncated).toBe(true)
+      expect(utf8ByteLength(JSON.stringify(errorBuilt))).toBeLessThanOrEqual(WASM_SANDBOX_LIMITS.maxEnvelopeBytes)
+      const verifiedErr = verifySandboxMessageEnvelope({
+        eventOrigin: 'null',
+        sourceMatched: true,
+        expectedRunId: VALID_RUN_ID,
+        expectedChannelToken: VALID_CHANNEL_TOKEN,
+        payload: errorBuilt,
+      })
+      expect(verifiedErr.type).toBe('execution_result')
+    }
+
+    // 3. Multi-table drop & JSON-escaped stdout/stderr fallback (16 KiB of '\u0001' expands to ~98 KiB JSON)
+    const escapedStreamBuilt = buildSafeWasmExecutionResult({
+      runId: VALID_RUN_ID,
+      channelToken: VALID_CHANNEL_TOKEN,
+      status: 'completed',
+      stdout: '\u0001'.repeat(WASM_SANDBOX_LIMITS.maxOutputBytes),
+      stderr: '',
+      tables: [{ name: 't_extra', columns: ['id'], rows: [[1]] }],
+      elapsedMs: 25,
+    })
+    expect(utf8ByteLength(JSON.stringify(escapedStreamBuilt))).toBeLessThanOrEqual(WASM_SANDBOX_LIMITS.maxEnvelopeBytes)
+    expect(escapedStreamBuilt.truncated).toBe(true)
+    expect(escapedStreamBuilt.status).toBe('output_truncated')
+    expect(escapedStreamBuilt.tables).toEqual([])
+    const verifiedEscaped = verifySandboxMessageEnvelope({
+      eventOrigin: 'null',
+      sourceMatched: true,
+      expectedRunId: VALID_RUN_ID,
+      expectedChannelToken: VALID_CHANNEL_TOKEN,
+      payload: escapedStreamBuilt,
+    })
+    expect(verifiedEscaped.type).toBe('execution_result')
   })
 })
 
@@ -961,8 +1275,8 @@ describe('5. Ungraded output, Learn Standard #20 isolation, ADR-0009 provenance 
       elapsedMs: 120,
     })
     const verifiedMaxTable = verifySandboxMessageEnvelope({
-      eventOrigin: VALID_SANDBOX_ORIGIN,
-      expectedSandboxOrigin: VALID_SANDBOX_ORIGIN,
+      eventOrigin: 'null',
+      sourceMatched: true,
       expectedRunId: 'run-max-table-200x24',
       expectedChannelToken: 'tok_max_table_verification_0123456789',
       payload: maxTableEnvelope,

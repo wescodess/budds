@@ -29,10 +29,12 @@ import {
  *   (`sandboxOrigin === appOrigin`), non-HTTPS origins (loopback HTTP `127.0.0.1:<port>`
  *   or `localhost:<port>` allowed ONLY with explicit `allowLoopbackDev: true` AND strictly
  *   different origin/port from `appOrigin`), URL credentials (`user:pass@`), paths/queries/
- *   fragments on origins, and opaque `'null'` origin mismatches.
+ *   fragments on origins, and opaque `'null'` origin values in origin-policy config.
  * - Minimal iframe sandbox policy: strictly `allow-scripts` ONLY. Forbids `allow-same-origin`,
  *   `allow-top-navigation`, `allow-forms`, `allow-popups`, `allow-downloads`,
- *   `allow-storage-access-by-user-activation`, and all other tokens.
+ *   `allow-storage-access-by-user-activation`, and all other tokens. Because `allow-same-origin`
+ *   is omitted, the sandboxed iframe document ALWAYS executes with a WHATWG HTML opaque origin
+ *   (`'null'`), preventing cookie/storage access on both `appOrigin` and `sandboxOrigin`.
  * - Strict Document & Worker CSP: minimal directives with mandatory `connect-src 'none'`,
  *   zero `'unsafe-eval'`, zero `'unsafe-inline'`, zero wildcards (`*`), and exact single-origin
  *   `frame-ancestors <appOrigin>`.
@@ -40,11 +42,16 @@ import {
  *   bytes (`<= 32_768`), execution timeout (`default 4_000ms`, ceiling `<= 10_000ms`), WASM
  *   linear memory (`default 64 MiB`, ceiling `<= 128 MiB`), combined stdout+stderr output bytes
  *   (`<= 16_384`, deterministic UTF-8 safe truncation), structured table bounds (`<= 200` rows,
- *   `<= 24` columns, `<= 256` cell chars), and disposable worker recycle policy.
- * - Strict `postMessage` envelope verification: pre-parse prototype-pollution guard
- *   (`__proto__`, `constructor`, `prototype`), pre-parse payload byte/depth caps, exact
- *   `event.origin === expectedSandboxOrigin`, constant-time `channelToken` & `runId` checks,
- *   and strict Zod `.strict()` schemas.
+ *   `<= 24` columns, `<= 256` cell chars), full serialized envelope cap (`<= 65_536` UTF-8 bytes),
+ *   and disposable worker recycle policy.
+ * - Strict WHATWG-compliant `postMessage` & `MessageChannel` envelope verification: pre-parse
+ *   prototype-pollution guard (`__proto__`, `constructor`, `prototype`), pre-parse payload
+ *   byte/depth caps, transport-aware origin & source binding (`opaque_iframe_post_message`:
+ *   `sandbox_to_host` requires opaque `event.origin === 'null'` + host-verified
+ *   `event.source === iframe.contentWindow` (`sourceMatched: true`), `host_to_sandbox` requires
+ *   exact canonical `event.origin === expectedAppOrigin` and rejects `'null'`; `message_port`:
+ *   requires `MessagePort` `event.origin === ''` bound to the transferred port), constant-time
+ *   `channelToken` & `runId` checks, and strict Zod `.strict()` schemas.
  * - Ungraded output, Learn Standard `#20` structural isolation (`G-03`), ADR-0009 provenance,
  *   and canonical rights-withdrawal fail-closed suppression (`G-01`) with `Cache-Control: no-store`
  *   offline exclusion when rights-dependent.
@@ -92,6 +99,12 @@ export const WASM_SANDBOX_FAULT_CODES = Object.freeze([
   'runtime_unavailable',
 ] as const)
 export type WasmSandboxFaultCode = typeof WASM_SANDBOX_FAULT_CODES[number]
+
+export const WASM_SANDBOX_MESSAGE_TRANSPORTS = Object.freeze([
+  'opaque_iframe_post_message',
+  'message_port',
+] as const)
+export type WasmSandboxMessageTransport = typeof WASM_SANDBOX_MESSAGE_TRANSPORTS[number]
 
 export const WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE = 'allow-scripts' as const
 
@@ -552,6 +565,20 @@ export function validateWasmSandboxOrigin(
 
 /**
  * Validates the dedicated credential-free WASM sandbox origin pair and iframe sandbox policy.
+ *
+ * Transport & isolation architecture (WHATWG HTML compliant):
+ * - `sandboxOrigin` is a dedicated credential-free cross-origin host serving the iframe document
+ *   and WASM worker assets with `frame-ancestors <appOrigin>` and zero app cookies.
+ * - `iframeSandbox` is strictly `'allow-scripts'` ONLY (without `allow-same-origin`), so the
+ *   loaded iframe document executes in a unique opaque origin (`'null'`).
+ * - Consequently, `host_to_sandbox` messages delivered via `iframe.contentWindow.postMessage(..., '*')`
+ *   arrive inside the iframe with `event.origin === appOrigin` (verified strictly against
+ *   `expectedAppOrigin`, never `'null'`), while `sandbox_to_host` messages via
+ *   `window.parent.postMessage(...)` arrive at the host with `event.origin === 'null'` and are
+ *   authenticated by `event.source === iframe.contentWindow` (`sourceMatched: true`) + exact
+ *   `runId` + constant-time per-run `channelToken`. Alternatively, both directions may run over a
+ *   transferred `MessageChannel` `MessagePort` (`transport: 'message_port'`, `event.origin === ''`)
+ *   bound to the dedicated port + `runId` + constant-time `channelToken`.
  *
  * Guarantees:
  * - Both `appOrigin` and `sandboxOrigin` are valid canonical origins (never `'null'`).
@@ -1419,11 +1446,50 @@ export type SandboxToHostMessage = z.infer<typeof sandboxToHostMessageSchema>
 
 export type WasmSandboxEnvelope = HostToSandboxMessage | SandboxToHostMessage
 
+function trimExecutionResultStreamToFit(
+  working: SandboxExecutionResultMessage,
+  field: 'stderr' | 'stdout',
+  maxEnvelopeBytes: number,
+): void {
+  if (utf8ByteLength(JSON.stringify(working)) <= maxEnvelopeBytes) return
+  const original = working[field]
+  if (original.length === 0) return
+
+  working[field] = ''
+  if (utf8ByteLength(JSON.stringify(working)) > maxEnvelopeBytes) {
+    return
+  }
+
+  let low = 0
+  let high = utf8ByteLength(original) - 1
+  let bestText = ''
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidateText = truncateUtf8Safe(original, mid).text
+    working[field] = candidateText
+    if (utf8ByteLength(JSON.stringify(working)) <= maxEnvelopeBytes) {
+      bestText = candidateText
+      low = mid + 1
+    }
+    else {
+      high = mid - 1
+    }
+  }
+  working[field] = bestText
+}
+
 /**
  * Pure builder for ungraded `execution_result` messages.
- * Deterministically truncates `stdout + stderr <= maxOutputBytes` UTF-8 safely,
- * sets `truncated: true` and promotes `completed` -> `output_truncated` when truncated,
- * and enforces `graded: false`, `awardsMastery: false`, `provenanceTier: 'T2'`.
+ * - Deterministically truncates `stdout + stderr <= maxOutputBytes` UTF-8 safely.
+ * - Deterministically enforces total serialized envelope UTF-8 size `<= maxEnvelopeBytes`
+ *   (default `WASM_SANDBOX_LIMITS.maxEnvelopeBytes = 65_536`) so every built result passes
+ *   `verifySandboxMessageEnvelope`: trims trailing rows from the last non-empty table via
+ *   binary search, drops empty trailing tables if still over budget, and trims `stderr`/`stdout`
+ *   if JSON escaping or tight budgets still push total size over the ceiling.
+ * - Sets `truncated: true` whenever any stream OR table row/table was trimmed, promotes
+ *   `'completed'` -> `'output_truncated'` when trimmed (preserving `'runtime_error'`, `'timeout'`,
+ *   and `'memory_limit_exceeded'`), and enforces `graded: false`, `awardsMastery: false`,
+ *   `provenanceTier: 'T2'`.
  */
 export function buildSafeWasmExecutionResult(input: {
   readonly runId: string
@@ -1434,7 +1500,19 @@ export function buildSafeWasmExecutionResult(input: {
   readonly tables?: readonly WasmStructuredTable[]
   readonly elapsedMs: number
   readonly maxOutputBytes?: number
+  readonly maxEnvelopeBytes?: number
 }): SandboxExecutionResultMessage {
+  const effectiveMaxEnvelopeBytes = input.maxEnvelopeBytes ?? WASM_SANDBOX_LIMITS.maxEnvelopeBytes
+  if (
+    !Number.isSafeInteger(effectiveMaxEnvelopeBytes)
+    || effectiveMaxEnvelopeBytes < WASM_SANDBOX_LIMITS.minEnvelopeBytesCap
+    || effectiveMaxEnvelopeBytes > WASM_SANDBOX_LIMITS.maxEnvelopeBytes
+  ) {
+    throw new LearnInputValidationError(
+      `maxEnvelopeBytes must be a safe integer in [${WASM_SANDBOX_LIMITS.minEnvelopeBytesCap}, ${WASM_SANDBOX_LIMITS.maxEnvelopeBytes}]`,
+    )
+  }
+
   const streams = truncateSandboxOutputStreams(
     input.stdout,
     input.stderr,
@@ -1469,7 +1547,76 @@ export function buildSafeWasmExecutionResult(input: {
       `Invalid WASM execution_result message: ${issuePath}${issue?.message ?? 'schema validation failed'}`,
     )
   }
-  return parsed.data
+
+  const working: SandboxExecutionResultMessage = parsed.data
+  if (utf8ByteLength(JSON.stringify(working)) <= effectiveMaxEnvelopeBytes) {
+    return working
+  }
+
+  // Account for `"status":"output_truncated"` and `"truncated":true` BEFORE measuring the
+  // trimming budget so promoting status never pushes the final payload back over the cap.
+  working.truncated = true
+  if (working.status === 'completed') {
+    working.status = 'output_truncated'
+  }
+
+  // 1. Deterministically trim rows from the last non-empty table via O(log N) binary search,
+  // dropping trailing tables if even their empty header exceeds the envelope cap.
+  while (working.tables.length > 0 && utf8ByteLength(JSON.stringify(working)) > effectiveMaxEnvelopeBytes) {
+    const lastTable = working.tables[working.tables.length - 1]!
+    if (lastTable.rows.length === 0) {
+      working.tables.pop()
+      continue
+    }
+
+    const originalRows = lastTable.rows
+    lastTable.rows = []
+    if (utf8ByteLength(JSON.stringify(working)) > effectiveMaxEnvelopeBytes) {
+      working.tables.pop()
+      continue
+    }
+
+    let low = 0
+    let high = originalRows.length - 1
+    let bestRows = 0
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      lastTable.rows = originalRows.slice(0, mid)
+      if (utf8ByteLength(JSON.stringify(working)) <= effectiveMaxEnvelopeBytes) {
+        bestRows = mid
+        low = mid + 1
+      }
+      else {
+        high = mid - 1
+      }
+    }
+    lastTable.rows = originalRows.slice(0, bestRows)
+  }
+
+  // 2. If tables are exhausted and serialized stdout/stderr (e.g. heavy JSON escaping) still
+  // exceed maxEnvelopeBytes, deterministically trim stderr then stdout within budget.
+  if (utf8ByteLength(JSON.stringify(working)) > effectiveMaxEnvelopeBytes) {
+    trimExecutionResultStreamToFit(working, 'stderr', effectiveMaxEnvelopeBytes)
+    trimExecutionResultStreamToFit(working, 'stdout', effectiveMaxEnvelopeBytes)
+  }
+
+  const finalParsed = sandboxExecutionResultMessageSchema.safeParse(working)
+  if (!finalParsed.success) {
+    const issue = finalParsed.error.issues[0]
+    const issuePath = issue && issue.path.length > 0 ? `${issue.path.join('.')}: ` : ''
+    throw new LearnInputValidationError(
+      `Invalid truncated WASM execution_result message: ${issuePath}${issue?.message ?? 'schema validation failed'}`,
+    )
+  }
+
+  const finalBytes = utf8ByteLength(JSON.stringify(finalParsed.data))
+  if (finalBytes > effectiveMaxEnvelopeBytes) {
+    throw new LearnInputValidationError(
+      `WASM execution_result envelope (${finalBytes} bytes) exceeds maxEnvelopeBytes (${effectiveMaxEnvelopeBytes} bytes) after deterministic truncation`,
+    )
+  }
+
+  return finalParsed.data
 }
 
 /**
@@ -1623,23 +1770,104 @@ function assertRawEnvelopePreParseSafe(
   return payload
 }
 
-export interface VerifySandboxMessageEnvelopeInput {
+interface VerifySandboxMessageEnvelopeBaseInput {
   readonly eventOrigin: string
-  readonly expectedSandboxOrigin: string
   readonly expectedRunId: string
   readonly expectedChannelToken: string
   readonly payload: unknown
-  readonly direction?: 'sandbox_to_host' | 'host_to_sandbox'
   readonly maxPayloadBytes?: number
   readonly allowLoopbackDev?: boolean
   readonly resourceLimits?: WasmSandboxResourceLimits
 }
 
+/**
+ * Host receiving a message from `<iframe sandbox="allow-scripts">` over `window.parent.postMessage`.
+ * Per WHATWG HTML, an opaque-origin sandboxed iframe ALWAYS emits `MessageEvent.origin === 'null'`,
+ * so the host MUST verify `event.source === iframe.contentWindow` (`sourceMatched: true`) alongside
+ * exact `runId` and constant-time `channelToken`.
+ */
+export interface VerifySandboxToHostOpaquePostMessageInput extends VerifySandboxMessageEnvelopeBaseInput {
+  readonly direction?: 'sandbox_to_host'
+  readonly transport?: 'opaque_iframe_post_message'
+  readonly sourceMatched: boolean
+}
+
+/**
+ * Host receiving a message from the sandboxed iframe over a transferred `MessageChannel` `MessagePort`.
+ * Per WHATWG HTML, `MessagePort` `MessageEvent.origin` is always `""` (empty string), bound
+ * exclusively to the dedicated port + exact `runId` + constant-time `channelToken`.
+ */
+export interface VerifySandboxToHostMessagePortInput extends VerifySandboxMessageEnvelopeBaseInput {
+  readonly direction?: 'sandbox_to_host'
+  readonly transport: 'message_port'
+}
+
+/**
+ * Sandboxed iframe receiving a message from the host over `iframe.contentWindow.postMessage(..., '*')`.
+ * Inside the iframe, `MessageEvent.origin` is ALWAYS the host's exact canonical `expectedAppOrigin`
+ * (never `'null'` and never a third-party origin).
+ */
+export interface VerifyHostToSandboxOpaquePostMessageInput extends VerifySandboxMessageEnvelopeBaseInput {
+  readonly direction: 'host_to_sandbox'
+  readonly transport?: 'opaque_iframe_post_message'
+  readonly expectedAppOrigin: string
+}
+
+/**
+ * Sandboxed iframe receiving a message from the host over a transferred `MessageChannel` `MessagePort`.
+ * Per WHATWG HTML, `MessagePort` `MessageEvent.origin` is always `""` (empty string).
+ */
+export interface VerifyHostToSandboxMessagePortInput extends VerifySandboxMessageEnvelopeBaseInput {
+  readonly direction: 'host_to_sandbox'
+  readonly transport: 'message_port'
+}
+
+export type VerifySandboxToHostEnvelopeInput =
+  | VerifySandboxToHostOpaquePostMessageInput
+  | VerifySandboxToHostMessagePortInput
+
+export type VerifyHostToSandboxEnvelopeInput =
+  | VerifyHostToSandboxOpaquePostMessageInput
+  | VerifyHostToSandboxMessagePortInput
+
+export type VerifySandboxMessageEnvelopeInput =
+  | VerifySandboxToHostEnvelopeInput
+  | VerifyHostToSandboxEnvelopeInput
+
+const VERIFY_ENVELOPE_BASE_KEYS: ReadonlySet<string> = new Set([
+  'eventOrigin',
+  'expectedRunId',
+  'expectedChannelToken',
+  'payload',
+  'direction',
+  'transport',
+  'maxPayloadBytes',
+  'allowLoopbackDev',
+  'resourceLimits',
+])
+
+/**
+ * Verifies a `postMessage` or `MessagePort` envelope between the host app and the
+ * `<iframe sandbox="allow-scripts">` WASM execution frame, fail-closed:
+ *
+ * - `direction: 'sandbox_to_host'`, `transport: 'opaque_iframe_post_message'` (default):
+ *   requires exact opaque `eventOrigin === 'null'` AND `sourceMatched === true`
+ *   (proving host checked `event.source === iframe.contentWindow`).
+ * - `direction: 'sandbox_to_host'`, `transport: 'message_port'`:
+ *   requires `eventOrigin === ''` (standard `MessagePort` `MessageEvent.origin`).
+ * - `direction: 'host_to_sandbox'`, `transport: 'opaque_iframe_post_message'` (default):
+ *   validates canonical `expectedAppOrigin` (never `'null'`) and requires
+ *   `eventOrigin === expectedAppOrigin` (rejects `'null'` and third-party origins).
+ * - `direction: 'host_to_sandbox'`, `transport: 'message_port'`:
+ *   requires `eventOrigin === ''` (standard `MessagePort` `MessageEvent.origin`).
+ * - Always runs pre-parse prototype-pollution / accessor / depth / byte-cap checks,
+ *   constant-time `runId` & `channelToken` verification, and strict Zod schema parsing.
+ */
 export function verifySandboxMessageEnvelope(
-  input: VerifySandboxMessageEnvelopeInput & { readonly direction: 'host_to_sandbox' },
+  input: VerifyHostToSandboxEnvelopeInput,
 ): HostToSandboxMessage
 export function verifySandboxMessageEnvelope(
-  input: VerifySandboxMessageEnvelopeInput & { readonly direction?: 'sandbox_to_host' },
+  input: VerifySandboxToHostEnvelopeInput,
 ): SandboxToHostMessage
 export function verifySandboxMessageEnvelope(
   input: VerifySandboxMessageEnvelopeInput,
@@ -1653,6 +1881,26 @@ export function verifySandboxMessageEnvelope(
     throw new LearnInputValidationError('Envelope direction must be "sandbox_to_host" or "host_to_sandbox"')
   }
 
+  const transport: WasmSandboxMessageTransport = input.transport ?? 'opaque_iframe_post_message'
+  if (transport !== 'opaque_iframe_post_message' && transport !== 'message_port') {
+    throw new LearnInputValidationError(
+      'Envelope transport must be "opaque_iframe_post_message" or "message_port"',
+    )
+  }
+
+  for (const key of Object.keys(input)) {
+    if (VERIFY_ENVELOPE_BASE_KEYS.has(key)) continue
+    if (direction === 'sandbox_to_host' && transport === 'opaque_iframe_post_message' && key === 'sourceMatched') {
+      continue
+    }
+    if (direction === 'host_to_sandbox' && transport === 'opaque_iframe_post_message' && key === 'expectedAppOrigin') {
+      continue
+    }
+    throw new LearnInputValidationError(
+      `Unsupported verifySandboxMessageEnvelope option "${key}" for ${direction} over ${transport}`,
+    )
+  }
+
   const maxPayloadBytes = input.maxPayloadBytes ?? WASM_SANDBOX_LIMITS.maxEnvelopeBytes
   if (
     !Number.isSafeInteger(maxPayloadBytes)
@@ -1664,20 +1912,51 @@ export function verifySandboxMessageEnvelope(
     )
   }
 
-  // 1. Validate expected origin (never 'null' or '*') and require exact event.origin match.
-  const validatedExpectedOrigin = validateWasmSandboxOrigin(
-    input.expectedSandboxOrigin,
-    'expectedSandboxOrigin',
-    { allowLoopbackDev: input.allowLoopbackDev },
-  )
-
-  if (typeof input.eventOrigin !== 'string' || input.eventOrigin.toLowerCase() === 'null') {
-    throw new LearnInputValidationError('Rejected postMessage from missing or opaque "null" origin')
+  if (typeof input.eventOrigin !== 'string') {
+    throw new LearnInputValidationError('Rejected sandbox message with non-string eventOrigin')
   }
-  if (input.eventOrigin !== validatedExpectedOrigin) {
-    throw new LearnInputValidationError(
-      `Rejected postMessage origin mismatch: received "${input.eventOrigin}", expected "${validatedExpectedOrigin}"`,
+
+  // 1. Transport-aware WHATWG HTML origin & source verification.
+  if (transport === 'message_port') {
+    if (input.eventOrigin !== '') {
+      throw new LearnInputValidationError(
+        `Rejected message_port envelope: MessagePort eventOrigin must be "", received "${input.eventOrigin}"`,
+      )
+    }
+  }
+  else if (direction === 'sandbox_to_host') {
+    // Under <iframe sandbox="allow-scripts"> (without allow-same-origin), WHATWG HTML always
+    // delivers MessageEvent.origin === "null"; authenticity requires event.source === iframe.contentWindow
+    // (sourceMatched: true) plus runId + constant-time channelToken below.
+    if (input.eventOrigin !== 'null') {
+      throw new LearnInputValidationError(
+        `Rejected sandbox_to_host opaque postMessage: expected eventOrigin "null", received "${input.eventOrigin}"`,
+      )
+    }
+    const sourceMatched = (input as { sourceMatched?: unknown }).sourceMatched
+    if (sourceMatched !== true) {
+      throw new LearnInputValidationError(
+        'Rejected sandbox_to_host opaque postMessage: host must verify event.source === iframe.contentWindow (sourceMatched: true)',
+      )
+    }
+  }
+  else {
+    // Inside the sandboxed iframe, host_to_sandbox messages delivered over postMessage MUST
+    // arrive with the host's exact canonical expectedAppOrigin (never "null" or third-party).
+    const rawExpectedAppOrigin = (input as { expectedAppOrigin?: unknown }).expectedAppOrigin
+    const validatedExpectedAppOrigin = validateWasmSandboxOrigin(
+      rawExpectedAppOrigin,
+      'expectedAppOrigin',
+      { allowLoopbackDev: input.allowLoopbackDev },
     )
+    if (input.eventOrigin.toLowerCase() === 'null') {
+      throw new LearnInputValidationError('Rejected host_to_sandbox postMessage from opaque "null" origin')
+    }
+    if (input.eventOrigin !== validatedExpectedAppOrigin) {
+      throw new LearnInputValidationError(
+        `Rejected host_to_sandbox postMessage origin mismatch: received "${input.eventOrigin}", expected "${validatedExpectedAppOrigin}"`,
+      )
+    }
   }
 
   // 2. Validate expected session binding identifiers.
@@ -2103,6 +2382,7 @@ export function getWasmSandboxRegistry() {
   return {
     contractVersion: LEARN_M4_WASM_SANDBOX_CONTRACT_VERSION,
     runtimes: WASM_SANDBOX_RUNTIME_REGISTRY.map(entry => ({ ...entry })),
+    supportedTransports: [...WASM_SANDBOX_MESSAGE_TRANSPORTS],
     iframeSandboxAttribute: WASM_SANDBOX_IFRAME_SANDBOX_ATTRIBUTE,
     allowedIframeTokens: [...WASM_SANDBOX_ALLOWED_IFRAME_TOKENS],
     forbiddenIframeTokens: [...WASM_SANDBOX_FORBIDDEN_IFRAME_TOKENS],
