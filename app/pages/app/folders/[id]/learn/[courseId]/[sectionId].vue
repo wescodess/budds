@@ -56,7 +56,7 @@ watch([revokedFailure, authorityCourseId, authoritySectionId, folderId], ([revok
   offlineRevoked.value = !!revoked
   offlineData.value = null
   usingOfflineData.value = false
-  if (revoked) void forgetCachedCourse(courseId.value).catch(() => {})
+  if (revoked) void forgetCachedCourse?.(courseId.value)?.catch(() => {})
 }, { immediate: true, flush: 'sync' })
 const course = computed(() => courseQuery.data?.value ?? null)
 const section = computed(() => sectionQuery.data?.value ?? null)
