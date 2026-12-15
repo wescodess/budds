@@ -104,6 +104,11 @@
     }
   },
   "learn.tutor": null,
+  "m3.byokConvexBridge": null,
+  "m3.byokCredentials": null,
+  "m3.byokCredentialsRevoke": null,
+  "m3.byokOpenRouterCallback": null,
+  "m3.byokOpenRouterStart": null,
   "m3.convexBridge": null,
   "m3.mcpV1": null,
   "m3.oauthAuthorizationServerMetadata": null,

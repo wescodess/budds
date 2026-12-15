@@ -65,6 +65,10 @@ const authProxy = (await import('../middleware/auth-proxy')).default
 const e2eSession = (await import('./e2e/session.post')).default
 const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Promise<unknown> }>([
   './learn/tutor.post.ts',
+  './learn/m3/byok/credentials.post.ts',
+  './learn/m3/byok/credentials/revoke.post.ts',
+  './learn/m3/byok/openrouter/callback.post.ts',
+  './learn/m3/byok/openrouter/start.post.ts',
   './mcp/oauth/authorize.post.ts',
   './mcp/oauth/register.post.ts',
   './mcp/oauth/revoke.post.ts',
@@ -304,6 +308,59 @@ test(`${ORDINARY_PARITY_TEST} mounted M3 Convex MCP bridge fails closed with zer
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ operation: 'mcp_rpc' }),
+    })
+    expect(reply.status).toBe(404)
+    return { status: reply.status, body: await reply.json() }
+  })
+})
+
+test.each([
+  ['m3.byokCredentials', './learn/m3/byok/credentials.post.ts'],
+  ['m3.byokCredentialsRevoke', './learn/m3/byok/credentials/revoke.post.ts'],
+  ['m3.byokOpenRouterStart', './learn/m3/byok/openrouter/start.post.ts'],
+  ['m3.byokOpenRouterCallback', './learn/m3/byok/openrouter/callback.post.ts'],
+] as const)(`${ORDINARY_PARITY_TEST} mounted %s fails closed with zero reads and writes while byokVault is off`, async (caseId, routeKey) => {
+  const loader = optionalMountedRoutes[routeKey]
+  if (recordingOrdinaryParity && !loader) {
+    recordOrdinaryParityCase(`mounted:${caseId}`, null)
+    recordOrdinaryParityCase(`effects:mounted:${caseId}`, null)
+    return
+  }
+  if (!loader) {
+    throw new Error(`Missing mounted route ${routeKey}`)
+  }
+  const handler = (await loader()).default
+  const fixture = setup()
+  await compare(caseId, fixture, async () => {
+    try {
+      await handler({ context: { convexToken: 'fixture' } } as H3Event)
+      throw new Error(`Expected disabled M3 BYOK route ${caseId} to fail closed with 404`)
+    }
+    catch (error) {
+      const err = error as { statusCode?: number, message?: string }
+      const outcome = { statusCode: err.statusCode, message: err.message }
+      expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
+      return outcome
+    }
+  })
+})
+
+test(`${ORDINARY_PARITY_TEST} mounted M3 Convex BYOK bridge fails closed with zero reads and writes while byokVault is off`, async () => {
+  const hasM3ByokBridge = '../../convex/lib/learnM3ByokBridge.ts' in modules
+  if (recordingOrdinaryParity && !hasM3ByokBridge) {
+    recordOrdinaryParityCase('mounted:m3.byokConvexBridge', null)
+    recordOrdinaryParityCase('effects:mounted:m3.byokConvexBridge', null)
+    return
+  }
+  if (!hasM3ByokBridge) {
+    throw new Error('Missing Convex HTTP bridge module ../../convex/lib/learnM3ByokBridge.ts')
+  }
+  const fixture = setup()
+  await compare('m3.byokConvexBridge', fixture, async () => {
+    const reply = await fixture.t.fetch('/learn-m3/byok/bridge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'read_active_envelope' }),
     })
     expect(reply.status).toBe(404)
     return { status: reply.status, body: await reply.json() }

@@ -492,6 +492,17 @@ learnM2Tutor
   recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
+learnM3Byok
+  getByokVaultSummary [shared guard]
+  internalConsumeOpenRouterPkceTransaction [shared guard]
+  internalCreateOpenRouterPkceTransaction [shared guard]
+  internalReadActiveByokEnvelope [shared guard]
+  internalRevokeByokCredential [shared guard]: keyId -> identifier or key
+  internalUpsertEncryptedByokCredential [shared guard]: keyId -> identifier or key
+  resolveAuthenticatedByokActor [shared guard]
+  revokeByokCredential [shared guard]: keyId -> identifier or key
+  updateByokPreferences [shared guard]
+
 learnM3HarnessFoundation
   getHarnessCredentialMetadata [shared guard]
   getHarnessPreferences [shared guard]

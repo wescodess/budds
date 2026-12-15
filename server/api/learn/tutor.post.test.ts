@@ -2,16 +2,27 @@
 import { convexTest } from 'convex-test'
 import type { H3Event } from 'h3'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { api, internal } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import schema from '../../../convex/schema'
 import { withdrawObservedPublicAccess } from '../../../convex/lib/learnPhaseGSourceAuthority'
 import { LEARN_DELAYED_DELIVERY_VERSION } from '../../../convex/lib/learnV2SessionStates'
 import { LEARN_M2_TUTOR_POLICY_VERSION } from '../../../shared/learn-m2-capabilities'
+import {
+  BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
+  createByokKeyring,
+  encryptByokSecret,
+  formatByokKeyVersion,
+  formatMaskedCredentialSuffix,
+} from '../../../shared/learn-m3-byok-crypto'
+import { generateByokKeyId, M3_BYOK_BRIDGE_PATH } from '../../../shared/learn-m3-byok-vault'
 import { T2_REQUIRED_LABEL } from '../../../shared/learn-phase-g-discovery'
 import { seedMeasurementStorage } from '../../../tests/fixtures/learn-v2-measurement-storage'
 import type { GenerateParams, GenerateResponse } from '../../utils/ai-gateway'
+import { BYOK_OPENROUTER_CHAT_COMPLETIONS_URL } from '../../utils/learn-m3-byok-transport'
 
 const m2Flags = vi.hoisted(() => ({ enabled: true }))
+const m3ByokFlags = vi.hoisted(() => ({ enabled: false }))
 const mocks = vi.hoisted(() => ({
   client: null as null | {
     query: (...args: unknown[]) => Promise<unknown>
@@ -41,6 +52,22 @@ vi.mock('../../../shared/learn-m2-capabilities', async (importOriginal) => {
         inSessionTutor: m2Flags.enabled,
       }
     },
+  }
+})
+
+vi.mock('../../../shared/learn-m3-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../shared/learn-m3-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_HARNESS_CAPABILITIES() { return m3ByokFlags.enabled },
+    get LEARN_M3_HARNESS_CAPABILITIES() {
+      return {
+        harnessPreferences: false,
+        remoteMcp: false,
+        byokVault: m3ByokFlags.enabled,
+      }
+    },
+    isLearnM3ByokVaultEnabled: () => m3ByokFlags.enabled,
   }
 })
 
@@ -364,6 +391,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(BASE_TIME)
   m2Flags.enabled = true
+  m3ByokFlags.enabled = false
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('NUXT_PUBLIC_CONVEX_URL', 'https://ci-parity.convex.cloud')
   vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
@@ -375,6 +403,7 @@ beforeEach(() => {
 
 afterEach(() => {
   m2Flags.enabled = true
+  m3ByokFlags.enabled = false
   vi.useRealTimers()
   vi.unstubAllEnvs()
 })
@@ -726,5 +755,117 @@ describe('POST /api/learn/tutor', () => {
 
     const turns = await t.run(ctx => ctx.db.query('learnSessionTutorTurns').collect())
     expect(turns).toHaveLength(0)
+  })
+
+  test('M3 BYOK tutor integration: routes through encrypted BYOK vault when active, persists turn with #20 isolation, and falls back to open-weight after instant revoke', async () => {
+    m3ByokFlags.enabled = true
+    const convexSiteUrl = 'https://convex.tutor-byok.invalid'
+    const bridgeSecret = ['tutor', 'e2e', 'byok', 'bridge', '0'.repeat(16)].join('_')
+    const masterKeyBytes = Uint8Array.from({ length: 32 }, (_, idx) => (91 + idx * 5) & 0xff)
+    const masterKeyHex = Array.from(masterKeyBytes, b => b.toString(16).padStart(2, '0')).join('')
+    const syntheticByokKey = ['tutor', 'e2e', 'or', 'z'.repeat(20), '5C3E'].join('-')
+
+    vi.stubEnv('BUDDS_M3_BYOK_BRIDGE_SECRET', bridgeSecret)
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY', masterKeyHex)
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY_VERSION', '1')
+    vi.stubGlobal('useRuntimeConfig', () => ({
+      convexSiteUrl,
+      public: { convex: { url: convexSiteUrl } },
+    }))
+
+    const { t, owner, ids } = await seedApiFixture()
+    const userRow = await t.run(ctx =>
+      ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique(),
+    )
+    const keyId = generateByokKeyId('direct_api_key')
+    const keyring = createByokKeyring({ currentKeyVersion: 1, keys: { 1: masterKeyBytes } })
+    const encrypted = await encryptByokSecret(
+      syntheticByokKey,
+      {
+        purpose: BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
+        canonicalOwner: String(userRow!._id),
+        provider: 'openrouter',
+        keyId,
+      },
+      keyring,
+    )
+
+    await t.mutation(internal.learnM3Byok.internalUpsertEncryptedByokCredential, {
+      userId: userRow!._id,
+      keyId,
+      provider: 'openrouter',
+      connectionSource: 'direct_api_key',
+      envelopeVersion: encrypted.envelopeVersion,
+      keyVersion: formatByokKeyVersion(encrypted.keyVersion),
+      ciphertext: encrypted.ciphertext,
+      nonce: encrypted.nonce,
+      aadDigest: encrypted.aadDigest,
+      maskedSuffix: formatMaskedCredentialSuffix(syntheticByokKey),
+      activateLane: true,
+      strictZeroDataRetention: false,
+      fallbackToOpenWeight: true,
+    })
+
+    const byokUpstreamCalls: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input))
+      if (url.origin === convexSiteUrl && url.pathname === M3_BYOK_BRIDGE_PATH) {
+        return await t.fetch(M3_BYOK_BRIDGE_PATH, init)
+      }
+      if (url.toString() === BYOK_OPENROUTER_CHAT_COMPLETIONS_URL) {
+        byokUpstreamCalls.push(url.toString())
+        return Response.json({
+          id: 'or_byok_gen_999',
+          model: 'anthropic/claude-sonnet-5.5',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                reply: 'BYOK grounded chain rule explanation: differentiate outer then multiply by inner.',
+                provenanceTier: 'T0',
+                t2TeachingUse: null,
+                citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+                mermaidSource: null,
+                mermaidDescription: null,
+                revisionCheckpoints: null,
+              }),
+            },
+            finish_reason: 'stop',
+          }],
+        })
+      }
+      throw new Error(`Unexpected fetch to ${url.toString()}`)
+    })
+
+    // 1. First tutor turn routes through BYOK (ZERO open-weight generateCompletion calls).
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+      learnerMessage: 'Walk me through the chain rule.',
+    })
+    const byokRes = await tutorHandler(authedEvent()) as Record<string, unknown>
+    expect(byokRes.enabled).toBe(true)
+    expect(byokRes.provenanceTier).toBe('T0')
+    expect(byokRes.awardsMastery).toBe(false)
+    expect(byokUpstreamCalls).toHaveLength(1)
+    expect(mocks.generateCompletion).not.toHaveBeenCalled()
+    expect(JSON.stringify(byokRes)).not.toContain(syntheticByokKey)
+    expect(JSON.stringify(byokRes)).not.toContain('or_byok_gen_999')
+    expect(JSON.stringify(byokRes)).not.toContain(ids.canary)
+
+    // 2. Instant revocation resets lane -> next tutor turn falls back seamlessly to open-weight R3_socratic_tutor!
+    await owner.mutation(api.learnM3Byok.revokeByokCredential, { keyId })
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'go_deeper',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Open-weight fallback explanation after BYOK key revocation.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+    }))
+    const fallbackRes = await tutorHandler(authedEvent()) as Record<string, unknown>
+    expect(fallbackRes.enabled).toBe(true)
+    expect(byokUpstreamCalls).toHaveLength(1)
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
   })
 })

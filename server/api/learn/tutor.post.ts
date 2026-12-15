@@ -22,6 +22,7 @@ import {
 import { T2_REQUIRED_LABEL } from '../../../shared/learn-phase-g-discovery'
 import { classifyAiGatewayFailure, generateCompletion, type ChatMessage, type GenerateParams } from '../../utils/ai-gateway'
 import { makeConvexClient } from '../../utils/convex-client'
+import { tryExecuteByokTutorCompletion } from '../../utils/learn-m3-byok-tutor-router'
 import {
   applyLearnModelRouteToGenerateParams,
   emitLearnModelCostTelemetry,
@@ -255,49 +256,70 @@ export default definePilotRoute(async (event) => {
     },
   ]
 
-  const abortController = new AbortController()
-  const timeoutHandle = setTimeout(() => {
-    abortController.abort(new DOMException('Aborted', 'AbortError'))
-  }, TUTOR_PROVIDER_TIMEOUT_MS)
+  const temperature = request.action === 'show_diagram' ? 0.2 : 0.35
+  const maxTokens = route.maxOutputTokens ?? 1200
 
-  let completion
-  try {
-    const baseParams: GenerateParams = {
-      model: route.model,
-      messages,
-      temperature: request.action === 'show_diagram' ? 0.2 : 0.35,
-      max_tokens: route.maxOutputTokens ?? 1200,
-      maxAttempts: 1,
-      allowProviderFallbacks: false,
-      denyProviderDataCollection: true,
-      collectLogPayload: false,
-      redactUpstreamErrorBody: true,
-      strictErrors: true,
-      maxRequestBytes: TUTOR_MAX_REQUEST_BYTES,
-      maxResponseBytes: TUTOR_MAX_RESPONSE_BYTES,
-      signal: abortController.signal,
-      jsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
-    }
-    const generateParams = applyLearnModelRouteToGenerateParams(baseParams, route)
-    completion = await generateCompletion(generateParams)
-    emitLearnModelCostTelemetry(route, completion)
+  let rawContent: string | undefined
+  const byokOutcome = await tryExecuteByokTutorCompletion({
+    event,
+    client,
+    messages,
+    temperature,
+    maxTokens,
+    timeoutMs: TUTOR_PROVIDER_TIMEOUT_MS,
+    maxRequestBytes: TUTOR_MAX_REQUEST_BYTES,
+    maxResponseBytes: TUTOR_MAX_RESPONSE_BYTES,
+  })
+
+  if (byokOutcome.usedByok) {
+    rawContent = byokOutcome.rawContent
   }
-  catch (error) {
-    if (isAbortError(error) || abortController.signal.aborted) {
-      throw createError({ statusCode: 504, message: 'Tutor model request timed out' })
+  else {
+    const abortController = new AbortController()
+    const timeoutHandle = setTimeout(() => {
+      abortController.abort(new DOMException('Aborted', 'AbortError'))
+    }, TUTOR_PROVIDER_TIMEOUT_MS)
+
+    let completion
+    try {
+      const baseParams: GenerateParams = {
+        model: route.model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        maxAttempts: 1,
+        allowProviderFallbacks: false,
+        denyProviderDataCollection: true,
+        collectLogPayload: false,
+        redactUpstreamErrorBody: true,
+        strictErrors: true,
+        maxRequestBytes: TUTOR_MAX_REQUEST_BYTES,
+        maxResponseBytes: TUTOR_MAX_RESPONSE_BYTES,
+        signal: abortController.signal,
+        jsonSchema: M2_TUTOR_RESPONSE_JSON_SCHEMA,
+      }
+      const generateParams = applyLearnModelRouteToGenerateParams(baseParams, route)
+      completion = await generateCompletion(generateParams)
+      emitLearnModelCostTelemetry(route, completion)
     }
-    const failureKind = classifyAiGatewayFailure(error)
-    if (failureKind === 'not_dispatched') {
-      throw createError({ statusCode: 503, message: 'Tutor model service unavailable' })
+    catch (error) {
+      if (isAbortError(error) || abortController.signal.aborted) {
+        throw createError({ statusCode: 504, message: 'Tutor model request timed out' })
+      }
+      const failureKind = classifyAiGatewayFailure(error)
+      if (failureKind === 'not_dispatched') {
+        throw createError({ statusCode: 503, message: 'Tutor model service unavailable' })
+      }
+      throw createError({ statusCode: 502, message: 'Tutor generation failed' })
     }
-    throw createError({ statusCode: 502, message: 'Tutor generation failed' })
-  }
-  finally {
-    clearTimeout(timeoutHandle)
+    finally {
+      clearTimeout(timeoutHandle)
+    }
+
+    rawContent = completion.choices[0]?.message?.content
   }
 
   // 8. Parse, ground-verify, Mermaid-validate, and Learn #20 sanitize model output fail-closed.
-  const rawContent = completion.choices[0]?.message?.content
   if (typeof rawContent !== 'string' || !rawContent.trim()) {
     throw createError({ statusCode: 502, message: 'Tutor model returned an empty response' })
   }

@@ -31,6 +31,18 @@
     "POST /api/learn/tutor": [
       "learn.tutor"
     ],
+    "POST /api/learn/m3/byok/credentials": [
+      "m3.byokCredentials"
+    ],
+    "POST /api/learn/m3/byok/credentials/revoke": [
+      "m3.byokCredentialsRevoke"
+    ],
+    "POST /api/learn/m3/byok/openrouter/callback": [
+      "m3.byokOpenRouterCallback"
+    ],
+    "POST /api/learn/m3/byok/openrouter/start": [
+      "m3.byokOpenRouterStart"
+    ],
     "GET /.well-known/oauth-authorization-server": [
       "m3.oauthAuthorizationServerMetadata"
     ],
@@ -62,6 +74,9 @@
     ],
     "POST /api/auth/*": [
       "auth.delete-user"
+    ],
+    "POST /learn-m3/byok/bridge": [
+      "m3.byokConvexBridge"
     ],
     "POST /learn-m3/mcp/bridge": [
       "m3.convexBridge"

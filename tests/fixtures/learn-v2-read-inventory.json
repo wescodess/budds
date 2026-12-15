@@ -377,6 +377,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM3Byok.getByokVaultSummary",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM3Byok.resolveAuthenticatedByokActor",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM3HarnessFoundation.getHarnessCredentialMetadata",
     "handling": "summary_or_own_work"
   },
