@@ -11,13 +11,14 @@ import type { LearnInSessionTutorClient } from '~/composables/useLearnInSessionT
 import type { M2TutorContextDto, M2WorkingStateDto } from '~/utils/learn-in-session-tutor'
 
 const isOnlineRef = ref(true)
+const treatmentContractRef = ref<string | null>(null)
 const convexQuerySpy = vi.fn(() => ({ data: ref(null), error: ref(null) }))
 const convexMutationSpy = vi.fn(() => ({ mutate: vi.fn() }))
 const convexActionSpy = vi.fn(() => ({ mutate: vi.fn() }))
 const tutorFetchSpy = vi.fn()
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline: isOnlineRef }))
-mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: ref(null) }))
+mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: treatmentContractRef }))
 mockNuxtImport('useConvexQuery', () => (refFn: unknown, args: unknown, opts: unknown) => convexQuerySpy(refFn, args, opts))
 mockNuxtImport('useConvexMutation', () => (refFn: unknown) => convexMutationSpy(refFn))
 mockNuxtImport('useConvexAction', () => (refFn: unknown) => convexActionSpy(refFn))
@@ -2272,7 +2273,7 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     wrapper.unmount()
   })
 
-  it('opens required delivery grant via openIndependentApplication when prompt reader withholds and forwards granted opportunity + bumped sessionRevision to submitMasteryAttempt', async () => {
+  it('opens required delivery grant via openIndependentApplication when prompt reader withholds and routes Check reasoning through acceptMasterySubmission + scoreMasterySubmission', async () => {
     const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
     let grantedOppId: string | null = null
     const grantedPrompt = 'Granted unseen problem: compute posterior odds for a 2% base rate with 95% sensitivity.'
@@ -2374,13 +2375,23 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       status: 'saved',
       workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
     }))
-    const submitAction = vi.fn(async () => ({
-      status: 'completed',
-      scorePercent: 92,
-      state: 'independent',
-      nextReviewAt: Date.now() + 86_400_000,
-      replayed: false,
-      feedback: { misconceptionFeedback: [] },
+    const legacySubmitAction = vi.fn()
+    const acceptMasteryMutate = vi.fn(async () => ({
+      kind: 'accepted',
+      version: 'learn-v2.responses.v1',
+      submissionId: 'sub_grant_1',
+      revision: 2,
+    }))
+    const scoreMasteryAction = vi.fn(async () => ({
+      status: 'scored',
+      submissionId: 'sub_grant_1',
+      result: {
+        attemptId: 'att_grant_1',
+        scorePercent: 92,
+        thresholdPercent: 80,
+        scoreCommittedAt: Date.now(),
+        feedbackCodes: ['pass'],
+      },
     }))
 
     convexQuerySpy.mockImplementation((refFn: unknown) => {
@@ -2393,11 +2404,13 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       const name = getFunctionName(refFn as never) ?? ''
       if (name.includes('requestFreshIndependentProblem')) return { mutate: requestFreshMutate }
       if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      if (name.includes('acceptMasterySubmission')) return { mutate: acceptMasteryMutate }
       return { mutate: vi.fn() }
     })
     convexActionSpy.mockImplementation((refFn: unknown) => {
       const name = getFunctionName(refFn as never) ?? ''
-      if (name.includes('submitMasteryAttempt')) return { mutate: submitAction }
+      if (name.includes('submitMasteryAttempt')) return { mutate: legacySubmitAction }
+      if (name.includes('scoreMasterySubmission')) return { mutate: scoreMasteryAction }
       return { mutate: vi.fn() }
     })
 
@@ -2449,17 +2462,30 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(grantedPrompt)
 
-    // Subsequent Check reasoning forwards the granted opportunity & bumped sessionRevision (3 -> 4).
+    // Subsequent Check reasoning uses opportunity-bound acceptMasterySubmission + scoreMasterySubmission (NEVER legacy submitMasteryAttempt).
     await wrapper.get('[data-testid="mc-learner-draft"]').setValue('Prior odds 2/98 times likelihood ratio gives posterior.')
     await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
     await flushPromises()
 
-    expect(submitAction).toHaveBeenCalledTimes(1)
-    expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({
-      studySessionId: SESSION_ID,
-      assessmentOpportunityId: 'opp_grant_1',
-      expectedSessionRevision: 4,
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(acceptMasteryMutate).toHaveBeenCalledTimes(1)
+    expect(acceptMasteryMutate).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        version: 'learn-v2.responses.v1',
+        response: expect.objectContaining({
+          target: { assessmentOpportunityId: 'opp_grant_1' },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Prior odds 2/98 times likelihood ratio gives posterior.' },
+          confidence: 3,
+        }),
+      }),
+    })
+    expect(scoreMasteryAction).toHaveBeenCalledTimes(1)
+    expect(scoreMasteryAction).toHaveBeenCalledWith(expect.objectContaining({
+      version: 'learn-v2.public-api.v1',
+      submissionId: 'sub_grant_1',
     }))
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 92%')
     wrapper.unmount()
   })
 
@@ -2873,13 +2899,23 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       status: 'saved',
       workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
     }))
-    const submitAction = vi.fn(async () => ({
-      status: 'completed',
-      scorePercent: 90,
-      state: 'independent',
-      nextReviewAt: Date.now() + 86_400_000,
-      replayed: false,
-      feedback: { misconceptionFeedback: [] },
+    const legacySubmitAction = vi.fn()
+    const acceptMasteryMutate = vi.fn(async () => ({
+      kind: 'accepted',
+      version: 'learn-v2.responses.v1',
+      submissionId: 'sub_rec_1',
+      revision: 2,
+    }))
+    const scoreMasteryAction = vi.fn(async () => ({
+      status: 'scored',
+      submissionId: 'sub_rec_1',
+      result: {
+        attemptId: 'att_rec_1',
+        scorePercent: 90,
+        thresholdPercent: 80,
+        scoreCommittedAt: Date.now(),
+        feedbackCodes: ['pass'],
+      },
     }))
 
     convexQuerySpy.mockImplementation((refFn: unknown) => {
@@ -2892,11 +2928,13 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
       const name = getFunctionName(refFn as never) ?? ''
       if (name.includes('requestFreshIndependentProblem')) return { mutate: requestFreshMutate }
       if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      if (name.includes('acceptMasterySubmission')) return { mutate: acceptMasteryMutate }
       return { mutate: vi.fn() }
     })
     convexActionSpy.mockImplementation((refFn: unknown) => {
       const name = getFunctionName(refFn as never) ?? ''
-      if (name.includes('submitMasteryAttempt')) return { mutate: submitAction }
+      if (name.includes('submitMasteryAttempt')) return { mutate: legacySubmitAction }
+      if (name.includes('scoreMasterySubmission')) return { mutate: scoreMasteryAction }
       return { mutate: vi.fn() }
     })
 
@@ -2952,17 +2990,281 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(recoveredPrompt)
 
-    // Subsequent Check reasoning submits the reconciled assessmentOpportunityId and bumped sessionRevision (5 -> 6).
+    // Subsequent Check reasoning submits the reconciled assessmentOpportunityId via acceptMasterySubmission + scoreMasterySubmission.
     await wrapper.get('[data-testid="mc-learner-draft"]').setValue('Second test updates posterior odds using the same likelihood ratio.')
     await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
     await flushPromises()
 
-    expect(submitAction).toHaveBeenCalledTimes(1)
-    expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({
-      studySessionId: SESSION_ID,
-      assessmentOpportunityId: 'opp_rec_1',
-      expectedSessionRevision: 6,
+    expect(legacySubmitAction).not.toHaveBeenCalled()
+    expect(acceptMasteryMutate).toHaveBeenCalledTimes(1)
+    expect(acceptMasteryMutate).toHaveBeenCalledWith({
+      submission: expect.objectContaining({
+        response: expect.objectContaining({
+          target: { assessmentOpportunityId: 'opp_rec_1' },
+          expectedRevision: 1,
+        }),
+      }),
+    })
+    expect(scoreMasteryAction).toHaveBeenCalledTimes(1)
+    expect(scoreMasteryAction).toHaveBeenCalledWith(expect.objectContaining({
+      submissionId: 'sub_rec_1',
     }))
     wrapper.unmount()
+  })
+
+  it('M2 Exit Blocker 1: TodaySession preserves mandatory Phase D formative progression before mounting Margin Companion', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const { buildAllTeachingApiFixtures } = await import('~~/tests/fixtures/learn-v2-teaching-contracts')
+    const baseProjection = {
+      ...buildAllTeachingApiFixtures().today.noPriorTeaching,
+      studySessionId: SESSION_ID,
+    }
+
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState() })
+    const sessionContentData = ref<unknown>({
+      revision: 1,
+      blocks: [],
+      teachingProjection: baseProjection,
+    })
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) return { data: sessionContentData, error: ref(null) }
+      return { data: ref(null), error: ref(null) }
+    })
+
+    const candidate = {
+      studySessionId: SESSION_ID,
+      status: 'in_progress',
+      sessionRevision: 2,
+      contentRevision: 1,
+      planRecordRevision: 1,
+      blueprintRecordRevision: 1,
+      objectiveTitle: 'Bayes’ Theorem',
+      capability: 'Conditional updating',
+      estimatedMinutes: 20,
+      scheduledStartAt: 0,
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 0, independent: 0, total: 1 },
+    }
+
+    // 1. Uncommitted prediction & practice stages -> MUST render SessionFlowPlayer, NOT bypass into Margin Companion!
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        teachingProjection: baseProjection as never,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      global: {
+        stubs: {
+          LearnV2SessionFlowPlayer: { template: '<section data-testid="phase-d-formative-player">Formative Flow</section>' },
+        },
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="phase-d-formative-player"]').exists()).toBe(true)
+
+    // 2. Once mandatory pre-application formative stages are accepted & guides released -> Margin Companion mounts cleanly!
+    const closedProjection = {
+      ...buildAllTeachingApiFixtures().today.afterAllGuidesReleased,
+      studySessionId: SESSION_ID,
+    }
+    sessionContentData.value = {
+      revision: 1,
+      blocks: [],
+      teachingProjection: closedProjection,
+    }
+    await wrapper.setProps({ teachingProjection: closedProjection as never })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="phase-d-formative-player"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // 3. Unstarted candidate (status: 'ready') does NOT skip Start before session content/projection resolves.
+    const readyWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate: { ...candidate, status: 'ready' },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    expect(readyWrapper.find('[data-testid="margin-companion-workspace"]').exists()).toBe(false)
+    expect(readyWrapper.find('[data-testid="learn-v2-start"]').exists()).toBe(true)
+    readyWrapper.unmount()
+  })
+
+  it('M2 Exit Blocker 2: treatment & ordinary opportunity-bound Check reasoning use acceptMasterySubmission + scoreMasterySubmission with scoring_pending idempotent retry and strict #20 isolation', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const CONTRACT = 'learn-v2.teaching.v1'
+    treatmentContractRef.value = CONTRACT
+
+    try {
+      const contextData = ref<unknown>(makeBaseContext())
+      const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState({ draftText: 'Posterior odds = prior odds * likelihood ratio.' }) })
+      const legacyTreatmentSubmit = vi.fn()
+      const legacyOrdinarySubmit = vi.fn()
+      const treatmentAccept = vi.fn(async () => ({
+        status: 'ok',
+        contract: CONTRACT,
+        receipt: {
+          kind: 'accepted',
+          version: 'learn-v2.responses.v1',
+          submissionId: 'sub_treat_opp_1',
+          revision: 4,
+        },
+      }))
+      const treatmentScore = vi.fn()
+        .mockResolvedValueOnce({
+          status: 'ok',
+          contract: CONTRACT,
+          scoring: {
+            version: 'learn-v2.public-api.v1',
+            status: 'scoring_pending',
+            submissionId: 'sub_treat_opp_1',
+            reasonCodes: ['scoring_in_progress'],
+          },
+        })
+        .mockResolvedValueOnce({
+          status: 'ok',
+          contract: CONTRACT,
+          scoring: {
+            version: 'learn-v2.public-api.v1',
+            status: 'scored',
+            submissionId: 'sub_treat_opp_1',
+            result: {
+              attemptId: 'att_treat_opp_1',
+              scorePercent: 86,
+              thresholdPercent: 80,
+              scoreCommittedAt: Date.now(),
+              feedbackCodes: ['pass', 'assisted_result'],
+              criterionResults: [{ key: 'secret_k', label: 'SECRET_TREATMENT_RUBRIC', awarded: true }],
+            },
+          },
+        })
+
+      convexQuerySpy.mockImplementation((refFn: unknown) => {
+        const name = getFunctionName(refFn as never) ?? ''
+        if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+        if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+        if (name === 'learnV2Teaching:getSessionContent') {
+          return {
+            data: ref({ status: 'available', contract: CONTRACT, content: { revision: 2, blocks: [] } }),
+            error: ref(null),
+          }
+        }
+        return { data: ref(null), error: ref(null) }
+      })
+      convexMutationSpy.mockImplementation((refFn: unknown) => {
+        const name = getFunctionName(refFn as never) ?? ''
+        if (name === 'learnV2Teaching:acceptMasterySubmission') return { mutate: treatmentAccept }
+        if (name.includes('saveSessionWorkingState')) {
+          return {
+            mutate: vi.fn(async (args: Record<string, unknown>) => ({
+              enabled: true,
+              status: 'saved',
+              workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+            })),
+          }
+        }
+        return { mutate: vi.fn() }
+      })
+      convexActionSpy.mockImplementation((refFn: unknown) => {
+        const name = getFunctionName(refFn as never) ?? ''
+        if (name === 'learnV2Teaching:scoreMasterySubmission') return { mutate: treatmentScore }
+        if (name === 'learnV2Teaching:submitMasteryAttempt') return { mutate: legacyTreatmentSubmit }
+        if (name === 'learnV2Mastery:submitMasteryAttempt') return { mutate: legacyOrdinarySubmit }
+        return { mutate: vi.fn() }
+      })
+
+      const wrapper = await mountSuspended(TodaySession, {
+        props: {
+          candidate: {
+            studySessionId: SESSION_ID,
+            status: 'in_progress',
+            assessmentOpportunityId: 'opp_treat_1',
+            sessionRevision: 3,
+            contentRevision: 2,
+            planRecordRevision: 4,
+            blueprintRecordRevision: 5,
+            objectiveTitle: 'Bayes’ Theorem',
+            capability: 'Conditional updating',
+            estimatedMinutes: 20,
+            scheduledStartAt: 0,
+            timezone: 'UTC',
+            reason: 'today',
+            progress: { retained: 0, independent: 0, total: 1 },
+          },
+          initialApplicationGrant: {
+            status: 'opened',
+            version: 'learn-v2.open-independent-application.v1',
+            policyVersion: 'learn-v2.assistance.opportunity-scoped.v2',
+            studySessionId: SESSION_ID,
+            assessmentOpportunityId: 'opp_treat_1',
+            deliveryGrantId: 'grant_treat_1',
+            phase: 'test_open',
+            openedAt: Date.now(),
+            revision: 3,
+            priorTeachingExposureIds: [],
+            replayed: false,
+          } as never,
+          inSessionTutorEnabled: true,
+          inSessionTutorComponent: InSessionTutorEntry,
+        },
+        route: '/login',
+      })
+      await flushPromises()
+
+      // First click: accepts via learnV2Teaching:acceptMasterySubmission (NEVER strips assessmentOpportunityId into submitMasteryAttempt!),
+      // then scores -> scoring_pending.
+      await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(legacyTreatmentSubmit).not.toHaveBeenCalled()
+      expect(legacyOrdinarySubmit).not.toHaveBeenCalled()
+      expect(treatmentAccept).toHaveBeenCalledTimes(1)
+      expect(treatmentAccept).toHaveBeenCalledWith({
+        contract: CONTRACT,
+        submission: expect.objectContaining({
+          version: 'learn-v2.responses.v1',
+          response: expect.objectContaining({
+            target: { assessmentOpportunityId: 'opp_treat_1' },
+            expectedRevision: 3,
+            payload: { kind: 'text', text: 'Posterior odds = prior odds * likelihood ratio.' },
+            confidence: 3,
+          }),
+        }),
+      })
+      expect(treatmentScore).toHaveBeenCalledTimes(1)
+      const firstScoreKey = treatmentScore.mock.calls[0]![0].idempotencyKey
+      expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Response saved · scoring still in progress')
+      expect(wrapper.emitted('completed')).toBeUndefined()
+
+      // Retry after scoring_pending: does NOT re-call acceptMasterySubmission; reuses exact same score idempotencyKey!
+      await wrapper.get('[data-testid="mc-check-retry-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(treatmentAccept).toHaveBeenCalledTimes(1)
+      expect(treatmentScore).toHaveBeenCalledTimes(2)
+      expect(treatmentScore.mock.calls[1]![0].idempotencyKey).toBe(firstScoreKey)
+      expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 86%')
+      expect(wrapper.get('[data-testid="mc-check-feedback-state"]').text()).toContain('guided')
+      expect(wrapper.text()).not.toContain('SECRET_TREATMENT_RUBRIC')
+      expect(wrapper.emitted('completed')).toHaveLength(1)
+
+      wrapper.unmount()
+    }
+    finally {
+      treatmentContractRef.value = null
+    }
   })
 })

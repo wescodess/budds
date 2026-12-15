@@ -1040,6 +1040,39 @@ export function classifyTutorError(error: unknown, activeMinutes: number): M2Tut
     }
   }
 
+  if (lower.includes('teaching_not_closed') || lower.includes('complete required formative practice')) {
+    return {
+      kind: 'validation',
+      title: 'Finish the required practice step first',
+      detail: 'Complete your prediction and faded practice responses before opening a fresh independent problem.',
+      retryable: false,
+      shouldWipeSession: false,
+      shouldLockTutor: false,
+    }
+  }
+
+  if (lower.includes('application_already_open') || lower.includes('must be replaced or closed')) {
+    return {
+      kind: 'conflict',
+      title: 'Current application is still open',
+      detail: 'Complete or replace your open independent application before starting a fresh unassisted cycle.',
+      retryable: false,
+      shouldWipeSession: false,
+      shouldLockTutor: false,
+    }
+  }
+
+  if (lower.includes('application_already_sealed')) {
+    return {
+      kind: 'sealed_assessment',
+      title: 'Application already submitted',
+      detail: 'This session’s independent application is already sealed.',
+      retryable: false,
+      shouldWipeSession: false,
+      shouldLockTutor: true,
+    }
+  }
+
   if (
     statusCode === 409
     || lower.includes('cannot skip')

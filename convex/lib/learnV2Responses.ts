@@ -52,6 +52,7 @@ import {
 } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isLearnM2TutorEnabled } from '../../shared/learn-m2-tutor'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -493,6 +494,51 @@ async function responseExposureHistory(ctx: ReadCtx, userId: string, scope: { op
   return [...before, ...after]
 }
 
+const MAX_TUTOR_ASSISTANCE_TURNS_SCAN = 64
+
+async function inspectActiveTutorHintsForOpportunity(
+  ctx: ReadCtx,
+  userId: string,
+  studySessionId: Id<'studySessions'>,
+  openAt: number,
+  acceptedAt: number,
+): Promise<{
+  overflow: boolean
+  earliestHintAt: number | null
+  earliestRevealAt: number | null
+}> {
+  if (!isLearnM2TutorEnabled()) {
+    return { overflow: false, earliestHintAt: null, earliestRevealAt: null }
+  }
+  const turns = await ctx.db
+    .query('learnSessionTutorTurns')
+    .withIndex('by_userId_and_studySessionId_and_turnSequence', q =>
+      q.eq('userId', userId).eq('studySessionId', studySessionId))
+    .order('desc')
+    .take(MAX_TUTOR_ASSISTANCE_TURNS_SCAN + 1)
+  if (turns.length > MAX_TUTOR_ASSISTANCE_TURNS_SCAN) {
+    return { overflow: true, earliestHintAt: null, earliestRevealAt: null }
+  }
+  let earliestHintAt: number | null = null
+  let earliestRevealAt: number | null = null
+  for (const turn of turns) {
+    if (turn.createdAt > acceptedAt) continue
+    if (turn.action === 'fresh_independent_problem' && turn.createdAt <= openAt) {
+      break
+    }
+    if (turn.createdAt < openAt) continue
+    if (turn.action === 'progressive_hint') {
+      if (turn.hintTierDisclosed === 4) {
+        earliestRevealAt = earliestRevealAt === null ? turn.createdAt : Math.min(earliestRevealAt, turn.createdAt)
+      }
+      else {
+        earliestHintAt = earliestHintAt === null ? turn.createdAt : Math.min(earliestHintAt, turn.createdAt)
+      }
+    }
+  }
+  return { overflow: false, earliestHintAt, earliestRevealAt }
+}
+
 async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, row: Target, now: number, teachingGuard?: AnyTeachingTxGuard) {
   if (row.submissionId) reject('already_accepted')
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row) {
@@ -541,9 +587,40 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
   if (exposures.length > 64) reject('unavailable')
   const priorExposures = exposures.filter(value => value._id !== ('deliveryGrantId' in row ? row.deliveryGrantId : undefined)
     && value.serverTime <= now && value.status !== 'requested_denied' && value.purpose !== 'assistance_requested_denied')
-  const actualHelp = priorExposures.some(value => ['granted', 'acknowledged', 'known'].includes(value.status)
+  const helpExposures = priorExposures.filter(value => ['granted', 'acknowledged', 'known'].includes(value.status)
     && ['teaching', 'practice', 'feedback'].includes(value.purpose))
-  const unresolvedExposure = priorExposures.some(value => value.status === 'possible' || value.status === 'unknown')
+  let actualHelp = helpExposures.length > 0
+  let unresolvedExposure = priorExposures.some(value => value.status === 'possible' || value.status === 'unknown')
+  let exposureHintAt: number | null = null
+  let exposureRevealAt: number | null = null
+  for (const value of helpExposures) {
+    if (value.provenanceVersion.includes('reveal')) {
+      exposureRevealAt = exposureRevealAt === null ? value.serverTime : Math.min(exposureRevealAt, value.serverTime)
+    }
+    else {
+      exposureHintAt = exposureHintAt === null ? value.serverTime : Math.min(exposureHintAt, value.serverTime)
+    }
+  }
+  if ('assessmentPins' in row && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session') {
+    const tutorHints = await inspectActiveTutorHintsForOpportunity(
+      ctx,
+      userId,
+      row.contextPins.studySessionId,
+      row.openAt,
+      now,
+    )
+    if (tutorHints.overflow) {
+      unresolvedExposure = true
+    }
+    if (tutorHints.earliestHintAt !== null) {
+      actualHelp = true
+      exposureHintAt = exposureHintAt === null ? tutorHints.earliestHintAt : Math.min(exposureHintAt, tutorHints.earliestHintAt)
+    }
+    if (tutorHints.earliestRevealAt !== null) {
+      actualHelp = true
+      exposureRevealAt = exposureRevealAt === null ? tutorHints.earliestRevealAt : Math.min(exposureRevealAt, tutorHints.earliestRevealAt)
+    }
+  }
   const session = authority.session
   const catalog = 'assessmentPins' in row ? await ctx.db.query('learnAssessmentCatalogs')
     .withIndex('by_userId', q => q.eq('userId', userId)).unique() : null
@@ -553,8 +630,10 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
   const practiceAssistance = 'stage' in row && row.stage === 'practice' ? row.practiceAssistance : undefined
   const practiceHistory = 'stage' in row ? await practiceHelpTimestamps(ctx, userId, row, now) : null
   const assistanceHistoryKnown = practiceAssistance !== undefined || (session ? session.assistanceRevision !== undefined : historyKnown)
-  const hint = practiceHistory ? practiceHistory.hint : session?.substantiveHintUsedAt ?? null
-  const reveal = practiceHistory ? practiceHistory.reveal : session?.answerRevealedAt ?? null
+  const minTimestamp = (a: number | null, b: number | null) =>
+    a === null ? b : b === null ? a : Math.min(a, b)
+  const hint = practiceHistory ? practiceHistory.hint : minTimestamp(session?.substantiveHintUsedAt ?? null, exposureHintAt)
+  const reveal = practiceHistory ? practiceHistory.reveal : minTimestamp(session?.answerRevealedAt ?? null, exposureRevealAt)
   const assistance = parseLearnContract(learnAssistanceSnapshotSchema, {
     policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION, state: practiceAssistance !== undefined || actualHelp || hint !== null || reveal !== null ? 'assisted'
       : unresolvedExposure || !assistanceHistoryKnown ? 'unknown' : 'unassisted',

@@ -47,6 +47,7 @@ vi.mock('~/lib/learn-m2-daily-loop-entry', async () => {
 
 const todayQueryDataRef = ref<Record<string, unknown> | null>(null)
 const navigateToSpy = vi.fn()
+const retryGenerationMutateSpy = vi.fn(async () => ({}))
 
 const accessAllowedRef = ref(true)
 const accessCheckingRef = ref(false)
@@ -66,9 +67,13 @@ mockNuxtImport('useConvexQuery', () => () => ({
   data: todayQueryDataRef,
   pending: ref(false),
 }))
-mockNuxtImport('useConvexMutation', () => () => ({
-  mutate: vi.fn(async () => ({})),
-}))
+mockNuxtImport('useConvexMutation', () => (refFn: unknown) => {
+  const name = getFunctionName(refFn as never) ?? ''
+  if (name.includes('retrySessionContentGeneration')) {
+    return { mutate: retryGenerationMutateSpy }
+  }
+  return { mutate: vi.fn(async () => ({})) }
+})
 mockNuxtImport('navigateTo', () => (...args: unknown[]) => navigateToSpy(...args))
 
 const FIXED_NOW_UTC_MS = Date.UTC(2026, 11, 14, 15, 0) // Monday Dec 14, 2026 15:00 UTC
@@ -2523,5 +2528,150 @@ describe('M2-B Personal University Split-Horizon Desk UI', () => {
     await flushPromises()
     expect(navigateToSpy).toHaveBeenLastCalledWith('/app/learn/void%2Fspecial%201')
     wrapperPage.unmount()
+  })
+
+  it('M2 Exit Blocker 4: today.vue preserves generation retry recovery, planPage, checkLock, and listedPointers when Daily Loop desk is enabled', async () => {
+    retryGenerationMutateSpy.mockClear()
+    const TodayPage = await import('~/pages/app/learn/today.vue')
+
+    // 1. Blocked generation failure with canRetryGeneration: true MUST surface recovery & retry button, NOT hide behind Daily Loop desk.
+    todayQueryDataRef.value = {
+      status: 'blocked',
+      reason: 'generation_failed',
+      sessionId: 'sess_blocked_retry_1',
+      sessionRevision: 7,
+      canRetryGeneration: true,
+    }
+    const blockedWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+          LearnV2MeasurementTodayChecks: { template: '<div data-testid="today-checks-stub" />' },
+          LearnV2TodayPlanNotice: { props: ['notice'], template: '<div data-testid="today-plan-notice-stub">{{ notice?.kind }}</div>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(blockedWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(false)
+    expect(blockedWrapper.find('[data-testid="learn-v2-today-blocked"]').exists()).toBe(true)
+    const retryBtn = blockedWrapper.get('[data-testid="learn-v2-retry-generation"]')
+    await retryBtn.trigger('click')
+    await flushPromises()
+    expect(retryGenerationMutateSpy).toHaveBeenCalledTimes(1)
+    expect(retryGenerationMutateSpy).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: 'sess_blocked_retry_1',
+      expectedSessionRevision: 7,
+      idempotencyKey: expect.stringMatching(/^learn-v2-session-retry/),
+    }))
+    blockedWrapper.unmount()
+
+    // 2. Plan capacity gate (planPage) MUST NOT be displaced by Daily Loop desk.
+    todayQueryDataRef.value = {
+      status: 'blocked',
+      reason: 'today_candidate_limit',
+      planIncomplete: true,
+      planRoute: '/app/learn',
+    }
+    const planWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+          LearnV2MeasurementTodayChecks: { template: '<div data-testid="today-checks-stub" />' },
+          LearnV2TodayPlanNotice: { props: ['notice'], template: '<div data-testid="today-plan-notice-stub">{{ notice?.kind }}</div>' },
+        },
+      },
+    })
+    await flushPromises()
+    expect(planWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(false)
+    expect(planWrapper.find('[data-testid="learn-v2-today-plan"]').exists()).toBe(true)
+    planWrapper.unmount()
+
+    // 3. Active checkLock on a ready candidate MUST route to TodaySession with checkLock rather than bypassing via Daily Loop desk.
+    const checkPointer = {
+      version: 'learn-v2.today-check-pointer.v2',
+      reference: 'check_ref_1',
+      state: 'ready',
+      timing: 'this_session',
+      topic: 'Bayes Theorem',
+      destination: {
+        kind: 'canvas',
+        threadId: 'thread_1',
+        route: '/app/learn/void/thread_1?check=check_ref_1',
+      },
+    }
+    todayQueryDataRef.value = {
+      status: 'ready',
+      learningVoidId: 'void_A',
+      sessionId: 'sess_locked_1',
+      sessionRevision: 2,
+      content: { revision: 1 },
+      plan: { recordRevision: 1, blueprintRecordRevision: 1 },
+      objective: { title: 'Locked Objective', estimatedMinutes: 20 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+      assessment: { kind: 'check', check: checkPointer },
+    }
+    const checkLockWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['checkLock', 'candidate'],
+            template: '<section data-testid="today-session-check-lock">{{ candidate.studySessionId }}:{{ checkLock?.reference }}</section>',
+          },
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(checkLockWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(false)
+    expect(checkLockWrapper.get('[data-testid="today-session-check-lock"]').text()).toBe('sess_locked_1:check_ref_1')
+    checkLockWrapper.unmount()
+
+    // 4. Normal ready (without checkLock) with checkPointers renders Daily Loop desk AND keeps scheduled check pointers visible.
+    todayQueryDataRef.value = {
+      status: 'ready',
+      learningVoidId: 'void_A',
+      sessionId: 'sess_ready_1',
+      sessionRevision: 1,
+      content: { revision: 1 },
+      plan: { recordRevision: 1, blueprintRecordRevision: 1 },
+      objective: { title: 'Ready Objective', estimatedMinutes: 20 },
+      scheduledStartAt: FIXED_NOW_UTC_MS,
+      timezone: 'UTC',
+      checkPointers: {
+        version: 'learn-v2.today-check-pointer.v2',
+        checks: [checkPointer],
+      },
+    }
+    const readyWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+          LearnV2MeasurementTodayChecks: { template: '<div data-testid="today-checks-alongside-desk">scheduled-check</div>' },
+        },
+      },
+    })
+    await flushPromises()
+    expect(readyWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
+    expect(readyWrapper.find('[data-testid="today-checks-alongside-desk"]').exists()).toBe(true)
+    readyWrapper.unmount()
+
+    // 5. Empty state still renders Daily Loop desk cleanly.
+    todayQueryDataRef.value = { status: 'empty' }
+    const emptyWrapper = await mountSuspended(TodayPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: true,
+          LearnV2CalendarProjectionCard: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(emptyWrapper.find('[data-testid="daily-loop-route-stub"]').exists()).toBe(true)
+    emptyWrapper.unmount()
   })
 })
