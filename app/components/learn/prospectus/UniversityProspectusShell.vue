@@ -131,9 +131,10 @@ watch(
 )
 
 watch(
-  resolvedLearnAccessState,
-  (state) => {
-    if (state !== 'allowed') {
+  [resolvedLearnAccessState, () => props.billingEnabled],
+  ([state, enabled]) => {
+    if (state !== 'allowed' || !enabled) {
+      billingActionGeneration += 1
       checkoutNotice.value = null
       billingActionError.value = null
       billingActionPending.value = null
@@ -254,7 +255,7 @@ async function handleSelectPlan(tier: M3BillingPlanTier) {
         planTier: tier,
         billingInterval: billingInterval.value,
       })
-      if (actionToken !== billingActionGeneration) return
+      if (actionToken !== billingActionGeneration || !isLearnAllowed.value || !props.billingEnabled) return
       if (!result.ok) {
         billingActionError.value = result.message
         return
@@ -295,7 +296,7 @@ async function handleOpenBillingPortal() {
   checkoutNotice.value = null
   try {
     const result = await requestProspectusBillingPortalSession()
-    if (actionToken !== billingActionGeneration) return
+    if (actionToken !== billingActionGeneration || !isLearnAllowed.value || !props.billingEnabled) return
     if (!result.ok) {
       billingActionError.value = result.message
       return

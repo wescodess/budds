@@ -134,6 +134,16 @@ watch(rawTrackQuery, (nextSlug) => {
     : ''
 }, { immediate: true })
 
+watch(allowed, (isAllowed) => {
+  if (!isAllowed) {
+    starterTrackEnrollGeneration += 1
+    enrollingStarterTrack.value = false
+    starterTrackError.value = null
+    starterTrackQuotaAlert.value = null
+    starterTrackDisabledNotice.value = null
+  }
+})
+
 const isStarterTrackEnrollDisabled = computed(() => (
   checkingAccess.value
   || !allowed.value
@@ -163,7 +173,7 @@ async function handleEnrollStarterTrack() {
       idempotencyKey: starterTrackIdempotencyKey,
     }) as EnrollInStarterTrackResult | null
 
-    if (gen !== starterTrackEnrollGeneration) return
+    if (gen !== starterTrackEnrollGeneration || !allowed.value) return
     if (!result) {
       starterTrackError.value = 'Could not start this curated track right now. Please try again.'
       return
@@ -186,7 +196,7 @@ async function handleEnrollStarterTrack() {
     starterTrackError.value = result.message
   }
   catch (err) {
-    if (gen !== starterTrackEnrollGeneration) return
+    if (gen !== starterTrackEnrollGeneration || !allowed.value) return
     starterTrackError.value = err instanceof Error && err.message.trim().length > 0
       ? err.message
       : 'Could not start this curated track right now. Please try again.'
@@ -199,6 +209,8 @@ async function handleEnrollStarterTrack() {
 }
 
 async function switchToCustomSubject(prefillTopic?: string) {
+  starterTrackEnrollGeneration += 1
+  enrollingStarterTrack.value = false
   preferCustomSubject.value = true
   const nextQuery: Record<string, string> = {}
   if (typeof route.query.folderId === 'string' && route.query.folderId.length > 0) {

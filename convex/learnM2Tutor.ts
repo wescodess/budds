@@ -17,6 +17,7 @@ import {
   evaluateAuthoritativeHarnessLaneInTx,
   resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx,
 } from './learnM3Billing'
+import { M3_HARNESS_BOUNDED_LIMITS } from './learnM3HarnessFoundation'
 import { isLearnM3ByokVaultEnabled } from '../shared/learn-m3-capabilities'
 import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
 import {
@@ -1352,11 +1353,12 @@ export const recordTutorInteraction = mutation({
             ctx.db
               .query('learnM3HarnessCredentials')
               .withIndex('by_user', q => q.eq('userId', owner._id))
-              .take(8),
+              .take(M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials + 1),
           ])
           if (
             prefRows.length === 1
             && prefRows[0]!.activeLane === 'byok_openrouter'
+            && credRows.length <= M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials
             && credRows.some(row => row.status === 'active')
           ) {
             verifiedByokTurn = true
