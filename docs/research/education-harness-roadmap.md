@@ -58,7 +58,7 @@ Each milestone is bounded, shippable, and gated by objective, measurable exit cr
 |---|---|---|
 | **M0.1 — Phase E Completion (`E1`–`E16`)** | Finish Wave 1 (`#792`, `#793`, `#794`) → `E2–E4` (Concept Identity) → `E6–E8` (FSRS-7 + Mastery Ladder) → `E9–E11` (3-Layer Learner Model) → `E12, E14–E16` (Split Notebook UI + WCAG/E2E exit suite) | Active thread (*Implement the Learn Anything Void*) |
 | **M0.2 — Open-Weight Model Benchmark** | Run Budds' existing scorer & content evaluation harness across 20 representative lessons comparing current defaults vs. frontier open-weight models (DeepSeek V3, Qwen3, Llama 4) + structured judges (`laya-jev-product-strategy.md`) | Parallel track (eval script / `server/utils/`) |
-| **M0.3 — Budds Harness MCP & ACP Bridge Spec** | Freeze the 8-tool MCP contract (`start_day`, `get_session_context`, `record_hint`, `submit_attempt`, `log_misconception`, `enroll_subject`, `pause_subject`, `reflow_week`) + OAuth + local ACP bridge design | Parallel track (`docs/plans/`) |
+| **M0.3 — Budds Harness MCP & ACP Bridge Spec** | Freeze the 8-tool `budds.harness-mcp.v1` contract (`budds_start_day`, `budds_get_session_context`, `budds_record_hint`, `budds_submit_attempt`, `budds_log_misconception`, `budds_save_session_draft`, `budds_manage_subject`, `budds_reflow_week`) + OAuth + local ACP bridge design + 4-lane conformance fixture suite | Parallel track (`docs/plans/`, `shared/learn-m3-harness-mcp.ts`) |
 | **M0.4 — Owner Activation & Phase G Decisions** | Close `#362` (baseline/activation cutover rule), finalize `#642` activation blockers, confirm `#482` Phase G provider profile (Wikimedia + Crossref + Exa Starter) | Founder decision |
 
 **Measurable Exit Criteria:**
@@ -129,7 +129,7 @@ Each milestone is bounded, shippable, and gated by objective, measurable exit cr
 
 **Deliverables:**
 1. **Shared Budds Harness MCP Server (`mcp.budds.app` — Lane 3):**
-   - OAuth-authenticated Remote HTTPS MCP Server exposing the 8 authoritative Convex Learn tools for **ChatGPT (Apps/Connectors)** and **Claude (Remote MCP Connectors / Claude Desktop)** — zero CLI install, works on mobile/web, `$0` LLM COGS to Budds.
+   - OAuth-authenticated Remote HTTPS MCP Server exposing the 8 frozen `budds.harness-mcp.v1` authoritative Convex Learn tools ([`budds-harness-mcp-and-local-bridge-spec.md`](../plans/budds-harness-mcp-and-local-bridge-spec.md), `shared/learn-m3-harness-mcp.ts`) for **ChatGPT (Apps/Connectors)** and **Claude (Remote MCP Connectors / Claude Desktop)** — zero CLI install, works on mobile/web, `$0` LLM COGS to Budds.
 2. **Budds Local Companion / ACP Bridge (`budds-bridge` — Lane 2, T3 Code Pattern):**
    - Lightweight open-source (MIT) local bridge / desktop wrapper spawning the user's local authenticated CLI/ACP agents (`codex`, `claude`, `gemini`, `opencode`, `ollama`), injecting Budds MCP tools, syncing live to Convex, and enabling **local code-lab test verification** for technical tracks.
 3. **BYOK & OpenRouter OAuth PKCE (Lane 4):**
