@@ -3,8 +3,23 @@ import { getFunctionName, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ConvexError } from "convex/values";
 const mockAudioAdmission = vi.hoisted(() => vi.fn(async () => {}))
+const mockM3BillingEnabled = vi.hoisted(() => ({ enabled: false }))
 vi.mock('../../utils/learn-v2-help-admission', () => ({ createHelpAdmissionGuard: (_event: unknown, input: { audioSources?: object }) =>
   input.audioSources ? mockAudioAdmission : async () => {}, assertHelpAdmission: () => {} }))
+vi.mock('../../../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...original,
+    get HAS_M3_BILLING_CAPABILITIES() { return mockM3BillingEnabled.enabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        ...original.LEARN_M3_BILLING_CAPABILITIES,
+        billingVault: mockM3BillingEnabled.enabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => mockM3BillingEnabled.enabled,
+  }
+})
 
 const mockTeachingScope = vi.hoisted(() => vi.fn(async () => []))
 const mockMutation = vi.fn();
@@ -74,6 +89,7 @@ function makeEvent() {
 }
 
 afterEach(() => {
+  mockM3BillingEnabled.enabled = false
   vi.useRealTimers();
 });
 
@@ -503,6 +519,80 @@ describe("POST /api/audio-overview/generate", () => {
     expect(error.message).toMatch(/managed and cannot be overridden/i);
     expect(mockMutation).not.toHaveBeenCalled();
     expect(mockBindingFetch).not.toHaveBeenCalled();
+  });
+
+  test("[P2 #7] keeps default-off audio generation untouched (zero Studio billing query calls)", async () => {
+    mockM3BillingEnabled.enabled = false;
+    const result = await handler(makeEvent());
+    expect(result).toEqual(expect.objectContaining({ accepted: true }));
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(mockMutation).toHaveBeenCalledOnce();
+    expect(mockBindingFetch).toHaveBeenCalledOnce();
+  });
+
+  test("[P2 #7] denies Free/Harness Pro learners (403) and fails closed (503) when Studio entitlement is disabled/absent, while admitting Studio when billing is enabled", async () => {
+    mockM3BillingEnabled.enabled = true;
+
+    // 1. Free / Harness Pro denial -> 403 before mutation or workflow launch
+    mockQuery.mockResolvedValueOnce({
+      enabled: true,
+      capability: "audio_overviews",
+      effectiveTier: "harness_pro",
+      isPaidActive: true,
+      allowed: false,
+      reason: "studio_tier_required",
+      requiredTier: "studio",
+      upgradeRequired: true,
+    });
+    const deniedErr = (await handler(makeEvent()).catch((reason: unknown) => reason)) as any;
+    expect(deniedErr.statusCode).toBe(403);
+    expect(deniedErr.message).toMatch(/Studio subscription is required/i);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(mockBindingFetch).not.toHaveBeenCalled();
+
+    // 2. Disabled/absent entitlement payload -> 503 fail-closed before mutation or workflow launch
+    mockQuery.mockResolvedValueOnce({
+      enabled: false,
+      reason: "m3_billing_disabled",
+    });
+    const disabledErr = (await handler(makeEvent()).catch((reason: unknown) => reason)) as any;
+    expect(disabledErr.statusCode).toBe(503);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(mockBindingFetch).not.toHaveBeenCalled();
+
+    // 3. Active Studio entitlement -> proceeds to reservation & workflow launch cleanly
+    mockQuery.mockResolvedValueOnce({
+      enabled: true,
+      capability: "audio_overviews",
+      effectiveTier: "studio",
+      isPaidActive: true,
+      allowed: true,
+      reason: "capability_allowed",
+      requiredTier: null,
+      upgradeRequired: false,
+    });
+    const studioRes = await handler(makeEvent());
+    expect(studioRes).toEqual(expect.objectContaining({ accepted: true, jobId: "job_1" }));
+    expect(mockMutation).toHaveBeenCalledOnce();
+    expect(mockBindingFetch).toHaveBeenCalledOnce();
+
+    // 4. Defense-in-depth: maps Convex mutation Studio denial to HTTP 403
+    mockQuery.mockResolvedValueOnce({
+      enabled: true,
+      capability: "audio_overviews",
+      effectiveTier: "studio",
+      isPaidActive: true,
+      allowed: true,
+      reason: "capability_allowed",
+      requiredTier: null,
+      upgradeRequired: false,
+    });
+    mockMutation.mockRejectedValueOnce(
+      new Error("Studio subscription is required for audio_overviews (studio_tier_required)."),
+    );
+    const txDeniedErr = (await handler(makeEvent()).catch((reason: unknown) => reason)) as any;
+    expect(txDeniedErr.statusCode).toBe(403);
+    expect(mockBindingFetch).toHaveBeenCalledOnce();
   });
 });
 

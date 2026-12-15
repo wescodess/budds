@@ -1352,6 +1352,7 @@ export const upsertSubjectPortfolioSettings = mutation({
     if (isLearnM3BillingEnabled() && args.lifecycle === 'active' && currentLifecycle !== 'active') {
       await assertSubjectEnrollmentQuotaInTx(ctx, userId, {
         excludingLearningVoidId: args.learningVoidId,
+        creatingNewSubject: false,
       })
     }
 

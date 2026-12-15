@@ -798,6 +798,7 @@ export interface SubjectEnrollmentQuotaResult {
   readonly reason: SubjectEnrollmentQuotaReason
   readonly effectiveTier: M3BillingPlanTier
   readonly currentActiveSubjects: number
+  readonly currentTotalSubjects?: number
   readonly tierSubjectLimit: number | null
   readonly effectivePortfolioSubjectCeiling: number
   readonly remainingSubjects: number
@@ -807,20 +808,33 @@ export interface SubjectEnrollmentQuotaResult {
 export function evaluateSubjectEnrollmentQuota(input: {
   readonly entitlement: M3BillingEntitlementSnapshot
   readonly currentActiveSubjects: number
+  readonly currentTotalSubjects?: number
+  readonly creatingNewSubject?: boolean
 }): SubjectEnrollmentQuotaResult {
   const plan = resolveCanonicalPlanFromEntitlement(input?.entitlement)
+  const hasTotalInput = input !== null && input !== undefined && input.currentTotalSubjects !== undefined
+  const creatingNewSubject = input?.creatingNewSubject !== false
 
   if (
     !input
     || typeof input.currentActiveSubjects !== 'number'
     || !Number.isSafeInteger(input.currentActiveSubjects)
     || input.currentActiveSubjects < 0
+    || (
+      hasTotalInput
+      && (
+        typeof input.currentTotalSubjects !== 'number'
+        || !Number.isSafeInteger(input.currentTotalSubjects)
+        || input.currentTotalSubjects < 0
+      )
+    )
   ) {
     return Object.freeze({
       allowed: false,
       reason: 'invalid_quota_input',
       effectiveTier: plan.tier,
       currentActiveSubjects: 0,
+      ...(hasTotalInput ? { currentTotalSubjects: 0 } : {}),
       tierSubjectLimit: plan.maxActiveSubjects,
       effectivePortfolioSubjectCeiling: plan.effectivePortfolioSubjectCeiling,
       remainingSubjects: 0,
@@ -829,6 +843,21 @@ export function evaluateSubjectEnrollmentQuota(input: {
   }
 
   const current = input.currentActiveSubjects
+  const currentTotal = input.currentTotalSubjects
+
+  if (creatingNewSubject && currentTotal !== undefined && currentTotal >= MAX_PORTFOLIO_SUBJECTS) {
+    return Object.freeze({
+      allowed: false,
+      reason: 'portfolio_subject_ceiling_reached',
+      effectiveTier: plan.tier,
+      currentActiveSubjects: current,
+      currentTotalSubjects: currentTotal,
+      tierSubjectLimit: plan.maxActiveSubjects,
+      effectivePortfolioSubjectCeiling: MAX_PORTFOLIO_SUBJECTS,
+      remainingSubjects: 0,
+      upgradeRequired: false,
+    })
+  }
 
   if (plan.maxActiveSubjects !== null && current >= plan.maxActiveSubjects) {
     return Object.freeze({
@@ -836,6 +865,7 @@ export function evaluateSubjectEnrollmentQuota(input: {
       reason: 'tier_subject_limit_reached',
       effectiveTier: plan.tier,
       currentActiveSubjects: current,
+      ...(currentTotal !== undefined ? { currentTotalSubjects: currentTotal } : {}),
       tierSubjectLimit: plan.maxActiveSubjects,
       effectivePortfolioSubjectCeiling: plan.effectivePortfolioSubjectCeiling,
       remainingSubjects: 0,
@@ -849,6 +879,7 @@ export function evaluateSubjectEnrollmentQuota(input: {
       reason: 'portfolio_subject_ceiling_reached',
       effectiveTier: plan.tier,
       currentActiveSubjects: current,
+      ...(currentTotal !== undefined ? { currentTotalSubjects: currentTotal } : {}),
       tierSubjectLimit: plan.maxActiveSubjects,
       effectivePortfolioSubjectCeiling: plan.effectivePortfolioSubjectCeiling,
       remainingSubjects: 0,
@@ -859,15 +890,20 @@ export function evaluateSubjectEnrollmentQuota(input: {
   const effectiveLimit = plan.maxActiveSubjects !== null
     ? Math.min(plan.maxActiveSubjects, plan.effectivePortfolioSubjectCeiling)
     : plan.effectivePortfolioSubjectCeiling
+  const activeRemaining = Math.max(0, effectiveLimit - current)
+  const portfolioRemaining = creatingNewSubject && currentTotal !== undefined
+    ? Math.max(0, MAX_PORTFOLIO_SUBJECTS - currentTotal)
+    : activeRemaining
 
   return Object.freeze({
     allowed: true,
     reason: 'within_quota',
     effectiveTier: plan.tier,
     currentActiveSubjects: current,
+    ...(currentTotal !== undefined ? { currentTotalSubjects: currentTotal } : {}),
     tierSubjectLimit: plan.maxActiveSubjects,
     effectivePortfolioSubjectCeiling: plan.effectivePortfolioSubjectCeiling,
-    remainingSubjects: Math.max(0, effectiveLimit - current),
+    remainingSubjects: Math.min(activeRemaining, portfolioRemaining),
     upgradeRequired: false,
   })
 }

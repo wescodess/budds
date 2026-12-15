@@ -66,6 +66,7 @@ import {
 } from '../shared/learn-m2-timetable'
 import { isLearnM3RemoteMcpEnabled } from '../shared/learn-m3-capabilities'
 import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { isNonZeroSha256Hex } from '../shared/learn-m3-starter-tracks'
 import {
   evaluateAuthoritativeHarnessLaneInTx,
   evaluateAuthoritativeSubjectEnrollmentInTx,
@@ -544,9 +545,18 @@ async function isSourceSnapshotCleanLiveInTx(
   if (withdrawn) {
     return { clean: false, reason: 'canonically_withdrawn' }
   }
+  const isStarterTrackSource = identity.origin === 'open_database'
+    && identity.externalKey.startsWith('starter-track:')
+  const normalizedDigest = snapshot.contentHash?.trim().toLowerCase().replace(/^sha256:/u, '') ?? ''
+  const hasVerifiedStarterAuthority = !isStarterTrackSource || (
+    isNonZeroSha256Hex(normalizedDigest)
+    && snapshot.publicAccess !== undefined
+    && !snapshot.publicAccess.backfilled
+  )
   const tier: 'T0' | 'T1' = snapshot.status === 'user_accepted'
     && eff === 'user_accepted'
     && (snapshot.conflictStatus === 'clear' || snapshot.conflictStatus === undefined)
+    && hasVerifiedStarterAuthority
     ? 'T0'
     : 'T1'
   return { clean: true, snapshot, identity, provenanceTier: tier }
@@ -3396,13 +3406,20 @@ export const internalManageSubject = internalMutation({
         const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
           owner,
           excludingLearningVoidId: existingVoid?._id,
+          creatingNewSubject: args.input.action === 'enroll_proposal',
           nowMs: now,
         })
         if (quotaCheck.enforced && !quotaCheck.allowed) {
-          const limit = quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling
+          const isPortfolioCeiling = quotaCheck.decision.reason === 'portfolio_subject_ceiling_reached'
+          const limit = isPortfolioCeiling
+            ? quotaCheck.decision.effectivePortfolioSubjectCeiling
+            : (quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling)
+          const observedCount = isPortfolioCeiling
+            ? (quotaCheck.decision.currentTotalSubjects ?? quotaCheck.decision.currentActiveSubjects)
+            : quotaCheck.decision.currentActiveSubjects
           return toolError(
             'subject_quota_exceeded',
-            `Active subject limit (${quotaCheck.decision.currentActiveSubjects}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
+            `Active subject limit (${observedCount}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
             false,
           )
         }
@@ -3575,13 +3592,20 @@ export const internalManageSubject = internalMutation({
         const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
           owner,
           excludingLearningVoidId: existingVoid?._id,
+          creatingNewSubject: args.input.action === 'enroll_proposal',
           nowMs: now,
         })
         if (quotaCheck.enforced && !quotaCheck.allowed) {
-          const limit = quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling
+          const isPortfolioCeiling = quotaCheck.decision.reason === 'portfolio_subject_ceiling_reached'
+          const limit = isPortfolioCeiling
+            ? quotaCheck.decision.effectivePortfolioSubjectCeiling
+            : (quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling)
+          const observedCount = isPortfolioCeiling
+            ? (quotaCheck.decision.currentTotalSubjects ?? quotaCheck.decision.currentActiveSubjects)
+            : quotaCheck.decision.currentActiveSubjects
           return toolError(
             'subject_quota_exceeded',
-            `Active subject limit (${quotaCheck.decision.currentActiveSubjects}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
+            `Active subject limit (${observedCount}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
             false,
           )
         }

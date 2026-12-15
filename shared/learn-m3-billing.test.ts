@@ -405,6 +405,45 @@ describe('shared/learn-m3-billing', () => {
         allowed: false,
         reason: 'invalid_quota_input',
       })
+
+      // Total portfolio ceiling (64 total rows with 1 inactive row): blocks creating a 65th row, allows reactivating an existing row
+      expect(evaluateSubjectEnrollmentQuota({
+        entitlement: proEntitlement,
+        currentActiveSubjects: 63,
+        currentTotalSubjects: 64,
+        creatingNewSubject: true,
+      })).toMatchObject({
+        allowed: false,
+        reason: 'portfolio_subject_ceiling_reached',
+        currentActiveSubjects: 63,
+        currentTotalSubjects: 64,
+        effectivePortfolioSubjectCeiling: 64,
+        remainingSubjects: 0,
+        upgradeRequired: false,
+      })
+      expect(evaluateSubjectEnrollmentQuota({
+        entitlement: freeEntitlement,
+        currentActiveSubjects: 0,
+        currentTotalSubjects: 64,
+        creatingNewSubject: true,
+      })).toMatchObject({
+        allowed: false,
+        reason: 'portfolio_subject_ceiling_reached',
+        currentTotalSubjects: 64,
+        upgradeRequired: false,
+      })
+      expect(evaluateSubjectEnrollmentQuota({
+        entitlement: proEntitlement,
+        currentActiveSubjects: 63,
+        currentTotalSubjects: 64,
+        creatingNewSubject: false,
+      })).toMatchObject({
+        allowed: true,
+        reason: 'within_quota',
+        currentActiveSubjects: 63,
+        currentTotalSubjects: 64,
+        remainingSubjects: 1,
+      })
     })
 
     it('enforces exact daily hosted tutor turn boundaries (25 / 150 / 300)', () => {

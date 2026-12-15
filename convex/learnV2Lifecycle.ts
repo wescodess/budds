@@ -173,7 +173,10 @@ export async function createLearningVoidInTx(
   if (!folder) throw new Error('Learning Void folder not found')
   if (registration.kind === 'versioned' && hasStoredPilotScope(folder)) return null
   if (isLearnM3BillingEnabled()) {
-    await assertSubjectEnrollmentQuotaInTx(ctx, userId, { owner: access.owner })
+    await assertSubjectEnrollmentQuotaInTx(ctx, userId, {
+      owner: access.owner,
+      creatingNewSubject: true,
+    })
   }
   const teachingExecutionRef = decision.kind === 'treatment' ? toStoredLearnTeachingExecutionRef(decision.ref) : undefined
   const now = Date.now()

@@ -489,17 +489,19 @@ learnM2Exports
 
 learnM2Tutor
   getSessionTutorContext [shared guard]: stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
-  recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
+  recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, hostedTurnReservationKey -> identifier or key, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
 learnM3Billing
   evaluateStudioCapabilityEntitlement [shared guard]
+  finalizeHostedTutorTurnReservation [shared guard]: reservationKey -> identifier or key
   getEffectiveBillingEntitlement [shared guard]
   getHostedTutorQuotaStatus [shared guard]
   internalApplyNormalizedBillingWebhookEvent [shared guard]: event.eventId -> identifier or key
   internalDrainOwnerM3BillingBatch [shared guard]
   internalGetBillingCustomerForCheckout [shared guard]
   internalRecordBillingCustomer [shared guard]: providerCustomerId -> identifier or key
+  reserveHostedTutorTurn [shared guard]: reservationKey -> identifier or key
   resolveAuthenticatedBillingActor [shared guard]
 
 learnM3Byok

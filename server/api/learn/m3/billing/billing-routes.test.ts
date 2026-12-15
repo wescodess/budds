@@ -984,4 +984,104 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
       },
     })
   })
+
+  test('rejects duplicate subscription checkout (409) when learner already has an active paid subscription (Pro -> Studio, trialing, grace) and allows fresh checkout only after revocation or expiry (P1 #3)', async () => {
+    const t = convexTest(schema, convexModules)
+    const ownerId = await seedOwner(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+    mockConvexOwner.client = asA
+
+    const { stripeCalls } = stubBridgeAndStripeFetch(t)
+
+    // Bind customer + active Harness Pro subscription via authoritative webhook
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId: ownerId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_dup_checkout_alice',
+    })
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'a'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_dup_pro_active',
+        eventType: 'subscription.created',
+        occurredAt: BASE_TIME,
+        customerRef: 'cus_dup_checkout_alice',
+        subscriptionRef: 'sub_dup_pro_001',
+        checkoutSessionRef: null,
+        chargeRef: null,
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: FUTURE_PERIOD_END_SEC * 1000,
+        cancelAtPeriodEnd: false,
+        revokedImmediately: false,
+        refundScope: 'none',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: null,
+      },
+    })
+
+    // 1. Active Harness Pro subscriber attempting fresh Studio checkout fails closed 409 with ZERO Stripe calls
+    const proToStudioRes = await invokeRoute(checkoutHandler, '/api/learn/m3/billing/checkout', {
+      body: { planTier: 'studio', billingInterval: 'monthly' },
+    })
+    expect(proToStudioRes.status).toBe(409)
+    expect(proToStudioRes.headers.get('cache-control')).toBe('no-store')
+    const proToStudioBody = await proToStudioRes.json() as { statusMessage?: string, message?: string }
+    expect(String(proToStudioBody.statusMessage ?? proToStudioBody.message ?? '')).toMatch(/billing portal/i)
+    expect(stripeCalls).toHaveLength(0)
+
+    // 2. Active billing portal session still succeeds cleanly for plan change
+    const portalRes = await invokeRoute(portalHandler, '/api/learn/m3/billing/portal', {
+      body: {},
+    })
+    expect(portalRes.status).toBe(200)
+    expect(stripeCalls).toHaveLength(1)
+    expect(stripeCalls[0]!.url).toBe(STRIPE_BILLING_PORTAL_SESSIONS_URL)
+
+    // 3. Canceled-at-period-end STILL inside grace period also rejects duplicate checkout (409)
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'b'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_dup_pro_grace',
+        eventType: 'subscription.updated',
+        occurredAt: BASE_TIME + 1_000,
+        customerRef: 'cus_dup_checkout_alice',
+        subscriptionRef: 'sub_dup_pro_001',
+        checkoutSessionRef: null,
+        chargeRef: null,
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'canceled_at_period_end',
+        currentPeriodEndAt: FUTURE_PERIOD_END_SEC * 1000,
+        cancelAtPeriodEnd: true,
+        revokedImmediately: false,
+        refundScope: 'none',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: null,
+      },
+    })
+    const graceCheckoutRes = await invokeRoute(checkoutHandler, '/api/learn/m3/billing/checkout', {
+      body: { planTier: 'studio', billingInterval: 'annual' },
+    })
+    expect(graceCheckoutRes.status).toBe(409)
+    expect(stripeCalls).toHaveLength(1)
+
+    // 4. Once canceled_at_period_end expires (nowMs >= currentPeriodEndAt), fresh checkout IS permitted cleanly
+    vi.setSystemTime(FUTURE_PERIOD_END_SEC * 1000 + 1_000)
+    const afterExpiryRes = await invokeRoute(checkoutHandler, '/api/learn/m3/billing/checkout', {
+      body: { planTier: 'studio', billingInterval: 'annual' },
+    })
+    expect(afterExpiryRes.status).toBe(200)
+    expect(stripeCalls).toHaveLength(2)
+    expect(stripeCalls[1]!.url).toBe(STRIPE_CHECKOUT_SESSIONS_URL)
+  })
 })

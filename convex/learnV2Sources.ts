@@ -7,6 +7,7 @@ import {
   hasSnapshotRightsKeys,
   hasStoredPublicSourceProvenance,
   isPhaseGSnapshotWithdrawn,
+  isTrackedCandidateSnapshotWithdrawn,
   latestObservation,
   loadPendingRightsSweeps,
   pinRollbackTransitionPublicAccess,
@@ -490,7 +491,7 @@ async function sourcePublicAccessAllowed(
   source: Doc<'learnSourceSnapshots'>,
   identity?: Doc<'learnSourceIdentities'> | null,
 ) {
-  if (source.status === 'candidate') return true
+  if (source.status === 'candidate') return !(await isTrackedCandidateSnapshotWithdrawn(ctx, source))
   if (identity?.origin === 'folder_document') return !source.publicAccess
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
   if (source.rightsStatus === 'prohibited') return false

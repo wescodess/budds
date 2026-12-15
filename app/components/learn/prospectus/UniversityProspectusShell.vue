@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowRight,
   Calendar,
@@ -142,6 +142,11 @@ watch(
   },
 )
 
+onBeforeUnmount(() => {
+  interactionGeneration += 1
+  billingActionGeneration += 1
+})
+
 const activeTrack = computed<ProspectusTrackCardView>(() =>
   getProspectusTrackBySlug(selectedTrackSlug.value, catalog.value),
 )
@@ -244,6 +249,14 @@ async function handleSelectPlan(tier: M3BillingPlanTier) {
     if (!props.billingEnabled) {
       const tierLabel = tier === 'studio' ? 'Studio' : 'Harness Pro'
       checkoutNotice.value = `${tierLabel} (${billingInterval.value}) self-serve billing activation is rolling out for beta accounts. Your Free Explorer tier ($0) and Personal University desk work normally—open your desk or continue on Explorer.`
+      return
+    }
+    const hasActivePaidSubscription = Boolean(
+      props.billingEntitlement?.isPaidActive
+      || (props.billingEntitlement?.effectiveTier !== undefined && props.billingEntitlement.effectiveTier !== 'free'),
+    )
+    if (hasActivePaidSubscription) {
+      await handleOpenBillingPortal()
       return
     }
     const actionToken = ++billingActionGeneration

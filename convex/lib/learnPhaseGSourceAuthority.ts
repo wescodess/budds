@@ -1822,6 +1822,26 @@ export function hasSnapshotPublicWebEvidence(snapshot: Snapshot, identity?: Iden
     || Boolean(identity && (identity.canonicalUrl || identity.privateLocator?.startsWith('https:') || identity.publicLocator?.startsWith('https:')))
 }
 
+/**
+ * Checks whether a provenance-tracked `candidate` public snapshot (such as a
+ * pending-live-ingestion starter-track source) has been canonically withdrawn
+ * via path- or representation-level prohibition.
+ * Short-circuits with ZERO DB reads on ordinary untracked candidates.
+ */
+export async function isTrackedCandidateSnapshotWithdrawn(
+  ctx: ReadCtx,
+  snapshot: Snapshot,
+): Promise<boolean> {
+  if (snapshot.status !== 'candidate' || !hasStoredPublicSourceProvenance(snapshot)) {
+    return false
+  }
+  const url = snapshot.privateLocator ?? snapshot.publicLocator
+  if (!url) return true
+  const pathAuthority = await readAuthority(ctx, url)
+  const reprAuthority = await readRepresentationAuthority(ctx, url, pathAuthority?.cache ?? null)
+  return !pathAuthority || pathAuthority.denied || !reprAuthority || reprAuthority.denied
+}
+
 // Row-level provenance-gated snapshot withdrawal check for personal export.
 // Short-circuits immediately with 0 DB reads when Phase G is off and the row
 // carries no stored Phase G / backfilled provenance.
@@ -1829,7 +1849,7 @@ export async function isSnapshotWithdrawnForExport(
   ctx: ReadCtx,
   snapshot: Snapshot,
 ): Promise<boolean> {
-  if (snapshot.status === 'candidate') return false
+  if (snapshot.status === 'candidate') return await isTrackedCandidateSnapshotWithdrawn(ctx, snapshot)
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(snapshot)) return false
   if (snapshot.rightsStatus === 'prohibited') return true
   if (!hasPublicEvidence(snapshot)) return false

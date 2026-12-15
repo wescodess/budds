@@ -619,7 +619,9 @@ export async function requestProspectusCheckoutSession(
   if (!response.ok) {
     const fallback = response.status === 404
       ? 'Self-serve checkout is not enabled for this workspace yet.'
-      : 'Unable to start checkout right now. Please try again.'
+      : response.status === 409
+        ? 'An active paid subscription already exists for this account. Use the billing portal to change plans.'
+        : 'Unable to start checkout right now. Please try again.'
     return {
       ok: false,
       message: sanitizeClientBillingErrorMessage(
@@ -727,12 +729,15 @@ export function buildProspectusPricingTiers(
         : 'Start Studio'
 
     const isCurrentPlan = isSignedIn && tier === activeTier
-    const requiresPortalChange = isSignedIn && TIER_RANK[tier] < TIER_RANK[activeTier]
+    const hasActivePaidPlan = isSignedIn && activeTier !== 'free'
+    const requiresPortalChange = hasActivePaidPlan && !isCurrentPlan
 
     const signedInCtaLabel = isCurrentPlan
       ? `Current plan · ${formatProspectusTierLabel(tier)}`
       : requiresPortalChange
-        ? 'Manage in billing portal'
+        ? (TIER_RANK[tier] > TIER_RANK[activeTier]
+            ? `Upgrade to ${formatProspectusTierLabel(tier)} in billing portal`
+            : 'Manage in billing portal')
         : tier === 'harness_pro'
           ? 'Upgrade to Harness Pro'
           : tier === 'studio'

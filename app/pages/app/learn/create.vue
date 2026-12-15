@@ -4,6 +4,7 @@ import { AlertTriangle, ArrowRight, ExternalLink } from '@lucide/vue'
 import { api } from '#convex/api'
 import { isValidStarterTrackSlug } from '~~/shared/learn-sign-in-destination'
 import { EmptyKbCreateEntry, PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED } from '~/lib/learn-empty-kb-create-entry'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnOutcomeDraft } from '~/types/learn-v2-journey'
 import {
@@ -74,17 +75,11 @@ const shouldLoadStarterTrackCatalog = computed(() => (
   showStarterTrackFlow.value && validatedTrackSlug.value !== null && allowed.value === true
 ))
 
-const starterTrackCatalogQuery = import.meta.client
-  ? useConvexQuery(
-      api.learnM3StarterTracks.getPublicStarterTrackCatalog,
-      {},
-      { enabled: shouldLoadStarterTrackCatalog, ssr: false },
-    )
-  : {
-      data: ref<PublicStarterTrackCatalogResponse | null>(null),
-      pending: ref(false),
-      error: ref<unknown>(null),
-    }
+const starterTrackCatalogQuery = useLearnDeepLinkQuery(
+  api.learnM3StarterTracks.getPublicStarterTrackCatalog,
+  {},
+  { enabled: shouldLoadStarterTrackCatalog },
+)
 
 const enrollStarterTrackMutation = import.meta.client
   ? useConvexMutation(api.learnM3StarterTracks.enrollInStarterTrack)

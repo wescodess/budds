@@ -18,7 +18,10 @@ import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
-import { hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
+import {
+  hasStoredPublicSourceProvenance,
+  isTrackedCandidateSnapshotWithdrawn,
+} from './lib/learnPhaseGSourceAuthority'
 import { isDownstreamPublicSourceWithdrawn, isVoidDownstreamAuditPending } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
@@ -151,10 +154,13 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   const withdrawnIds = new Set<string>()
   for (const source of rows) {
     const rawStatus = source.effectiveStatus ?? source.status
-    const withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
+    let withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
       && source.rightsStatus === 'permitted'
       && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source) || isVoidDownstreamAuditPending(learningVoid))
       && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
+    if (!withdrawn && rawStatus === 'candidate' && hasStoredPublicSourceProvenance(source)) {
+      withdrawn = await isTrackedCandidateSnapshotWithdrawn(ctx, source)
+    }
     if (withdrawn) withdrawnIds.add(String(source._id))
     const status = withdrawn ? 'unavailable' : rawStatus
     if (status === 'user_accepted') counts.accepted += 1

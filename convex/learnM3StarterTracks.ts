@@ -19,13 +19,17 @@ import {
   buildServerProspectusTrackCatalog,
 } from './lib/learnM3StarterTrackProspectus'
 import {
+  hasRedirectHopGrants,
+  isRightsGrantWithdrawn,
   readAuthority,
   readRepresentationAuthority,
+  sourceContentKey,
   sourceRepresentationRightsKey,
   sourceRightsKey,
+  sourceRightsMetadataKey,
   syncSnapshotRightsKeys,
+  type StoredRightsGrant,
 } from './lib/learnPhaseGSourceAuthority'
-import { privacyDigest } from './lib/learnPrivacyDigest'
 import { requireLearnV2MutationAccess } from './lib/learnV2Access'
 import { defaultMapObjectiveContract } from './lib/learnV2MapEdit'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
@@ -340,12 +344,33 @@ export const enrollInStarterTrack = mutation({
     }
 
     // 5. Repeat LIVE canonical path + representation rights-withdrawal checks across
-    //    every source dependency BEFORE any writes (G-01 / Invariant #2).
+    //    every source dependency BEFORE any writes (G-01 / Invariant #2), and detect
+    //    whether each source already has live verified canonical ingestion in
+    //    `phaseGSharedPublicSources` vs. remains `pending_live_ingestion` metadata.
+    const now = Date.now()
+    type VerifiedCanonicalStarterSource = {
+      readonly rawContentHash: string
+      readonly verifiedExcerpt: string
+      readonly publicLocator: string
+      readonly contentType: 'text/html' | 'text/plain' | 'application/pdf'
+      readonly rightsProvenance: 'link_license' | 'html_license'
+      readonly verifiedAt: number
+      readonly publicAccess: {
+        readonly submitted: StoredRightsGrant
+        readonly fetched: StoredRightsGrant
+        readonly hops: StoredRightsGrant[]
+        readonly rightsMetadataHash: string
+      }
+      readonly primaryRightsKey: string
+      readonly primaryRightsRevision: number
+      readonly hasRedirectHops: boolean
+    }
     const sourceAuthorityEntries: Array<{
       readonly source: typeof track.sources[number]
       readonly pathKey: string
       readonly reprKey: string
-      readonly pathRevision: number
+      readonly reprRevision: number
+      readonly verifiedCanonical: VerifiedCanonicalStarterSource | null
     }> = []
     let withdrawnSourceCount = 0
 
@@ -371,11 +396,95 @@ export const enrollInStarterTrack = mutation({
         withdrawnSourceCount += 1
         continue
       }
+
+      let verifiedCanonical: VerifiedCanonicalStarterSource | null = null
+      const cache = pathAuthority.cache
+      if (
+        cache
+        && cache.rightsStatus === 'permitted'
+        && cache.expiresAt > now
+        && (cache.rightsProvenance === 'link_license' || cache.rightsProvenance === 'html_license')
+        && cache.verifiedExcerpt.trim().length > 0
+        && pathAuthority.root
+        && pathAuthority.root.rightsStatus === 'permitted'
+        && reprAuthority.root
+        && reprAuthority.root.rightsStatus === 'permitted'
+      ) {
+        const normalizedDigest = cache.contentHash.trim().toLowerCase().replace(/^sha256:/u, '')
+        if (isNonZeroSha256Hex(normalizedDigest)) {
+          const expectedContentKey = await sourceContentKey(normalizedDigest)
+          const pathRootHasLegacyContent = pathAuthority.root.contentHash.trim().length > 0
+          const resolvedMetadataHash = reprAuthority.rightsMetadataHash
+            ?? cache.rightsMetadataHash
+            ?? await sourceRightsMetadataKey({
+              rightsProvenance: cache.rightsProvenance,
+              license: cache.license,
+              licenseUrl: cache.licenseUrl,
+            })
+          const contentAgrees = reprAuthority.contentKey === expectedContentKey
+            && (!pathRootHasLegacyContent || pathAuthority.contentKey === expectedContentKey)
+          const metadataAgrees = (!reprAuthority.rightsMetadataHash || reprAuthority.rightsMetadataHash === resolvedMetadataHash)
+            && (!pathRootHasLegacyContent || !pathAuthority.rightsMetadataHash || pathAuthority.rightsMetadataHash === resolvedMetadataHash)
+            && (!cache.rightsMetadataHash || cache.rightsMetadataHash === resolvedMetadataHash)
+
+          if (contentAgrees && metadataAgrees) {
+            const pathGrant: StoredRightsGrant = pathRootHasLegacyContent
+              ? { key: pathAuthority.key, revision: pathAuthority.revision }
+              : { key: pathAuthority.key, revision: pathAuthority.revision, pathOnly: true }
+            const reprGrant: StoredRightsGrant = {
+              key: reprAuthority.key,
+              revision: reprAuthority.revision,
+            }
+            const hopsMap = new Map<string, StoredRightsGrant>()
+            hopsMap.set(pathGrant.key, pathGrant)
+            hopsMap.set(reprGrant.key, reprGrant)
+            for (const grant of cache.rightsGrants ?? []) {
+              if (!hopsMap.has(grant.key)) {
+                hopsMap.set(grant.key, grant)
+              }
+            }
+            const hops = [...hopsMap.values()]
+            let allGrantsLive = true
+            for (const hop of hops) {
+              if (await isRightsGrantWithdrawn(
+                ctx,
+                hop,
+                hop.pathOnly ? undefined : expectedContentKey,
+                hop.pathOnly ? undefined : resolvedMetadataHash,
+              )) {
+                allGrantsLive = false
+                break
+              }
+            }
+            if (allGrantsLive) {
+              verifiedCanonical = {
+                rawContentHash: normalizedDigest,
+                verifiedExcerpt: cache.verifiedExcerpt.trim(),
+                publicLocator: cache.publicLocator || source.publicLocator,
+                contentType: cache.contentType,
+                rightsProvenance: cache.rightsProvenance,
+                verifiedAt: cache.verifiedAt,
+                publicAccess: {
+                  submitted: pathGrant,
+                  fetched: pathGrant,
+                  hops,
+                  rightsMetadataHash: resolvedMetadataHash,
+                },
+                primaryRightsKey: reprAuthority.key,
+                primaryRightsRevision: reprAuthority.revision,
+                hasRedirectHops: hasRedirectHopGrants(hops),
+              }
+            }
+          }
+        }
+      }
+
       sourceAuthorityEntries.push({
         source,
         pathKey,
         reprKey,
-        pathRevision: pathAuthority.revision,
+        reprRevision: reprAuthority.revision,
+        verifiedCanonical,
       })
     }
 
@@ -434,16 +543,23 @@ export const enrollInStarterTrack = mutation({
       }
     }
 
-    // 7. Authoritative B2 active-subject admission quota enforcement when M3 billing is enabled.
+    // 7. Authoritative B2 active-subject + total-portfolio admission quota enforcement when M3 billing is enabled.
     if (isLearnM3BillingEnabled()) {
       const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
         owner: ownerRow,
+        creatingNewSubject: true,
+        nowMs: now,
       })
       if (quotaCheck.enforced && !quotaCheck.allowed) {
-        const limit = quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling
         const reason = quotaCheck.decision.reason === 'portfolio_subject_ceiling_reached'
           ? ('portfolio_subject_ceiling_reached' as const)
           : ('tier_subject_limit_reached' as const)
+        const limit = reason === 'portfolio_subject_ceiling_reached'
+          ? quotaCheck.decision.effectivePortfolioSubjectCeiling
+          : (quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling)
+        const observedCount = reason === 'portfolio_subject_ceiling_reached'
+          ? (quotaCheck.decision.currentTotalSubjects ?? quotaCheck.decision.currentActiveSubjects)
+          : quotaCheck.decision.currentActiveSubjects
         return {
           enabled: true as const,
           enrolled: false as const,
@@ -455,14 +571,13 @@ export const enrollInStarterTrack = mutation({
           limit,
           upgradeRequired: quotaCheck.decision.upgradeRequired,
           message: reason === 'tier_subject_limit_reached'
-            ? `Active subject limit reached (${quotaCheck.decision.currentActiveSubjects}/${limit}) for your current plan. Upgrade to Harness Pro or pause an active subject to enroll in ${track.title}.`
-            : `Portfolio active subject ceiling reached (${quotaCheck.decision.currentActiveSubjects}/${limit}). Pause or archive a subject before enrolling in another.`,
+            ? `Active subject limit reached (${observedCount}/${limit}) for your current plan. Upgrade to Harness Pro or pause an active subject to enroll in ${track.title}.`
+            : `Portfolio subject ceiling reached (${observedCount}/${limit}). Archive or remove a subject before enrolling in another.`,
         }
       }
     }
 
     // 8. Materialize the curated track-backed learning journey into existing Learn V2 tables.
-    const now = Date.now()
     await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     const folderId = await ctx.db.insert('folders', {
@@ -508,14 +623,15 @@ export const enrollInStarterTrack = mutation({
       updatedAt: now,
     })
 
-    const snapshotIdByAlias = new Map<string, Id<'learnSourceSnapshots'>>()
+    const sourceStateByAlias = new Map<string, {
+      readonly sourceSnapshotId: Id<'learnSourceSnapshots'>
+      readonly verified: boolean
+    }>()
     const createdSnapshotIds: Id<'learnSourceSnapshots'>[] = []
+    const verifiedSnapshotIds: Id<'learnSourceSnapshots'>[] = []
 
     for (const entry of sourceAuthorityEntries) {
-      const { source, pathKey, reprKey, pathRevision } = entry
-      const contentHash = isNonZeroSha256Hex(source.licenseEvidenceDigest)
-        ? `sha256:${source.licenseEvidenceDigest}`
-        : `sha256:${await privacyDigest(['starter-track.source.v1', track.slug, source.sourceAlias, source.canonicalUrl])}`
+      const { source, pathKey, reprKey, reprRevision, verifiedCanonical } = entry
 
       const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
         userId,
@@ -523,68 +639,117 @@ export const enrollInStarterTrack = mutation({
         origin: 'open_database',
         externalKey: `starter-track:${track.slug}:${source.sourceAlias}`,
         canonicalUrl: source.canonicalUrl,
-        publicLocator: source.publicLocator,
+        publicLocator: verifiedCanonical?.publicLocator ?? source.publicLocator,
         privateLocator: source.canonicalUrl,
         title: `${source.title} — ${source.publisher}`,
       })
 
-      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
-        userId,
-        sourceIdentityId,
-        learningVoidId,
-        blueprintRevisionId,
-        revision: 1,
-        recordRevision: 1,
-        status: 'user_accepted',
-        effectiveStatus: 'user_accepted',
-        contentHash,
-        publicLocator: source.publicLocator,
-        privateLocator: source.canonicalUrl,
-        contentType: 'text/html',
-        rightsStatus: 'permitted',
-        rightsProvenance: 'link_license',
-        rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
-        conflictStatus: 'clear',
-        trustClassification: 'untrusted_source_data',
-        publicRightsKey: pathKey,
-        publicRightsRevision: pathRevision,
-        rightsKeysIndexed: true as const,
-        fetchedAt: now,
-        evaluatedAt: now,
-        acceptedAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
+      if (verifiedCanonical) {
+        // Live verified canonical ingestion exists in `phaseGSharedPublicSources`:
+        // bind actual canonical digest, verified excerpt, and live `publicAccess` grants.
+        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId,
+          sourceIdentityId,
+          learningVoidId,
+          blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          contentHash: verifiedCanonical.rawContentHash,
+          sourceRevision: `sha256:${verifiedCanonical.rawContentHash}`,
+          publicLocator: verifiedCanonical.publicLocator,
+          privateLocator: source.canonicalUrl,
+          contentType: verifiedCanonical.contentType,
+          rightsStatus: 'permitted',
+          rightsProvenance: verifiedCanonical.rightsProvenance,
+          rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
+          conflictStatus: 'clear',
+          trustClassification: 'untrusted_source_data',
+          publicAccess: verifiedCanonical.publicAccess,
+          publicRightsKey: verifiedCanonical.primaryRightsKey,
+          publicRightsRevision: verifiedCanonical.primaryRightsRevision,
+          rightsKeysIndexed: true as const,
+          ...(verifiedCanonical.hasRedirectHops ? { hasRedirectHops: true as const } : {}),
+          fetchedAt: verifiedCanonical.verifiedAt,
+          evaluatedAt: verifiedCanonical.verifiedAt,
+          acceptedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })
 
-      await syncSnapshotRightsKeys(ctx, {
-        userId,
-        sourceSnapshotId,
-        primaryRightsKey: pathKey,
-        extraKeys: [reprKey],
-        rightsStatus: 'permitted',
-        now,
-        alreadyMarkedIndexed: true,
-      })
+        await syncSnapshotRightsKeys(ctx, {
+          userId,
+          sourceSnapshotId,
+          publicAccess: verifiedCanonical.publicAccess,
+          primaryRightsKey: verifiedCanonical.primaryRightsKey,
+          rightsStatus: 'permitted',
+          now,
+          alreadyMarkedIndexed: true,
+        })
 
-      await ctx.db.insert('learnSourceExcerpts', {
-        userId,
-        sourceSnapshotId,
-        locator: source.publicLocator,
-        privateLocator: source.canonicalUrl,
-        excerpt: `${source.attribution} (${source.licenseId})`,
-        rightsStatus: 'permitted',
-        trustClassification: 'untrusted_source_data',
-        publicRightsTracked: true as const,
-      })
+        await ctx.db.insert('learnSourceExcerpts', {
+          userId,
+          sourceSnapshotId,
+          locator: verifiedCanonical.publicLocator,
+          privateLocator: source.canonicalUrl,
+          excerpt: verifiedCanonical.verifiedExcerpt,
+          rightsStatus: 'permitted',
+          trustClassification: 'untrusted_source_data',
+          publicRightsTracked: true as const,
+        })
 
-      snapshotIdByAlias.set(source.sourceAlias, sourceSnapshotId)
-      createdSnapshotIds.push(sourceSnapshotId)
+        sourceStateByAlias.set(source.sourceAlias, { sourceSnapshotId, verified: true })
+        createdSnapshotIds.push(sourceSnapshotId)
+        verifiedSnapshotIds.push(sourceSnapshotId)
+      }
+      else {
+        // `pending_live_ingestion` source without verified canonical ingestion:
+        // preserve strictly as non-T0 candidate metadata (never accepted, never permitted,
+        // zero synthetic content hash, zero fake attribution-as-excerpt).
+        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId,
+          sourceIdentityId,
+          learningVoidId,
+          blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'candidate',
+          effectiveStatus: 'candidate',
+          publicLocator: source.publicLocator,
+          privateLocator: source.canonicalUrl,
+          rightsStatus: 'unknown',
+          rightsProvenance: 'none',
+          rightsPolicyVersion: STARTER_TRACK_RIGHTS_POLICY_VERSION,
+          trustClassification: 'untrusted_source_data',
+          publicRightsKey: reprKey,
+          publicRightsRevision: reprRevision,
+          rightsKeysIndexed: true as const,
+          createdAt: now,
+          updatedAt: now,
+        })
+
+        await syncSnapshotRightsKeys(ctx, {
+          userId,
+          sourceSnapshotId,
+          primaryRightsKey: reprKey,
+          extraKeys: [pathKey],
+          rightsStatus: 'unknown',
+          now,
+          alreadyMarkedIndexed: true,
+        })
+
+        sourceStateByAlias.set(source.sourceAlias, { sourceSnapshotId, verified: false })
+        createdSnapshotIds.push(sourceSnapshotId)
+      }
     }
 
-    await ctx.db.patch(blueprintRevisionId, {
-      generationSupportingSourceSnapshotIds: createdSnapshotIds,
-      updatedAt: now,
-    })
+    if (verifiedSnapshotIds.length > 0) {
+      await ctx.db.patch(blueprintRevisionId, {
+        generationSupportingSourceSnapshotIds: verifiedSnapshotIds,
+        updatedAt: now,
+      })
+    }
 
     const milestoneIdByKey = new Map<string, Id<'learnMilestones'>>()
     for (const milestone of track.milestones) {
@@ -605,6 +770,16 @@ export const enrollInStarterTrack = mutation({
     for (const objective of track.objectives) {
       globalObjectiveOrder += 1
       const milestoneId = milestoneIdByKey.get(objective.milestoneKey)
+      const linkedSources = objective.sourceAliases
+        .map(alias => sourceStateByAlias.get(alias))
+        .filter((item): item is { readonly sourceSnapshotId: Id<'learnSourceSnapshots'>, readonly verified: boolean } => item !== undefined)
+      const verifiedLinkCount = linkedSources.filter(item => item.verified).length
+      const objectiveCoverage: 'strong' | 'partial' | 'gap' = verifiedLinkCount === 0
+        ? 'gap'
+        : verifiedLinkCount === linkedSources.length
+          ? 'strong'
+          : 'partial'
+
       const objectiveId = await ctx.db.insert('learnObjectives', {
         userId,
         blueprintRevisionId,
@@ -615,21 +790,19 @@ export const enrollInStarterTrack = mutation({
         capability: objective.capability,
         estimatedMinutes: objective.estimatedMinutes,
         depth: objective.depth,
-        coverage: 'strong',
+        coverage: objectiveCoverage,
+        ...(objectiveCoverage === 'gap' ? { gapReason: 'Pending live canonical source ingestion' } : {}),
         assessmentContract: defaultMapObjectiveContract(),
       })
       objectiveIdByKey.set(objective.key, objectiveId)
 
-      for (const sourceAlias of objective.sourceAliases) {
-        const sourceSnapshotId = snapshotIdByAlias.get(sourceAlias)
-        if (sourceSnapshotId) {
-          await ctx.db.insert('learnObjectiveSources', {
-            userId,
-            objectiveId,
-            sourceSnapshotId,
-            coverage: 'strong',
-          })
-        }
+      for (const linked of linkedSources) {
+        await ctx.db.insert('learnObjectiveSources', {
+          userId,
+          objectiveId,
+          sourceSnapshotId: linked.sourceSnapshotId,
+          coverage: linked.verified ? 'strong' : 'gap',
+        })
       }
     }
 
@@ -690,6 +863,9 @@ export const enrollInStarterTrack = mutation({
       milestoneCount: track.milestones.length,
       objectiveCount: globalObjectiveOrder,
       sourceCount: createdSnapshotIds.length,
+      verifiedSourceCount: verifiedSnapshotIds.length,
+      pendingSourceCount: createdSnapshotIds.length - verifiedSnapshotIds.length,
+      masteryAuthorityReady: createdSnapshotIds.length > 0 && verifiedSnapshotIds.length === createdSnapshotIds.length,
       prerequisiteEdgeCount,
     }
   },

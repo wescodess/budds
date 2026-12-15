@@ -3,12 +3,17 @@ import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
   internalQuery,
+  mutation,
   query,
   type MutationCtx,
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import {
+  hasLearnV2Access,
+  requireLearnV2MutationAccess,
+  requireLearnV2QueryAccess,
+} from './lib/learnV2Access'
 import {
   evaluateDailyTutorTurnQuota,
   evaluateHarnessLaneAccess,
@@ -95,6 +100,20 @@ export const m3BillingStudioCapabilityValidator = v.union(
   v.literal('managed_frontier_reasoning'),
   v.literal('audio_overviews'),
   v.literal('oral_defense_packs'),
+)
+
+export const m3HostedTutorReservationOutcomeValidator = v.union(
+  v.literal('consumed'),
+  v.literal('released'),
+)
+
+export const m3HostedTutorReservationReasonValidator = v.union(
+  v.literal('recorded'),
+  v.literal('provider_output_rejected'),
+  v.literal('provider_failed'),
+  v.literal('provider_timeout'),
+  v.literal('record_rejected'),
+  v.literal('not_dispatched'),
 )
 
 export const m3BillingNormalizedWebhookEventValidator = v.object({
@@ -312,24 +331,6 @@ async function readUniqueOwnerBillingSubscription(
   return rows[0] ?? null
 }
 
-async function readUniqueOwnerBillingSubscriptionForProvider(
-  ctx: QueryCtx | MutationCtx,
-  userId: Id<'users'>,
-  provider: M3BillingProvider,
-): Promise<Doc<'learnM3BillingSubscriptions'> | null> {
-  const rows = await ctx.db
-    .query('learnM3BillingSubscriptions')
-    .withIndex('by_user_provider', q => q.eq('userId', userId).eq('provider', provider))
-    .take(2)
-  if (rows.length > 1) {
-    throw new M3BillingAuthorityError(
-      'duplicate_authority_record',
-      'Duplicate billing subscription authority records detected',
-    )
-  }
-  return rows[0] ?? null
-}
-
 function resolveSnapshotFromSubscriptionRow(
   row: Doc<'learnM3BillingSubscriptions'> | null,
   nowMs: number,
@@ -417,13 +418,16 @@ export async function resolveAuthoritativeLearnerEntitlementByTokenIdentifierInT
   return { owner, entitlement }
 }
 
-async function countOwnerActiveSubjectsBoundedInTx(
+async function countOwnerSubjectsBoundedInTx(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
   options: {
     readonly excludingLearningVoidId?: Id<'learningVoids'>
   } = {},
-): Promise<number> {
+): Promise<{
+  readonly activeSubjects: number
+  readonly totalSubjects: number
+}> {
   const [ownedVoids, portfolioProfiles] = await Promise.all([
     ctx.db
       .query('learningVoids')
@@ -436,16 +440,18 @@ async function countOwnerActiveSubjectsBoundedInTx(
   ])
 
   const profileByVoidId = new Map<Id<'learningVoids'>, Doc<'learnSubjectPortfolioProfiles'>>()
-  for (const profile of portfolioProfiles) {
+  for (const profile of portfolioProfiles.slice(0, MAX_PORTFOLIO_SUBJECTS)) {
     profileByVoidId.set(profile.learningVoidId, profile)
   }
 
   let activeCount = 0
+  let totalCount = 0
   for (const row of ownedVoids.slice(0, MAX_PORTFOLIO_SUBJECTS)) {
+    if (row.pilotScoped === true) continue
+    totalCount += 1
     if (options.excludingLearningVoidId !== undefined && row._id === options.excludingLearningVoidId) {
       continue
     }
-    if (row.pilotScoped === true) continue
     const profile = profileByVoidId.get(row._id)
     const isActive = profile
       ? profile.lifecycle === 'active'
@@ -457,9 +463,15 @@ async function countOwnerActiveSubjectsBoundedInTx(
 
   // Fail closed when owner voids or portfolio profile rows exceed the bounded portfolio ceiling.
   if (ownedVoids.length > MAX_PORTFOLIO_SUBJECTS || portfolioProfiles.length > MAX_PORTFOLIO_SUBJECTS) {
-    return Math.max(activeCount, MAX_PORTFOLIO_SUBJECTS)
+    return {
+      activeSubjects: Math.max(activeCount, MAX_PORTFOLIO_SUBJECTS),
+      totalSubjects: Math.max(totalCount, MAX_PORTFOLIO_SUBJECTS),
+    }
   }
-  return activeCount
+  return {
+    activeSubjects: activeCount,
+    totalSubjects: totalCount,
+  }
 }
 
 export async function evaluateAuthoritativeSubjectEnrollmentInTx(
@@ -468,6 +480,7 @@ export async function evaluateAuthoritativeSubjectEnrollmentInTx(
   options: {
     readonly owner?: Doc<'users'> | null
     readonly excludingLearningVoidId?: Id<'learningVoids'>
+    readonly creatingNewSubject?: boolean
     readonly nowMs?: number
   } = {},
 ): Promise<
@@ -487,12 +500,14 @@ export async function evaluateAuthoritativeSubjectEnrollmentInTx(
     tokenIdentifier,
     options,
   )
-  const currentActiveSubjects = await countOwnerActiveSubjectsBoundedInTx(ctx, tokenIdentifier, {
+  const counts = await countOwnerSubjectsBoundedInTx(ctx, tokenIdentifier, {
     excludingLearningVoidId: options.excludingLearningVoidId,
   })
   const decision = evaluateSubjectEnrollmentQuota({
     entitlement,
-    currentActiveSubjects,
+    currentActiveSubjects: counts.activeSubjects,
+    currentTotalSubjects: counts.totalSubjects,
+    creatingNewSubject: options.creatingNewSubject !== false,
   })
   return {
     enforced: true,
@@ -508,6 +523,7 @@ export async function assertSubjectEnrollmentQuotaInTx(
   options: {
     readonly owner?: Doc<'users'> | null
     readonly excludingLearningVoidId?: Id<'learningVoids'>
+    readonly creatingNewSubject?: boolean
     readonly nowMs?: number
   } = {},
 ): Promise<void> {
@@ -519,46 +535,59 @@ export async function assertSubjectEnrollmentQuotaInTx(
       `Active subject limit reached (${result.decision.currentActiveSubjects}/${result.decision.tierSubjectLimit}) for ${result.decision.effectiveTier} tier (tier_subject_limit_reached). Upgrade to Harness Pro or pause an active subject to add another.`,
     )
   }
+  const observedCount = result.decision.currentTotalSubjects ?? result.decision.currentActiveSubjects
   throw new M3BillingAuthorityError(
     'quota_exceeded',
-    `Portfolio active subject ceiling reached (${result.decision.currentActiveSubjects}/${result.decision.effectivePortfolioSubjectCeiling}) (${result.decision.reason}).`,
+    `Portfolio subject ceiling reached (${observedCount}/${result.decision.effectivePortfolioSubjectCeiling}) (${result.decision.reason}).`,
   )
 }
 
-const HOSTED_TUTOR_SCAN_HEADROOM = 64
-const HOSTED_TUTOR_SCAN_HARD_CAP = 512
+const HOSTED_TUTOR_RESERVATION_KEY_RE = /^[A-Za-z0-9:_-]{8,128}$/
+
+function formatUtcDayKey(nowMs: number): string {
+  const date = new Date(nowMs)
+  const year = String(date.getUTCFullYear()).padStart(4, '0')
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function assertValidHostedTutorReservationKey(value: string): string {
+  if (typeof value !== 'string' || !HOSTED_TUTOR_RESERVATION_KEY_RE.test(value)) {
+    throw new M3BillingAuthorityError('invalid_input', 'Invalid hosted tutor reservationKey format')
+  }
+  return value
+}
 
 async function countOwnerHostedTutorTurnsTodayBoundedInTx(
   ctx: QueryCtx | MutationCtx,
-  tokenIdentifier: string,
+  ownerUserId: Id<'users'>,
   dailyLimit: number,
   nowMs: number,
 ): Promise<number> {
-  const nowDate = new Date(nowMs)
-  const utcDayStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
-  const scanCap = Math.min(HOSTED_TUTOR_SCAN_HARD_CAP, Math.max(1, dailyLimit) + HOSTED_TUTOR_SCAN_HEADROOM)
+  const utcDayKey = formatUtcDayKey(nowMs)
+  const cap = Math.max(1, dailyLimit)
 
-  const recentTurns = await ctx.db
-    .query('learnSessionTutorTurns')
-    .withIndex('by_userId', q => q.eq('userId', tokenIdentifier))
-    .order('desc')
-    .take(scanCap + 1)
+  const [reservedRows, consumedRows] = await Promise.all([
+    ctx.db
+      .query('learnM3BillingHostedTutorReservations')
+      .withIndex('by_user_day_status', q =>
+        q.eq('userId', ownerUserId).eq('utcDayKey', utcDayKey).eq('status', 'reserved'),
+      )
+      .take(cap + 1),
+    ctx.db
+      .query('learnM3BillingHostedTutorReservations')
+      .withIndex('by_user_day_status', q =>
+        q.eq('userId', ownerUserId).eq('utcDayKey', utcDayKey).eq('status', 'consumed'),
+      )
+      .take(cap + 1),
+  ])
 
-  const scanned = recentTurns.slice(0, scanCap)
-  let hostedTurnsToday = 0
-  for (const row of scanned) {
-    if (row.createdAt >= utcDayStartMs && row.action !== 'fresh_independent_problem') {
-      hostedTurnsToday += 1
-    }
+  const totalUsed = reservedRows.length + consumedRows.length
+  if (reservedRows.length > cap || consumedRows.length > cap) {
+    return Math.max(totalUsed, cap)
   }
-
-  // Fail closed when more than scanCap rows exist and the oldest inspected row is still from today.
-  const oldestScanned = scanned[scanned.length - 1]
-  if (recentTurns.length > scanCap && oldestScanned && oldestScanned.createdAt >= utcDayStartMs) {
-    return Math.max(hostedTurnsToday, dailyLimit)
-  }
-
-  return hostedTurnsToday
+  return totalUsed
 }
 
 export async function evaluateAuthoritativeHostedTutorQuotaInTx(
@@ -573,6 +602,7 @@ export async function evaluateAuthoritativeHostedTutorQuotaInTx(
   | {
     readonly enforced: true
     readonly allowed: boolean
+    readonly owner: Doc<'users'>
     readonly entitlement: M3BillingEntitlementSnapshot
     readonly decision: DailyTutorTurnQuotaResult
   }
@@ -581,14 +611,14 @@ export async function evaluateAuthoritativeHostedTutorQuotaInTx(
     return { enforced: false, allowed: true }
   }
   const nowMs = options.nowMs ?? Date.now()
-  const { entitlement } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+  const { owner, entitlement } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
     ctx,
     tokenIdentifier,
     { owner: options.owner, nowMs },
   )
   const turnsUsedToday = await countOwnerHostedTutorTurnsTodayBoundedInTx(
     ctx,
-    tokenIdentifier,
+    owner._id,
     entitlement.dailyHostedTutorTurns,
     nowMs,
   )
@@ -599,6 +629,7 @@ export async function evaluateAuthoritativeHostedTutorQuotaInTx(
   return {
     enforced: true,
     allowed: decision.allowed,
+    owner,
     entitlement,
     decision,
   }
@@ -618,6 +649,106 @@ export async function assertHostedTutorQuotaInTx(
     'quota_exceeded',
     `Daily hosted tutor turn limit reached (${result.decision.turnsUsedToday}/${result.decision.dailyLimit}) for ${result.decision.effectiveTier} tier (${result.decision.reason}). Upgrade your plan or use BYOK to continue.`,
   )
+}
+
+/**
+ * Authoritatively consumes a pre-reserved hosted tutor turn inside the same
+ * Convex transaction as `recordTutorInteraction`, or atomically enforces and
+ * records a hosted consumption entry for direct Convex callers without a
+ * pre-dispatch reservation key.
+ */
+export async function consumeOrAssertHostedTutorTurnInTx(
+  ctx: MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly reservationKey?: string
+    readonly fallbackReservationKey?: string
+    readonly nowMs?: number
+  } = {},
+): Promise<void> {
+  if (!isLearnM3BillingEnabled()) return
+  const nowMs = options.nowMs ?? Date.now()
+  const { owner, entitlement } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+    ctx,
+    tokenIdentifier,
+    { owner: options.owner, nowMs },
+  )
+
+  if (options.reservationKey !== undefined) {
+    const reservationKey = assertValidHostedTutorReservationKey(options.reservationKey)
+    const rows = await ctx.db
+      .query('learnM3BillingHostedTutorReservations')
+      .withIndex('by_user_reservation_key', q =>
+        q.eq('userId', owner._id).eq('reservationKey', reservationKey),
+      )
+      .take(2)
+    if (rows.length > 1) {
+      throw new M3BillingAuthorityError(
+        'duplicate_authority_record',
+        'Duplicate hosted tutor turn reservation records detected',
+      )
+    }
+    const existing = rows[0]
+    if (!existing || existing.status !== 'reserved') {
+      throw new M3BillingAuthorityError(
+        'quota_exceeded',
+        'Valid active hosted tutor turn reservation is required (reservation_missing_or_finalized).',
+      )
+    }
+    await ctx.db.patch(existing._id, {
+      status: 'consumed',
+      outcomeReason: 'recorded',
+      finalizedAt: nowMs,
+      updatedAt: nowMs,
+    })
+    return
+  }
+
+  const turnsUsedToday = await countOwnerHostedTutorTurnsTodayBoundedInTx(
+    ctx,
+    owner._id,
+    entitlement.dailyHostedTutorTurns,
+    nowMs,
+  )
+  const decision = evaluateDailyTutorTurnQuota({
+    entitlement,
+    turnsUsedToday,
+  })
+  if (!decision.allowed) {
+    throw new M3BillingAuthorityError(
+      'quota_exceeded',
+      `Daily hosted tutor turn limit reached (${decision.turnsUsedToday}/${decision.dailyLimit}) for ${decision.effectiveTier} tier (${decision.reason}). Upgrade your plan or use BYOK to continue.`,
+    )
+  }
+
+  const fallbackKey = assertValidHostedTutorReservationKey(
+    options.fallbackReservationKey ?? `direct-hosted:${nowMs}:${turnsUsedToday + 1}`,
+  )
+  const existingDirect = await ctx.db
+    .query('learnM3BillingHostedTutorReservations')
+    .withIndex('by_user_reservation_key', q =>
+      q.eq('userId', owner._id).eq('reservationKey', fallbackKey),
+    )
+    .take(2)
+  if (existingDirect.length > 0) {
+    throw new M3BillingAuthorityError(
+      'invalid_input',
+      'Hosted tutor turn reservationKey was already used',
+    )
+  }
+
+  await markUserHasM3BillingRecords(ctx, owner._id)
+  await ctx.db.insert('learnM3BillingHostedTutorReservations', {
+    userId: owner._id,
+    utcDayKey: formatUtcDayKey(nowMs),
+    reservationKey: fallbackKey,
+    status: 'consumed',
+    outcomeReason: 'recorded',
+    createdAt: nowMs,
+    updatedAt: nowMs,
+    finalizedAt: nowMs,
+  })
 }
 
 export async function evaluateAuthoritativeHarnessLaneInTx(
@@ -708,6 +839,25 @@ export async function assertStudioCapabilityEntitlementInTx(
   )
 }
 
+export async function assertStudioCapabilityEntitlementByTokenIdentifierInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  capability: M3BillingStudioCapability,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly nowMs?: number
+  } = {},
+): Promise<void> {
+  if (!isLearnM3BillingEnabled()) return
+  const nowMs = options.nowMs ?? Date.now()
+  const { owner } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+    ctx,
+    tokenIdentifier,
+    { owner: options.owner, nowMs },
+  )
+  await assertStudioCapabilityEntitlementInTx(ctx, owner._id, capability, nowMs)
+}
+
 /**
  * Strictly allowlisted client-safe subscription summary.
  * Contains ZERO raw Stripe/Polar customer IDs, subscription IDs, webhook event
@@ -741,8 +891,9 @@ function projectSafeSubscriptionSummary(row: Doc<'learnM3BillingSubscriptions'> 
 }
 
 /**
- * Bounded, resumable child-first account-deletion drain for all 3 user-owned M3
- * billing tables (`learnM3BillingWebhookEvents`, `learnM3BillingSubscriptions`,
+ * Bounded, resumable child-first account-deletion drain for all 4 user-owned M3
+ * billing tables (`learnM3BillingHostedTutorReservations`,
+ * `learnM3BillingWebhookEvents`, `learnM3BillingSubscriptions`,
  * `learnM3BillingCustomers`).
  *
  * Gated ONLY on `users.hasM3BillingRecords` in `convex/accountDeletion.ts`
@@ -849,8 +1000,8 @@ export const resolveAuthenticatedBillingActor = query({
 })
 
 /**
- * Authoritative hosted tutor turn quota check consumed by `POST /api/learn/tutor`
- * before invoking Cloudflare AI Gateway on non-BYOK requests.
+ * Authoritative hosted tutor turn quota check reporting today's consumption
+ * from `learnM3BillingHostedTutorReservations` (`reserved` + `consumed`).
  */
 export const getHostedTutorQuotaStatus = query({
   args: {},
@@ -872,6 +1023,166 @@ export const getHostedTutorQuotaStatus = query({
       dailyLimit: result.decision.dailyLimit,
       remainingTurns: result.decision.remainingTurns,
       upgradeRequired: result.decision.upgradeRequired,
+    }
+  },
+})
+
+/**
+ * Atomically reserves one daily hosted tutor turn inside Convex OCC BEFORE
+ * `POST /api/learn/tutor` invokes Cloudflare AI Gateway, preventing concurrent
+ * requests at `N-1/N` from double-dispatching and ensuring provider spend is
+ * accounted for even when downstream model output is rejected.
+ */
+export const reserveHostedTutorTurn = mutation({
+  args: {
+    reservationKey: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM3BillingEnabled()) return billingDisabledResponse()
+    await requireLearnV2MutationAccess(ctx)
+    const owner = await assertNonTombstonedBillingOwner(ctx)
+    const reservationKey = assertValidHostedTutorReservationKey(args.reservationKey)
+
+    const existingRows = await ctx.db
+      .query('learnM3BillingHostedTutorReservations')
+      .withIndex('by_user_reservation_key', q =>
+        q.eq('userId', owner._id).eq('reservationKey', reservationKey),
+      )
+      .take(2)
+    if (existingRows.length > 0) {
+      throw new M3BillingAuthorityError(
+        'invalid_input',
+        'Hosted tutor turn reservationKey was already used',
+      )
+    }
+
+    const nowMs = Date.now()
+    const result = await evaluateAuthoritativeHostedTutorQuotaInTx(ctx, owner.tokenIdentifier, {
+      owner,
+      nowMs,
+    })
+    if (!result.enforced) return billingDisabledResponse()
+
+    if (!result.allowed) {
+      return {
+        enabled: true as const,
+        policyVersion: M3_BILLING_POLICY_VERSION,
+        allowed: false as const,
+        reservationKey: null,
+        effectiveTier: result.entitlement.effectiveTier,
+        isPaidActive: result.entitlement.isPaidActive,
+        reason: result.decision.reason,
+        turnsUsedToday: result.decision.turnsUsedToday,
+        dailyLimit: result.decision.dailyLimit,
+        remainingTurns: 0,
+        upgradeRequired: result.decision.upgradeRequired,
+      }
+    }
+
+    await markUserHasM3BillingRecords(ctx, owner._id)
+    await ctx.db.insert('learnM3BillingHostedTutorReservations', {
+      userId: owner._id,
+      utcDayKey: formatUtcDayKey(nowMs),
+      reservationKey,
+      status: 'reserved',
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    const nextTurnsUsed = result.decision.turnsUsedToday + 1
+    return {
+      enabled: true as const,
+      policyVersion: M3_BILLING_POLICY_VERSION,
+      allowed: true as const,
+      reservationKey,
+      effectiveTier: result.entitlement.effectiveTier,
+      isPaidActive: result.entitlement.isPaidActive,
+      reason: result.decision.reason,
+      turnsUsedToday: nextTurnsUsed,
+      dailyLimit: result.decision.dailyLimit,
+      remainingTurns: Math.max(0, result.decision.dailyLimit - nextTurnsUsed),
+      upgradeRequired: false as const,
+    }
+  },
+})
+
+/**
+ * Monotonically finalizes an active hosted tutor turn reservation post-dispatch:
+ * - `consumed` records actual provider spend (including rejected/invalid model output or provider timeout/errors).
+ * - `released` is permitted ONLY with `reason: 'not_dispatched'` when aborted strictly prior to provider dispatch.
+ */
+export const finalizeHostedTutorTurnReservation = mutation({
+  args: {
+    reservationKey: v.string(),
+    outcome: m3HostedTutorReservationOutcomeValidator,
+    reason: m3HostedTutorReservationReasonValidator,
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM3BillingEnabled()) return billingDisabledResponse()
+    await requireLearnV2MutationAccess(ctx)
+    const owner = await assertNonTombstonedBillingOwner(ctx)
+    const reservationKey = assertValidHostedTutorReservationKey(args.reservationKey)
+
+    if (args.outcome === 'released' && args.reason !== 'not_dispatched') {
+      throw new M3BillingAuthorityError(
+        'invalid_input',
+        'Hosted tutor reservation release is only allowed for not_dispatched failures',
+      )
+    }
+    if (args.outcome === 'consumed' && args.reason === 'not_dispatched') {
+      throw new M3BillingAuthorityError(
+        'invalid_input',
+        'Consumed hosted tutor reservations cannot use not_dispatched reason',
+      )
+    }
+
+    const rows = await ctx.db
+      .query('learnM3BillingHostedTutorReservations')
+      .withIndex('by_user_reservation_key', q =>
+        q.eq('userId', owner._id).eq('reservationKey', reservationKey),
+      )
+      .take(2)
+    if (rows.length > 1) {
+      throw new M3BillingAuthorityError(
+        'duplicate_authority_record',
+        'Duplicate hosted tutor turn reservation records detected',
+      )
+    }
+    const existing = rows[0]
+    if (!existing) {
+      throw new M3BillingAuthorityError('resource_access_denied', NON_DISCLOSING_DENIAL_MESSAGE)
+    }
+
+    if (existing.status === args.outcome) {
+      return {
+        enabled: true as const,
+        policyVersion: M3_BILLING_POLICY_VERSION,
+        reservationKey,
+        status: existing.status,
+        alreadyFinalized: true as const,
+      }
+    }
+    if (existing.status !== 'reserved') {
+      throw new M3BillingAuthorityError(
+        'invalid_input',
+        'Hosted tutor turn reservation is already finalized with a conflicting outcome',
+      )
+    }
+
+    const nowMs = Date.now()
+    await ctx.db.patch(existing._id, {
+      status: args.outcome,
+      outcomeReason: args.reason,
+      finalizedAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    return {
+      enabled: true as const,
+      policyVersion: M3_BILLING_POLICY_VERSION,
+      reservationKey,
+      status: args.outcome,
+      alreadyFinalized: false as const,
     }
   },
 })
@@ -923,7 +1234,7 @@ export const internalGetBillingCustomerForCheckout = internalQuery({
     }
 
     const customerRow = await readUniqueOwnerBillingCustomerForProvider(ctx, owner._id, args.provider)
-    const subRow = await readUniqueOwnerBillingSubscriptionForProvider(ctx, owner._id, args.provider)
+    const subRow = await readUniqueOwnerBillingSubscription(ctx, owner._id)
     const entitlement = resolveSnapshotFromSubscriptionRow(subRow, Date.now())
 
     return {

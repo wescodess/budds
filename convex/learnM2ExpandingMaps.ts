@@ -4,6 +4,8 @@ import {
   LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
   LEARN_M2_EXPANDING_MAPS_POLICY_VERSION,
 } from '../shared/learn-m2-capabilities'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { assertSubjectEnrollmentQuotaInTx } from './learnM3Billing'
 import {
   buildMaintenanceCadenceProposal,
   buildNextLevelSeedSpec,
@@ -1662,6 +1664,17 @@ export const advanceMissionToNextLevel = mutation({
       throw new LearnInputValidationError(
         `Optimistic portfolio profile revision conflict: expected ${expectedProfileRevision}, found ${currentRevision}`,
       )
+    }
+
+    // Authoritative subject + total portfolio admission check before creating the child Learning Void.
+    // Excluding the parent void accounts for the parent transitioning to `maintenance` or `archived`
+    // while still enforcing tier active-subject limits (when parent was already inactive) AND the
+    // 64-row total portfolio ceiling (`creatingNewSubject: true`).
+    if (isLearnM3BillingEnabled()) {
+      await assertSubjectEnrollmentQuotaInTx(ctx, userId, {
+        excludingLearningVoidId: snapshot.learningVoid._id,
+        creatingNewSubject: true,
+      })
     }
 
     // Fail-closed pre-bootstrap `users` verification + atomic M2 owner marker stamp (`G-05`).

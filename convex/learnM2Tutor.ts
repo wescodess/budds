@@ -13,10 +13,11 @@ import {
 } from './lib/learnPhaseGDownstreamAuthority'
 import { LearnAccessError, markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import {
-  assertHostedTutorQuotaInTx,
+  consumeOrAssertHostedTutorTurnInTx,
   evaluateAuthoritativeHarnessLaneInTx,
   resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx,
 } from './learnM3Billing'
+import { isNonZeroSha256Hex } from '../shared/learn-m3-starter-tracks'
 import { M3_HARNESS_BOUNDED_LIMITS } from './learnM3HarnessFoundation'
 import { isLearnM3ByokVaultEnabled } from '../shared/learn-m3-capabilities'
 import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
@@ -186,9 +187,18 @@ export async function isSourceSnapshotCleanLiveInTx(
   if (withdrawn) {
     return { clean: false, reason: 'canonically_withdrawn' }
   }
+  const isStarterTrackSource = identity.origin === 'open_database'
+    && identity.externalKey.startsWith('starter-track:')
+  const normalizedDigest = snapshot.contentHash?.trim().toLowerCase().replace(/^sha256:/u, '') ?? ''
+  const hasVerifiedStarterAuthority = !isStarterTrackSource || (
+    isNonZeroSha256Hex(normalizedDigest)
+    && snapshot.publicAccess !== undefined
+    && !snapshot.publicAccess.backfilled
+  )
   const tier: 'T0' | 'T1' = snapshot.status === 'user_accepted'
     && eff === 'user_accepted'
     && (snapshot.conflictStatus === 'clear' || snapshot.conflictStatus === undefined)
+    && hasVerifiedStarterAuthority
     ? 'T0'
     : 'T1'
   return { clean: true, snapshot, identity, provenanceTier: tier }
@@ -1218,6 +1228,7 @@ export const recordTutorInteraction = mutation({
     submissionId: v.optional(v.id('learnResponses')),
     historicalTurnIds: v.optional(v.array(v.id('learnSessionTutorTurns'))),
     billingLane: v.optional(v.union(v.literal('web_open_weight'), v.literal('byok_openrouter'))),
+    hostedTurnReservationKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     if (!isLearnM2TutorEnabled()) return disabledTutorResponse()
@@ -1337,36 +1348,31 @@ export const recordTutorInteraction = mutation({
       throw new LearnAccessError('Tutor assistance is unavailable during a locked or held-out assessment')
     }
 
-    // Authoritative hosted tutor turn quota enforcement when M3 billing is enabled (zero extra reads while off).
-    // Only server-verified active BYOK turns (entitled lane + active preference + active credential) bypass hosted quota.
-    if (isLearnM3BillingEnabled()) {
-      let verifiedByokTurn = false
-      if (args.billingLane === 'byok_openrouter' && isLearnM3ByokVaultEnabled()) {
-        const { owner } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(ctx, userId)
-        const laneDecision = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
-        if (laneDecision.allowed) {
-          const [prefRows, credRows] = await Promise.all([
-            ctx.db
-              .query('learnM3HarnessPreferences')
-              .withIndex('by_user', q => q.eq('userId', owner._id))
-              .take(2),
-            ctx.db
-              .query('learnM3HarnessCredentials')
-              .withIndex('by_user', q => q.eq('userId', owner._id))
-              .take(M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials + 1),
-          ])
-          if (
-            prefRows.length === 1
-            && prefRows[0]!.activeLane === 'byok_openrouter'
-            && credRows.length <= M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials
-            && credRows.some(row => row.status === 'active')
-          ) {
-            verifiedByokTurn = true
-          }
+    // Verify whether this turn is a server-confirmed active BYOK turn (zero hosted quota)
+    // vs. a hosted turn (which must consume a pre-reserved or authoritative hosted turn slot).
+    let verifiedByokTurn = false
+    if (isLearnM3BillingEnabled() && args.billingLane === 'byok_openrouter' && isLearnM3ByokVaultEnabled()) {
+      const { owner } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(ctx, userId)
+      const laneDecision = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
+      if (laneDecision.allowed) {
+        const [prefRows, credRows] = await Promise.all([
+          ctx.db
+            .query('learnM3HarnessPreferences')
+            .withIndex('by_user', q => q.eq('userId', owner._id))
+            .take(2),
+          ctx.db
+            .query('learnM3HarnessCredentials')
+            .withIndex('by_user', q => q.eq('userId', owner._id))
+            .take(M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials + 1),
+        ])
+        if (
+          prefRows.length === 1
+          && prefRows[0]!.activeLane === 'byok_openrouter'
+          && credRows.length <= M3_HARNESS_BOUNDED_LIMITS.maxOwnerCredentials
+          && credRows.some(row => row.status === 'active')
+        ) {
+          verifiedByokTurn = true
         }
-      }
-      if (!verifiedByokTurn) {
-        await assertHostedTutorQuotaInTx(ctx, userId)
       }
     }
 
@@ -1548,11 +1554,21 @@ export const recordTutorInteraction = mutation({
       nextContaminated = true
     }
 
-    // Fail-closed pre-bootstrap owner marker stamp (G-05).
-    await markOwnerHasM2DailyLoopRecords(ctx, userId)
-
     const now = Date.now()
     const nextTurnSequence = (latestSessionTurn?.turnSequence ?? 0) + 1
+
+    // Authoritatively finalize pre-reserved hosted turn (or enforce + record for direct Convex callers)
+    // BEFORE writing any tutor/assistance rows so quota exhaustion fails cleanly with zero partial writes.
+    if (isLearnM3BillingEnabled() && !verifiedByokTurn) {
+      await consumeOrAssertHostedTutorTurnInTx(ctx, userId, {
+        reservationKey: args.hostedTurnReservationKey,
+        fallbackReservationKey: `direct-tutor:${String(session._id)}:${nextTurnSequence}`,
+        nowMs: now,
+      })
+    }
+
+    // Fail-closed pre-bootstrap owner marker stamp (G-05).
+    await markOwnerHasM2DailyLoopRecords(ctx, userId)
 
     // Bind progressive-hint disclosure (H1–H4) atomically to assessment authority so no active
     // independent application or legacy attempt can be classified as unassisted after tutor help.

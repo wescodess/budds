@@ -7,6 +7,7 @@ import {
   isLearnM3StripeCheckoutEnabled,
 } from '~~/shared/learn-m3-billing-capabilities'
 import UniversityProspectusShell from '~/components/learn/prospectus/UniversityProspectusShell.vue'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 import {
   PROSPECTUS_FLAGSHIP_SLUGS,
   formatLearnerDisplayLabel,
@@ -101,7 +102,7 @@ function createStarterTrackCatalogQuery() {
     }
   }
   try {
-    return useConvexQuery(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {}, { ssr: false })
+    return useLearnDeepLinkQuery(api.learnM3StarterTracks.getPublicStarterTrackCatalog, {}, { enabled: true })
   }
   catch (error) {
     return {
@@ -150,10 +151,10 @@ function createBillingEntitlementQuery() {
     }
   }
   try {
-    return useConvexQuery(
+    return useLearnDeepLinkQuery(
       api.learnM3Billing.getEffectiveBillingEntitlement,
       {},
-      { enabled: billingQueryEnabled, ssr: false },
+      { enabled: billingQueryEnabled },
     )
   }
   catch (error) {
