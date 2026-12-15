@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   MICROLAB_T0_PROVENANCE_LABEL,
   MICROLAB_T1_PROVENANCE_LABEL,
@@ -89,10 +89,36 @@ function createTestHostOptions(overrides: Partial<WasmSandboxHostOptions> = {}):
   }
 }
 
-async function flushUi(): Promise<void> {
+const DEFAULT_WAIT_OPTIONS = {
+  timeout: 2_000,
+  interval: 5,
+} as const
+
+async function waitForAssertion(
+  assertion: () => void,
+  timeout = DEFAULT_WAIT_OPTIONS.timeout,
+): Promise<void> {
+  await vi.waitFor(async () => {
+    await nextTick()
+    assertion()
+  }, { timeout, interval: DEFAULT_WAIT_OPTIONS.interval })
+  await nextTick()
+}
+
+async function waitForLifecycle(
+  wrapper: ReturnType<typeof mountSandbox>,
+  expected: string,
+  timeout = DEFAULT_WAIT_OPTIONS.timeout,
+): Promise<void> {
+  await waitForAssertion(() => {
+    expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe(expected)
+  }, timeout)
+}
+
+async function flushPendingMicrotasks(): Promise<void> {
   await Promise.resolve()
   await nextTick()
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await Promise.resolve()
   await nextTick()
 }
 
@@ -149,7 +175,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       expect(wrapper.vm.controller.templateFingerprint.value).toMatch(/^csfp_[0-9a-f]{32}$/)
 
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
       expect(wrapper.vm.controller.lifecycle.value).toBe('completed')
       expect(wrapper.vm.controller.tables.value).toHaveLength(1)
 
@@ -213,7 +239,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // Run starter Python snippet
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
 
       expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Smoothed: [19.5, 21.5, 21.83, 22.17]')
@@ -223,7 +249,10 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       const editor = wrapper.get('[data-testid="code-sandbox-editor"]')
       await editor.setValue('readings = [10.0, 21.0, 30.0]\nwindow = 2\nprint("Avg:", [15.5, 25.5])')
       await editor.trigger('keydown', { key: 'Enter', metaKey: true })
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
+        expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Avg: [15.5, 25.5]')
+      })
       expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Avg: [15.5, 25.5]')
 
       // Toggle inline Accessible text & output transcript in frame header
@@ -260,7 +289,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // Execute SQLite query
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
 
       expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       const resultTable = wrapper.get('[data-testid="code-sandbox-result-table"]')
@@ -283,7 +312,10 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
         'ORDER BY total_enrolled DESC;',
       ].join('\n'))
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
+        expect(wrapper.get('[data-testid="code-sandbox-result-table"]').findAll('tbody tr')).toHaveLength(2)
+      })
 
       const updatedRows = wrapper.get('[data-testid="code-sandbox-result-table"]').findAll('tbody tr')
       expect(updatedRows).toHaveLength(2)
@@ -312,7 +344,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       expect(wrapper.get('[data-testid="code-sandbox-runtime-pill"]').text()).toBe('JavaScript')
 
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
       expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Result: 24')
 
       // Exceed 320-byte code limit -> disables Run and renders accessible alert
@@ -344,7 +376,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // Cmd/Ctrl+Enter cannot execute while checkingAccess is true
       await wrapper.get('[data-testid="code-sandbox-editor"]').trigger('keydown', { key: 'Enter', ctrlKey: true })
-      await flushUi()
+      await flushPendingMicrotasks()
       expect(wrapper.find('[data-testid="code-sandbox-stdout"]').exists()).toBe(false)
       expect(wrapper.vm.controller.getHostDiagnostics()).toBeNull()
 
@@ -354,7 +386,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       expect(wrapper.get('[data-testid="code-sandbox-run-button"]').attributes('disabled')).toBeUndefined()
 
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
       expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Smoothed: [19.5, 21.5, 21.83, 22.17]')
     })
 
@@ -422,7 +454,10 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // Click Cancel -> aborts worker cleanly with AbortError recovery
       await wrapper.get('[data-testid="code-sandbox-cancel-button"]').trigger('click')
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(abortedFirstRun).toBe(true)
+        expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('terminated')
+      })
 
       expect(abortedFirstRun).toBe(true)
       expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('terminated')
@@ -433,7 +468,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // Immediately re-run -> completes cleanly
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
       expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       expect(wrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Recovered run succeeded')
     })
@@ -473,7 +508,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
       })
 
       await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(wrapper, 'completed')
 
       expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       expect(wrapper.get('[data-testid="code-sandbox-truncation-banner"]').text()).toContain('Output truncated at 120 bytes')
@@ -505,7 +540,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
         }),
       })
       await w2.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(w2, 'completed')
       expect(w2.find('[data-testid="code-sandbox-truncation-banner"]').exists()).toBe(false)
       expect(w2.get('[data-testid="code-sandbox-stdout"]').text()).toContain('line 1 ok')
       expect(w2.get('[data-testid="code-sandbox-stderr"]').text()).toContain('DeprecationWarning: sample note')
@@ -547,15 +582,14 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
         }),
       })
       await timeoutWrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await new Promise(resolve => setTimeout(resolve, 220))
-      await flushUi()
+      await waitForLifecycle(timeoutWrapper, 'fault')
 
       expect(timeoutWrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('fault')
       expect(timeoutWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('timeout')
       expect(timeoutWrapper.get('[data-testid="code-sandbox-fault-banner"]').text()).toContain('120 ms')
 
       await timeoutWrapper.get('[data-testid="code-sandbox-recover-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(timeoutWrapper, 'completed')
       expect(timeoutWrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       expect(timeoutWrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Clean retry after timeout')
 
@@ -632,7 +666,9 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // worker_crashed
       await faultWrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('worker_crashed')
+      })
       expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('worker_crashed')
       expect(faultWrapper.text()).not.toContain('sk-secret-998877')
       expect(faultWrapper.text()).not.toContain('/Users/dev/internal.ts')
@@ -640,18 +676,22 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
       // protocol_violation
       await faultWrapper.get('[data-testid="code-sandbox-recover-button"]').trigger('click')
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('protocol_violation')
+      })
       expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('protocol_violation')
 
       // envelope_too_large
       await faultWrapper.get('[data-testid="code-sandbox-recover-button"]').trigger('click')
-      await flushUi()
+      await waitForAssertion(() => {
+        expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('envelope_too_large')
+      })
       expect(faultWrapper.get('[data-testid="code-sandbox-fault-banner"]').attributes('data-fault-code')).toBe('envelope_too_large')
       expect(faultWrapper.text()).toContain('payload size limit exceeded')
 
       // Clean recovery
       await faultWrapper.get('[data-testid="code-sandbox-recover-button"]').trigger('click')
-      await flushUi()
+      await waitForLifecycle(faultWrapper, 'completed')
       expect(faultWrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('completed')
       expect(faultWrapper.get('[data-testid="code-sandbox-stdout"]').text()).toContain('Recovered js_sandbox')
     })
@@ -677,7 +717,7 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
 
         // Run query & open transcript so stdout, tables, transcript, and liveAnnouncement are all populated
         await wrapper.get('[data-testid="code-sandbox-run-button"]').trigger('click')
-        await flushUi()
+        await waitForLifecycle(wrapper, 'completed')
         await wrapper.get('[data-testid="code-sandbox-transcript-toggle"]').trigger('click')
         expect(wrapper.get('[data-testid="code-sandbox-result-table"]').text()).toContain('Computer Science')
         expect(wrapper.get('[data-testid="code-sandbox-live-region"]').text().length).toBeGreaterThan(0)
@@ -823,7 +863,12 @@ describe('M4-04C Credential-Free Code Sandbox UI on Quiet Void Sheet', () => {
         await wrapper.setProps({
           withdrawnCanonicalUrls: ['https://open-sql.example.org/chapters/group-by-having'],
         })
-        await flushUi()
+        await waitForAssertion(() => {
+          expect(guestAborted).toBe(true)
+          expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('suppressed')
+          const suppressedPanel = wrapper.get('[data-testid="code-sandbox-suppressed-panel"]').element
+          expect(suppressedPanel.contains(document.activeElement)).toBe(true)
+        })
 
         expect(guestAborted).toBe(true)
         expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('suppressed')
