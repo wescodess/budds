@@ -2,6 +2,8 @@ import { httpRouter } from 'convex/server'
 import { httpAction } from './_generated/server'
 import { internal } from './_generated/api'
 import { authComponent, createAuth } from './auth'
+import { handleM3McpBridgeHttpRequest } from './lib/learnM3McpBridge'
+import { M3_OAUTH_BRIDGE_PATH } from '../shared/learn-m3-oauth-mcp'
 
 const http = httpRouter()
 
@@ -26,6 +28,17 @@ http.route({
     // Return 204 for stale/replayed channels so an obsolete overlapping watch
     // cannot become a retry amplifier or reveal account state.
     return new Response(null, { status: 204 })
+  }),
+})
+
+// Dedicated, HMAC-authenticated internal Nitro -> Convex HTTP bridge for M3
+// Remote OAuth 2.1 / PKCE and Bearer-authenticated MCP JSON-RPC transport.
+// Fails closed with 404 (+0 DB reads/writes) while `remoteMcp` is off.
+http.route({
+  path: M3_OAUTH_BRIDGE_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    return await handleM3McpBridgeHttpRequest(ctx, request)
   }),
 })
 

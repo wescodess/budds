@@ -1819,11 +1819,18 @@ const routes = {
   'api/learn-v2/calendar/disconnect.post.ts': 'api.calendarEvents.disconnectCalendar',
   'api/learn/section-cache-payload.get.ts': 'api.courseSections.getOfflineCachePayloadDelivery',
   'api/learn/tutor.post.ts': 'api.learnM2Tutor.getSessionTutorContext',
+  'api/mcp/oauth/authorize.post.ts': 'api.learnM3OAuth.createHarnessOAuthAuthorization',
+  'api/mcp/oauth/register.post.ts': 'invokeConvexM3Bridge',
+  'api/mcp/oauth/revoke.post.ts': 'api.learnM3OAuth.revokeHarnessOAuthGrant',
+  'api/mcp/oauth/token.post.ts': 'invokeConvexM3Bridge',
+  'api/mcp/v1.post.ts': 'invokeConvexM3Bridge',
   'api/quiz/assess-attempt.post.ts': 'createPilotInputGuard',
   'api/quiz/generate.post.ts': 'createTeachingHelpGuard',
   'api/quiz/topics.post.ts': 'createTeachingHelpGuard',
   'api/rag/chat.post.ts': 'createHelpAdmissionGuard',
   'api/rag/search.post.ts': 'createHelpAdmissionGuard',
+  'routes/.well-known/oauth-authorization-server.get.ts': 'isLearnM3RemoteMcpEnabled',
+  'routes/.well-known/oauth-protected-resource.get.ts': 'isLearnM3RemoteMcpEnabled',
 }
 
 const nitroInputs: Record<string, Record<string, string>> = {
@@ -1891,7 +1898,7 @@ function nitroInputFields(source: ts.SourceFile) {
 
 test('each Nitro API route has an audited scope boundary or a non-teaching purpose', () => {
   const server = resolve(root, 'server')
-  const files = ts.sys.readDirectory(server, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*'])
+  const files = ts.sys.readDirectory(server, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*', 'routes/.well-known/**/*'])
   expect(files.map(path => relative(server, path)).sort()).toEqual(Object.keys(routes).sort())
   for (const [path, boundary] of Object.entries(routes)) {
     const source = readFileSync(resolve(server, path), 'utf8')
@@ -1901,7 +1908,7 @@ test('each Nitro API route has an audited scope boundary or a non-teaching purpo
   }
 })
 
-test('Convex HTTP registers only auth and the calendar webhook', async () => {
+test('Convex HTTP registers only auth, the calendar webhook, and the M3 MCP bridge', async () => {
   vi.stubEnv('SITE_URL', 'https://inventory.example')
   vi.stubEnv('BETTER_AUTH_SECRET', 'inventory-test-secret-only-00000000')
   try {
@@ -1910,6 +1917,7 @@ test('Convex HTTP registers only auth and the calendar webhook', async () => {
       'GET /.well-known/openid-configuration',
       'GET /api/auth/*',
       'POST /api/auth/*',
+      'POST /learn-m3/mcp/bridge',
       'POST /learn-v2/calendar/webhook',
     ])
   } finally {

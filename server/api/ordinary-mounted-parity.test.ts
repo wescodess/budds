@@ -63,7 +63,16 @@ const routes = {
 }
 const authProxy = (await import('../middleware/auth-proxy')).default
 const e2eSession = (await import('./e2e/session.post')).default
-const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Promise<unknown> }>('./learn/tutor.post.ts')
+const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Promise<unknown> }>([
+  './learn/tutor.post.ts',
+  './mcp/oauth/authorize.post.ts',
+  './mcp/oauth/register.post.ts',
+  './mcp/oauth/revoke.post.ts',
+  './mcp/oauth/token.post.ts',
+  './mcp/v1.post.ts',
+  '../routes/.well-known/oauth-authorization-server.get.ts',
+  '../routes/.well-known/oauth-protected-resource.get.ts',
+])
 
 function setup() {
   vi.useFakeTimers()
@@ -242,5 +251,61 @@ test(`${ORDINARY_PARITY_TEST} mounted Learn M2 tutor route fails closed with zer
       expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
       return outcome
     }
+  })
+})
+
+test.each([
+  ['m3.oauthProtectedResourceMetadata', '../routes/.well-known/oauth-protected-resource.get.ts'],
+  ['m3.oauthAuthorizationServerMetadata', '../routes/.well-known/oauth-authorization-server.get.ts'],
+  ['m3.oauthRegister', './mcp/oauth/register.post.ts'],
+  ['m3.oauthAuthorize', './mcp/oauth/authorize.post.ts'],
+  ['m3.oauthToken', './mcp/oauth/token.post.ts'],
+  ['m3.oauthRevoke', './mcp/oauth/revoke.post.ts'],
+  ['m3.mcpV1', './mcp/v1.post.ts'],
+] as const)(`${ORDINARY_PARITY_TEST} mounted %s fails closed with zero reads and writes while remoteMcp is off`, async (caseId, routeKey) => {
+  const loader = optionalMountedRoutes[routeKey]
+  if (recordingOrdinaryParity && !loader) {
+    recordOrdinaryParityCase(`mounted:${caseId}`, null)
+    recordOrdinaryParityCase(`effects:mounted:${caseId}`, null)
+    return
+  }
+  if (!loader) {
+    throw new Error(`Missing mounted route ${routeKey}`)
+  }
+  const handler = (await loader()).default
+  const fixture = setup()
+  await compare(caseId, fixture, async () => {
+    try {
+      await handler({ context: { convexToken: 'fixture' } } as H3Event)
+      throw new Error(`Expected disabled M3 route ${caseId} to fail closed with 404`)
+    }
+    catch (error) {
+      const err = error as { statusCode?: number, message?: string }
+      const outcome = { statusCode: err.statusCode, message: err.message }
+      expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
+      return outcome
+    }
+  })
+})
+
+test(`${ORDINARY_PARITY_TEST} mounted M3 Convex MCP bridge fails closed with zero reads and writes while remoteMcp is off`, async () => {
+  const hasM3ConvexBridge = '../../convex/lib/learnM3McpBridge.ts' in modules
+  if (recordingOrdinaryParity && !hasM3ConvexBridge) {
+    recordOrdinaryParityCase('mounted:m3.convexBridge', null)
+    recordOrdinaryParityCase('effects:mounted:m3.convexBridge', null)
+    return
+  }
+  if (!hasM3ConvexBridge) {
+    throw new Error('Missing Convex HTTP bridge module ../../convex/lib/learnM3McpBridge.ts')
+  }
+  const fixture = setup()
+  await compare('m3.convexBridge', fixture, async () => {
+    const reply = await fixture.t.fetch('/learn-m3/mcp/bridge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'mcp_rpc' }),
+    })
+    expect(reply.status).toBe(404)
+    return { status: reply.status, body: await reply.json() }
   })
 })

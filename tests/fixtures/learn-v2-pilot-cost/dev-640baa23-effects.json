@@ -1130,6 +1130,14 @@
   "mounted:calendar.sync": null,
   "mounted:calendar.webhook": null,
   "mounted:learn.tutor": null,
+  "mounted:m3.convexBridge": null,
+  "mounted:m3.mcpV1": null,
+  "mounted:m3.oauthAuthorizationServerMetadata": null,
+  "mounted:m3.oauthAuthorize": null,
+  "mounted:m3.oauthProtectedResourceMetadata": null,
+  "mounted:m3.oauthRegister": null,
+  "mounted:m3.oauthRevoke": null,
+  "mounted:m3.oauthToken": null,
   "worker:ordinaryAssignmentWork": {
     "documents": "bf3dc7e97088864a7257fbbdb980c8b89d96b6c64860248f575f653019e1a5bf",
     "scheduled": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"

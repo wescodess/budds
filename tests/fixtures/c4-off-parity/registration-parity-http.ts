@@ -220,6 +220,13 @@ function configureNativeAuth(t: Backend) {
 export async function prepareConvexHttp(t: Backend, name: string) {
   configureNativeAuth(t)
   if (name.includes('/.well-known/')) return async () => await httpResponse(await t.fetch('/.well-known/openid-configuration'))
+  if (name.includes('/learn-m3/mcp/bridge')) {
+    return async () => await httpResponse(await t.fetch('/learn-m3/mcp/bridge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'mcp_rpc' }),
+    }))
+  }
   if (name.includes('/learn-v2/calendar/webhook')) {
     const owner = t.withIdentity({ tokenIdentifier: userId })
     await owner.mutation(api.users.upsertUser, {})

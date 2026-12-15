@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import ts from 'typescript'
 import { describe, expect, test } from 'vitest'
 import {
   HAS_M3_HARNESS_CAPABILITIES,
@@ -55,5 +59,74 @@ describe('shared/learn-m3-capabilities (default-off parity lock)', () => {
     for (const table of LEARN_M3_DATA_EXPORT_EXCLUDED_COLLECTIONS) {
       expect(exportSet.has(table), `${table} must never be included in PERSONAL_EXPORT_COLLECTIONS`).toBe(false)
     }
+  })
+
+  test('evaluates single-flag combinations strictly independently through the real production predicate helpers', () => {
+    const sourcePath = fileURLToPath(new URL('./learn-m3-capabilities.ts', import.meta.url))
+    const originalSource = readFileSync(sourcePath, 'utf8')
+
+    expect(originalSource).toMatch(/harnessPreferences:\s*false/u)
+    expect(originalSource).toMatch(/remoteMcp:\s*false/u)
+    expect(originalSource).toMatch(/byokVault:\s*false/u)
+    expect(originalSource).toMatch(/export const HAS_M3_HARNESS_CAPABILITIES\s*=\s*false/u)
+
+    const evaluateProductionPredicates = (flags: {
+      hasAny: boolean
+      harnessPreferences: boolean
+      remoteMcp: boolean
+      byokVault: boolean
+    }) => {
+      const substitutedSource = originalSource
+        .replace(/(harnessPreferences:\s*)false/u, `$1${flags.harnessPreferences}`)
+        .replace(/(remoteMcp:\s*)false/u, `$1${flags.remoteMcp}`)
+        .replace(/(byokVault:\s*)false/u, `$1${flags.byokVault}`)
+        .replace(/(export const HAS_M3_HARNESS_CAPABILITIES\s*=\s*)false/u, `$1${flags.hasAny}`)
+
+      const compiled = ts.transpileModule(substitutedSource, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+        },
+      }).outputText
+
+      const mod = { exports: {} as Record<string, unknown> }
+      vm.runInNewContext(compiled, { exports: mod.exports, module: mod })
+
+      const isHarness = mod.exports.isLearnM3HarnessEnabled as () => boolean
+      const isRemoteMcp = mod.exports.isLearnM3RemoteMcpEnabled as () => boolean
+      const isByokVault = mod.exports.isLearnM3ByokVaultEnabled as () => boolean
+
+      return {
+        harness: isHarness(),
+        remoteMcp: isRemoteMcp(),
+        byokVault: isByokVault(),
+      }
+    }
+
+    expect(evaluateProductionPredicates({ hasAny: false, harnessPreferences: false, remoteMcp: false, byokVault: false })).toEqual({
+      harness: isLearnM3HarnessEnabled(),
+      remoteMcp: isLearnM3RemoteMcpEnabled(),
+      byokVault: isLearnM3ByokVaultEnabled(),
+    })
+    expect(evaluateProductionPredicates({ hasAny: true, harnessPreferences: true, remoteMcp: false, byokVault: false })).toEqual({
+      harness: true,
+      remoteMcp: false,
+      byokVault: false,
+    })
+    expect(evaluateProductionPredicates({ hasAny: true, harnessPreferences: false, remoteMcp: true, byokVault: false })).toEqual({
+      harness: false,
+      remoteMcp: true,
+      byokVault: false,
+    })
+    expect(evaluateProductionPredicates({ hasAny: true, harnessPreferences: false, remoteMcp: false, byokVault: true })).toEqual({
+      harness: false,
+      remoteMcp: false,
+      byokVault: true,
+    })
+    expect(evaluateProductionPredicates({ hasAny: false, harnessPreferences: true, remoteMcp: true, byokVault: true })).toEqual({
+      harness: false,
+      remoteMcp: false,
+      byokVault: false,
+    })
   })
 })

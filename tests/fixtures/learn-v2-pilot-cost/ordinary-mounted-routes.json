@@ -30,6 +30,27 @@
     ],
     "POST /api/learn/tutor": [
       "learn.tutor"
+    ],
+    "GET /.well-known/oauth-authorization-server": [
+      "m3.oauthAuthorizationServerMetadata"
+    ],
+    "GET /.well-known/oauth-protected-resource": [
+      "m3.oauthProtectedResourceMetadata"
+    ],
+    "POST /api/mcp/oauth/authorize": [
+      "m3.oauthAuthorize"
+    ],
+    "POST /api/mcp/oauth/register": [
+      "m3.oauthRegister"
+    ],
+    "POST /api/mcp/oauth/revoke": [
+      "m3.oauthRevoke"
+    ],
+    "POST /api/mcp/oauth/token": [
+      "m3.oauthToken"
+    ],
+    "POST /api/mcp/v1": [
+      "m3.mcpV1"
     ]
   },
   "convex": {
@@ -41,6 +62,9 @@
     ],
     "POST /api/auth/*": [
       "auth.delete-user"
+    ],
+    "POST /learn-m3/mcp/bridge": [
+      "m3.convexBridge"
     ],
     "POST /learn-v2/calendar/webhook": [
       "calendar.webhook"
