@@ -1,6 +1,7 @@
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
 import { MAX_FOLDER_ANCESTRY_DEPTH } from './folderAncestry'
 import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { LEARN_DELIVERED_OPTIONS_MIN, learnDeliveredOptionsSchema } from '../../shared/learn-v2-measurement'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PrivacyReadBudgetExceeded, propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
 import { normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
@@ -318,7 +319,7 @@ export function artifactContentProjection(input: ArtifactContent) {
         const { item: i, family: f, spec: s } = input
         return { item: { ...objectIdentity(i), ...capability(i), itemKey: i.itemKey, revision: i.revision, familyId: i.familyId, familyRevision: i.familyRevision,
           caseId: i.caseId, formLabel: i.formLabel, reserve: i.reserve, prompt: i.prompt, declaredStimulus: i.declaredStimulus, promptDigest: i.promptDigest,
-          responseSpec: i.responseSpec, scoringSpecId: i.scoringSpecId, scoringSpecRevision: i.scoringSpecRevision, scoringSpecDigest: i.scoringSpecDigest,
+          responseSpec: i.responseSpec, deliveredOptions: i.deliveredOptions, scoringSpecId: i.scoringSpecId, scoringSpecRevision: i.scoringSpecRevision, scoringSpecDigest: i.scoringSpecDigest,
           generatorVersion: i.generatorVersion, generationJobId: i.generationJobId, inputDigest: i.inputDigest, supportManifestDigest: i.supportManifestDigest,
           publicationValidationId: i.publicationValidationId },
         family: { ...objectIdentity(f), ...capability(f), familyKey: f.familyKey, revision: f.revision, recordRevision: f.recordRevision,
@@ -713,6 +714,14 @@ async function liveLearnerArtifact(scope: Invocation, userId: string, row: Artif
 async function liveMeasurementInventory(scope: Invocation, userId: string, item: Doc<'learnMeasurementItems'> | null) {
   const ctx = scope.ctx
   if (!item || item.userId !== userId || item.status !== 'published' || !available(item) || item.prompt === undefined) unavailable()
+  if (item.deliveredOptions !== undefined) {
+    if (item.responseSpec.kind !== 'keyed') unavailable()
+    const parsedOptions = learnDeliveredOptionsSchema.safeParse(item.deliveredOptions)
+    if (!parsedOptions.success
+      || parsedOptions.data.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, item.responseSpec.maxSelections)) {
+      unavailable()
+    }
+  }
   const learningVoid = await liveVoid(scope, userId, item.learningVoidId)
   try {
     const blueprint = await requireActiveBlueprint(ctx, userId, learningVoid, item.blueprintRevisionId)

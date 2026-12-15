@@ -210,6 +210,7 @@ const assessmentDeliveryValidator = v.union(
       v.object({ kind: v.literal('ordered'), version: v.string(), maxEntries: v.number() }),
       v.object({ kind: v.literal('bounded_rubric'), version: v.string(), maxCodeUnits: v.literal(12000) }),
     ),
+    deliveredOptions: v.optional(v.array(v.object({ optionId: v.string(), text: v.string() }))),
   }),
   v.object({
     status: v.literal('unavailable'),

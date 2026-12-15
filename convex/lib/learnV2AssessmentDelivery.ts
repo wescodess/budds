@@ -42,10 +42,14 @@ import {
   doesLearnAssessmentPurposeMatchPins, isLearnAssessmentTestOnly, isLearnRetainedPromotionTimeEligible,
   learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities, LEARN_V2_DELAYED_CHECK_VERSION,
 } from '../../shared/learn-v2-delayed-check'
-import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
+import {
+  LEARN_DELIVERED_OPTIONS_MIN, learnAssessmentPinsSchema, learnDeliveredOptionsSchema,
+  learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface,
+  type LearnDeliveredOption,
+} from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
-import { detectPrivateRubricEcho } from '../../shared/learn-v2-rubric-echo-guard'
+import { detectMeasurementDeliveredOptionsLeak, detectPrivateRubricEcho } from '../../shared/learn-v2-rubric-echo-guard'
 import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { requireAuth } from './auth'
@@ -373,10 +377,45 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const pins = row.assessmentPins
   if (pins.kind === 'measurement') {
     const item = await ctx.db.get(pins.itemPins.itemId)
-    if (!item?.prompt || !await measurementPromptMatches(item, pins.itemPins.promptDigest)) return null
+    if (!item?.prompt || item.userId !== userId || !await measurementPromptMatches(item, pins.itemPins.promptDigest)) return null
+    let deliveredOptions: LearnDeliveredOption[] | undefined
+    if (item.deliveredOptions !== undefined) {
+      if (item.responseSpec.kind !== 'keyed') return null
+      const parsedOptions = learnDeliveredOptionsSchema.safeParse(item.deliveredOptions)
+      if (!parsedOptions.success
+        || parsedOptions.data.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, item.responseSpec.maxSelections)) {
+        return null
+      }
+      const [objective, spec] = await Promise.all([
+        ctx.db.get(row.objectiveId),
+        ctx.db.get(pins.itemPins.scoringSpecId),
+      ])
+      if (!objective || objective.userId !== userId || !spec || spec.userId !== userId
+        || spec.itemId !== item._id || spec.digest !== item.scoringSpecDigest
+        || spec.payload?.kind !== 'keyed'
+        || !spec.referenceSolution || !spec.derivation) {
+        return null
+      }
+      const optionIds = new Set(parsedOptions.data.map(option => option.optionId))
+      if (spec.payload.acceptedSets.some(set => set.some(key => !optionIds.has(key)))) {
+        return null
+      }
+      if (detectMeasurementDeliveredOptionsLeak({
+        prompt: item.prompt,
+        declaredStimulus: item.declaredStimulus ?? null,
+        deliveredOptions: parsedOptions.data,
+        rubrics: [objective.assessmentContract],
+        privateScoring: spec.payload,
+        referenceSolution: spec.referenceSolution,
+        derivation: spec.derivation,
+      }).leaked) {
+        return null
+      }
+      deliveredOptions = parsedOptions.data.map(({ optionId, text }) => ({ optionId, text }))
+    }
     return { identity: { kind: 'measurement' as const, itemId: item._id, itemRevision: item.revision, promptDigest: item.promptDigest },
       prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, instructions: 'Respond using the declared test material.',
-      responseSpec: item.responseSpec, projectionDigest: item.promptDigest }
+      responseSpec: item.responseSpec, ...(deliveredOptions ? { deliveredOptions } : {}), projectionDigest: item.promptDigest }
   }
   const objective = await ctx.db.get(row.objectiveId)
   if (!objective?.assessmentContract || typeof objective.assessmentContract === 'string'

@@ -2,7 +2,10 @@ import { getLearnSession } from './learnV2SessionStates'
 import { getLiveFolder } from './folderAncestry'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import type { LearnMeasurementItemPins } from '../../shared/learn-v2-measurement'
+import {
+  LEARN_DELIVERED_OPTIONS_MIN, learnDeliveredOptionsSchema, measurementPromptDigestPayload,
+  type LearnMeasurementItemPins,
+} from '../../shared/learn-v2-measurement'
 import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
 import { validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
@@ -89,8 +92,21 @@ export async function measurementScopeReason(
 }
 
 export async function measurementPromptMatches(item: Doc<'learnMeasurementItems'>, promptDigest: string) {
-  return !!item.prompt?.trim() && await privacyDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null,
-    responseSpec: item.responseSpec }) === promptDigest
+  if (!item.prompt?.trim()) return false
+  if (item.deliveredOptions !== undefined) {
+    if (item.responseSpec.kind !== 'keyed') return false
+    const parsedOptions = learnDeliveredOptionsSchema.safeParse(item.deliveredOptions)
+    if (!parsedOptions.success
+      || parsedOptions.data.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, item.responseSpec.maxSelections)) {
+      return false
+    }
+  }
+  return await privacyDigest(measurementPromptDigestPayload({
+    prompt: item.prompt,
+    declaredStimulus: item.declaredStimulus ?? null,
+    responseSpec: item.responseSpec,
+    ...(item.deliveredOptions === undefined ? {} : { deliveredOptions: item.deliveredOptions }),
+  })) === promptDigest
 }
 
 export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']) {

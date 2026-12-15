@@ -83,6 +83,11 @@ export interface LearnPhaseFGradedActivityClient {
     readonly version: 'learn-v2.public-api.v1'
     readonly assessmentOpportunityId: string
   }) => Promise<unknown>
+  getAssessmentDelivery?: (args: {
+    readonly version: 'learn-v2.public-api.v1'
+    readonly assessmentOpportunityId: string
+    readonly idempotencyKey: string
+  }) => Promise<unknown>
   getAssessmentState: (args: {
     readonly version: 'learn-v2.public-api.v1'
     readonly assessmentOpportunityId: string
@@ -168,6 +173,14 @@ function createDefaultConvexClient(): LearnPhaseFGradedActivityClient {
         assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
       })
     },
+    getAssessmentDelivery: async (args) => {
+      if (!convex) return unavailable()
+      return await convex.mutation(api.learnV2Assessments.getAssessmentDelivery, {
+        version: args.version,
+        assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
+        idempotencyKey: args.idempotencyKey,
+      })
+    },
     getAssessmentState: async (args) => {
       if (!convex) return unavailable()
       return await convex.query(api.learnV2Assessments.getAssessmentState, {
@@ -227,6 +240,7 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
   const client: LearnPhaseFGradedActivityClient = {
     grantAssessmentDelivery: options.client?.grantAssessmentDelivery ?? defaultClient.grantAssessmentDelivery,
     getAssessment: options.client?.getAssessment ?? defaultClient.getAssessment,
+    getAssessmentDelivery: options.client?.getAssessmentDelivery ?? defaultClient.getAssessmentDelivery,
     getAssessmentState: options.client?.getAssessmentState ?? defaultClient.getAssessmentState,
     acceptResponse: options.client?.acceptResponse ?? defaultClient.acceptResponse,
     scoreSubmission: options.client?.scoreSubmission ?? defaultClient.scoreSubmission,
@@ -1041,7 +1055,12 @@ export function useLearnPhaseFGradedActivity(options: UseLearnPhaseFGradedActivi
 
       assessmentState.value = stateDto
 
-      const rawAssessment = await client.getAssessment(refBuilt.request)
+      const rawAssessment = options.client?.getAssessmentDelivery && !options.client?.getAssessment
+        ? await options.client.getAssessmentDelivery({
+            ...refBuilt.request,
+            idempotencyKey: createPhaseFIdempotencyKey('phase-f-deliver'),
+          })
+        : await client.getAssessment(refBuilt.request)
       if (!isCurrentEpoch(epoch)) return
       const deliveryDto = projectDeliveredAssessmentDto(
         rawAssessment,

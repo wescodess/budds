@@ -283,7 +283,7 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
       if (!support || support.userId !== userId) continue
       const [item, spec, claim] = await Promise.all([ctx.db.get(support.itemId), ctx.db.get(support.scoringSpecId), ctx.db.get(support.claimId)])
       if (item?.userId === userId) {
-        await ctx.db.patch(item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined })
+        await ctx.db.patch(item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined, deliveredOptions: undefined })
         const family = await ctx.db.get(item.familyId)
         if (family?.userId === userId) {
           if (family.hasTodayAuthorities && family.evidenceStatus === 'available')

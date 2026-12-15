@@ -3,7 +3,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import { normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
-import { learnMeasurementSupportSchema } from '../../shared/learn-v2-measurement'
+import { learnMeasurementSupportSchema, measurementPromptDigestPayload } from '../../shared/learn-v2-measurement'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import {
   LEARN_V2_ENTAILMENT_VERIFIER_VERSION, LEARN_V2_SESSION_CONTENT_VERSION, validateLearnV2SessionContentCandidate,
@@ -172,7 +172,10 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
   const declaredStimulus = item.declaredStimulus ?? null
   const caseFingerprint = async (text: string) => (await privacyDigest({ version: LEARN_ARTIFACT_CASE_IDENTITY_VERSION, text: normalizeLearnCasePrompt(text) })).slice(7)
   if (link.length !== 1 || link[0]!.coverage === 'gap'
-    || item.promptDigest !== await privacyDigest({ prompt: item.prompt, declaredStimulus, responseSpec: item.responseSpec })
+    || item.promptDigest !== await privacyDigest(measurementPromptDigestPayload({
+      prompt: item.prompt, declaredStimulus, responseSpec: item.responseSpec,
+      ...(item.deliveredOptions === undefined ? {} : { deliveredOptions: item.deliveredOptions }),
+    }))
     || item.scoringSpecDigest !== spec.digest || spec.digest !== await privacyDigest({
       payload: spec.payload, referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: spec.scoringBinding })
     || item.supportManifestDigest !== await privacyDigest(claimManifest)

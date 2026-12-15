@@ -176,6 +176,7 @@ const identity = v.union(
   v.object({ kind: v.literal('session_application'), sessionContentId: v.id('sessionContent'), contentRevision: v.number(), promptDigest: v.string() }),
   v.object({ kind: v.literal('calibration'), objectiveId: v.id('learnObjectives'), blueprintRevisionId: v.id('learnBlueprintRevisions'), promptDigest: v.string() }),
 )
+const deliveredOption = v.object({ optionId: v.string(), text: v.string() })
 const deliveredAssessment = v.union(
   v.object({ status: v.literal('delivered'), version: v.literal(LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION),
     assessmentOpportunityId: v.id('learnAssessmentOpportunities'), deliveryGrantId: v.id('learnAssessmentExposures'), identity, phase,
@@ -184,7 +185,8 @@ const deliveredAssessment = v.union(
       v.object({ kind: v.literal('numeric'), version: v.string(), unit: v.string() }),
       v.object({ kind: v.literal('ordered'), version: v.string(), maxEntries: v.number() }),
       v.object({ kind: v.literal('bounded_rubric'), version: v.string(), maxCodeUnits: v.literal(12000) }),
-    ) }),
+    ),
+    deliveredOptions: v.optional(v.array(deliveredOption)) }),
   v.object({ status: v.literal('unavailable'), version: v.literal(LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION),
     reasonCode: literals(['not_delivered', 'disclosure_unknown', 'evidence_unavailable', 'unavailable']) }),
 ) satisfies Validator<z.infer<typeof learnDeliveredAssessmentSchema>, 'required', string>
