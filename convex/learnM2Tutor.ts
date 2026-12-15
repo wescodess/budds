@@ -13,6 +13,13 @@ import {
 } from './lib/learnPhaseGDownstreamAuthority'
 import { LearnAccessError, markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import {
+  assertHostedTutorQuotaInTx,
+  evaluateAuthoritativeHarnessLaneInTx,
+  resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx,
+} from './learnM3Billing'
+import { isLearnM3ByokVaultEnabled } from '../shared/learn-m3-capabilities'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import {
   LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
   LEARN_M2_TUTOR_POLICY_VERSION,
 } from '../shared/learn-m2-capabilities'
@@ -1209,6 +1216,7 @@ export const recordTutorInteraction = mutation({
     citedSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
     submissionId: v.optional(v.id('learnResponses')),
     historicalTurnIds: v.optional(v.array(v.id('learnSessionTutorTurns'))),
+    billingLane: v.optional(v.union(v.literal('web_open_weight'), v.literal('byok_openrouter'))),
   },
   handler: async (ctx, args) => {
     if (!isLearnM2TutorEnabled()) return disabledTutorResponse()
@@ -1326,6 +1334,38 @@ export const recordTutorInteraction = mutation({
     const oppState = await loadSessionOpportunitiesBounded(ctx, userId, session)
     if (await isSessionSealedAssessmentLocked(ctx, userId, session, content, oppState)) {
       throw new LearnAccessError('Tutor assistance is unavailable during a locked or held-out assessment')
+    }
+
+    // Authoritative hosted tutor turn quota enforcement when M3 billing is enabled (zero extra reads while off).
+    // Only server-verified active BYOK turns (entitled lane + active preference + active credential) bypass hosted quota.
+    if (isLearnM3BillingEnabled()) {
+      let verifiedByokTurn = false
+      if (args.billingLane === 'byok_openrouter' && isLearnM3ByokVaultEnabled()) {
+        const { owner } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(ctx, userId)
+        const laneDecision = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, 'byok_openrouter')
+        if (laneDecision.allowed) {
+          const [prefRows, credRows] = await Promise.all([
+            ctx.db
+              .query('learnM3HarnessPreferences')
+              .withIndex('by_user', q => q.eq('userId', owner._id))
+              .take(2),
+            ctx.db
+              .query('learnM3HarnessCredentials')
+              .withIndex('by_user', q => q.eq('userId', owner._id))
+              .take(8),
+          ])
+          if (
+            prefRows.length === 1
+            && prefRows[0]!.activeLane === 'byok_openrouter'
+            && credRows.some(row => row.status === 'active')
+          ) {
+            verifiedByokTurn = true
+          }
+        }
+      }
+      if (!verifiedByokTurn) {
+        await assertHostedTutorQuotaInTx(ctx, userId)
+      }
     }
 
     // Learn Standard #20 boundary check against real server-stored rubrics and held-out block prompts

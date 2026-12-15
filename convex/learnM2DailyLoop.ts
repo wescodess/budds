@@ -6,6 +6,8 @@ import { hasLearnSessionReflowAuthority } from './lib/learnV2FixedChecks'
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { sameStoredTeachingRef } from './lib/learnV2TeachingErrors'
 import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, projectLearnSessionState, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { assertSubjectEnrollmentQuotaInTx } from './learnM3Billing'
 import {
   HAS_M2_DAILY_LOOP_CAPABILITIES,
   LEARN_M2_DAILY_LOOP_CAPABILITIES,
@@ -1338,6 +1340,20 @@ export const upsertSubjectPortfolioSettings = mutation({
       .query('learnSubjectPortfolioProfiles')
       .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', args.learningVoidId))
       .unique()
+
+    const currentLifecycle: M2SubjectLifecycle = existing?.lifecycle
+      ?? (learningVoid.status === 'archived'
+        ? 'archived'
+        : learningVoid.status === 'paused'
+          ? 'paused'
+          : learningVoid.status === 'completed'
+            ? 'maintenance'
+            : 'active')
+    if (isLearnM3BillingEnabled() && args.lifecycle === 'active' && currentLifecycle !== 'active') {
+      await assertSubjectEnrollmentQuotaInTx(ctx, userId, {
+        excludingLearningVoidId: args.learningVoidId,
+      })
+    }
 
     const now = Date.now()
     await markOwnerHasM2DailyLoopRecords(ctx, userId)

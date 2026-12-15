@@ -65,6 +65,11 @@ import {
   type M2WeeklyAvailabilityBudget,
 } from '../shared/learn-m2-timetable'
 import { isLearnM3RemoteMcpEnabled } from '../shared/learn-m3-capabilities'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import {
+  evaluateAuthoritativeHarnessLaneInTx,
+  evaluateAuthoritativeSubjectEnrollmentInTx,
+} from './learnM3Billing'
 import {
   BUDDS_HARNESS_LANE_DESCRIPTORS,
   BUDDS_HARNESS_MCP_CONTRACT_VERSION,
@@ -438,10 +443,20 @@ function mapMasteryStateToRung(state: MasteryState | undefined): M3HarnessMaster
 async function requireVerifiedM3ToolOwner(
   ctx: QueryCtx | MutationCtx,
   ownerUserId: Id<'users'>,
+  lane: BuddsHarnessLane,
 ): Promise<Doc<'users'>> {
   const owner = await assertInternalNonTombstonedHarnessOwner(ctx, ownerUserId)
   if (!(await hasLearnV2Access(ctx, owner.tokenIdentifier))) {
     throw new M3HarnessAuthorityError('resource_access_denied', 'Learn V2 access denied')
+  }
+  if (isLearnM3BillingEnabled()) {
+    const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, lane)
+    if (!laneCheck.allowed) {
+      throw new M3HarnessAuthorityError(
+        'resource_access_denied',
+        `Harness Pro or Studio subscription is required for the ${lane} lane`,
+      )
+    }
   }
   return owner
 }
@@ -1402,7 +1417,7 @@ export const internalStartDay = internalQuery({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -1711,7 +1726,7 @@ export const internalGetSessionContext = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
 
     const resolved = await resolveOwnedSessionContext(ctx, userId, args.input.studySessionId)
@@ -2140,7 +2155,7 @@ export const internalRecordHint = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -2548,7 +2563,7 @@ export const internalPrepareSubmitAttemptScoring = internalQuery({
       }
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
 
     const idem = await checkIdempotencyReceipt(
@@ -2666,7 +2681,7 @@ export const internalSubmitAttempt = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -3014,7 +3029,7 @@ export const internalLogMisconception = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -3150,7 +3165,7 @@ export const internalSaveSessionDraft = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -3319,7 +3334,7 @@ export const internalManageSubject = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 
@@ -3374,6 +3389,24 @@ export const internalManageSubject = internalMutation({
         ? (existingProfile?.lifecycle ?? defaultLifecycleFromVoidStatus(existingVoid.status))
         : 'active'
       const candidateLifecycle = resolveTargetSubjectLifecycle(args.input.action, currentLifecycle)
+      if (
+        isLearnM3BillingEnabled()
+        && (args.input.action === 'enroll_proposal' || (args.input.action === 'resume' && currentLifecycle !== 'active'))
+      ) {
+        const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
+          owner,
+          excludingLearningVoidId: existingVoid?._id,
+          nowMs: now,
+        })
+        if (quotaCheck.enforced && !quotaCheck.allowed) {
+          const limit = quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling
+          return toolError(
+            'subject_quota_exceeded',
+            `Active subject limit (${quotaCheck.decision.currentActiveSubjects}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
+            false,
+          )
+        }
+      }
       const candidatePriority: M3HarnessSubjectPriority = args.input.priority ?? existingProfile?.priority ?? 'medium'
       const requestedWeeklyMinutes = args.input.targetWeeklyMinutes
         ?? existingProfile?.targetWeeklyMinutes
@@ -3529,6 +3562,30 @@ export const internalManageSubject = internalMutation({
         'confirmationToken does not match the proposed action, subject, or parameters',
         false,
       )
+    }
+
+    if (isLearnM3BillingEnabled()) {
+      const existingConfirmProfile = existingVoid ? profileByVoidId.get(existingVoid._id) : undefined
+      const currentConfirmLifecycle: M3HarnessSubjectLifecycle = existingVoid
+        ? (existingConfirmProfile?.lifecycle ?? defaultLifecycleFromVoidStatus(existingVoid.status))
+        : 'active'
+      const requiresActiveSubjectSlot = args.input.action === 'enroll_proposal'
+        || (args.input.action === 'resume' && currentConfirmLifecycle !== 'active')
+      if (requiresActiveSubjectSlot) {
+        const quotaCheck = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, userId, {
+          owner,
+          excludingLearningVoidId: existingVoid?._id,
+          nowMs: now,
+        })
+        if (quotaCheck.enforced && !quotaCheck.allowed) {
+          const limit = quotaCheck.decision.tierSubjectLimit ?? quotaCheck.decision.effectivePortfolioSubjectCeiling
+          return toolError(
+            'subject_quota_exceeded',
+            `Active subject limit (${quotaCheck.decision.currentActiveSubjects}/${limit}) reached for ${quotaCheck.decision.effectiveTier} tier (${quotaCheck.decision.reason})`,
+            false,
+          )
+        }
+      }
     }
 
     await stampOwnerMarkersForM3Write(ctx, owner)
@@ -3924,7 +3981,7 @@ export const internalReflowWeek = internalMutation({
       return toolError('capability_disabled', 'Remote MCP is disabled', false)
     }
 
-    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId)
+    const owner = await requireVerifiedM3ToolOwner(ctx, args.ownerUserId, args.lane)
     const userId = owner.tokenIdentifier
     const now = Date.now()
 

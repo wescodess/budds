@@ -20,6 +20,7 @@ import {
   type M2TutorApiRequest,
 } from '../../../shared/learn-m2-tutor'
 import { T2_REQUIRED_LABEL } from '../../../shared/learn-phase-g-discovery'
+import { isLearnM3BillingEnabled } from '../../../shared/learn-m3-billing-capabilities'
 import { classifyAiGatewayFailure, generateCompletion, type ChatMessage, type GenerateParams } from '../../utils/ai-gateway'
 import { makeConvexClient } from '../../utils/convex-client'
 import { tryExecuteByokTutorCompletion } from '../../utils/learn-m3-byok-tutor-router'
@@ -79,6 +80,12 @@ function isAbortError(error: unknown): boolean {
 
 function mapConvexErrorToHttpStatus(error: unknown): { statusCode: number, message: string } {
   const message = error instanceof Error ? error.message : 'Tutor request failed'
+  if (/Daily hosted tutor turn limit|quota_exceeded/i.test(message)) {
+    return { statusCode: 429, message }
+  }
+  if (/entitlement_denied|requires Harness Pro|subscription is required/i.test(message)) {
+    return { statusCode: 403, message }
+  }
   if (/Learn V2 access denied/i.test(message)) {
     return { statusCode: 403, message: 'Learn V2 access denied' }
   }
@@ -276,6 +283,25 @@ export default definePilotRoute(async (event) => {
     rawContent = byokOutcome.rawContent
   }
   else {
+    // Enforce authoritative daily hosted tutor turn quota BEFORE invoking AI Gateway when billing is enabled.
+    // BYOK turns execute on learner-owned provider keys at $0 Budds LLM cost and bypass hosted tutor turn caps.
+    if (isLearnM3BillingEnabled()) {
+      let quotaStatus: Awaited<ReturnType<typeof client.query<typeof api.learnM3Billing.getHostedTutorQuotaStatus>>>
+      try {
+        quotaStatus = await client.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})
+      }
+      catch (error) {
+        const mapped = mapConvexErrorToHttpStatus(error)
+        throw createError({ statusCode: mapped.statusCode, message: mapped.message })
+      }
+      if (quotaStatus && quotaStatus.enabled === true && !quotaStatus.allowed) {
+        throw createError({
+          statusCode: 429,
+          message: `Daily hosted tutor turn limit reached (${quotaStatus.turnsUsedToday}/${quotaStatus.dailyLimit}) for ${quotaStatus.effectiveTier} tier. Upgrade your plan or switch to BYOK to continue.`,
+        })
+      }
+    }
+
     const abortController = new AbortController()
     const timeoutHandle = setTimeout(() => {
       abortController.abort(new DOMException('Aborted', 'AbortError'))
@@ -424,6 +450,7 @@ export default definePilotRoute(async (event) => {
       citedSourceSnapshotIds: citedForMutation,
       ...(request.submissionId !== undefined ? { submissionId: request.submissionId as Id<'learnResponses'> } : {}),
       historicalTurnIds: suppliedHistoryTurns.map(turn => turn.turnId as Id<'learnSessionTutorTurns'>),
+      ...(byokOutcome.usedByok ? { billingLane: 'byok_openrouter' as const } : {}),
     })
   }
   catch (error) {

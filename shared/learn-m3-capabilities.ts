@@ -36,6 +36,25 @@ export function isLearnM3ByokVaultEnabled(): boolean {
 }
 
 /**
+ * Module-load-pure Milestone M3 Starter Track enrollment capability flag.
+ * Kept literal `false` by default so starter-track enrollment short-circuits
+ * fail-closed with exact +0 DB reads/writes until explicitly enabled.
+ */
+export const LEARN_M3_STARTER_TRACK_CAPABILITIES = Object.freeze({
+  starterTrackEnrollment: false,
+} as const)
+
+export type LearnM3StarterTrackCapabilityKey = keyof typeof LEARN_M3_STARTER_TRACK_CAPABILITIES
+
+export const HAS_M3_STARTER_TRACK_CAPABILITIES = false
+
+export const LEARN_M3_STARTER_TRACK_POLICY_VERSION = 'learn-v2.m3-starter-tracks.v1' as const
+
+export function isLearnM3StarterTrackEnrollmentEnabled(): boolean {
+  return HAS_M3_STARTER_TRACK_CAPABILITIES && LEARN_M3_STARTER_TRACK_CAPABILITIES.starterTrackEnrollment
+}
+
+/**
  * Child-first ordered user-owned additive M3 tables in `convex/schema.ts`
  * for bounded, resumable account deletion (gated strictly on `users.hasM3HarnessRecords`,
  * independent of capability flags).

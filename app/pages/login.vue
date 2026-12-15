@@ -2,6 +2,7 @@
 import { isLearnM3RemoteMcpEnabled } from '#shared/learn-m3-capabilities'
 import {
   SIGN_IN_REDIRECT_QUERY,
+  validateLearnStarterTrackSignInDestination,
   validateMcpOAuthAuthorizeSignInDestination,
 } from '#shared/learn-sign-in-destination'
 import { resolveVoidSignInDestination } from '~/utils/learn-void-routes'
@@ -26,6 +27,7 @@ async function loginWithGoogle() {
   const inheritedHash = hashStart === -1 ? '' : route.fullPath.slice(hashStart)
   const rawRedirect = route.query[SIGN_IN_REDIRECT_QUERY]
   const destination = resolveVoidSignInDestination(router, rawRedirect, inheritedHash)
+    ?? validateLearnStarterTrackSignInDestination(rawRedirect)
     ?? (isLearnM3RemoteMcpEnabled() ? validateMcpOAuthAuthorizeSignInDestination(rawRedirect) : undefined)
   const loginQuery = destination ? new URLSearchParams({ [SIGN_IN_REDIRECT_QUERY]: destination }) : undefined
   await (socialSignIn.execute as GoogleSocialSignIn)({

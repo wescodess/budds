@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildStarterTrackCreatePath,
+  isValidStarterTrackSlug,
   validateLearnSignInDestination,
+  validateLearnStarterTrackSignInDestination,
   validateMcpOAuthAuthorizeSignInDestination,
 } from './learn-sign-in-destination'
 
@@ -113,5 +116,67 @@ describe('MCP OAuth authorize sign-in destination validation', () => {
     `/api/mcp/oauth/authorize?${'a=1&'.repeat(600)}`,
   ])('rejects invalid or non-authorize destination %j', (candidate) => {
     expect(validateMcpOAuthAuthorizeSignInDestination(candidate)).toBeUndefined()
+  })
+})
+
+describe('Starter track sign-in destination validation', () => {
+  it.each([
+    'cs-foundations',
+    'python-programming',
+    'sql-data-modeling',
+    'web-engineering',
+    'principles-of-economics',
+    'introductory-statistics',
+    'linear-algebra',
+    'technical-writing',
+    'critical-thinking-logic',
+    'distributed-systems-design',
+  ])('validates and preserves starter track slug %s', (slug) => {
+    expect(isValidStarterTrackSlug(slug)).toBe(true)
+    const path = buildStarterTrackCreatePath(slug)
+    expect(path).toBe(`/app/learn/create?track=${slug}`)
+    expect(validateLearnStarterTrackSignInDestination(path)).toBe(path)
+  })
+
+  it.each([
+    undefined,
+    null,
+    '',
+    'a',
+    'Linear-Algebra',
+    '-leading-dash',
+    'trailing-dash-',
+    'double--dash',
+    'has_underscore',
+    'has/slash',
+    'a'.repeat(65),
+    'linear-algebra?extra=1',
+  ])('rejects malformed starter track slug %j', (slug) => {
+    expect(isValidStarterTrackSlug(slug)).toBe(false)
+    if (typeof slug === 'string') {
+      expect(buildStarterTrackCreatePath(slug)).toBeUndefined()
+    }
+  })
+
+  it.each([
+    undefined,
+    null,
+    '/app/learn/create',
+    '/app/learn/create?',
+    '/app/learn/create?track=',
+    '/app/learn/create?topic=Linear+Algebra',
+    '/app/learn/create?track=linear-algebra&topic=Linear',
+    '/app/learn/create?track=linear-algebra&track=python-programming',
+    '/app/learn/create?track=linear-algebra#frag',
+    '/app/learn/create?track=Linear-Algebra',
+    '/app/learn/create?track=linear%2Dalgebra',
+    '/app/learn/create?track=linear-algebra%0A',
+    '/app/learn/create%2f?track=linear-algebra',
+    '//evil.example/app/learn/create?track=linear-algebra',
+    'https://evil.example/app/learn/create?track=linear-algebra',
+    '/app/learn/void_1?track=linear-algebra',
+    `/app/learn/create?track=${'a'.repeat(65)}`,
+  ])('rejects unsafe or non-canonical starter track redirect %j', (candidate) => {
+    expect(validateLearnStarterTrackSignInDestination(candidate)).toBeUndefined()
   })
 })

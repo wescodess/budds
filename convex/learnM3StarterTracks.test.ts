@@ -1,15 +1,17 @@
 // @vitest-environment node
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
+import { LEARN_M3_STARTER_TRACK_POLICY_VERSION } from '../shared/learn-m3-capabilities'
 import {
   FLAGSHIP_STARTER_TRACKS,
   STARTER_TRACK_FLAGSHIP_SLUGS,
   scanStarterTrackStandard20,
   type FlagshipStarterTrackSlug,
 } from '../shared/learn-m3-starter-tracks'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import {
   assertServerProspectusCatalogInvariants,
   buildServerProspectusTrackCatalog,
@@ -21,6 +23,41 @@ import {
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import schema from './schema'
+
+const starterTrackTestFlags = vi.hoisted(() => ({
+  enrollmentEnabled: false,
+  billingEnabled: false,
+}))
+
+vi.mock('../shared/learn-m3-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_STARTER_TRACK_CAPABILITIES() { return starterTrackTestFlags.enrollmentEnabled },
+    get LEARN_M3_STARTER_TRACK_CAPABILITIES() {
+      return { starterTrackEnrollment: starterTrackTestFlags.enrollmentEnabled }
+    },
+    isLearnM3StarterTrackEnrollmentEnabled: () => starterTrackTestFlags.enrollmentEnabled,
+  }
+})
+
+vi.mock('../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return starterTrackTestFlags.billingEnabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: starterTrackTestFlags.billingEnabled,
+        stripeCheckout: starterTrackTestFlags.billingEnabled,
+        stripeWebhooks: starterTrackTestFlags.billingEnabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => starterTrackTestFlags.billingEnabled,
+    isLearnM3StripeCheckoutEnabled: () => starterTrackTestFlags.billingEnabled,
+    isLearnM3StripeWebhooksEnabled: () => starterTrackTestFlags.billingEnabled,
+  }
+})
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 const BASE_TIME = Date.UTC(2026, 11, 15, 10, 0, 0)
@@ -267,5 +304,362 @@ describe('learnM3StarterTracks.getPublicStarterTrackCatalog', () => {
         )
       }
     }
+  })
+})
+
+const STARTER_LEARNER = {
+  tokenIdentifier: 'https://auth.example.com|starter_track_learner_a',
+  name: 'Ada Starter',
+  email: 'ada.starter@example.edu',
+}
+
+async function seedStarterLearner(
+  t: ReturnType<typeof convexTest>,
+  options: { entitled?: boolean, tombstoned?: boolean } = {},
+): Promise<Id<'users'>> {
+  return await t.run(async (ctx) => {
+    const userId = await ctx.db.insert('users', {
+      tokenIdentifier: STARTER_LEARNER.tokenIdentifier,
+      name: STARTER_LEARNER.name,
+      email: STARTER_LEARNER.email,
+      ...(options.entitled !== false ? { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } } : {}),
+    })
+    if (options.tombstoned) {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: STARTER_LEARNER.tokenIdentifier,
+        status: 'active',
+        phase: 'learnV2',
+        startedAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    }
+    return userId
+  })
+}
+
+describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)', () => {
+  beforeEach(() => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    starterTrackTestFlags.enrollmentEnabled = true
+    starterTrackTestFlags.billingEnabled = false
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+    starterTrackTestFlags.enrollmentEnabled = false
+    starterTrackTestFlags.billingEnabled = false
+  })
+
+  test('short-circuits fail-closed with ZERO DB writes when starterTrackEnrollment capability is false', async () => {
+    starterTrackTestFlags.enrollmentEnabled = false
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const result = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+    })
+    expect(result).toEqual({
+      enabled: false,
+      policyVersion: LEARN_M3_STARTER_TRACK_POLICY_VERSION,
+      reason: 'm3_starter_track_enrollment_disabled',
+    })
+
+    const voids = await t.run(ctx => ctx.db.query('learningVoids').collect())
+    const folders = await t.run(ctx => ctx.db.query('folders').collect())
+    expect(voids).toHaveLength(0)
+    expect(folders).toHaveLength(0)
+  })
+
+  test('enforces authentication, Learn V2 access, non-tombstoned owner, and unknown slug rejection with ZERO DB writes', async () => {
+    const t = convexTest(schema, modules)
+
+    // Anonymous caller rejected
+    await expect(
+      t.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Authentication|Learn V2/i)
+
+    // Unentitled learner rejected
+    await seedStarterLearner(t, { entitled: false })
+    const asUnentitled = t.withIdentity(STARTER_LEARNER)
+    await expect(
+      asUnentitled.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Learn V2 access denied/i)
+
+    // Tombstoned learner rejected
+    const tTomb = convexTest(schema, modules)
+    await seedStarterLearner(tTomb, { entitled: true, tombstoned: true })
+    await expect(
+      tTomb.withIdentity(STARTER_LEARNER).mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' }),
+    ).rejects.toThrow(/Account deletion|Learn V2 access denied/i)
+
+    // Entitled learner with unknown or malformed slug fails closed with ZERO DB writes
+    const tEnt = convexTest(schema, modules)
+    await seedStarterLearner(tEnt)
+    const asEnt = tEnt.withIdentity(STARTER_LEARNER)
+
+    expect(await asEnt.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'nonexistent-track',
+    })).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'unknown_starter_track',
+    })
+    expect(await asEnt.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: '../etc/passwd',
+    })).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'unknown_starter_track',
+    })
+    expect(await tEnt.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+  })
+
+  test('fails closed with ZERO DB writes when any track source is canonically withdrawn (path, representation, or withdrawObservedPublicAccess)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest(schema, modules)
+    await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'cs-foundations')!
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    const distTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'distributed-systems-design')!
+
+    const csPathKey = await sourceRightsKey(csTrack.sources[0]!.canonicalUrl)
+    const linearReprKey = await sourceRepresentationRightsKey(linearTrack.sources[0]!.canonicalUrl)
+
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(csPathKey!, BASE_TIME))
+      await ctx.db.insert('phaseGSharedPublicSources', buildProhibitedSharedSourceRow(linearReprKey!, BASE_TIME))
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [distTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME,
+      })
+    })
+
+    for (const withdrawnSlug of ['cs-foundations', 'linear-algebra', 'distributed-systems-design']) {
+      const outcome = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: withdrawnSlug,
+      })
+      expect(outcome, withdrawnSlug).toMatchObject({
+        enabled: true,
+        enrolled: false,
+        reason: 'source_withdrawn_suppressed',
+        slug: withdrawnSlug,
+      })
+    }
+
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+    expect(await t.run(ctx => ctx.db.query('folders').collect())).toHaveLength(0)
+    expect(await t.run(ctx => ctx.db.query('learnSourceSnapshots').collect())).toHaveLength(0)
+  })
+
+  test('materializes curated starter track end-to-end (void, blueprint, milestones, objectives, prerequisite DAG, OER sources, portfolio profile), projects cleanly via getMission/listHub, enforces live post-enrollment withdrawal, and supports idempotent replay', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest(schema, modules)
+    const ownerId = await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    const track = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'linear-algebra')!
+    const expectedObjectiveCount = track.objectives.length
+
+    const enrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+      idempotencyKey: 'enroll-linear-algebra-001',
+    })
+
+    expect(enrolled).toMatchObject({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: false,
+      slug: 'linear-algebra',
+      title: track.title,
+      milestoneCount: track.milestones.length,
+      objectiveCount: expectedObjectiveCount,
+      sourceCount: track.sources.length,
+      prerequisiteEdgeCount: track.prerequisiteEdges.length,
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected enrollment to succeed')
+    expect(enrolled.route).toBe(`/app/learn/${String(enrolled.learningVoidId)}?section=map`)
+
+    // Atomic M2 owner deletion marker stamped (G-05)
+    const ownerDoc = await t.run(ctx => ctx.db.get(ownerId))
+    expect(ownerDoc?.hasM2DailyLoopRecords).toBe(true)
+
+    // Idempotent replay returns exact same void with zero duplicate rows
+    const replay = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'linear-algebra',
+      idempotencyKey: 'enroll-linear-algebra-001',
+    })
+    expect(replay).toMatchObject({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: true,
+      learningVoidId: enrolled.learningVoidId,
+      route: enrolled.route,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(1)
+
+    // Conflicting slug on same idempotencyKey rejects
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'python-programming',
+        idempotencyKey: 'enroll-linear-algebra-001',
+      }),
+    ).rejects.toThrow(/Idempotency key was already used/i)
+
+    // Verified end-to-end through real registered Learn V2 journey projections
+    const mission = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(mission).not.toBeNull()
+    expect(mission!.learningVoid.title).toBe(track.title)
+    expect(mission!.learningVoid.status).toBe('map_review')
+    expect(mission!.nextAction).toBe('map_review')
+    expect(mission!.map?.milestones).toHaveLength(track.milestones.length)
+    expect(mission!.map?.objectives).toHaveLength(expectedObjectiveCount)
+    expect(mission!.sources.counts.accepted).toBe(track.sources.length)
+    expect(mission!.sources.items[0]?.rightsStatus).toBe('permitted')
+    expect(mission!.sources.items[0]?.excerpt?.text).toContain(track.sources[0]!.attribution)
+    expect(scanStarterTrackStandard20(mission)).toEqual({ ok: true, violations: [] })
+
+    const hub = await asLearner.query(api.learnV2Journey.listHub, {})
+    expect(hub.items.some(item => item._id === enrolled.learningVoidId)).toBe(true)
+
+    // Learner can accept the materialized blueprint map cleanly
+    const accepted = await asLearner.mutation(api.learnV2MapCalibration.acceptBlueprintMap, {
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedVoidRevision: 1,
+      expectedRecordRevision: 1,
+      idempotencyKey: 'accept-starter-map-001',
+    })
+    expect(accepted.status).toBe('accepted')
+    const missionAfterAccept = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionAfterAccept!.learningVoid.status).toBe('calibration')
+
+    // Post-enrollment live canonical withdrawal immediately redacts the materialized source in getMission
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [track.sources[0]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 5_000,
+      })
+    })
+    const missionAfterWithdrawal = await asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionAfterWithdrawal!.sources.counts.unavailable).toBeGreaterThanOrEqual(1)
+    expect(missionAfterWithdrawal!.sources.items[0]?.effectiveStatus).toBe('unavailable')
+    expect(missionAfterWithdrawal!.sources.items[0]?.publicLocator).toBeNull()
+    expect(missionAfterWithdrawal!.sources.items[0]?.excerpt).toBeNull()
+  })
+
+  test('enforces authoritative B2 active-subject admission quota when billing is enabled (Free 2 -> Pro 64 -> Revoked 2)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    starterTrackTestFlags.billingEnabled = true
+    const t = convexTest(schema, modules)
+    const ownerId = await seedStarterLearner(t)
+    const asLearner = t.withIdentity(STARTER_LEARNER)
+
+    // Free Explorer allows 2 active starter tracks
+    const first = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'linear-algebra' })
+    const second = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'python-programming' })
+    expect(first).toMatchObject({ enabled: true, enrolled: true })
+    expect(second).toMatchObject({ enabled: true, enrolled: true })
+
+    // 3rd active starter track on Free Explorer fails closed with ZERO DB writes
+    const thirdBlocked = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'cs-foundations' })
+    expect(thirdBlocked).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      effectiveTier: 'free',
+      currentActiveSubjects: 2,
+      limit: 2,
+      upgradeRequired: true,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(2)
+
+    // Upgrading to Harness Pro via authoritative webhook immediately unlocks 3rd active track
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId: ownerId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_starter_quota_001',
+    })
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'b'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_starter_pro_active',
+        eventType: 'subscription.created',
+        occurredAt: BASE_TIME + 1_000,
+        customerRef: 'cus_starter_quota_001',
+        subscriptionRef: 'sub_starter_quota_001',
+        checkoutSessionRef: null,
+        chargeRef: null,
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+        cancelAtPeriodEnd: false,
+        revokedImmediately: false,
+        refundScope: 'none',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: null,
+      },
+    })
+
+    const thirdAllowed = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'cs-foundations' })
+    expect(thirdAllowed).toMatchObject({ enabled: true, enrolled: true, slug: 'cs-foundations' })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(3)
+
+    // Immediate revocation (refund) drops learner back to Free (2-subject limit) so 4th enrollment fails closed
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'c'.repeat(64),
+      event: {
+        provider: 'stripe',
+        eventId: 'evt_starter_pro_refunded',
+        eventType: 'charge.refunded',
+        occurredAt: BASE_TIME + 2_000,
+        customerRef: 'cus_starter_quota_001',
+        subscriptionRef: 'sub_starter_quota_001',
+        checkoutSessionRef: null,
+        chargeRef: 'ch_starter_refund_001',
+        paymentIntentRef: null,
+        ownerUserRef: String(ownerId),
+        planTier: 'harness_pro',
+        billingInterval: 'monthly',
+        subscriptionStatus: 'refunded',
+        currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+        cancelAtPeriodEnd: false,
+        revokedImmediately: true,
+        refundScope: 'full',
+        currency: 'usd',
+        amountCents: 1000,
+        refundedAmountCents: 1000,
+      },
+    })
+
+    const fourthBlockedAfterRevoke = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, { slug: 'sql-data-modeling' })
+    expect(fourthBlockedAfterRevoke).toMatchObject({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      effectiveTier: 'free',
+      currentActiveSubjects: 3,
+      limit: 2,
+      upgradeRequired: true,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(3)
   })
 })

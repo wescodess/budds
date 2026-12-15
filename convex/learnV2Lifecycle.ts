@@ -20,6 +20,8 @@ import {
   isRevisionReplacementGuardActive,
   throwDirectSupersessionBlocked,
 } from './lib/learnV2RevisionReplacement'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { assertSubjectEnrollmentQuotaInTx } from './learnM3Billing'
 
 const voidStatus = v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived'))
 const blueprintStatus = v.union(v.literal('draft'), v.literal('source_review'), v.literal('map_review'), v.literal('accepted'), v.literal('active'), v.literal('superseded'))
@@ -170,6 +172,9 @@ export async function createLearningVoidInTx(
   const folder = await getLiveFolder(ctx, userId, args.folderId)
   if (!folder) throw new Error('Learning Void folder not found')
   if (registration.kind === 'versioned' && hasStoredPilotScope(folder)) return null
+  if (isLearnM3BillingEnabled()) {
+    await assertSubjectEnrollmentQuotaInTx(ctx, userId, { owner: access.owner })
+  }
   const teachingExecutionRef = decision.kind === 'treatment' ? toStoredLearnTeachingExecutionRef(decision.ref) : undefined
   const now = Date.now()
   const id = await ctx.db.insert('learningVoids', {

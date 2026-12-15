@@ -10,13 +10,25 @@ import {
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import {
+  evaluateDailyTutorTurnQuota,
+  evaluateHarnessLaneAccess,
+  evaluateStudioCapabilityAccess,
+  evaluateSubjectEnrollmentQuota,
   M3_BILLING_POLICY_VERSION,
+  MAX_PORTFOLIO_SUBJECTS,
   m3BillingNormalizedWebhookEventSchema,
   resolveEffectiveEntitlement,
   resolveFreeDefaultEntitlement,
+  type DailyTutorTurnQuotaResult,
+  type HarnessLaneAccessResult,
+  type M3BillingEntitlementSnapshot,
   type M3BillingProvider,
+  type M3BillingStudioCapability,
   type M3BillingSubscriptionStatus,
+  type StudioCapabilityAccessResult,
+  type SubjectEnrollmentQuotaResult,
 } from '../shared/learn-m3-billing'
+import type { BuddsHarnessLane } from '../shared/learn-m3-harness-mcp'
 import {
   isLearnM3BillingEnabled,
   isLearnM3StripeWebhooksEnabled,
@@ -79,6 +91,12 @@ export const m3BillingRefundScopeValidator = v.union(
   v.literal('full'),
 )
 
+export const m3BillingStudioCapabilityValidator = v.union(
+  v.literal('managed_frontier_reasoning'),
+  v.literal('audio_overviews'),
+  v.literal('oral_defense_packs'),
+)
+
 export const m3BillingNormalizedWebhookEventValidator = v.object({
   provider: m3BillingProviderValidator,
   eventId: v.string(),
@@ -113,6 +131,8 @@ export type M3BillingAuthorityErrorCode =
   | 'cross_user_conflict'
   | 'bounded_query_overflow'
   | 'invalid_input'
+  | 'entitlement_denied'
+  | 'quota_exceeded'
 
 export class M3BillingAuthorityError extends Error {
   readonly code: M3BillingAuthorityErrorCode
@@ -334,6 +354,361 @@ function resolveSnapshotFromSubscriptionRow(
 }
 
 /**
+ * Single authoritative server-side entitlement resolver reused across all
+ * billing queries and runtime enforcement boundaries (active subjects, hosted
+ * tutor turns, Remote MCP / BYOK harness lanes, and Studio capabilities).
+ */
+export async function resolveAuthoritativeLearnerEntitlementInTx(
+  ctx: QueryCtx | MutationCtx,
+  ownerUserId: Id<'users'>,
+  nowMs: number = Date.now(),
+): Promise<M3BillingEntitlementSnapshot> {
+  const subRow = await readUniqueOwnerBillingSubscription(ctx, ownerUserId)
+  return resolveSnapshotFromSubscriptionRow(subRow, nowMs)
+}
+
+async function resolveOwnerRowByTokenIdentifierInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  preloadedOwner?: Doc<'users'> | null,
+): Promise<Doc<'users'>> {
+  let ownerRow: Doc<'users'> | null
+  if (preloadedOwner && preloadedOwner.tokenIdentifier === tokenIdentifier) {
+    ownerRow = preloadedOwner
+  }
+  else {
+    const userRows = await ctx.db
+      .query('users')
+      .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
+      .take(2)
+    if (userRows.length > 1) {
+      throw new M3BillingAuthorityError(
+        'duplicate_authority_record',
+        'Duplicate user authority records detected',
+      )
+    }
+    ownerRow = userRows[0] ?? null
+  }
+  if (!ownerRow) {
+    throw new M3BillingAuthorityError('owner_not_found', 'Owner user record is required for billing entitlement check')
+  }
+  if (await hasAccountDeletionTombstone(ctx, ownerRow.tokenIdentifier)) {
+    throw new M3BillingAuthorityError(
+      'account_tombstoned',
+      'Account deletion is active or completed',
+    )
+  }
+  return ownerRow
+}
+
+export async function resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly nowMs?: number
+  } = {},
+): Promise<{
+  readonly owner: Doc<'users'>
+  readonly entitlement: M3BillingEntitlementSnapshot
+}> {
+  const owner = await resolveOwnerRowByTokenIdentifierInTx(ctx, tokenIdentifier, options.owner)
+  const entitlement = await resolveAuthoritativeLearnerEntitlementInTx(ctx, owner._id, options.nowMs ?? Date.now())
+  return { owner, entitlement }
+}
+
+async function countOwnerActiveSubjectsBoundedInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly excludingLearningVoidId?: Id<'learningVoids'>
+  } = {},
+): Promise<number> {
+  const [ownedVoids, portfolioProfiles] = await Promise.all([
+    ctx.db
+      .query('learningVoids')
+      .withIndex('by_owner_pilot', q => q.eq('userId', tokenIdentifier).eq('pilotScoped', undefined))
+      .take(MAX_PORTFOLIO_SUBJECTS + 1),
+    ctx.db
+      .query('learnSubjectPortfolioProfiles')
+      .withIndex('by_userId', q => q.eq('userId', tokenIdentifier))
+      .take(MAX_PORTFOLIO_SUBJECTS + 1),
+  ])
+
+  const profileByVoidId = new Map<Id<'learningVoids'>, Doc<'learnSubjectPortfolioProfiles'>>()
+  for (const profile of portfolioProfiles) {
+    profileByVoidId.set(profile.learningVoidId, profile)
+  }
+
+  let activeCount = 0
+  for (const row of ownedVoids.slice(0, MAX_PORTFOLIO_SUBJECTS)) {
+    if (options.excludingLearningVoidId !== undefined && row._id === options.excludingLearningVoidId) {
+      continue
+    }
+    if (row.pilotScoped === true) continue
+    const profile = profileByVoidId.get(row._id)
+    const isActive = profile
+      ? profile.lifecycle === 'active'
+      : (row.status !== 'paused' && row.status !== 'archived' && row.status !== 'completed')
+    if (isActive) {
+      activeCount += 1
+    }
+  }
+
+  // Fail closed when owner voids or portfolio profile rows exceed the bounded portfolio ceiling.
+  if (ownedVoids.length > MAX_PORTFOLIO_SUBJECTS || portfolioProfiles.length > MAX_PORTFOLIO_SUBJECTS) {
+    return Math.max(activeCount, MAX_PORTFOLIO_SUBJECTS)
+  }
+  return activeCount
+}
+
+export async function evaluateAuthoritativeSubjectEnrollmentInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly excludingLearningVoidId?: Id<'learningVoids'>
+    readonly nowMs?: number
+  } = {},
+): Promise<
+  | { readonly enforced: false, readonly allowed: true }
+  | {
+    readonly enforced: true
+    readonly allowed: boolean
+    readonly entitlement: M3BillingEntitlementSnapshot
+    readonly decision: SubjectEnrollmentQuotaResult
+  }
+> {
+  if (!isLearnM3BillingEnabled()) {
+    return { enforced: false, allowed: true }
+  }
+  const { entitlement } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+    ctx,
+    tokenIdentifier,
+    options,
+  )
+  const currentActiveSubjects = await countOwnerActiveSubjectsBoundedInTx(ctx, tokenIdentifier, {
+    excludingLearningVoidId: options.excludingLearningVoidId,
+  })
+  const decision = evaluateSubjectEnrollmentQuota({
+    entitlement,
+    currentActiveSubjects,
+  })
+  return {
+    enforced: true,
+    allowed: decision.allowed,
+    entitlement,
+    decision,
+  }
+}
+
+export async function assertSubjectEnrollmentQuotaInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly excludingLearningVoidId?: Id<'learningVoids'>
+    readonly nowMs?: number
+  } = {},
+): Promise<void> {
+  const result = await evaluateAuthoritativeSubjectEnrollmentInTx(ctx, tokenIdentifier, options)
+  if (!result.enforced || result.allowed) return
+  if (result.decision.reason === 'tier_subject_limit_reached') {
+    throw new M3BillingAuthorityError(
+      'quota_exceeded',
+      `Active subject limit reached (${result.decision.currentActiveSubjects}/${result.decision.tierSubjectLimit}) for ${result.decision.effectiveTier} tier (tier_subject_limit_reached). Upgrade to Harness Pro or pause an active subject to add another.`,
+    )
+  }
+  throw new M3BillingAuthorityError(
+    'quota_exceeded',
+    `Portfolio active subject ceiling reached (${result.decision.currentActiveSubjects}/${result.decision.effectivePortfolioSubjectCeiling}) (${result.decision.reason}).`,
+  )
+}
+
+const HOSTED_TUTOR_SCAN_HEADROOM = 64
+const HOSTED_TUTOR_SCAN_HARD_CAP = 512
+
+async function countOwnerHostedTutorTurnsTodayBoundedInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  dailyLimit: number,
+  nowMs: number,
+): Promise<number> {
+  const nowDate = new Date(nowMs)
+  const utcDayStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
+  const scanCap = Math.min(HOSTED_TUTOR_SCAN_HARD_CAP, Math.max(1, dailyLimit) + HOSTED_TUTOR_SCAN_HEADROOM)
+
+  const recentTurns = await ctx.db
+    .query('learnSessionTutorTurns')
+    .withIndex('by_userId', q => q.eq('userId', tokenIdentifier))
+    .order('desc')
+    .take(scanCap + 1)
+
+  const scanned = recentTurns.slice(0, scanCap)
+  let hostedTurnsToday = 0
+  for (const row of scanned) {
+    if (row.createdAt >= utcDayStartMs && row.action !== 'fresh_independent_problem') {
+      hostedTurnsToday += 1
+    }
+  }
+
+  // Fail closed when more than scanCap rows exist and the oldest inspected row is still from today.
+  const oldestScanned = scanned[scanned.length - 1]
+  if (recentTurns.length > scanCap && oldestScanned && oldestScanned.createdAt >= utcDayStartMs) {
+    return Math.max(hostedTurnsToday, dailyLimit)
+  }
+
+  return hostedTurnsToday
+}
+
+export async function evaluateAuthoritativeHostedTutorQuotaInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly nowMs?: number
+  } = {},
+): Promise<
+  | { readonly enforced: false, readonly allowed: true }
+  | {
+    readonly enforced: true
+    readonly allowed: boolean
+    readonly entitlement: M3BillingEntitlementSnapshot
+    readonly decision: DailyTutorTurnQuotaResult
+  }
+> {
+  if (!isLearnM3BillingEnabled()) {
+    return { enforced: false, allowed: true }
+  }
+  const nowMs = options.nowMs ?? Date.now()
+  const { entitlement } = await resolveAuthoritativeLearnerEntitlementByTokenIdentifierInTx(
+    ctx,
+    tokenIdentifier,
+    { owner: options.owner, nowMs },
+  )
+  const turnsUsedToday = await countOwnerHostedTutorTurnsTodayBoundedInTx(
+    ctx,
+    tokenIdentifier,
+    entitlement.dailyHostedTutorTurns,
+    nowMs,
+  )
+  const decision = evaluateDailyTutorTurnQuota({
+    entitlement,
+    turnsUsedToday,
+  })
+  return {
+    enforced: true,
+    allowed: decision.allowed,
+    entitlement,
+    decision,
+  }
+}
+
+export async function assertHostedTutorQuotaInTx(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+  options: {
+    readonly owner?: Doc<'users'> | null
+    readonly nowMs?: number
+  } = {},
+): Promise<void> {
+  const result = await evaluateAuthoritativeHostedTutorQuotaInTx(ctx, tokenIdentifier, options)
+  if (!result.enforced || result.allowed) return
+  throw new M3BillingAuthorityError(
+    'quota_exceeded',
+    `Daily hosted tutor turn limit reached (${result.decision.turnsUsedToday}/${result.decision.dailyLimit}) for ${result.decision.effectiveTier} tier (${result.decision.reason}). Upgrade your plan or use BYOK to continue.`,
+  )
+}
+
+export async function evaluateAuthoritativeHarnessLaneInTx(
+  ctx: QueryCtx | MutationCtx,
+  ownerUserId: Id<'users'>,
+  lane: BuddsHarnessLane,
+  nowMs: number = Date.now(),
+): Promise<
+  | { readonly enforced: false, readonly allowed: true }
+  | {
+    readonly enforced: true
+    readonly allowed: boolean
+    readonly entitlement: M3BillingEntitlementSnapshot
+    readonly decision: HarnessLaneAccessResult
+  }
+> {
+  if (!isLearnM3BillingEnabled()) {
+    return { enforced: false, allowed: true }
+  }
+  const entitlement = await resolveAuthoritativeLearnerEntitlementInTx(ctx, ownerUserId, nowMs)
+  const decision = evaluateHarnessLaneAccess({
+    entitlement,
+    lane,
+  })
+  return {
+    enforced: true,
+    allowed: decision.allowed,
+    entitlement,
+    decision,
+  }
+}
+
+export async function assertHarnessLaneEntitlementInTx(
+  ctx: QueryCtx | MutationCtx,
+  ownerUserId: Id<'users'>,
+  lane: BuddsHarnessLane,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const result = await evaluateAuthoritativeHarnessLaneInTx(ctx, ownerUserId, lane, nowMs)
+  if (!result.enforced || result.allowed) return
+  throw new M3BillingAuthorityError(
+    'entitlement_denied',
+    `Harness Pro or Studio subscription is required for the ${lane} lane (${result.decision.reason}).`,
+  )
+}
+
+export async function evaluateAuthoritativeStudioCapabilityInTx(
+  ctx: QueryCtx | MutationCtx,
+  ownerUserId: Id<'users'>,
+  capability: M3BillingStudioCapability,
+  nowMs: number = Date.now(),
+): Promise<
+  | { readonly enforced: false, readonly allowed: true }
+  | {
+    readonly enforced: true
+    readonly allowed: boolean
+    readonly entitlement: M3BillingEntitlementSnapshot
+    readonly decision: StudioCapabilityAccessResult
+  }
+> {
+  if (!isLearnM3BillingEnabled()) {
+    return { enforced: false, allowed: true }
+  }
+  const entitlement = await resolveAuthoritativeLearnerEntitlementInTx(ctx, ownerUserId, nowMs)
+  const decision = evaluateStudioCapabilityAccess({
+    entitlement,
+    capability,
+  })
+  return {
+    enforced: true,
+    allowed: decision.allowed,
+    entitlement,
+    decision,
+  }
+}
+
+export async function assertStudioCapabilityEntitlementInTx(
+  ctx: QueryCtx | MutationCtx,
+  ownerUserId: Id<'users'>,
+  capability: M3BillingStudioCapability,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const result = await evaluateAuthoritativeStudioCapabilityInTx(ctx, ownerUserId, capability, nowMs)
+  if (!result.enforced || result.allowed) return
+  throw new M3BillingAuthorityError(
+    'entitlement_denied',
+    `Studio subscription is required for ${capability} (${result.decision.reason}).`,
+  )
+}
+
+/**
  * Strictly allowlisted client-safe subscription summary.
  * Contains ZERO raw Stripe/Polar customer IDs, subscription IDs, webhook event
  * IDs, or payment details.
@@ -469,6 +844,63 @@ export const resolveAuthenticatedBillingActor = query({
       policyVersion: M3_BILLING_POLICY_VERSION,
       userId: owner._id,
       hasCustomer: customerRows.length > 0,
+    }
+  },
+})
+
+/**
+ * Authoritative hosted tutor turn quota check consumed by `POST /api/learn/tutor`
+ * before invoking Cloudflare AI Gateway on non-BYOK requests.
+ */
+export const getHostedTutorQuotaStatus = query({
+  args: {},
+  handler: async (ctx) => {
+    if (!isLearnM3BillingEnabled()) return billingDisabledResponse()
+    await requireLearnV2QueryAccess(ctx)
+    const owner = await assertNonTombstonedBillingOwner(ctx)
+    const result = await evaluateAuthoritativeHostedTutorQuotaInTx(ctx, owner.tokenIdentifier, { owner })
+    if (!result.enforced) return billingDisabledResponse()
+
+    return {
+      enabled: true as const,
+      policyVersion: M3_BILLING_POLICY_VERSION,
+      effectiveTier: result.entitlement.effectiveTier,
+      isPaidActive: result.entitlement.isPaidActive,
+      allowed: result.decision.allowed,
+      reason: result.decision.reason,
+      turnsUsedToday: result.decision.turnsUsedToday,
+      dailyLimit: result.decision.dailyLimit,
+      remainingTurns: result.decision.remainingTurns,
+      upgradeRequired: result.decision.upgradeRequired,
+    }
+  },
+})
+
+/**
+ * Authoritative Studio multimodal/audio capability entitlement check
+ * (`audio_overviews`, `oral_defense_packs`, `managed_frontier_reasoning`).
+ */
+export const evaluateStudioCapabilityEntitlement = query({
+  args: {
+    capability: m3BillingStudioCapabilityValidator,
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM3BillingEnabled()) return billingDisabledResponse()
+    await requireLearnV2QueryAccess(ctx)
+    const owner = await assertNonTombstonedBillingOwner(ctx)
+    const result = await evaluateAuthoritativeStudioCapabilityInTx(ctx, owner._id, args.capability)
+    if (!result.enforced) return billingDisabledResponse()
+
+    return {
+      enabled: true as const,
+      policyVersion: M3_BILLING_POLICY_VERSION,
+      capability: args.capability,
+      effectiveTier: result.entitlement.effectiveTier,
+      isPaidActive: result.entitlement.isPaidActive,
+      allowed: result.decision.allowed,
+      reason: result.decision.reason,
+      requiredTier: result.decision.requiredTier,
+      upgradeRequired: !result.decision.allowed,
     }
   },
 })

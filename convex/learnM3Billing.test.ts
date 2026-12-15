@@ -5,6 +5,7 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { handleM3BillingBridgeHttpRequest } from './lib/learnM3BillingBridge'
 import schema from './schema'
+import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
 import {
   M3_BILLING_POLICY_VERSION,
   type M3BillingNormalizedWebhookEvent,
@@ -224,6 +225,10 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
 
     expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toEqual(disabledExpected)
     expect(await asA.query(api.learnM3Billing.resolveAuthenticatedBillingActor, {})).toEqual(disabledExpected)
+    expect(await asA.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})).toEqual(disabledExpected)
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'audio_overviews',
+    })).toEqual(disabledExpected)
     expect(await t.query(internal.learnM3Billing.internalGetBillingCustomerForCheckout, {
       userId,
       provider: 'stripe',
@@ -1344,6 +1349,500 @@ describe('convex/learnM3Billing & POST /learn-m3/billing/bridge', () => {
         isPaidActive: false,
         reason: 'period_expired',
       },
+    })
+  })
+
+  test('enforces authoritative active-subject quota on createLearningVoid (Free 2 -> Pro 64 -> Revoked 2) and stays inert when billing is off', async () => {
+    const t = convexTest(schema, modules)
+    const userId = await seedUser(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    const folderId = await t.run(async ctx =>
+      await ctx.db.insert('folders', {
+        userId: OWNER_A.tokenIdentifier,
+        name: 'Quota Test Folder',
+        documentCount: 0,
+        updatedAt: BASE_TIME,
+      }),
+    )
+
+    // 1. Free Explorer allows 2 active subjects via real registered createLearningVoid
+    const v1 = await asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'Subject 1',
+      idempotencyKey: 'billing-quota-v1',
+    })
+    const v2 = await asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'Subject 2',
+      idempotencyKey: 'billing-quota-v2',
+    })
+    expect(v1._id).toBeTruthy()
+    expect(v2._id).toBeTruthy()
+
+    // 2. 3rd active subject on Free Explorer fails closed (tier_subject_limit_reached)
+    await expect(
+      asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+        folderId,
+        title: 'Subject 3 Blocked On Free',
+        idempotencyKey: 'billing-quota-v3-blocked',
+      }),
+    ).rejects.toThrow(/tier_subject_limit_reached/i)
+
+    // 3. Billing OFF short-circuits with zero enforcement so 3rd active subject succeeds cleanly
+    billingTestFlags.hasAny = false
+    billingTestFlags.billingVault = false
+    const v3Off = await asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'Subject 3 While Billing Off',
+      idempotencyKey: 'billing-quota-v3-off',
+    })
+    expect(v3Off._id).toBeTruthy()
+
+    // Re-enable billing: Free learner now has 3 active subjects -> 4th fails closed until upgraded to Harness Pro
+    billingTestFlags.hasAny = true
+    billingTestFlags.billingVault = true
+    await expect(
+      asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+        folderId,
+        title: 'Subject 4 Blocked On Free',
+        idempotencyKey: 'billing-quota-v4-blocked',
+      }),
+    ).rejects.toThrow(/tier_subject_limit_reached/i)
+
+    // 4. Active Harness Pro webhook unlocks creating additional active subjects (up to 64)
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_quota_void_001',
+    })
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'd'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_quota_pro_001',
+        customerRef: 'cus_quota_void_001',
+        subscriptionRef: 'sub_quota_void_001',
+        planTier: 'harness_pro',
+        subscriptionStatus: 'active',
+        occurredAt: BASE_TIME + 1_000,
+      }),
+    })
+    const v4Pro = await asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'Subject 4 On Harness Pro',
+      idempotencyKey: 'billing-quota-v4-pro',
+    })
+    expect(v4Pro._id).toBeTruthy()
+
+    // 5. Immediate chargeback revocation drops learner back to Free ceiling immediately
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: 'e'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_quota_chargeback_001',
+        eventType: 'charge.disputed',
+        customerRef: 'cus_quota_void_001',
+        subscriptionRef: 'sub_quota_void_001',
+        chargeRef: 'ch_quota_cb_001',
+        subscriptionStatus: 'chargeback_revoked',
+        revokedImmediately: true,
+        occurredAt: BASE_TIME + 2_000,
+      }),
+    })
+    await expect(
+      asA.mutation(api.learnV2Lifecycle.createLearningVoid, {
+        folderId,
+        title: 'Subject 5 Blocked After Revocation',
+        idempotencyKey: 'billing-quota-v5-revoked',
+      }),
+    ).rejects.toThrow(/tier_subject_limit_reached/i)
+  })
+
+  test('governs Studio multimodal/audio capabilities across free -> harness_pro -> studio -> grace -> expired -> revoked transitions', async () => {
+    const t = convexTest(schema, modules)
+    const userId = await seedUser(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    // 1. Free default denied for all Studio capabilities
+    for (const capability of ['audio_overviews', 'oral_defense_packs', 'managed_frontier_reasoning'] as const) {
+      expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, { capability })).toMatchObject({
+        enabled: true,
+        capability,
+        effectiveTier: 'free',
+        isPaidActive: false,
+        allowed: false,
+        reason: 'studio_tier_required',
+        requiredTier: 'studio',
+        upgradeRequired: true,
+      })
+    }
+
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_studio_cap_001',
+    })
+
+    // 2. Active Harness Pro still denied for Studio capabilities
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '1'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_studio_cap_pro',
+        customerRef: 'cus_studio_cap_001',
+        subscriptionRef: 'sub_studio_cap_001',
+        planTier: 'harness_pro',
+        subscriptionStatus: 'active',
+        occurredAt: BASE_TIME + 1_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'audio_overviews',
+    })).toMatchObject({
+      enabled: true,
+      effectiveTier: 'harness_pro',
+      isPaidActive: true,
+      allowed: false,
+      reason: 'studio_tier_required',
+      upgradeRequired: true,
+    })
+
+    // 3. Active Studio allows all Studio capabilities
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '2'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_studio_cap_active',
+        eventType: 'subscription.updated',
+        customerRef: 'cus_studio_cap_001',
+        subscriptionRef: 'sub_studio_cap_001',
+        planTier: 'studio',
+        subscriptionStatus: 'active',
+        currentPeriodEndAt: PERIOD_END_30D,
+        occurredAt: BASE_TIME + 2_000,
+      }),
+    })
+    for (const capability of ['audio_overviews', 'oral_defense_packs', 'managed_frontier_reasoning'] as const) {
+      expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, { capability })).toMatchObject({
+        enabled: true,
+        capability,
+        effectiveTier: 'studio',
+        isPaidActive: true,
+        allowed: true,
+        reason: 'capability_allowed',
+        requiredTier: null,
+        upgradeRequired: false,
+      })
+    }
+
+    // 4. Canceled at period end stays allowed during grace period, then denies immediately at PERIOD_END_30D
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '3'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_studio_cap_cancel_grace',
+        eventType: 'subscription.updated',
+        customerRef: 'cus_studio_cap_001',
+        subscriptionRef: 'sub_studio_cap_001',
+        planTier: 'studio',
+        subscriptionStatus: 'canceled_at_period_end',
+        cancelAtPeriodEnd: true,
+        currentPeriodEndAt: PERIOD_END_30D,
+        occurredAt: BASE_TIME + 3_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'audio_overviews',
+    })).toMatchObject({
+      effectiveTier: 'studio',
+      allowed: true,
+      reason: 'capability_allowed',
+    })
+
+    vi.setSystemTime(PERIOD_END_30D)
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'audio_overviews',
+    })).toMatchObject({
+      effectiveTier: 'free',
+      isPaidActive: false,
+      allowed: false,
+      reason: 'studio_tier_required',
+      upgradeRequired: true,
+    })
+
+    // 5. Re-activated Studio then immediately revoked via refund denies immediately even before period end
+    vi.setSystemTime(BASE_TIME + 4_000)
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '4'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_studio_cap_reactivated',
+        eventType: 'subscription.updated',
+        customerRef: 'cus_studio_cap_001',
+        subscriptionRef: 'sub_studio_cap_001',
+        planTier: 'studio',
+        subscriptionStatus: 'active',
+        cancelAtPeriodEnd: false,
+        currentPeriodEndAt: PERIOD_END_60D,
+        occurredAt: BASE_TIME + 4_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'oral_defense_packs',
+    })).toMatchObject({ allowed: true, effectiveTier: 'studio' })
+
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '5'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_studio_cap_refunded',
+        eventType: 'charge.refunded',
+        customerRef: 'cus_studio_cap_001',
+        subscriptionRef: 'sub_studio_cap_001',
+        chargeRef: 'ch_studio_refund_001',
+        planTier: 'studio',
+        subscriptionStatus: 'refunded',
+        revokedImmediately: true,
+        refundScope: 'full',
+        occurredAt: BASE_TIME + 5_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.evaluateStudioCapabilityEntitlement, {
+      capability: 'oral_defense_packs',
+    })).toMatchObject({
+      effectiveTier: 'free',
+      isPaidActive: false,
+      allowed: false,
+      reason: 'studio_tier_required',
+    })
+  })
+
+  test('computes daily hosted tutor turn quota via getHostedTutorQuotaStatus across Free (25) -> Pro (150) -> Studio (300) -> Revoked (25)', async () => {
+    const t = convexTest(schema, modules)
+    const userId = await seedUser(t, OWNER_A)
+    const asA = t.withIdentity(OWNER_A)
+
+    // Seed 25 hosted tutor turns today + 2 fresh_independent_problem resets (must not consume hosted quota) + 5 yesterday turns
+    await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', {
+        userId: OWNER_A.tokenIdentifier,
+        name: 'Tutor Quota Folder',
+        documentCount: 0,
+        updatedAt: BASE_TIME,
+      })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: OWNER_A.tokenIdentifier,
+        folderId,
+        title: 'Tutor Quota Subject',
+        status: 'active',
+        revision: 1,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId,
+        revision: 1,
+        createdAt: BASE_TIME,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: OWNER_A.tokenIdentifier,
+        blueprintId,
+        learningVoidId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A.tokenIdentifier,
+        blueprintRevisionId,
+        order: 1,
+        title: 'Quota Objective',
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId,
+        revision: 1,
+        createdAt: BASE_TIME,
+      })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER_A.tokenIdentifier,
+        studyPlanId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'active',
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER_A.tokenIdentifier,
+        studyPlanRevisionId,
+        primaryObjectiveId: objectiveId,
+        placementKind: 'learning',
+        status: 'in_progress',
+        scheduledStartAt: BASE_TIME,
+        scheduledEndAt: BASE_TIME + 25 * 60_000,
+        timezone: 'UTC',
+        offsetMinutes: 0,
+        effectiveDurationMinutes: 25,
+        revision: 1,
+      })
+
+      const yesterdayMs = BASE_TIME - 24 * 60 * 60 * 1000
+      for (let i = 0; i < 5; i++) {
+        await ctx.db.insert('learnSessionTutorTurns', {
+          storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          studySessionId,
+          learningVoidId,
+          objectiveId,
+          stepKey: 'step-1',
+          attemptCycle: 1,
+          turnSequence: i + 1,
+          action: 'explain_simpler',
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T2',
+          provenanceLabel: 'not source-checked',
+          t2TeachingUse: 'analogy',
+          awardsMastery: false,
+          tutorResponse: 'Yesterday turn',
+          citedSourceSnapshotIds: [],
+          pinnedSourceSnapshotIds: [],
+          createdAt: yesterdayMs + i * 1_000,
+        })
+      }
+
+      for (let i = 0; i < 25; i++) {
+        await ctx.db.insert('learnSessionTutorTurns', {
+          storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          studySessionId,
+          learningVoidId,
+          objectiveId,
+          stepKey: 'step-1',
+          attemptCycle: 1,
+          turnSequence: 10 + i,
+          action: 'explain_simpler',
+          currentHintTierAfter: 0,
+          assistedAttemptContaminated: false,
+          provenanceTier: 'T2',
+          provenanceLabel: 'not source-checked',
+          t2TeachingUse: 'analogy',
+          awardsMastery: false,
+          tutorResponse: `Hosted turn ${i + 1}`,
+          citedSourceSnapshotIds: [],
+          pinnedSourceSnapshotIds: [],
+          createdAt: BASE_TIME - 60_000 + i * 1_000,
+        })
+      }
+
+      await ctx.db.insert('learnSessionTutorTurns', {
+        storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        studySessionId,
+        learningVoidId,
+        objectiveId,
+        stepKey: 'step-1',
+        attemptCycle: 2,
+        turnSequence: 40,
+        action: 'fresh_independent_problem',
+        currentHintTierAfter: 0,
+        assistedAttemptContaminated: false,
+        provenanceTier: 'T2',
+        provenanceLabel: 'not source-checked',
+        t2TeachingUse: 'practice_prompt',
+        awardsMastery: false,
+        tutorResponse: 'Fresh cycle reset',
+        citedSourceSnapshotIds: [],
+        pinnedSourceSnapshotIds: [],
+        createdAt: BASE_TIME - 5_000,
+      })
+    })
+
+    // Free Explorer capped at 25/25
+    expect(await asA.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})).toMatchObject({
+      enabled: true,
+      effectiveTier: 'free',
+      allowed: false,
+      reason: 'daily_tutor_turn_limit_reached',
+      turnsUsedToday: 25,
+      dailyLimit: 25,
+      remainingTurns: 0,
+      upgradeRequired: true,
+    })
+
+    // Upgrade to Harness Pro -> 25/150 allowed
+    await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+      userId,
+      provider: 'stripe',
+      providerCustomerId: 'cus_tutor_quota_001',
+    })
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '6'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_tutor_quota_pro',
+        customerRef: 'cus_tutor_quota_001',
+        subscriptionRef: 'sub_tutor_quota_001',
+        planTier: 'harness_pro',
+        subscriptionStatus: 'active',
+        occurredAt: BASE_TIME + 1_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})).toMatchObject({
+      enabled: true,
+      effectiveTier: 'harness_pro',
+      allowed: true,
+      reason: 'within_quota',
+      turnsUsedToday: 25,
+      dailyLimit: 150,
+      remainingTurns: 125,
+      upgradeRequired: false,
+    })
+
+    // Upgrade to Studio -> 25/300 allowed
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '7'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_tutor_quota_studio',
+        eventType: 'subscription.updated',
+        customerRef: 'cus_tutor_quota_001',
+        subscriptionRef: 'sub_tutor_quota_001',
+        planTier: 'studio',
+        subscriptionStatus: 'active',
+        occurredAt: BASE_TIME + 2_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})).toMatchObject({
+      effectiveTier: 'studio',
+      allowed: true,
+      turnsUsedToday: 25,
+      dailyLimit: 300,
+      remainingTurns: 275,
+    })
+
+    // Immediate revocation -> immediately drops back to Free 25/25 denied
+    await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+      payloadDigest: '8'.repeat(64),
+      event: makeNormalizedEvent({
+        eventId: 'evt_tutor_quota_revoked',
+        eventType: 'charge.refunded',
+        customerRef: 'cus_tutor_quota_001',
+        subscriptionRef: 'sub_tutor_quota_001',
+        chargeRef: 'ch_tutor_ref_001',
+        planTier: 'studio',
+        subscriptionStatus: 'refunded',
+        revokedImmediately: true,
+        refundScope: 'full',
+        occurredAt: BASE_TIME + 3_000,
+      }),
+    })
+    expect(await asA.query(api.learnM3Billing.getHostedTutorQuotaStatus, {})).toMatchObject({
+      effectiveTier: 'free',
+      allowed: false,
+      reason: 'daily_tutor_turn_limit_reached',
+      turnsUsedToday: 25,
+      dailyLimit: 25,
+      remainingTurns: 0,
+      upgradeRequired: true,
     })
   })
 })

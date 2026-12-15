@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { describe, expect, test } from 'vitest'
 import {
   HAS_M3_HARNESS_CAPABILITIES,
+  HAS_M3_STARTER_TRACK_CAPABILITIES,
   LEARN_M3_DATA_EXPORT_EXCLUDED_COLLECTIONS,
   LEARN_M3_HARNESS_CAPABILITIES,
   LEARN_M3_HARNESS_CLEANUP_BATCH_SIZE,
@@ -12,11 +13,14 @@ import {
   LEARN_M3_HARNESS_OWNER_COLLECTIONS,
   LEARN_M3_HARNESS_POLICY_VERSION,
   LEARN_M3_HARNESS_STORAGE_VERSION,
+  LEARN_M3_STARTER_TRACK_CAPABILITIES,
+  LEARN_M3_STARTER_TRACK_POLICY_VERSION,
   isLearnM3ByokVaultEnabled,
   isLearnM3HarnessCollection,
   isLearnM3HarnessEnabled,
   isLearnM3HarnessOwnerCollection,
   isLearnM3RemoteMcpEnabled,
+  isLearnM3StarterTrackEnrollmentEnabled,
 } from './learn-m3-capabilities'
 import { PERSONAL_EXPORT_COLLECTIONS } from '../convex/lib/learnV2PersonalExportCollections'
 
@@ -33,6 +37,14 @@ describe('shared/learn-m3-capabilities (default-off parity lock)', () => {
     expect(isLearnM3HarnessEnabled()).toBe(false)
     expect(isLearnM3RemoteMcpEnabled()).toBe(false)
     expect(isLearnM3ByokVaultEnabled()).toBe(false)
+
+    expect(Object.isFrozen(LEARN_M3_STARTER_TRACK_CAPABILITIES)).toBe(true)
+    expect(LEARN_M3_STARTER_TRACK_CAPABILITIES).toEqual({
+      starterTrackEnrollment: false,
+    })
+    expect(HAS_M3_STARTER_TRACK_CAPABILITIES).toBe(false)
+    expect(LEARN_M3_STARTER_TRACK_POLICY_VERSION).toBe('learn-v2.m3-starter-tracks.v1')
+    expect(isLearnM3StarterTrackEnrollmentEnabled()).toBe(false)
   })
 
   test('pins storage/policy versions, cleanup batch size, and additive collection inventories', () => {
@@ -69,6 +81,8 @@ describe('shared/learn-m3-capabilities (default-off parity lock)', () => {
     expect(originalSource).toMatch(/remoteMcp:\s*false/u)
     expect(originalSource).toMatch(/byokVault:\s*false/u)
     expect(originalSource).toMatch(/export const HAS_M3_HARNESS_CAPABILITIES\s*=\s*false/u)
+    expect(originalSource).toMatch(/starterTrackEnrollment:\s*false/u)
+    expect(originalSource).toMatch(/export const HAS_M3_STARTER_TRACK_CAPABILITIES\s*=\s*false/u)
 
     const evaluateProductionPredicates = (flags: {
       hasAny: boolean

@@ -20,6 +20,8 @@ import {
   isLearnM3RemoteMcpEnabled,
   LEARN_M3_HARNESS_POLICY_VERSION,
 } from '../shared/learn-m3-capabilities'
+import { isLearnM3BillingEnabled } from '../shared/learn-m3-billing-capabilities'
+import { evaluateAuthoritativeHarnessLaneInTx } from './learnM3Billing'
 import {
   areScopesSubset,
   assertValidSigningSecret,
@@ -558,6 +560,20 @@ export const getHarnessOAuthConsentContext = query({
       }
     }
 
+    if (isLearnM3BillingEnabled()) {
+      const lane = laneForClientProfile(client.profile)
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, lane)
+      if (!laneCheck.allowed) {
+        return {
+          enabled: true as const,
+          valid: false as const,
+          policyVersion: M3_OAUTH_POLICY_VERSION,
+          error: 'access_denied' as const,
+          errorDescription: 'Harness Pro or Studio subscription is required for Remote MCP access',
+        }
+      }
+    }
+
     const consentOwnerDigest = await computeHarnessOAuthConsentOwnerDigest(owner._id)
 
     return {
@@ -662,6 +678,16 @@ export const createHarnessOAuthAuthorization = mutation({
     }
     if (!areScopesSubset(parsedScopes.scopes, client.allowedScopes)) {
       throw new M3HarnessAuthorityError('invalid_input', 'Requested scopes exceed client allowed scopes')
+    }
+    if (isLearnM3BillingEnabled()) {
+      const lane = laneForClientProfile(client.profile)
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, lane)
+      if (!laneCheck.allowed) {
+        throw new M3HarnessAuthorityError(
+          'resource_access_denied',
+          'Harness Pro or Studio subscription is required for Remote MCP access',
+        )
+      }
     }
 
     const stateDigest = await computeKeyedPurposeDigest(hmacKey, M3_OAUTH_DIGEST_PURPOSES.state, trimmedState)
@@ -1152,6 +1178,18 @@ export const internalExchangeAuthorizationCode = internalMutation({
         errorDescription: 'Learn V2 access denied',
       }
     }
+    if (isLearnM3BillingEnabled()) {
+      const lane = laneForClientProfile(client.profile)
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, lane, now)
+      if (!laneCheck.allowed) {
+        await ctx.db.patch(tx._id, { status: 'cancelled', consumedAt: now })
+        return {
+          ok: false as const,
+          error: 'access_denied' as const,
+          errorDescription: 'Harness Pro or Studio subscription is required for Remote MCP access',
+        }
+      }
+    }
 
     // Prune stale tokens before deciding which grants still occupy a slot.
     const { ownerGrants, remainingTokens } = await pruneOwnerStaleOAuthTokens(ctx, owner._id, now, {
@@ -1412,6 +1450,17 @@ export const internalRotateRefreshToken = internalMutation({
         error: 'access_denied' as const,
         errorDescription: 'Learn V2 access denied',
         familyRevoked: false as const,
+      }
+    }
+    if (isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, grant.lane, now)
+      if (!laneCheck.allowed) {
+        return {
+          ok: false as const,
+          error: 'access_denied' as const,
+          errorDescription: 'Harness Pro or Studio subscription is required for Remote MCP access',
+          familyRevoked: false as const,
+        }
       }
     }
 
@@ -1726,6 +1775,17 @@ export const internalVerifyBearerAccessToken = internalQuery({
         code: 'access_denied' as const,
         httpStatus: 403 as const,
         error: 'Learn V2 access denied',
+      }
+    }
+    if (isLearnM3BillingEnabled()) {
+      const laneCheck = await evaluateAuthoritativeHarnessLaneInTx(ctx, owner._id, grant.lane, now)
+      if (!laneCheck.allowed) {
+        return {
+          ok: false as const,
+          code: 'access_denied' as const,
+          httpStatus: 403 as const,
+          error: 'Harness Pro or Studio subscription is required for Remote MCP access',
+        }
       }
     }
 

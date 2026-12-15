@@ -337,6 +337,15 @@ export async function tryExecuteByokTutorCompletion(
     return { usedByok: false, fallbackReason: 'lane_not_byok' }
   }
 
+  if (bridgeResult.data.reason === 'entitlement_required') {
+    return handleByokFailure(
+      livePrefs.fallbackToOpenWeight,
+      'credential_unavailable',
+      403,
+      'Harness Pro or Studio subscription is required for the BYOK lane',
+    )
+  }
+
   if (!bridgeResult.data.eligible || !bridgeResult.data.envelope) {
     return handleByokFailure(
       livePrefs.fallbackToOpenWeight,

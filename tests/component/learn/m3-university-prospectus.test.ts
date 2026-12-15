@@ -60,11 +60,61 @@ const catalogQueryState = {
   error: ref<unknown>(null),
 }
 
+const billingQueryState = {
+  data: ref<unknown>(null),
+  pending: ref(false),
+  error: ref<unknown>(null),
+}
+
+const billingFlags = vi.hoisted(() => ({
+  enabled: false,
+}))
+
+vi.mock('~~/shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~~/shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return billingFlags.enabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: billingFlags.enabled,
+        stripeCheckout: billingFlags.enabled,
+        stripeWebhooks: billingFlags.enabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => billingFlags.enabled,
+    isLearnM3StripeCheckoutEnabled: () => billingFlags.enabled,
+    isLearnM3StripeWebhooksEnabled: () => billingFlags.enabled,
+  }
+})
+
+const enrollStarterTrackSpy = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
+  enabled: true,
+  enrolled: true,
+  idempotentReplay: false,
+  slug: 'linear-algebra',
+  title: 'Linear Algebra for Engineers & ML',
+  learningVoidId: 'void_starter_1',
+  route: '/app/learn/void_starter_1?section=map',
+}))
+
 mockNuxtImport('useUserSession', () => () => authState)
 mockNuxtImport('useLearnV2Access', () => () => learnAccessState)
 mockNuxtImport('useFolders', () => () => ({ allFolders: createFoldersState }))
-mockNuxtImport('useConvexQuery', () => () => catalogQueryState)
-mockNuxtImport('useConvexMutation', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
+mockNuxtImport('useConvexQuery', () => (queryRef: unknown) => {
+  const refStr = typeof queryRef === 'string'
+    ? queryRef
+    : JSON.stringify(queryRef ?? '')
+  if (refStr.includes('getEffectiveBillingEntitlement')) {
+    return billingQueryState
+  }
+  return catalogQueryState
+})
+mockNuxtImport('useConvexMutation', () => () => ({
+  error: ref(null),
+  isLoading: ref(false),
+  mutate: enrollStarterTrackSpy,
+}))
 mockNuxtImport('useConvexAction', () => () => ({ error: ref(null), isLoading: ref(false), mutate: vi.fn() }))
 mockNuxtImport('useLearnV2Journey', () => () => ({
   allowed: createAllowedState,
@@ -107,6 +157,20 @@ describe('M3-C Personal University Prospectus UI', () => {
     }
     catalogQueryState.pending.value = false
     catalogQueryState.error.value = null
+    billingFlags.enabled = false
+    billingQueryState.data.value = null
+    billingQueryState.pending.value = false
+    billingQueryState.error.value = null
+    enrollStarterTrackSpy.mockClear()
+    enrollStarterTrackSpy.mockResolvedValue({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: false,
+      slug: 'linear-algebra',
+      title: 'Linear Algebra for Engineers & ML',
+      learningVoidId: 'void_starter_1',
+      route: '/app/learn/void_starter_1?section=map',
+    })
   })
 
   afterEach(() => {
@@ -334,7 +398,12 @@ describe('M3-C Personal University Prospectus UI', () => {
     expect(guestWrapper.emitted('navigate')?.[1]).toEqual([{ path: '/login' }])
 
     await guestWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
-    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{ path: '/login' }])
+    expect(guestWrapper.emitted('navigate')?.[2]).toEqual([{
+      path: '/login',
+      query: {
+        redirect: '/app/learn/create?track=linear-algebra',
+      },
+    }])
 
     await guestWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
     expect(guestWrapper.emitted('navigate')?.[3]).toEqual([{ path: '/login' }])
@@ -367,13 +436,13 @@ describe('M3-C Personal University Prospectus UI', () => {
       },
     ])
 
-    // Signed-in starter track CTA forwards topic cleanly without dead track param
+    // Signed-in starter track CTA forwards the authoritative ?track=<slug> param
     await signedInWrapper.get('[data-testid="dossier-start-track-btn"]').trigger('click')
     expect(signedInWrapper.emitted('navigate')?.[1]).toEqual([
       {
         path: '/app/learn/create',
         query: {
-          topic: 'Linear Algebra for Engineers & ML',
+          track: 'linear-algebra',
         },
       },
     ])
@@ -791,5 +860,249 @@ describe('M3-C Personal University Prospectus UI', () => {
     })
     expect(absentWrapper.get('[data-testid="outcome-canvas-stub"]').text()).toBe('')
     absentWrapper.unmount()
+  })
+
+  it('wires billing-enabled reactive tier rendering, checkout POST + error recovery, billing portal POST, and revocation fallback to Explorer (B2)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const redirectSpy = vi.fn()
+
+    // 1. Default-off mode: clicking paid CTA shows calm rollout notice and NEVER calls checkout/portal fetch
+    const offWrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+        billingEnabled: false,
+        externalRedirect: redirectSpy,
+      },
+    })
+    await offWrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    await nextTick()
+    expect(offWrapper.find('[data-testid="pricing-checkout-notice"]').exists()).toBe(true)
+    expect(offWrapper.find('[data-testid="pricing-manage-billing-btn"]').exists()).toBe(false)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    offWrapper.unmount()
+
+    // 2. Enabled mode on Free Explorer: checkingBilling disables paid CTAs cleanly
+    const wrapper = await mountSuspended(UniversityProspectusShell, {
+      props: {
+        isSignedIn: true,
+        checkingAccess: false,
+        learnerLabel: 'M. Okafor',
+        serverTracks: CLEAN_SERVER_TRACKS,
+        withdrawalAuthorityStatus: 'resolved',
+        billingEnabled: true,
+        checkingBilling: true,
+        billingEntitlement: {
+          effectiveTier: 'free',
+          isPaidActive: false,
+          hasBillingProfile: false,
+          billingInterval: null,
+          cancelAtPeriodEnd: false,
+          currentPeriodEndMs: null,
+        },
+        externalRedirect: redirectSpy,
+      },
+    })
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 3. Enabled mode settled on Free Explorer: checkout POST redirects to verified Stripe Checkout URL
+    await wrapper.setProps({ checkingBilling: false })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Explorer')
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        enabled: true,
+        checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_live_pro_monthly',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    await wrapper.get('[data-testid="pricing-cta-harness_pro"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(redirectSpy).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/cs_live_pro_monthly')
+    })
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/learn/m3/billing/checkout',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+      }),
+    )
+    const sentBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? '{}')) as Record<string, unknown>
+    expect(sentBody).toMatchObject({ planTier: 'harness_pro', billingInterval: 'monthly' })
+
+    // 4. Recoverable checkout error renders alert banner cleanly and can be dismissed
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: 'Stripe temporarily unavailable' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await wrapper.get('[data-testid="pricing-cta-studio"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="pricing-billing-error"]').exists()).toBe(true)
+    })
+    expect(wrapper.get('[data-testid="pricing-billing-error"]').text()).toContain('Stripe temporarily unavailable')
+    await wrapper.get('[data-testid="billing-error-dismiss"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="pricing-billing-error"]').exists()).toBe(false)
+
+    // 5. Active paid tier (Harness Pro): reactive header pill, active plan bar, and Manage billing portal POST
+    await wrapper.setProps({
+      billingEntitlement: {
+        effectiveTier: 'harness_pro',
+        isPaidActive: true,
+        hasBillingProfile: true,
+        billingInterval: 'annual',
+        cancelAtPeriodEnd: false,
+        currentPeriodEndMs: 1_900_000_000_000,
+      },
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Harness Pro')
+    expect(wrapper.get('[data-testid="pricing-active-plan-summary"]').text()).toContain('Current plan: Harness Pro')
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="pricing-cta-harness_pro"]').text()).toContain('Current plan · Harness Pro')
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        enabled: true,
+        portalUrl: 'https://billing.stripe.com/p/session/bps_test_portal_123',
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+    await wrapper.get('[data-testid="pricing-manage-billing-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(redirectSpy).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_test_portal_123')
+    })
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/learn/m3/billing/portal',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'same-origin',
+      }),
+    )
+
+    // 6. Subscription revocation / expiry reactively reverts badge to Explorer & restores upgrade CTAs
+    await wrapper.setProps({
+      billingEntitlement: {
+        effectiveTier: 'free',
+        isPaidActive: false,
+        hasBillingProfile: false,
+        billingInterval: null,
+        cancelAtPeriodEnd: false,
+        currentPeriodEndMs: null,
+      },
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="header-learner-pill"]').text()).toBe('M. Okafor · Explorer')
+    expect(wrapper.find('[data-testid="pricing-active-plan-bar"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="pricing-cta-harness_pro"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(wrapper.get('[data-testid="pricing-cta-harness_pro"]').text()).toContain('Upgrade to Harness Pro')
+    expect((wrapper.get('[data-testid="pricing-cta-studio"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    wrapper.unmount()
+    fetchSpy.mockRestore()
+  })
+
+  it('hydrates /app/learn/create?track=<slug> server-side, submits enrollInStarterTrack -> journey route, and handles withdrawal, quota, disabled, and invalid slug states (B4)', async () => {
+    authState.ready.value = true
+    authState.loggedIn.value = true
+    authState.user.value = { id: 'usr_1', name: 'Ada Lovelace' }
+    createAllowedState.value = true
+    createCheckingState.value = false
+
+    const OutcomeCanvasStub = {
+      name: 'LearnV2OutcomeCanvas',
+      props: ['draft'],
+      template: '<div data-testid="outcome-canvas-stub">{{ draft.outcome }}</div>',
+    }
+
+    // 1. Valid ?track=linear-algebra hydrates server track preview & enrolls directly into journey route
+    const wrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    const router = wrapper.vm.$router
+    const pushSpy = vi.spyOn(router, 'push').mockImplementation(routerPushSpy as never)
+
+    expect(wrapper.find('[data-testid="starter-track-enrollment-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="starter-track-title"]').text()).toBe('Linear Algebra for Engineers & ML')
+    expect(wrapper.find('[data-testid="starter-track-sources-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="starter-track-milestones-list"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(enrollStarterTrackSpy).toHaveBeenCalledWith(expect.objectContaining({
+        slug: 'linear-algebra',
+        idempotencyKey: expect.stringMatching(/^starter-track:linear-algebra:/u),
+      }))
+    })
+    expect(pushSpy).toHaveBeenCalledWith('/app/learn/void_starter_1?section=map')
+
+    // 2. Quota denial surfaces recoverable quota alert with upgrade CTA
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: true,
+      enrolled: false,
+      reason: 'tier_subject_limit_reached',
+      upgradeRequired: true,
+      message: 'Active subject limit reached (2/2) for your current plan.',
+    })
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="starter-track-quota-alert"]').exists()).toBe(true)
+    })
+    expect(wrapper.find('[data-testid="starter-track-quota-upgrade-link"]').exists()).toBe(true)
+
+    // 3. Disabled enrollment flag surfaces calm notice with custom subject fallback
+    enrollStarterTrackSpy.mockResolvedValueOnce({
+      enabled: false,
+      reason: 'm3_starter_track_enrollment_disabled',
+    })
+    await wrapper.get('[data-testid="starter-track-enroll-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="starter-track-disabled-notice"]').exists()).toBe(true)
+    })
+    pushSpy.mockRestore()
+    wrapper.unmount()
+
+    // 4. Withdrawn starter track fails closed on /app/learn/create?track=... with enroll button disabled
+    const linearTrack = FLAGSHIP_STARTER_TRACKS.find(track => track.slug === 'linear-algebra')!
+    catalogQueryState.data.value = {
+      tracks: buildServerProspectusTrackCatalog([linearTrack.sources[0]!.canonicalUrl]),
+      checkedAt: 1_800_000_002_000,
+    }
+    const withdrawnWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=linear-algebra',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(withdrawnWrapper.find('[data-testid="starter-track-withdrawal-alert"]').exists()).toBe(true)
+    expect((withdrawnWrapper.get('[data-testid="starter-track-enroll-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    withdrawnWrapper.unmount()
+
+    // 5. Invalid track slug renders calm invalid alert without querying
+    const invalidWrapper = await mountSuspended(LearnCreatePage, {
+      route: '/app/learn/create?track=INVALID_SLUG!!',
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: OutcomeCanvasStub,
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+    expect(invalidWrapper.find('[data-testid="starter-track-invalid-alert"]').exists()).toBe(true)
+    invalidWrapper.unmount()
   })
 })

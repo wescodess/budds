@@ -42,10 +42,14 @@ import {
   formatCatalogNumber,
   formatLearnerDisplayLabel,
   formatPriceDollars,
+  formatProspectusTierLabel,
   formatWeeklyCadence,
   getMaxAnnualSavingsDollars,
   getProspectusTrackBySlug,
+  isVerifiedStripeBillingRedirectUrl,
   normalizeProspectusTopic,
+  requestProspectusBillingPortalSession,
+  requestProspectusCheckoutSession,
 } from '~/utils/learn-m3-prospectus'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -60,6 +64,7 @@ function listClientProspectusSourceFiles(): string[] {
   return [
     resolve(REPO_ROOT, 'app/utils/learn-m3-prospectus.ts'),
     resolve(REPO_ROOT, 'app/pages/university.vue'),
+    resolve(REPO_ROOT, 'app/pages/app/learn/create.vue'),
     ...componentFiles,
   ]
 }
@@ -303,20 +308,43 @@ describe('learn-m3-prospectus client shell, server projection & bundle isolation
       query: { topic: exact160 },
     })
 
-    // Signed-out routes stay clean /login without rejected redirect or dropped params
+    // Signed-out starter track routes preserve the validated ?track=<slug> across /login
     expect(buildProspectusTopicRoute({
       isSignedIn: false,
       topic: 'Linear Algebra',
       trackSlug: 'linear-algebra',
     })).toEqual({
       path: '/login',
+      query: {
+        redirect: '/app/learn/create?track=linear-algebra',
+      },
     })
 
-    // Signed-in topic handoff sends only the live consumed topic param (drops dead track param)
+    // Signed-out generic topic routes stay clean /login without open redirect params
+    expect(buildProspectusTopicRoute({
+      isSignedIn: false,
+      topic: 'Linear Algebra',
+    })).toEqual({
+      path: '/login',
+    })
+
+    // Signed-in starter track handoff carries the validated ?track=<slug>
     expect(buildProspectusTopicRoute({
       isSignedIn: true,
       topic: 'Linear Algebra',
       trackSlug: 'linear-algebra',
+    })).toEqual({
+      path: '/app/learn/create',
+      query: {
+        track: 'linear-algebra',
+      },
+    })
+
+    // Malformed trackSlug falls back safely to topic / generic create flow
+    expect(buildProspectusTopicRoute({
+      isSignedIn: true,
+      topic: 'Linear Algebra',
+      trackSlug: 'BAD_SLUG/../../etc',
     })).toEqual({
       path: '/app/learn/create',
       query: {
@@ -327,7 +355,6 @@ describe('learn-m3-prospectus client shell, server projection & bundle isolation
     expect(buildProspectusTopicRoute({
       isSignedIn: true,
       topic: '   ',
-      trackSlug: 'linear-algebra',
     })).toEqual({
       path: '/app/learn/create',
     })
@@ -377,5 +404,51 @@ describe('learn-m3-prospectus client shell, server projection & bundle isolation
     expect(formatLearnerDisplayLabel({ name: '  Ada Lovelace  ' })).toBe('Ada Lovelace')
     expect(formatLearnerDisplayLabel({ name: '', email: 'ada@example.edu' })).toBe('ada@example.edu')
     expect(formatLearnerDisplayLabel(null)).toBe('Signed-in learner')
+    expect(formatProspectusTierLabel('free')).toBe('Explorer')
+    expect(formatProspectusTierLabel('harness_pro')).toBe('Harness Pro')
+    expect(formatProspectusTierLabel('studio')).toBe('Studio')
+  })
+
+  it('verifies reactive pricing tier labels, strict Stripe redirect URL validation, and checkout/portal fetch helpers', async () => {
+    const proTiers = buildProspectusPricingTiers('monthly', true, 'harness_pro')
+    expect(proTiers[0]!.isCurrentPlan).toBe(false)
+    expect(proTiers[0]!.requiresPortalChange).toBe(true)
+    expect(proTiers[1]!.isCurrentPlan).toBe(true)
+    expect(proTiers[1]!.signedInCtaLabel).toBe('Current plan · Harness Pro')
+    expect(proTiers[2]!.isCurrentPlan).toBe(false)
+    expect(proTiers[2]!.signedInCtaLabel).toBe('Upgrade to Studio')
+
+    const studioTiers = buildProspectusPricingTiers('annual', true, 'studio')
+    expect(studioTiers[1]!.requiresPortalChange).toBe(true)
+    expect(studioTiers[2]!.isCurrentPlan).toBe(true)
+    expect(studioTiers[2]!.signedInCtaLabel).toBe('Current plan · Studio')
+
+    expect(isVerifiedStripeBillingRedirectUrl('https://checkout.stripe.com/c/pay/cs_test_123', 'checkout')).toBe(true)
+    expect(isVerifiedStripeBillingRedirectUrl('https://billing.stripe.com/p/session/bps_test_123', 'portal')).toBe(true)
+    expect(isVerifiedStripeBillingRedirectUrl('https://billing.stripe.com/p/session/bps_test_123', 'checkout')).toBe(false)
+    expect(isVerifiedStripeBillingRedirectUrl('https://evil.example/checkout', 'checkout')).toBe(false)
+    expect(isVerifiedStripeBillingRedirectUrl('http://checkout.stripe.com/c/pay/cs_test_123', 'checkout')).toBe(false)
+
+    const checkoutOk = await requestProspectusCheckoutSession(
+      { planTier: 'harness_pro', billingInterval: 'monthly' },
+      (async () => new Response(JSON.stringify({ checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_1' }), { status: 200 })) as typeof fetch,
+    )
+    expect(checkoutOk).toEqual({ ok: true, redirectUrl: 'https://checkout.stripe.com/c/pay/cs_1' })
+
+    const checkoutEvil = await requestProspectusCheckoutSession(
+      { planTier: 'studio', billingInterval: 'annual' },
+      (async () => new Response(JSON.stringify({ checkoutUrl: 'https://evil.example/phish' }), { status: 200 })) as typeof fetch,
+    )
+    expect(checkoutEvil.ok).toBe(false)
+
+    const portalOk = await requestProspectusBillingPortalSession(
+      (async () => new Response(JSON.stringify({ portalUrl: 'https://billing.stripe.com/p/session/bps_1' }), { status: 200 })) as typeof fetch,
+    )
+    expect(portalOk).toEqual({ ok: true, redirectUrl: 'https://billing.stripe.com/p/session/bps_1' })
+
+    const portalErr = await requestProspectusBillingPortalSession(
+      (async () => new Response(JSON.stringify({ message: 'No active billing profile found' }), { status: 409 })) as typeof fetch,
+    )
+    expect(portalErr).toEqual({ ok: false, message: 'No active billing profile found' })
   })
 })

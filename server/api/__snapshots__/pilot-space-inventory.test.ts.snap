@@ -493,7 +493,9 @@ learnM2Tutor
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
 learnM3Billing
+  evaluateStudioCapabilityEntitlement [shared guard]
   getEffectiveBillingEntitlement [shared guard]
+  getHostedTutorQuotaStatus [shared guard]
   internalApplyNormalizedBillingWebhookEvent [shared guard]: event.eventId -> identifier or key
   internalDrainOwnerM3BillingBatch [shared guard]
   internalGetBillingCustomerForCheckout [shared guard]
@@ -546,6 +548,7 @@ learnM3OAuth
   revokeHarnessOAuthGrant [shared guard]: grantId -> identifier or key
 
 learnM3StarterTracks
+  enrollInStarterTrack [shared guard]: idempotencyKey -> identifier or key
   getPublicStarterTrackCatalog [shared guard]
 
 learnPhaseGDiscoveryAction

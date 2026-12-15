@@ -38,11 +38,30 @@ const m3Flags = vi.hoisted(() => ({
   harnessPreferences: false,
   remoteMcp: true,
   byokVault: false,
+  billingEnabled: false,
   actualHasM3: false,
   actualHarnessPreferences: false,
   actualRemoteMcp: false,
   actualByokVault: false,
 }))
+
+vi.mock('../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return m3Flags.billingEnabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: m3Flags.billingEnabled,
+        stripeCheckout: m3Flags.billingEnabled,
+        stripeWebhooks: m3Flags.billingEnabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => m3Flags.billingEnabled,
+    isLearnM3StripeCheckoutEnabled: () => m3Flags.billingEnabled,
+    isLearnM3StripeWebhooksEnabled: () => m3Flags.billingEnabled,
+  }
+})
 
 vi.mock('../shared/learn-m3-capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../shared/learn-m3-capabilities')>()
@@ -2132,5 +2151,177 @@ describe('M3 PR 2: Convex Remote OAuth 2.1/PKCE Issuer & Authenticated MCP Bridg
     const txAfterSuccess = await t.run(async ctx => await ctx.db.query('learnM3OAuthTransactions').collect())
     expect(txAfterSuccess).toHaveLength(1)
     expect(txAfterSuccess[0]!.userId).toBe(userAId)
+  })
+
+  test('enforces authoritative B2 harness lane entitlement on OAuth consent, authorization, exchange, refresh, and bearer verification with immediate revocation fail-closed (403)', async () => {
+    m3Flags.billingEnabled = true
+    try {
+      const t = convexTest(schema, modules)
+      const userAId = await seedOwner(t, USER_A)
+      const asA = t.withIdentity(USER_A)
+
+      const regClient = await t.mutation(internal.learnM3OAuth.internalRegisterOAuthClient, {
+        profile: 'claude',
+        displayName: 'Claude Remote MCP',
+        redirectUris: ['https://claude.ai/api/mcp/auth_callback'],
+        allowedScopes: ['budds.learn.read', 'budds.learn.write'],
+      })
+      if (!regClient.ok) throw new Error('Expected client registration to succeed')
+
+      const challenge = await computePkceS256Challenge(TEST_PKCE_VERIFIER_A)
+
+      // 1. Free Explorer fails closed on consent context & authorization creation
+      const freeConsent = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+        clientId: regClient.clientId,
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        requestedScopes: ['budds.learn.read'],
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      })
+      expect(freeConsent).toMatchObject({
+        enabled: true,
+        valid: false,
+        error: 'access_denied',
+      })
+
+      await expect(asA.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+        responseType: 'code',
+        clientId: regClient.clientId,
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        issuer: M3_OAUTH_CANONICAL_ISSUER,
+        codeChallenge: challenge,
+        codeChallengeMethod: 'S256',
+        state: 'billing-oauth-free-001',
+        requestedScopes: ['budds.learn.read'],
+        sessionBinding: 'session-billing-free',
+      })).rejects.toThrow(/Harness Pro or Studio subscription is required/i)
+
+      // 2. Grant active Harness Pro subscription -> consent, authorize, exchange, and bearer verify succeed
+      await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+        userId: userAId,
+        provider: 'stripe',
+        providerCustomerId: 'cus_oauth_b2_001',
+      })
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'a'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_oauth_b2_pro_active',
+          eventType: 'subscription.created',
+          occurredAt: BASE_TIME,
+          customerRef: 'cus_oauth_b2_001',
+          subscriptionRef: 'sub_oauth_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: null,
+          paymentIntentRef: null,
+          ownerUserRef: String(userAId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'active',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: false,
+          refundScope: 'none',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: null,
+        },
+      })
+
+      const proConsent = await asA.query(api.learnM3OAuth.getHarnessOAuthConsentContext, {
+        clientId: regClient.clientId,
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        requestedScopes: ['budds.learn.read'],
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+      })
+      expect(proConsent).toMatchObject({ enabled: true, valid: true })
+
+      const authRes = await asA.mutation(api.learnM3OAuth.createHarnessOAuthAuthorization, {
+        responseType: 'code',
+        clientId: regClient.clientId,
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        issuer: M3_OAUTH_CANONICAL_ISSUER,
+        codeChallenge: challenge,
+        codeChallengeMethod: 'S256',
+        state: 'billing-oauth-pro-001',
+        requestedScopes: ['budds.learn.read'],
+        sessionBinding: 'session-billing-pro',
+      })
+      if (!authRes.enabled) throw new Error('Expected auth to succeed')
+
+      const codeDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.authCode, authRes.authorizationCode)
+      const exchanged = await t.mutation(internal.learnM3OAuth.internalExchangeAuthorizationCode, {
+        codeDigest,
+        codeVerifier: TEST_PKCE_VERIFIER_A,
+        clientId: regClient.clientId,
+        redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        issuer: M3_OAUTH_CANONICAL_ISSUER,
+      })
+      if (!exchanged.ok) throw new Error('Expected code exchange to succeed')
+
+      const accessDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.accessToken, exchanged.accessToken)
+      const refreshDigest = await computeKeyedPurposeDigest(TEST_HMAC_KEY, M3_OAUTH_DIGEST_PURPOSES.refreshToken, exchanged.refreshToken)
+
+      const verifiedBeforeRevoke = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+        tokenDigest: accessDigest,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        requiredScopes: ['budds.learn.read'],
+      })
+      expect(verifiedBeforeRevoke).toMatchObject({ ok: true, ownerUserId: userAId, lane: 'remote_mcp' })
+
+      // 3. Immediate refund revocation -> live bearer verification AND refresh rotation fail closed with 403 / access_denied!
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'b'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_oauth_b2_pro_refunded',
+          eventType: 'charge.refunded',
+          occurredAt: BASE_TIME + 5_000,
+          customerRef: 'cus_oauth_b2_001',
+          subscriptionRef: 'sub_oauth_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: 'ch_oauth_b2_refund',
+          paymentIntentRef: null,
+          ownerUserRef: String(userAId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'refunded',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: true,
+          refundScope: 'full',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: 1000,
+        },
+      })
+
+      const verifiedAfterRevoke = await t.query(internal.learnM3OAuth.internalVerifyBearerAccessToken, {
+        tokenDigest: accessDigest,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        requiredScopes: ['budds.learn.read'],
+      })
+      expect(verifiedAfterRevoke).toMatchObject({
+        ok: false,
+        code: 'access_denied',
+        httpStatus: 403,
+      })
+
+      const refreshedAfterRevoke = await t.mutation(internal.learnM3OAuth.internalRotateRefreshToken, {
+        refreshTokenDigest: refreshDigest,
+        clientId: regClient.clientId,
+        resource: M3_OAUTH_CANONICAL_RESOURCE,
+        issuer: M3_OAUTH_CANONICAL_ISSUER,
+      })
+      expect(refreshedAfterRevoke).toMatchObject({
+        ok: false,
+        error: 'access_denied',
+      })
+    }
+    finally {
+      m3Flags.billingEnabled = false
+    }
   })
 })

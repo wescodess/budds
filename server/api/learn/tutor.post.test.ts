@@ -8,7 +8,7 @@ import type { Id } from '../../../convex/_generated/dataModel'
 import schema from '../../../convex/schema'
 import { withdrawObservedPublicAccess } from '../../../convex/lib/learnPhaseGSourceAuthority'
 import { LEARN_DELAYED_DELIVERY_VERSION } from '../../../convex/lib/learnV2SessionStates'
-import { LEARN_M2_TUTOR_POLICY_VERSION } from '../../../shared/learn-m2-capabilities'
+import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION, LEARN_M2_TUTOR_POLICY_VERSION } from '../../../shared/learn-m2-capabilities'
 import { M2_TUTOR_RESPONSE_JSON_SCHEMA } from '../../../shared/learn-m2-tutor'
 import {
   BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
@@ -25,6 +25,7 @@ import { BYOK_OPENROUTER_CHAT_COMPLETIONS_URL } from '../../utils/learn-m3-byok-
 
 const m2Flags = vi.hoisted(() => ({ enabled: true }))
 const m3ByokFlags = vi.hoisted(() => ({ enabled: false }))
+const m3BillingFlags = vi.hoisted(() => ({ enabled: false }))
 const mocks = vi.hoisted(() => ({
   client: null as null | {
     query: (...args: unknown[]) => Promise<unknown>
@@ -70,6 +71,24 @@ vi.mock('../../../shared/learn-m3-capabilities', async (importOriginal) => {
       }
     },
     isLearnM3ByokVaultEnabled: () => m3ByokFlags.enabled,
+  }
+})
+
+vi.mock('../../../shared/learn-m3-billing-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../shared/learn-m3-billing-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M3_BILLING_CAPABILITIES() { return m3BillingFlags.enabled },
+    get LEARN_M3_BILLING_CAPABILITIES() {
+      return {
+        billingVault: m3BillingFlags.enabled,
+        stripeCheckout: m3BillingFlags.enabled,
+        stripeWebhooks: m3BillingFlags.enabled,
+      }
+    },
+    isLearnM3BillingEnabled: () => m3BillingFlags.enabled,
+    isLearnM3StripeCheckoutEnabled: () => m3BillingFlags.enabled,
+    isLearnM3StripeWebhooksEnabled: () => m3BillingFlags.enabled,
   }
 })
 
@@ -911,5 +930,259 @@ describe('POST /api/learn/tutor', () => {
       message: 'BYOK routing preferences are temporarily unavailable. Please retry shortly.',
     })
     expect(mocks.generateCompletion).not.toHaveBeenCalled()
+  })
+
+  test('M3 billing hosted tutor quota: blocks Free at 25 turns/day with 429 before generateCompletion, unlocks on Harness Pro (150), honors BYOK zero-hosted-quota, and enforces immediate revocation', async () => {
+    m3BillingFlags.enabled = true
+    m3ByokFlags.enabled = true
+    const originalFetch = globalThis.fetch
+
+    try {
+      const { t, owner, ids } = await seedApiFixture()
+      const ownerDoc = await t.run(async ctx =>
+        await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique(),
+      )
+      const ownerUserId = ownerDoc!._id
+
+      // Seed 25 hosted turns today (hitting Free Explorer daily cap)
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 25; i++) {
+          await ctx.db.insert('learnSessionTutorTurns', {
+            storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+            userId: OWNER.tokenIdentifier,
+            studySessionId: ids.studySessionId,
+            learningVoidId: ids.learningVoidId,
+            objectiveId: ids.objectiveId,
+            stepKey: 'step-1',
+            attemptCycle: 1,
+            turnSequence: i + 1,
+            action: 'explain_simpler',
+            currentHintTierAfter: 0,
+            assistedAttemptContaminated: false,
+            provenanceTier: 'T0',
+            provenanceLabel: 'verified source excerpt',
+            awardsMastery: false,
+            tutorResponse: `Seeded turn ${i + 1}`,
+            citedSourceSnapshotIds: [ids.folderSnapshotId],
+            pinnedSourceSnapshotIds: [ids.folderSnapshotId],
+            createdAt: BASE_TIME - 60_000 + i * 1_000,
+          })
+        }
+      })
+
+      mocks.client = {
+        query: vi.fn((ref: unknown, args: unknown) => owner.query(ref as never, args as never)),
+        mutation: vi.fn((ref: unknown, args: unknown) => owner.mutation(ref as never, args as never)),
+      }
+
+      // 1. Free learner at 25/25 gets 429 BEFORE generateCompletion is invoked
+      mocks.readBody.mockResolvedValueOnce({
+        studySessionId: String(ids.studySessionId),
+        action: 'explain_simpler',
+        learnerMessage: 'Can you simplify?',
+      })
+      await expect(tutorHandler(authedEvent())).rejects.toMatchObject({
+        statusCode: 429,
+        message: expect.stringMatching(/Daily hosted tutor turn limit reached/i),
+      })
+      expect(mocks.generateCompletion).not.toHaveBeenCalled()
+
+      // 2. Upgrade learner to active Harness Pro (150 hosted turns/day) -> hosted tutor turn succeeds!
+      await t.mutation(internal.learnM3Billing.internalRecordBillingCustomer, {
+        userId: ownerUserId,
+        provider: 'stripe',
+        providerCustomerId: 'cus_tutor_api_b2_001',
+      })
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'f'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_tutor_api_pro_active',
+          eventType: 'subscription.created',
+          occurredAt: BASE_TIME,
+          customerRef: 'cus_tutor_api_b2_001',
+          subscriptionRef: 'sub_tutor_api_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: null,
+          paymentIntentRef: null,
+          ownerUserRef: String(ownerUserId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'active',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: false,
+          refundScope: 'none',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: null,
+        },
+      })
+
+      mocks.readBody.mockResolvedValueOnce({
+        studySessionId: String(ids.studySessionId),
+        action: 'explain_simpler',
+        learnerMessage: 'Explain chain rule now that I am on Harness Pro.',
+      })
+      mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+        reply: 'Harness Pro hosted tutor explanation.',
+        provenanceTier: 'T0',
+        citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+      }))
+      const proRes = await tutorHandler(authedEvent()) as Record<string, unknown>
+      expect(proRes.enabled).toBe(true)
+      expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
+
+      // 3. Seed 125 more turns (reaching 151 > Harness Pro's 150 cap) + configure active BYOK key:
+      //    BYOK lane bypasses hosted tutor quota at $0 Budds LLM cost!
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 125; i++) {
+          await ctx.db.insert('learnSessionTutorTurns', {
+            storageVersion: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+            userId: OWNER.tokenIdentifier,
+            studySessionId: ids.studySessionId,
+            learningVoidId: ids.learningVoidId,
+            objectiveId: ids.objectiveId,
+            stepKey: 'step-1',
+            attemptCycle: 1,
+            turnSequence: 100 + i,
+            action: 'explain_simpler',
+            currentHintTierAfter: 0,
+            assistedAttemptContaminated: false,
+            provenanceTier: 'T0',
+            provenanceLabel: 'verified source excerpt',
+            awardsMastery: false,
+            tutorResponse: `Hosted filler ${i + 1}`,
+            citedSourceSnapshotIds: [ids.folderSnapshotId],
+            pinnedSourceSnapshotIds: [ids.folderSnapshotId],
+            createdAt: BASE_TIME - 30_000 + i * 100,
+          })
+        }
+      })
+
+      const convexSiteUrl = 'https://convex.tutor-b2-quota.invalid'
+      const masterKeyBytes = Uint8Array.from({ length: 32 }, (_, idx) => (55 + idx * 3) & 0xff)
+      const masterKeyHex = Array.from(masterKeyBytes, b => b.toString(16).padStart(2, '0')).join('')
+      const bridgeSecret = ['tutor', 'b2', 'byok', 'bridge', '0'.repeat(16)].join('_')
+      vi.stubEnv('BUDDS_M3_BYOK_BRIDGE_SECRET', bridgeSecret)
+      vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY', masterKeyHex)
+      vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY_VERSION', '1')
+      vi.stubGlobal('useRuntimeConfig', () => ({
+        convexSiteUrl,
+        public: { convex: { url: convexSiteUrl } },
+      }))
+
+      const keyring = createByokKeyring({ currentKeyVersion: 1, keys: { 1: masterKeyBytes } })
+      const keyId = generateByokKeyId('direct_api_key')
+      const syntheticByokKey = ['tutor', 'b2', 'or', 'q'.repeat(20), '9A1F'].join('-')
+      const sealed = await encryptByokSecret(
+        syntheticByokKey,
+        {
+          purpose: BYOK_CREDENTIAL_ENVELOPE_PURPOSE,
+          canonicalOwner: String(ownerUserId),
+          provider: 'openrouter',
+          keyId,
+        },
+        keyring,
+      )
+      await t.mutation(internal.learnM3Byok.internalUpsertEncryptedByokCredential, {
+        userId: ownerUserId,
+        keyId,
+        provider: 'openrouter',
+        connectionSource: 'direct_api_key',
+        envelopeVersion: sealed.envelopeVersion,
+        keyVersion: formatByokKeyVersion(sealed.keyVersion),
+        ciphertext: sealed.ciphertext,
+        nonce: sealed.nonce,
+        aadDigest: sealed.aadDigest,
+        maskedSuffix: formatMaskedCredentialSuffix(syntheticByokKey),
+        activateLane: true,
+        strictZeroDataRetention: false,
+        fallbackToOpenWeight: true,
+      })
+
+      let byokCalls = 0
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `${convexSiteUrl}${M3_BYOK_BRIDGE_PATH}`) {
+          return await t.fetch(M3_BYOK_BRIDGE_PATH, init)
+        }
+        if (url === BYOK_OPENROUTER_CHAT_COMPLETIONS_URL) {
+          byokCalls += 1
+          return Response.json({
+            id: 'or_byok_b2_quota_001',
+            model: 'anthropic/claude-sonnet-5.5',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  reply: 'BYOK zero-hosted-quota explanation.',
+                  provenanceTier: 'T0',
+                  t2TeachingUse: null,
+                  citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+                }),
+              },
+            }],
+            usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 },
+          })
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`)
+      }) as typeof fetch
+
+      mocks.readBody.mockResolvedValueOnce({
+        studySessionId: String(ids.studySessionId),
+        action: 'explain_simpler',
+        learnerMessage: 'BYOK turn beyond 150 hosted cap.',
+      })
+      const byokRes = await tutorHandler(authedEvent()) as Record<string, unknown>
+      expect(byokRes.enabled).toBe(true)
+      expect(byokCalls).toBe(1)
+      expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
+
+      // 4. Immediate refund revocation -> BYOK lane denied (`entitlement_required`), falls back to hosted Free 25 cap -> 429!
+      await t.mutation(internal.learnM3Billing.internalApplyNormalizedBillingWebhookEvent, {
+        payloadDigest: 'e'.repeat(64),
+        event: {
+          provider: 'stripe',
+          eventId: 'evt_tutor_api_pro_refunded',
+          eventType: 'charge.refunded',
+          occurredAt: BASE_TIME + 5_000,
+          customerRef: 'cus_tutor_api_b2_001',
+          subscriptionRef: 'sub_tutor_api_b2_001',
+          checkoutSessionRef: null,
+          chargeRef: 'ch_tutor_api_refund',
+          paymentIntentRef: null,
+          ownerUserRef: String(ownerUserId),
+          planTier: 'harness_pro',
+          billingInterval: 'monthly',
+          subscriptionStatus: 'refunded',
+          currentPeriodEndAt: BASE_TIME + 30 * 24 * 60 * 60 * 1000,
+          cancelAtPeriodEnd: false,
+          revokedImmediately: true,
+          refundScope: 'full',
+          currency: 'usd',
+          amountCents: 1000,
+          refundedAmountCents: 1000,
+        },
+      })
+
+      mocks.readBody.mockResolvedValueOnce({
+        studySessionId: String(ids.studySessionId),
+        action: 'explain_simpler',
+        learnerMessage: 'Turn after revocation must fail closed.',
+      })
+      await expect(tutorHandler(authedEvent())).rejects.toMatchObject({
+        statusCode: 429,
+        message: expect.stringMatching(/Daily hosted tutor turn limit reached/i),
+      })
+      expect(byokCalls).toBe(1)
+      expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      m3BillingFlags.enabled = false
+      m3ByokFlags.enabled = false
+      globalThis.fetch = originalFetch
+      vi.unstubAllEnvs()
+      vi.unstubAllGlobals()
+    }
   })
 })
