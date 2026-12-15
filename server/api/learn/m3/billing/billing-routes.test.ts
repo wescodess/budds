@@ -869,6 +869,37 @@ describe('Nitro M3 Stripe Billing Checkout, Portal & Webhook routes', () => {
       entitlement: { effectiveTier: 'studio', isPaidActive: true, reason: 'paid_active' },
     })
 
+    // 2b. Full refund for superseded charge `ch_sub_a` carrying conflicting
+    // `metadata.subscription_id: 'sub_assoc_B'` MUST NOT skip authoritative resolution
+    // and MUST fail closed with 409 + 0 Convex calls while preserving replacement sub_assoc_B!
+    const conflictingMetadataRefundPayload = JSON.stringify({
+      id: 'evt_assoc_refund_meta_conflict',
+      type: 'charge.refunded',
+      created: BASE_TIMESTAMP_SEC + 15,
+      data: {
+        object: {
+          id: 'ch_sub_a',
+          customer: 'cus_assoc_alice_001',
+          amount: 1000,
+          amount_refunded: 1000,
+          refunded: true,
+          currency: 'usd',
+          metadata: { subscription_id: 'sub_assoc_B' },
+        },
+      },
+    })
+    const metaConflictRes = await invokeRoute(stripeWebhookHandler, '/api/learn/m3/billing/webhooks/stripe', {
+      rawBody: conflictingMetadataRefundPayload,
+      skipBrowserHeaders: true,
+      headers: { 'stripe-signature': await signStripeWebhook(conflictingMetadataRefundPayload) },
+    })
+    expect(metaConflictRes.status).toBe(409)
+    expect(metaConflictRes.headers.get('cache-control')).toBe('no-store')
+    expect(bridgeCalls).toHaveLength(2)
+    expect(await asA.query(api.learnM3Billing.getEffectiveBillingEntitlement, {})).toMatchObject({
+      entitlement: { effectiveTier: 'studio', isPaidActive: true, reason: 'paid_active' },
+    })
+
     // 3. Unexpanded `charge.dispute.created` (`customer: null`, `subscription: null`, `charge: ch_disp_1`)
     // during transient Stripe lookup outage returns 503 with Cache-Control: no-store and 0 Convex bridge calls!
     const disputePayload = JSON.stringify({

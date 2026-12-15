@@ -11,7 +11,10 @@ import {
   readBoundedRawWebhookBytes,
   type BillingApplyWebhookBridgeResponse,
 } from '../../../../../utils/learn-m3-billing-bridge-client'
-import { sanitizeStripeDiagnosticText } from '../../../../../utils/learn-m3-billing-stripe'
+import {
+  extractStripeChargeMetadataSubscriptionHint,
+  sanitizeStripeDiagnosticText,
+} from '../../../../../utils/learn-m3-billing-stripe'
 import { definePilotRoute } from '../../../../../utils/pilot-space-route'
 
 export default definePilotRoute(async (event) => {
@@ -67,11 +70,32 @@ export default definePilotRoute(async (event) => {
 
   // 6. Enrich unexpanded Stripe charge.disputed / charge.refunded webhooks via
   // authoritative HTTPS-pinned Stripe API lookup BEFORE calling Convex.
+  // Metadata subscription references are consistency hints only — never authoritative identity.
   let normalizedEvent = verified.event
-  const needsChargeAssociation = (
-    normalizedEvent.eventType === 'charge.disputed'
+  const isChargeRevocationEvent = normalizedEvent.eventType === 'charge.disputed'
     || normalizedEvent.eventType === 'charge.refunded'
-  )
+  let webhookMetadataSubscriptionHint: string | null = null
+  if (isChargeRevocationEvent) {
+    const parsedHint = extractStripeChargeMetadataSubscriptionHint(rawBytesResult.bytes)
+    if (!parsedHint.ok) {
+      throw createError({
+        statusCode: 409,
+        message: 'Billing webhook metadata subscription conflict',
+      })
+    }
+    webhookMetadataSubscriptionHint = parsedHint.hint
+    if (
+      normalizedEvent.subscriptionRef !== null
+      && webhookMetadataSubscriptionHint !== null
+      && normalizedEvent.subscriptionRef !== webhookMetadataSubscriptionHint
+    ) {
+      throw createError({
+        statusCode: 409,
+        message: 'Billing webhook metadata subscription conflict',
+      })
+    }
+  }
+  const needsChargeAssociation = isChargeRevocationEvent
     && (normalizedEvent.subscriptionRef === null || normalizedEvent.customerRef === null)
     && (
       normalizedEvent.chargeRef !== null
@@ -84,6 +108,7 @@ export default definePilotRoute(async (event) => {
       chargeRef: normalizedEvent.chargeRef,
       paymentIntentRef: normalizedEvent.paymentIntentRef,
       invoiceRef: normalizedEvent.invoiceRef ?? null,
+      metadataSubscriptionHint: webhookMetadataSubscriptionHint,
     })
 
     if (!association.ok) {

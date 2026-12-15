@@ -1639,5 +1639,130 @@ describe('server/utils/learn-m3-billing-stripe', () => {
         code: 'not_found',
       })
     })
+
+    it('never promotes metadata subscription_id over invoice-backed identity and returns conflict on disagreement', async () => {
+      // 1. Normalization of charge.refunded & charge.dispute.created ignores metadata.subscription_id
+      const refundRaw = JSON.stringify({
+        id: 'evt_meta_refund_001',
+        type: 'charge.refunded',
+        created: BASE_TIMESTAMP_SEC,
+        data: {
+          object: {
+            id: 'ch_meta_sub_a',
+            customer: 'cus_meta_1',
+            amount: 19900,
+            amount_refunded: 19900,
+            refunded: true,
+            currency: 'usd',
+            metadata: { subscription_id: 'sub_replacement_b' },
+          },
+        },
+      })
+      const refundAdapter = createStripeBillingAdapter(buildValidConfig())
+      const refundVerified = await refundAdapter.verifyAndNormalizeWebhook({
+        rawBody: refundRaw,
+        signatureHeader: await signPayload(refundRaw),
+        nowMs: BASE_NOW_MS,
+      })
+      expect(refundVerified.ok).toBe(true)
+      if (refundVerified.ok) {
+        expect(refundVerified.event.subscriptionRef).toBeNull()
+      }
+
+      // 2. resolveChargeAssociation follows unexpanded charge.invoice even when charge.metadata.subscription_id is present,
+      // and fails closed with conflict when invoice-backed sub_A disagrees with metadata sub_B!
+      const urls: string[] = []
+      const conflictAdapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async (input) => {
+          const url = String(input)
+          urls.push(url)
+          if (url === 'https://api.stripe.com/v1/charges/ch_meta_sub_a') {
+            return new Response(JSON.stringify({
+              id: 'ch_meta_sub_a',
+              customer: 'cus_meta_1',
+              invoice: 'in_meta_sub_a',
+              metadata: { subscription_id: 'sub_replacement_b' },
+            }), { status: 200 })
+          }
+          if (url === 'https://api.stripe.com/v1/invoices/in_meta_sub_a') {
+            return new Response(JSON.stringify({
+              id: 'in_meta_sub_a',
+              customer: 'cus_meta_1',
+              subscription: 'sub_superseded_a',
+            }), { status: 200 })
+          }
+          return new Response('unexpected', { status: 500 })
+        },
+      }))
+
+      const conflictRes = await conflictAdapter.resolveChargeAssociation({
+        chargeRef: 'ch_meta_sub_a',
+        metadataSubscriptionHint: 'sub_replacement_b',
+      })
+      expect(conflictRes).toMatchObject({
+        ok: false,
+        retryable: false,
+        code: 'conflict',
+      })
+      expect(urls).toEqual([
+        'https://api.stripe.com/v1/charges/ch_meta_sub_a',
+        'https://api.stripe.com/v1/invoices/in_meta_sub_a',
+      ])
+
+      // 3. Matching metadata hint + invoice-backed sub_A succeeds cleanly
+      const matchingAdapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async (input) => {
+          const url = String(input)
+          if (url === 'https://api.stripe.com/v1/charges/ch_meta_match') {
+            return new Response(JSON.stringify({
+              id: 'ch_meta_match',
+              customer: 'cus_meta_1',
+              payment_intent: 'pi_meta_match',
+              metadata: { subscription_id: 'sub_match_a' },
+            }), { status: 200 })
+          }
+          if (url === 'https://api.stripe.com/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_meta_match&expand[]=data.invoice&limit=2') {
+            return new Response(JSON.stringify({
+              data: [{
+                id: 'inpay_meta_match',
+                payment: { type: 'payment_intent', payment_intent: 'pi_meta_match' },
+                invoice: {
+                  id: 'in_meta_match',
+                  customer: 'cus_meta_1',
+                  parent: { subscription_details: { subscription: 'sub_match_a' } },
+                },
+              }],
+            }), { status: 200 })
+          }
+          return new Response('unexpected', { status: 500 })
+        },
+      }))
+      expect(await matchingAdapter.resolveChargeAssociation({
+        chargeRef: 'ch_meta_match',
+        metadataSubscriptionHint: 'sub_match_a',
+      })).toEqual({
+        ok: true,
+        customerRef: 'cus_meta_1',
+        subscriptionRef: 'sub_match_a',
+      })
+
+      // 4. Invoice with metadata.subscription_id only (no authoritative invoice.subscription or parent.subscription_details)
+      // does NOT promote metadata into subscriptionRef
+      const nonSubInvoiceAdapter = createStripeBillingAdapter(buildValidConfig({
+        fetchImpl: async () => new Response(JSON.stringify({
+          id: 'in_non_sub_only_meta',
+          customer: 'cus_meta_1',
+          subscription: null,
+          metadata: { subscription_id: 'sub_replacement_b' },
+        }), { status: 200 }),
+      }))
+      expect(await nonSubInvoiceAdapter.resolveChargeAssociation({
+        invoiceRef: 'in_non_sub_only_meta',
+      })).toEqual({
+        ok: true,
+        customerRef: 'cus_meta_1',
+        subscriptionRef: null,
+      })
+    })
   })
 })

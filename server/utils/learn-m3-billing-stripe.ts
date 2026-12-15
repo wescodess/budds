@@ -161,6 +161,7 @@ export interface StripeChargeAssociationInput {
   readonly chargeRef?: string | null
   readonly paymentIntentRef?: string | null
   readonly invoiceRef?: string | null
+  readonly metadataSubscriptionHint?: string | null
 }
 
 export type StripeChargeAssociationResult =
@@ -1212,6 +1213,53 @@ function extractMetadataSubscriptionRef(obj: Record<string, unknown>): string | 
     ?? extractStripeId(metadata.subscription_id, STRIPE_SUBSCRIPTION_ID_REGEX)
 }
 
+function mergeConsistentRefs(
+  ...refs: readonly (string | null | undefined)[]
+): { readonly ok: true, readonly value: string | null } | { readonly ok: false } {
+  let resolved: string | null = null
+  for (const ref of refs) {
+    if (ref === null || ref === undefined) continue
+    if (resolved !== null && resolved !== ref) {
+      return { ok: false }
+    }
+    resolved = ref
+  }
+  return { ok: true, value: resolved }
+}
+
+/**
+ * Extracts metadata subscription hints from an already signature-verified Stripe
+ * `charge.refunded` or `charge.dispute.created` webhook payload strictly as a
+ * consistency hint (never authoritative subscription identity).
+ */
+export function extractStripeChargeMetadataSubscriptionHint(
+  rawBytes: Uint8Array,
+): { readonly ok: true, readonly hint: string | null } | { readonly ok: false } {
+  try {
+    const parsed = JSON.parse(utf8DecoderStrict.decode(rawBytes)) as unknown
+    const envelope = asPlainRecord(parsed)
+    const data = envelope ? asPlainRecord(envelope.data) : null
+    const obj = data ? asPlainRecord(data.object) : null
+    if (!obj) return { ok: true, hint: null }
+    const chargeObj = asPlainRecord(obj.charge)
+    const piObj = asPlainRecord(obj.payment_intent)
+    const invoiceObj = asPlainRecord(obj.invoice)
+    const chargeInvoiceObj = chargeObj ? asPlainRecord(chargeObj.invoice) : null
+    const merged = mergeConsistentRefs(
+      extractMetadataSubscriptionRef(obj),
+      chargeObj ? extractMetadataSubscriptionRef(chargeObj) : null,
+      piObj ? extractMetadataSubscriptionRef(piObj) : null,
+      invoiceObj ? extractMetadataSubscriptionRef(invoiceObj) : null,
+      chargeInvoiceObj ? extractMetadataSubscriptionRef(chargeInvoiceObj) : null,
+    )
+    if (!merged.ok) return { ok: false }
+    return { ok: true, hint: merged.value }
+  }
+  catch {
+    return { ok: true, hint: null }
+  }
+}
+
 function extractInvoiceSubscriptionRef(invoiceObj: Record<string, unknown>): string | null {
   const direct = extractStripeId(invoiceObj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
   if (direct) return direct
@@ -1221,16 +1269,24 @@ function extractInvoiceSubscriptionRef(invoiceObj: Record<string, unknown>): str
     const fromParent = extractStripeId(parentSubDetails.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
     if (fromParent) return fromParent
   }
-  return extractMetadataSubscriptionRef(invoiceObj)
+  return null
 }
 
 function extractAssociationFromInvoiceObject(invoiceObj: Record<string, unknown>): {
   readonly customerRef: string | null
   readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
 } {
+  const subscriptionRef = extractInvoiceSubscriptionRef(invoiceObj)
+  const metadataSubscriptionHint = extractMetadataSubscriptionRef(invoiceObj)
   return {
     customerRef: extractStripeId(invoiceObj.customer, STRIPE_CUSTOMER_ID_REGEX),
-    subscriptionRef: extractInvoiceSubscriptionRef(invoiceObj),
+    subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict: subscriptionRef !== null
+      && metadataSubscriptionHint !== null
+      && subscriptionRef !== metadataSubscriptionHint,
   }
 }
 
@@ -1289,11 +1345,24 @@ function extractAssociationFromChargeObject(chargeObj: Record<string, unknown>):
   const resolvedInvoiceId = chargeInvoiceId ?? piInvoiceId
   const hasExpandedInvoice = invoiceObj !== null || piInvoiceObj !== null
 
-  const subscriptionRef = invoiceAssoc?.subscriptionRef
-    ?? piInvoiceAssoc?.subscriptionRef
-    ?? extractStripeId(chargeObj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
-    ?? extractMetadataSubscriptionRef(chargeObj)
-    ?? (piObj ? extractMetadataSubscriptionRef(piObj) : null)
+  const mergedSubscription = mergeConsistentRefs(
+    invoiceAssoc?.subscriptionRef,
+    piInvoiceAssoc?.subscriptionRef,
+    extractStripeId(chargeObj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX),
+  )
+  const subscriptionRef = mergedSubscription.ok ? mergedSubscription.value : null
+  const mergedMetaHint = mergeConsistentRefs(
+    extractMetadataSubscriptionRef(chargeObj),
+    piObj ? extractMetadataSubscriptionRef(piObj) : null,
+    invoiceAssoc?.metadataSubscriptionHint,
+    piInvoiceAssoc?.metadataSubscriptionHint,
+  )
+  const metadataSubscriptionHint = mergedMetaHint.ok ? mergedMetaHint.value : null
+  const metadataSubscriptionConflict = !mergedSubscription.ok
+    || !mergedMetaHint.ok
+    || (invoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (piInvoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (subscriptionRef !== null && metadataSubscriptionHint !== null && subscriptionRef !== metadataSubscriptionHint)
 
   // If `charge.invoice` (or `payment_intent.invoice`) is an unexpanded string ID `in_...`, return it for Path A GET.
   const followUpInvoiceRef = subscriptionRef === null && !hasExpandedInvoice
@@ -1303,6 +1372,8 @@ function extractAssociationFromChargeObject(chargeObj: Record<string, unknown>):
   return {
     customerRef: mergedCustomer.ok ? mergedCustomer.customerRef : null,
     subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict,
     followUpInvoiceRef,
     resolvedInvoiceId,
     hasExpandedInvoice,
@@ -1315,6 +1386,8 @@ function extractAssociationFromChargeObject(chargeObj: Record<string, unknown>):
 function extractAssociationFromPaymentIntentObject(piObj: Record<string, unknown>): {
   readonly customerRef: string | null
   readonly subscriptionRef: string | null
+  readonly metadataSubscriptionHint: string | null
+  readonly metadataSubscriptionConflict: boolean
   readonly followUpInvoiceRef: string | null
   readonly resolvedInvoiceId: string | null
   readonly hasExpandedInvoice: boolean
@@ -1349,9 +1422,22 @@ function extractAssociationFromPaymentIntentObject(piObj: Record<string, unknown
   const resolvedInvoiceId = fromCharge?.resolvedInvoiceId ?? piInvoiceId
   const hasExpandedInvoice = (fromCharge?.hasExpandedInvoice ?? false) || piInvoiceObj !== null
 
-  const subscriptionRef = fromCharge?.subscriptionRef
-    ?? piInvoiceAssoc?.subscriptionRef
-    ?? extractMetadataSubscriptionRef(piObj)
+  const mergedSubscription = mergeConsistentRefs(
+    fromCharge?.subscriptionRef,
+    piInvoiceAssoc?.subscriptionRef,
+  )
+  const subscriptionRef = mergedSubscription.ok ? mergedSubscription.value : null
+  const mergedMetaHint = mergeConsistentRefs(
+    fromCharge?.metadataSubscriptionHint,
+    extractMetadataSubscriptionRef(piObj),
+    piInvoiceAssoc?.metadataSubscriptionHint,
+  )
+  const metadataSubscriptionHint = mergedMetaHint.ok ? mergedMetaHint.value : null
+  const metadataSubscriptionConflict = !mergedSubscription.ok
+    || !mergedMetaHint.ok
+    || (fromCharge?.metadataSubscriptionConflict ?? false)
+    || (piInvoiceAssoc?.metadataSubscriptionConflict ?? false)
+    || (subscriptionRef !== null && metadataSubscriptionHint !== null && subscriptionRef !== metadataSubscriptionHint)
 
   const followUpInvoiceRef = subscriptionRef === null && !hasExpandedInvoice
     ? (fromCharge?.followUpInvoiceRef ?? piInvoiceId)
@@ -1360,6 +1446,8 @@ function extractAssociationFromPaymentIntentObject(piObj: Record<string, unknown
   return {
     customerRef: mergedCustomer.ok ? mergedCustomer.customerRef : null,
     subscriptionRef,
+    metadataSubscriptionHint,
+    metadataSubscriptionConflict,
     followUpInvoiceRef,
     resolvedInvoiceId,
     hasExpandedInvoice,
@@ -1763,7 +1851,6 @@ export function normalizeStripeWebhookEvent(
         ?? (invoiceObject ? extractStripeId(invoiceObject.customer, STRIPE_CUSTOMER_ID_REGEX) : null)
       const subscriptionRef = extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
         ?? (invoiceObject ? extractInvoiceSubscriptionRef(invoiceObject) : null)
-        ?? extractMetadataSubscriptionRef(obj)
 
       // Full refunds revoke immediately to `refunded`.
       // Partial refunds are explicitly distinguished (`refundScope: 'partial'`)
@@ -1811,7 +1898,6 @@ export function normalizeStripeWebhookEvent(
       const subscriptionRef = extractStripeId(obj.subscription, STRIPE_SUBSCRIPTION_ID_REGEX)
         ?? (chargeObject ? extractStripeId(chargeObject.subscription, STRIPE_SUBSCRIPTION_ID_REGEX) : null)
         ?? (chargeInvoiceObject ? extractInvoiceSubscriptionRef(chargeInvoiceObject) : null)
-        ?? (chargeObject ? extractMetadataSubscriptionRef(chargeObject) : null)
       const resolvedOwnerUserRef = ownerUserRef
         ?? (chargeObject ? extractSafeOwnerUserRef(chargeObject) : null)
         ?? (paymentIntentObject ? extractSafeOwnerUserRef(paymentIntentObject) : null)
@@ -2900,6 +2986,22 @@ export function createStripeBillingAdapter(
         invoiceRef = input.invoiceRef
       }
 
+      let metadataSubscriptionHint: string | null = null
+      if (input.metadataSubscriptionHint !== undefined && input.metadataSubscriptionHint !== null) {
+        if (
+          typeof input.metadataSubscriptionHint !== 'string'
+          || !STRIPE_SUBSCRIPTION_ID_REGEX.test(input.metadataSubscriptionHint)
+        ) {
+          return Object.freeze({
+            ok: false as const,
+            retryable: false as const,
+            code: 'invalid_request' as const,
+            message: 'Invalid Stripe metadataSubscriptionHint format',
+          })
+        }
+        metadataSubscriptionHint = input.metadataSubscriptionHint
+      }
+
       if (chargeRef === null && paymentIntentRef === null && invoiceRef === null) {
         return Object.freeze({
           ok: false as const,
@@ -2919,6 +3021,29 @@ export function createStripeBillingAdapter(
         code: 'conflict' as const,
         message,
       })
+
+      const finalizeAssociation = (
+        customerRef: string | null,
+        subscriptionRef: string | null,
+        ...extraMetadataHints: readonly (string | null | undefined)[]
+      ): StripeChargeAssociationResult => {
+        const mergedHint = mergeConsistentRefs(metadataSubscriptionHint, ...extraMetadataHints)
+        if (!mergedHint.ok) {
+          return makeConflict('Stripe metadata subscription hints conflicted across charge association objects')
+        }
+        if (
+          subscriptionRef !== null
+          && mergedHint.value !== null
+          && subscriptionRef !== mergedHint.value
+        ) {
+          return makeConflict('Stripe metadata subscription hint conflicted with authoritative invoice subscription')
+        }
+        return Object.freeze({
+          ok: true as const,
+          customerRef,
+          subscriptionRef,
+        })
+      }
 
       const mapGetError = (
         res: Extract<Awaited<ReturnType<typeof getStripeJsonEndpoint>>, { ok: false }>,
@@ -2964,6 +3089,7 @@ export function createStripeBillingAdapter(
       const resolveFromInvoice = async (
         targetInvoiceRef: string,
         knownCustomerRef: string | null,
+        ...priorMetadataHints: readonly (string | null | undefined)[]
       ): Promise<StripeChargeAssociationResult> => {
         if (!STRIPE_INVOICE_ID_REGEX.test(targetInvoiceRef)) {
           return Object.freeze({
@@ -2987,20 +3113,25 @@ export function createStripeBillingAdapter(
           })
         }
         const extracted = extractAssociationFromInvoiceObject(invObj)
+        if (extracted.metadataSubscriptionConflict) {
+          return makeConflict('Stripe invoice metadata subscription conflicted with authoritative invoice subscription')
+        }
         const merged = mergeCustomerRefs(knownCustomerRef, extracted.customerRef)
         if (!merged.ok) {
           return makeConflict('Stripe invoice customer conflicted with charge or payment intent customer')
         }
-        return Object.freeze({
-          ok: true as const,
-          customerRef: merged.customerRef,
-          subscriptionRef: extracted.subscriptionRef,
-        })
+        return finalizeAssociation(
+          merged.customerRef,
+          extracted.subscriptionRef,
+          ...priorMetadataHints,
+          extracted.metadataSubscriptionHint,
+        )
       }
 
       const resolveFromInvoicePayments = async (
         targetPaymentIntentRef: string,
         knownCustomerRef: string | null,
+        ...priorMetadataHints: readonly (string | null | undefined)[]
       ): Promise<StripeChargeAssociationResult> => {
         const invoicePaymentsUrl = buildStripeInvoicePaymentsUrl(targetPaymentIntentRef)
         if (invoicePaymentsUrl === null) {
@@ -3032,11 +3163,7 @@ export function createStripeBillingAdapter(
         }
 
         if (listObj.data.length === 0) {
-          return Object.freeze({
-            ok: true as const,
-            customerRef: knownCustomerRef,
-            subscriptionRef: null,
-          })
+          return finalizeAssociation(knownCustomerRef, null, ...priorMetadataHints)
         }
 
         const entryObj = asPlainRecord(listObj.data[0])
@@ -3060,19 +3187,25 @@ export function createStripeBillingAdapter(
         const entryPiCustomerRef = entryPiObj
           ? extractStripeId(entryPiObj.customer, STRIPE_CUSTOMER_ID_REGEX)
           : null
+        const entryPiMetaHint = entryPiObj ? extractMetadataSubscriptionRef(entryPiObj) : null
 
         const expandedInvoiceObj = asPlainRecord(entryObj.invoice)
         if (expandedInvoiceObj) {
           const extracted = extractAssociationFromInvoiceObject(expandedInvoiceObj)
+          if (extracted.metadataSubscriptionConflict) {
+            return makeConflict('Stripe invoice payment metadata subscription conflicted with authoritative invoice subscription')
+          }
           const merged = mergeCustomerRefs(knownCustomerRef, entryPiCustomerRef, extracted.customerRef)
           if (!merged.ok) {
             return makeConflict('Stripe invoice payment customer conflicted with charge or payment intent customer')
           }
-          return Object.freeze({
-            ok: true as const,
-            customerRef: merged.customerRef,
-            subscriptionRef: extracted.subscriptionRef,
-          })
+          return finalizeAssociation(
+            merged.customerRef,
+            extracted.subscriptionRef,
+            ...priorMetadataHints,
+            entryPiMetaHint,
+            extracted.metadataSubscriptionHint,
+          )
         }
 
         const unexpandedInvoiceId = extractStripeId(entryObj.invoice, STRIPE_INVOICE_ID_REGEX)
@@ -3081,7 +3214,7 @@ export function createStripeBillingAdapter(
           if (!mergedSoFar.ok) {
             return makeConflict('Stripe invoice payment customer conflicted with charge or payment intent customer')
           }
-          return await resolveFromInvoice(unexpandedInvoiceId, mergedSoFar.customerRef)
+          return await resolveFromInvoice(unexpandedInvoiceId, mergedSoFar.customerRef, ...priorMetadataHints, entryPiMetaHint)
         }
 
         return Object.freeze({
@@ -3119,20 +3252,24 @@ export function createStripeBillingAdapter(
           })
         }
         const extracted = extractAssociationFromPaymentIntentObject(piObj)
-        if (extracted.customerConflict || extracted.invoiceConflict) {
+        if (extracted.customerConflict || extracted.invoiceConflict || extracted.metadataSubscriptionConflict) {
           return makeConflict('Stripe payment intent association contained conflicting identifiers')
         }
         if (extracted.subscriptionRef !== null || extracted.hasExpandedInvoice) {
-          return Object.freeze({
-            ok: true as const,
-            customerRef: extracted.customerRef,
-            subscriptionRef: extracted.subscriptionRef,
-          })
+          return finalizeAssociation(extracted.customerRef, extracted.subscriptionRef, extracted.metadataSubscriptionHint)
         }
         if (extracted.followUpInvoiceRef !== null) {
-          return await resolveFromInvoice(extracted.followUpInvoiceRef, extracted.customerRef)
+          return await resolveFromInvoice(
+            extracted.followUpInvoiceRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
         }
-        return await resolveFromInvoicePayments(targetPaymentIntentRef, extracted.customerRef)
+        return await resolveFromInvoicePayments(
+          targetPaymentIntentRef,
+          extracted.customerRef,
+          extracted.metadataSubscriptionHint,
+        )
       }
 
       if (chargeRef !== null) {
@@ -3158,7 +3295,7 @@ export function createStripeBillingAdapter(
           })
         }
         const extracted = extractAssociationFromChargeObject(chargeObj)
-        if (extracted.customerConflict || extracted.invoiceConflict) {
+        if (extracted.customerConflict || extracted.invoiceConflict || extracted.metadataSubscriptionConflict) {
           return makeConflict('Stripe charge association contained conflicting identifiers')
         }
         if (
@@ -3176,30 +3313,30 @@ export function createStripeBillingAdapter(
           return makeConflict('Stripe charge payment intent conflicted with event payment intent reference')
         }
         if (extracted.subscriptionRef !== null || extracted.hasExpandedInvoice) {
-          return Object.freeze({
-            ok: true as const,
-            customerRef: extracted.customerRef,
-            subscriptionRef: extracted.subscriptionRef,
-          })
+          return finalizeAssociation(extracted.customerRef, extracted.subscriptionRef, extracted.metadataSubscriptionHint)
         }
 
         // Path A: explicit invoiceRef from event OR pre-Basil charge.invoice / payment_intent.invoice.
         const nextInvoiceRef = extracted.followUpInvoiceRef ?? invoiceRef
         if (nextInvoiceRef !== null) {
-          return await resolveFromInvoice(nextInvoiceRef, extracted.customerRef)
+          return await resolveFromInvoice(
+            nextInvoiceRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
         }
 
         // Path B: Stripe 2025-03-31.basil+ Invoice Payments API via payment_intent.
         const resolvedPiRef = extracted.paymentIntentRef ?? paymentIntentRef
         if (resolvedPiRef !== null) {
-          return await resolveFromInvoicePayments(resolvedPiRef, extracted.customerRef)
+          return await resolveFromInvoicePayments(
+            resolvedPiRef,
+            extracted.customerRef,
+            extracted.metadataSubscriptionHint,
+          )
         }
 
-        return Object.freeze({
-          ok: true as const,
-          customerRef: extracted.customerRef,
-          subscriptionRef: null,
-        })
+        return finalizeAssociation(extracted.customerRef, null, extracted.metadataSubscriptionHint)
       }
 
       if (invoiceRef !== null) {
