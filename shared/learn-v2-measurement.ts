@@ -166,6 +166,7 @@ export const learnScoringExecutionReceiptSchema = z.strictObject({
 
 export const LEARN_DELIVERED_OPTIONS_MIN = 2 as const
 export const LEARN_DELIVERED_OPTIONS_MAX = 12 as const
+export const SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX = 'srv_opt_' as const
 export const learnDeliveredOptionSchema = z.strictObject({
   optionId: learnTextSchema(200).refine(value => value === value.trim(), 'Option ID must not have leading or trailing whitespace'),
   text: learnTextSchema(1000),
@@ -175,6 +176,46 @@ export const learnDeliveredOptionsSchema = z.array(learnDeliveredOptionSchema)
   .max(LEARN_DELIVERED_OPTIONS_MAX)
   .refine(values => new Set(values.map(value => value.optionId.trim())).size === values.length, 'Duplicate option IDs')
 export type LearnDeliveredOption = z.infer<typeof learnDeliveredOptionSchema>
+
+export function hasServerIssuedDeliveredOptionIds(options: readonly LearnDeliveredOption[]): boolean {
+  return options.length >= LEARN_DELIVERED_OPTIONS_MIN
+    && options.length <= LEARN_DELIVERED_OPTIONS_MAX
+    && options.every((option, index) => option.optionId === `${SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX}${index + 1}`)
+}
+
+export function issueServerDeliveredOptions(
+  deliveredOptions: readonly LearnDeliveredOption[],
+  privateScoring: Extract<z.infer<typeof learnPrivateScoringPayloadSchema>, { kind: 'keyed' }>,
+): {
+  deliveredOptions: LearnDeliveredOption[]
+  privateScoring: Extract<z.infer<typeof learnPrivateScoringPayloadSchema>, { kind: 'keyed' }>
+} | null {
+  const parsed = learnDeliveredOptionsSchema.safeParse(deliveredOptions)
+  if (!parsed.success) return null
+  const idMap = new Map<string, string>()
+  const issuedOptions = parsed.data.map((option, index) => {
+    const serverId = `${SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX}${index + 1}`
+    idMap.set(option.optionId, serverId)
+    return { optionId: serverId, text: option.text }
+  })
+  const remappedSets: string[][] = []
+  for (const acceptedSet of privateScoring.acceptedSets) {
+    const remapped: string[] = []
+    for (const key of acceptedSet) {
+      const mapped = idMap.get(key)
+      if (!mapped) return null
+      remapped.push(mapped)
+    }
+    remappedSets.push(remapped)
+  }
+  return {
+    deliveredOptions: issuedOptions,
+    privateScoring: {
+      ...privateScoring,
+      acceptedSets: remappedSets,
+    },
+  }
+}
 
 export function measurementPromptDigestPayload(input: {
   prompt: string

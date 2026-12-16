@@ -271,6 +271,11 @@ async function setupKeyedFamily(options: KeyedFixtureOptions = {}) {
       stimulus: 'Assay A: Enzyme A active up to 85 C; Enzyme B active near 37 C.',
       correctOptionId: 'opt_form_a_denature',
       distractorOptionId: 'opt_form_a_substrate',
+      expectedDeliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Warming boosts collisions for both, while Enzyme B loses its folded active site at 80 C.' },
+        { optionId: 'srv_opt_2', text: 'Enzyme B depletes all substrate before the 80 C trial begins.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide bonds in Enzyme B hydrolyze instantaneously at 80 C.' },
+      ] satisfies LearnDeliveredOption[],
       deliveredOptions: [
         { optionId: 'opt_form_a_denature', text: 'Warming boosts collisions for both, while Enzyme B loses its folded active site at 80 C.' },
         { optionId: 'opt_form_a_substrate', text: 'Enzyme B depletes all substrate before the 80 C trial begins.' },
@@ -285,6 +290,11 @@ async function setupKeyedFamily(options: KeyedFixtureOptions = {}) {
       stimulus: 'Assay B: Cold-water catalyst optimal near 12 C; thermophile catalyst optimal near 65 C.',
       correctOptionId: 'opt_form_b_unfold',
       distractorOptionId: 'opt_form_b_viscosity',
+      expectedDeliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Its three-dimensional active-site geometry disrupted above its thermal tolerance.' },
+        { optionId: 'srv_opt_2', text: 'Water became too viscous at 55 C for substrates to diffuse.' },
+        { optionId: 'srv_opt_3', text: 'Hydrogen bonds froze the substrate inside the active pocket.' },
+      ] satisfies LearnDeliveredOption[],
       deliveredOptions: [
         { optionId: 'opt_form_b_unfold', text: 'Its three-dimensional active-site geometry disrupted above its thermal tolerance.' },
         { optionId: 'opt_form_b_viscosity', text: 'Water became too viscous at 55 C for substrates to diffuse.' },
@@ -299,6 +309,11 @@ async function setupKeyedFamily(options: KeyedFixtureOptions = {}) {
       stimulus: 'Assay C: Desert strain peak 72 C; yeast strain peak 35 C.',
       correctOptionId: 'opt_form_c_stability',
       distractorOptionId: 'opt_form_c_evaporation',
+      expectedDeliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The desert enzyme retains its folded active conformation at 70 C while the yeast enzyme unfolds.' },
+        { optionId: 'srv_opt_2', text: 'Substrate molecules evaporate selectively around yeast enzymes.' },
+        { optionId: 'srv_opt_3', text: 'Yeast enzymes lose molecular mass as temperature increases.' },
+      ] satisfies LearnDeliveredOption[],
       deliveredOptions: [
         { optionId: 'opt_form_c_stability', text: 'The desert enzyme retains its folded active conformation at 70 C while the yeast enzyme unfolds.' },
         { optionId: 'opt_form_c_evaporation', text: 'Substrate molecules evaporate selectively around yeast enzymes.' },
@@ -459,10 +474,11 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         .take(7),
     )
     expect(items).toHaveLength(3)
-    // Distinct deliveredOptions across forms A/B/C while family responseSpec equivalence passes
-    const optionIdSets = items.map(item => item.deliveredOptions?.map(o => o.optionId))
-    expect(new Set(optionIdSets.map(set => JSON.stringify(set))).size).toBe(3)
+    // Distinct deliveredOptions text across forms A/B/C with neutral server-issued srv_opt_* IDs
+    const optionTextSets = items.map(item => item.deliveredOptions?.map(o => o.text))
+    expect(new Set(optionTextSets.map(set => JSON.stringify(set))).size).toBe(3)
     for (const item of items) {
+      expect(item.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
       const legacyDigest = await measurementDigest({
         prompt: item.prompt!,
         declaredStimulus: item.declaredStimulus ?? null,
@@ -480,14 +496,14 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
 
     const { reference, matchingForm, item } = await enrollAndGrantColdOpportunity(f)
 
-    // Registered getAssessment returns exact allowlisted deliveredOptions with zero Standard #20 leaks
+    // Registered getAssessment returns exact allowlisted server-issued deliveredOptions with zero Standard #20 leaks
     const delivered = await f.owner.query(api.learnV2Assessments.getAssessment, reference)
     expect(delivered).toMatchObject({
       status: 'delivered',
       version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
       phase: 'test_open',
       responseSpec: { kind: 'keyed', version: 'response.v1', maxSelections: 1 },
-      deliveredOptions: matchingForm.deliveredOptions,
+      deliveredOptions: matchingForm.expectedDeliveredOptions,
     })
     if (delivered.status !== 'delivered') throw new Error('Expected delivered assessment')
     for (const option of delivered.deliveredOptions ?? []) {
@@ -495,6 +511,8 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     }
     const serialized = JSON.stringify(delivered)
     for (const forbidden of [
+      matchingForm.correctOptionId,
+      matchingForm.distractorOptionId,
       'PRIVATE-SOLUTION',
       'PRIVATE-DERIVATION',
       'PRIVATE-ORDINARY-RUBRIC',
@@ -516,7 +534,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       admission: { status: 'ordinary' },
       value: {
         status: 'delivered',
-        deliveredOptions: matchingForm.deliveredOptions,
+        deliveredOptions: matchingForm.expectedDeliveredOptions,
       },
     })
 
@@ -561,13 +579,13 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
           exclusionReasons: [],
         },
         currentEligibility: 'eligible',
-        body: { bodyAvailability: 'available', payload: { kind: 'keyed', keys: [matchingForm.correctOptionId] } },
+        body: { bodyAvailability: 'available', payload: { kind: 'keyed', keys: ['srv_opt_1'] } },
         result: null,
       },
       assessment: {
         ...delivered,
         projectionDigest: item.promptDigest,
-        privateScoring: { kind: 'keyed', acceptedSets: [[matchingForm.correctOptionId]] },
+        privateScoring: { kind: 'keyed', acceptedSets: [['srv_opt_1']] },
       },
       context: {
         version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
@@ -600,7 +618,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       bodyDisclosureAllowed: true,
       resultDisclosureAllowed: false,
     })
-    expect(ownerExport.assessment).toMatchObject({ status: 'delivered', deliveredOptions: matchingForm.deliveredOptions })
+    expect(ownerExport.assessment).toMatchObject({ status: 'delivered', deliveredOptions: matchingForm.expectedDeliveredOptions })
     expect(ownerExport.omittedCategories).toEqual(['private_scoring', 'unseen_forms', 'private_evidence', 'provider_payloads'])
     expect(JSON.stringify(ownerExport)).not.toContain('acceptedSets')
   })
@@ -611,7 +629,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
 
     // 1. Tamper option text -> promptDigest mismatch -> measurementPromptMatches & delivery fail closed
     await f.t.run(ctx => ctx.db.patch(item._id, {
-      deliveredOptions: matchingForm.deliveredOptions.map((opt, idx) =>
+      deliveredOptions: matchingForm.expectedDeliveredOptions.map((opt, idx) =>
         idx === 0 ? { ...opt, text: 'Tampered option wording' } : opt,
       ),
     }))
@@ -633,11 +651,11 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       status: 'unavailable',
     })
 
-    // 3. Restore exact deliveredOptions -> recovers cleanly
-    await f.t.run(ctx => ctx.db.patch(item._id, { deliveredOptions: matchingForm.deliveredOptions }))
+    // 3. Restore exact server-issued deliveredOptions -> recovers cleanly
+    await f.t.run(ctx => ctx.db.patch(item._id, { deliveredOptions: matchingForm.expectedDeliveredOptions }))
     expect(await f.owner.query(api.learnV2Assessments.getAssessment, reference)).toMatchObject({
       status: 'delivered',
-      deliveredOptions: matchingForm.deliveredOptions,
+      deliveredOptions: matchingForm.expectedDeliveredOptions,
     })
   })
 
@@ -768,7 +786,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         response: {
           target: { assessmentOpportunityId: passCtx.opportunity._id },
           expectedRevision: 2,
-          payload: { kind: 'keyed', keys: [passCtx.matchingForm.correctOptionId] },
+          payload: { kind: 'keyed', keys: ['srv_opt_1'] },
         },
       },
     })
@@ -800,7 +818,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         response: {
           target: { assessmentOpportunityId: failCtx.opportunity._id },
           expectedRevision: 2,
-          payload: { kind: 'keyed', keys: [failCtx.matchingForm.distractorOptionId] },
+          payload: { kind: 'keyed', keys: ['srv_opt_2'] },
         },
       },
     })
@@ -868,5 +886,132 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         reasonCodes: ['disabled'],
       },
     })
+  })
+
+  test('server-issues neutral srv_opt_* IDs so provider correctness labels never reach learners while scoring stays accurate (G-03 / #20)', async () => {
+    const f = await setupKeyedFamily({
+      includeDeliveredOptions: true,
+      customizeMembers: (members) => {
+        for (const member of members) {
+          const opts = member.deliveredOptions as LearnDeliveredOption[]
+          member.deliveredOptions = [
+            { optionId: 'correct', text: opts[0]!.text },
+            { optionId: 'distractor', text: opts[1]!.text },
+            { optionId: 'wrong_choice', text: opts[2]!.text },
+          ]
+          member.privateScoring = {
+            kind: 'keyed',
+            acceptedSets: [['correct']],
+            normalizationVersion: 'normalize.v1',
+          }
+        }
+      },
+    })
+    expect(f.published).toMatchObject({ status: 'published' })
+
+    const { reference, opportunity, item } = await enrollAndGrantColdOpportunity(f)
+    const delivered = await f.owner.query(api.learnV2Assessments.getAssessment, reference)
+    expect(delivered).toMatchObject({ status: 'delivered' })
+    if (delivered.status !== 'delivered') throw new Error('Expected delivered assessment')
+    expect(delivered.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
+    const deliveredJson = JSON.stringify(delivered)
+    expect(deliveredJson).not.toContain('"correct"')
+    expect(deliveredJson).not.toContain('distractor')
+    expect(deliveredJson).not.toContain('wrong_choice')
+
+    const deliveryMut = await f.owner.mutation(api.learnV2Assessments.getAssessmentDelivery, {
+      ...reference,
+      idempotencyKey: 'm4_06b_srv_opt_neutral_001',
+    })
+    expect(deliveryMut.value).toMatchObject({ status: 'delivered' })
+    expect(JSON.stringify(deliveryMut.value)).not.toContain('"correct"')
+    expect(JSON.stringify(deliveryMut.value)).not.toContain('distractor')
+
+    // Old provider ID 'correct' is rejected pre-seal; neutral 'srv_opt_1' seals and scores 100% pass
+    const rejectedProviderId = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'm4_06b_reject_provider_id_001',
+        response: {
+          target: { assessmentOpportunityId: opportunity._id },
+          expectedRevision: 2,
+          payload: { kind: 'keyed', keys: ['correct'] },
+        },
+      },
+    })
+    expect(rejectedProviderId).toMatchObject({ kind: 'rejected', reasonCode: 'invalid_payload' })
+
+    const acceptedNeutral = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'm4_06b_accept_neutral_001',
+        response: {
+          target: { assessmentOpportunityId: opportunity._id },
+          expectedRevision: 2,
+          payload: { kind: 'keyed', keys: ['srv_opt_1'] },
+        },
+      },
+    })
+    expect(acceptedNeutral).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+    if (acceptedNeutral.kind !== 'accepted') throw new Error('Expected accepted neutral submission')
+
+    const scored = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      submissionId: acceptedNeutral.submissionId,
+      idempotencyKey: 'm4_06b_score_neutral_001',
+    })
+    expect(scored).toMatchObject({
+      status: 'scored',
+      result: { scorePercent: 100, feedbackCodes: ['pass'] },
+    })
+
+    // Direct DB tampering with non-server-issued 'correct' optionId + recomputed digests MUST still fail closed at delivery
+    const fBypass = await setupKeyedFamily({ includeDeliveredOptions: true })
+    const bypassCtx = await enrollAndGrantColdOpportunity(fBypass)
+    const nonNeutralOptions: LearnDeliveredOption[] = [
+      { optionId: 'correct', text: bypassCtx.matchingForm.expectedDeliveredOptions[0]!.text },
+      { optionId: 'distractor', text: bypassCtx.matchingForm.expectedDeliveredOptions[1]!.text },
+    ]
+    const forgedPromptDigest = await measurementDigest(measurementPromptDigestPayload({
+      prompt: bypassCtx.item.prompt!,
+      declaredStimulus: bypassCtx.item.declaredStimulus ?? null,
+      responseSpec: bypassCtx.item.responseSpec,
+      deliveredOptions: nonNeutralOptions,
+    }))
+    await fBypass.t.run(async (ctx) => {
+      const spec = (await ctx.db.get(bypassCtx.item.scoringSpecId!))!
+      const forgedPayload = { kind: 'keyed' as const, acceptedSets: [['correct']], normalizationVersion: 'normalize.v1' }
+      const forgedSpecDigest = await measurementDigest({
+        payload: forgedPayload,
+        referenceSolution: spec.referenceSolution,
+        derivation: spec.derivation,
+        scoringBinding: spec.scoringBinding,
+      })
+      await ctx.db.patch(spec._id, { payload: forgedPayload, digest: forgedSpecDigest })
+      await ctx.db.patch(bypassCtx.item._id, {
+        deliveredOptions: nonNeutralOptions,
+        promptDigest: forgedPromptDigest,
+        scoringSpecDigest: forgedSpecDigest,
+      })
+      if (bypassCtx.opportunity.assessmentPins.kind === 'measurement') {
+        await ctx.db.patch(bypassCtx.opportunity._id, {
+          assessmentPins: {
+            kind: 'measurement',
+            itemPins: {
+              ...bypassCtx.opportunity.assessmentPins.itemPins,
+              promptDigest: forgedPromptDigest,
+              scoringSpecDigest: forgedSpecDigest,
+            },
+          },
+        })
+      }
+      if (bypassCtx.opportunity.deliveryGrantId) {
+        await ctx.db.patch(bypassCtx.opportunity.deliveryGrantId, { projectionDigest: forgedPromptDigest })
+      }
+    })
+    expect(await fBypass.owner.query(api.learnV2Assessments.getAssessment, bypassCtx.reference)).toMatchObject({
+      status: 'unavailable',
+    })
+    expect(item.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
   })
 })

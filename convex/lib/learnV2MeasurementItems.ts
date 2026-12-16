@@ -19,7 +19,8 @@ import { advancePublicationCatalog, createArtifactLineageReadContext, normalized
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import {
-  LEARN_DELIVERED_OPTIONS_MIN, LEARN_V2_MEASUREMENT_VERSION, learnDeliveredOptionsSchema,
+  LEARN_DELIVERED_OPTIONS_MIN, LEARN_V2_MEASUREMENT_VERSION, hasServerIssuedDeliveredOptionIds,
+  issueServerDeliveredOptions, learnDeliveredOptionsSchema,
   learnMeasurementEquivalenceSchema, learnMeasurementResponseSpecSchema,
   learnPrivateScoringPayloadSchema, learnScorerBindingSchema, learnMeasurementSupportSchema,
   learnMeasurementFamilyManifestSchema, learnMeasurementPublicationCandidateSchema,
@@ -331,22 +332,29 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
   const pendingId = 'x'.repeat(64)
   const inventory = await Promise.all(generated.members.map(async member => {
     const claimManifest = await Promise.all(member.claims.map(async claim => ({ ...claim, claimDigest: await measurementDigest(claim.claim) })))
+    const issued = member.deliveredOptions !== undefined
+      && member.responseSpec.kind === 'keyed'
+      && member.privateScoring.kind === 'keyed'
+      ? issueServerDeliveredOptions(member.deliveredOptions, member.privateScoring)
+      : null
+    const deliveredOptions = issued ? issued.deliveredOptions : member.deliveredOptions
+    const privateScoring = issued ? issued.privateScoring : member.privateScoring
     const promptDigest = await measurementDigest(measurementPromptDigestPayload({
       prompt: member.prompt,
       declaredStimulus: member.declaredStimulus,
       responseSpec: member.responseSpec,
-      ...(member.deliveredOptions === undefined ? {} : { deliveredOptions: member.deliveredOptions }),
+      ...(deliveredOptions === undefined ? {} : { deliveredOptions }),
     }))
-    const scoringSpecDigest = await measurementDigest({ payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
+    const scoringSpecDigest = await measurementDigest({ payload: privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
     const supportManifestDigest = await measurementDigest(claimManifest)
     const item = { ...base(job.userId, family), familyId: family._id, familyRevision: family.revision,
       itemKey: `${family.familyKey}:${member.formLabel}`, revision: family.revision, formLabel: member.formLabel, reserve: member.reserve,
       prompt: member.prompt, ...(member.declaredStimulus === null ? {} : { declaredStimulus: member.declaredStimulus }), promptDigest, responseSpec: member.responseSpec,
-      ...(member.deliveredOptions === undefined ? {} : { deliveredOptions: member.deliveredOptions }),
+      ...(deliveredOptions === undefined ? {} : { deliveredOptions }),
       scoringSpecRevision: family.revision, scoringSpecDigest, generatorVersion: generated.generatorVersion, generationJobId: job._id,
       inputDigest, catalogRevision: 0, supportManifestDigest, status: 'candidate' as const }
     const spec = { ...base(job.userId, family), revision: family.revision,
-      digest: scoringSpecDigest, payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding }
+      digest: scoringSpecDigest, payload: privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding }
     if (getDocumentSize({ ...item, caseId: pendingId, scoringSpecId: pendingId, publicationValidationId: pendingId, status: 'quarantined' }, { customIdLength: 64 }) > STAGED_ITEM_BYTES
       || getDocumentSize({ ...spec, itemId: pendingId }, { customIdLength: 64 }) > STAGED_SCORING_SPEC_BYTES) throw new MeasurementItemBoundsError('item_payload_limit')
     return { item, spec, claimManifest }
@@ -467,15 +475,16 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       throw new MeasurementItemBoundsError('item_payload_limit')
     }
     parseLearnContract(learnMeasurementPublicationCandidateSchema, publication, itemLimits.publicationBytes)
-    if (member.deliveredOptions !== undefined && detectMeasurementDeliveredOptionsLeak({
-      prompt: member.prompt,
-      declaredStimulus: member.declaredStimulus,
-      deliveredOptions: member.deliveredOptions,
-      rubrics: [objective.assessmentContract],
-      privateScoring: member.privateScoring.kind === 'keyed' ? member.privateScoring : null,
-      referenceSolution: member.referenceSolution,
-      derivation: member.derivation,
-    }).leaked) {
+    if (member.deliveredOptions !== undefined && (!hasServerIssuedDeliveredOptionIds(member.deliveredOptions)
+      || detectMeasurementDeliveredOptionsLeak({
+        prompt: member.prompt,
+        declaredStimulus: member.declaredStimulus,
+        deliveredOptions: member.deliveredOptions,
+        rubrics: [objective.assessmentContract],
+        privateScoring: member.privateScoring.kind === 'keyed' ? member.privateScoring : null,
+        referenceSolution: member.referenceSolution,
+        derivation: member.derivation,
+      }).leaked)) {
       fail('item_pins_mismatch')
     }
     const contract = objective.assessmentContract

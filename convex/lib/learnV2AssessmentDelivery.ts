@@ -43,8 +43,8 @@ import {
   learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities, LEARN_V2_DELAYED_CHECK_VERSION,
 } from '../../shared/learn-v2-delayed-check'
 import {
-  LEARN_DELIVERED_OPTIONS_MIN, learnAssessmentPinsSchema, learnDeliveredOptionsSchema,
-  learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface,
+  LEARN_DELIVERED_OPTIONS_MIN, hasServerIssuedDeliveredOptionIds, learnAssessmentPinsSchema,
+  learnDeliveredOptionsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface,
   type LearnDeliveredOption,
 } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
@@ -383,6 +383,7 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
       if (item.responseSpec.kind !== 'keyed') return null
       const parsedOptions = learnDeliveredOptionsSchema.safeParse(item.deliveredOptions)
       if (!parsedOptions.success
+        || !hasServerIssuedDeliveredOptionIds(parsedOptions.data)
         || parsedOptions.data.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, item.responseSpec.maxSelections)) {
         return null
       }
