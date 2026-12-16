@@ -359,6 +359,7 @@ export type ConfirmCreatorTrackPurchaseEntitlementInternalResult =
       | 'source_withdrawn_suppressed'
       | 'withdrawal_authority_unavailable'
       | 'entitlement_cap_exceeded'
+      | 'active_entitlement_conflict'
     readonly detail: string
   }
   | {
@@ -708,49 +709,54 @@ export async function evaluateCanonicalUrlsLiveInTx(
     const reprHasInvalidProvenance = reprRows.some(r => r.rightsStatus !== 'permitted' || (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license'))
     let snapshotWithdrawn = false
 
-    // Bounded N+1 live snapshot check using unified `isDownstreamPublicSourceWithdrawn(..., { forceCanonicalCheck: true })`.
-    const identities = await ctx.db
-      .query('learnSourceIdentities')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url))
-      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxIdentitiesPerUrl + 1)
-    if (identities.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxIdentitiesPerUrl) {
-      return {
-        overflow: true,
-        overflowReason: 'source_identities_scan_overflow',
-        authorityByUrl,
-        withdrawnUrls,
-      }
-    }
-    for (const identity of identities) {
-      if (identity.origin === 'folder_document' || hasStoredPilotScope(identity)) continue
-      const snapshots = await ctx.db
-        .query('learnSourceSnapshots')
-        .withIndex('by_userId_and_sourceIdentityId_and_revision', q =>
-          q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id))
-        .order('desc')
-        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSnapshotsPerIdentity + 1)
-      if (snapshots.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSnapshotsPerIdentity) {
+    // Bounded N+1 live snapshot check across all distinct canonical forms (exact URL, bare-path rights URL,
+    // and representation URL) using unified `isDownstreamPublicSourceWithdrawn(..., { forceCanonicalCheck: true })`.
+    const snapshotCheckUrls = [...new Set([url, pathUrl, reprUrl].filter((candidate): candidate is string => Boolean(candidate)))]
+    for (const checkUrl of snapshotCheckUrls) {
+      const identities = await ctx.db
+        .query('learnSourceIdentities')
+        .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', checkUrl))
+        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxIdentitiesPerUrl + 1)
+      if (identities.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxIdentitiesPerUrl) {
         return {
           overflow: true,
-          overflowReason: 'source_snapshots_scan_overflow',
+          overflowReason: 'source_identities_scan_overflow',
           authorityByUrl,
           withdrawnUrls,
         }
       }
-      for (const snap of snapshots) {
-        if (hasStoredPilotScope(snap)) continue
-        if (snap.rightsStatus === 'prohibited' || snap.evidencePurgedAt !== undefined) {
-          snapshotWithdrawn = true
-          break
+      for (const identity of identities) {
+        if (identity.origin === 'folder_document' || hasStoredPilotScope(identity)) continue
+        const snapshots = await ctx.db
+          .query('learnSourceSnapshots')
+          .withIndex('by_userId_and_sourceIdentityId_and_revision', q =>
+            q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id))
+          .order('desc')
+          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSnapshotsPerIdentity + 1)
+        if (snapshots.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSnapshotsPerIdentity) {
+          return {
+            overflow: true,
+            overflowReason: 'source_snapshots_scan_overflow',
+            authorityByUrl,
+            withdrawnUrls,
+          }
         }
-        if (
-          identity.tombstonedAt === undefined
-          && (snap.status === 'user_accepted' || snap.effectiveStatus === 'user_accepted' || snap.publicAccess !== undefined)
-          && await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true })
-        ) {
-          snapshotWithdrawn = true
-          break
+        for (const snap of snapshots) {
+          if (hasStoredPilotScope(snap)) continue
+          if (snap.rightsStatus === 'prohibited' || snap.evidencePurgedAt !== undefined) {
+            snapshotWithdrawn = true
+            break
+          }
+          if (
+            identity.tombstonedAt === undefined
+            && (snap.status === 'user_accepted' || snap.effectiveStatus === 'user_accepted' || snap.publicAccess !== undefined)
+            && await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true })
+          ) {
+            snapshotWithdrawn = true
+            break
+          }
         }
+        if (snapshotWithdrawn) break
       }
       if (snapshotWithdrawn) break
     }

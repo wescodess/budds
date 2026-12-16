@@ -1053,7 +1053,8 @@ describe('convex/learnM5CreatorTracks (M5-02B Backend)', () => {
     })
     expect(purchaseReplay).toMatchObject({ ok: true, idempotentReplay: true, settlementId: purchase1.settlementId })
 
-    // Second key while already active also prevents double-grant!
+    // Distinct, unmatched payment confirmation while buyer already holds a valid active grant MUST fail closed
+    // (`active_entitlement_conflict`) with zero duplicate grants/settlements (never acknowledged as replay!).
     const purchaseSecondKey = await t.mutation(internal.learnM5CreatorTracks.confirmCreatorTrackPurchaseEntitlementInternal, {
       buyerUserId: USER_B.tokenIdentifier,
       productId: 'prod_0001',
@@ -1063,7 +1064,7 @@ describe('convex/learnM5CreatorTracks (M5-02B Backend)', () => {
       confirmedAmountCents: 2900,
       confirmedCurrency: 'USD',
     })
-    expect(purchaseSecondKey).toMatchObject({ ok: true, idempotentReplay: true })
+    expect(purchaseSecondKey).toMatchObject({ ok: false, enabled: true, reason: 'active_entitlement_conflict' })
 
     // Another buyer cannot steal buyer's idempotencyKey!
     await expect(t.mutation(internal.learnM5CreatorTracks.confirmCreatorTrackPurchaseEntitlementInternal, {
@@ -2200,6 +2201,61 @@ describe('convex/learnM5CreatorTracks (M5-02B Backend)', () => {
     }
     expect(await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_empty_hash' }))
       .toMatchObject({ ok: false, enabled: true, reason: 'rights_unverified_hold' })
+
+    // 3. [Fix Cycle 2 / Finding #1] Bare-path snapshot withdrawal MUST suppress a permitted query-bearing representation!
+    const QUERY_SNAP_BARE_URL = 'https://openmath.example.org/courses/linalg/module'
+    const QUERY_SNAP_REPR_URL = 'https://openmath.example.org/courses/linalg/module?edition=1'
+    await t.run(async (ctx) => {
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: QUERY_SNAP_REPR_URL,
+        fetched: QUERY_SNAP_REPR_URL,
+        hash: DIGEST_A,
+        rightsProvenance: 'html_license',
+        license: 'CC-BY-4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        now: BASE_TIME,
+        mode: 'admit',
+      })
+      expect(committed.kind).toBe('ok')
+    })
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_query_snap_repr',
+      trackId: 'track_query_snap_repr',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_query_snap_repr',
+        slug: 'query-snap-repr-track',
+        sourceUrl: QUERY_SNAP_REPR_URL,
+      })),
+    })
+    const pubQuerySnap = await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_query_snap_repr' })
+    expect(pubQuerySnap.ok).toBe(true)
+
+    // Seed a prohibited snapshot on the BARE-PATH URL while shared authority stays permitted!
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: m.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'oer:linalg:module:bare',
+        canonicalUrl: QUERY_SNAP_BARE_URL,
+        publicLocator: QUERY_SNAP_BARE_URL,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        sourceIdentityId: identityId,
+        learningVoidId: m.learningVoidId,
+        revision: 1,
+        status: 'unavailable',
+        rightsStatus: 'prohibited',
+        createdAt: BASE_TIME,
+      })
+    })
+
+    const previewQueryAfterBareSnapWithdraw = await asA.query(api.learnM5CreatorTracks.getPublishedCreatorTrack, {
+      trackId: 'track_query_snap_repr',
+    })
+    expect(previewQueryAfterBareSnapWithdraw?.projection?.availability).toBe('source_withdrawn_suppressed')
   })
 
   test('[Fix Cycle 1 / P1 #3 & P1 #4] restricts paid purchase confirmation to internalMutation, centralizes expired/rebound/disputed entitlement lifecycle, and gates direct dataExport page queries on hasM5CreatorTrackRecords', async () => {

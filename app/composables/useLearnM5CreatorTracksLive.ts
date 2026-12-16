@@ -28,6 +28,7 @@ import {
 } from '#shared/learn-m5-creator-tracks'
 import { useLearnV2Access } from '~/composables/useLearnV2Access'
 import {
+  expandSuppressedDescendantTrackIds,
   useLearnM5CreatorTracks,
   type CreatorTrackEnrollEvent,
   type CreatorTrackForkEvent,
@@ -701,14 +702,28 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
         ? { status: 'complete', withdrawnCanonicalUrls: [] }
         : { status: 'unavailable', reason: liveError.value ? 'live_sync_error' : 'live_state_unavailable' })
     const openSchemaOn = s ? s.capabilities.openTrackSchema : (checking && backendEnabled.value)
-    const suppressedIds = [
-      ...refusedSuppressedTrackIds.value,
-      ...(s?.suppressedSelectedTrack ? [s.suppressedSelectedTrack.trackId] : []),
-    ]
-    const suppressedSet = new Set(suppressedIds)
-    const filteredRevisions = (s?.publishedRevisions ?? []).filter(rev => !suppressedSet.has(rev.trackId))
+    const allPublished = s?.publishedRevisions ?? []
+    const suppressedSet = expandSuppressedDescendantTrackIds(
+      allPublished,
+      new Set<string>([
+        ...refusedSuppressedTrackIds.value,
+        ...(s?.suppressedSelectedTrack ? [s.suppressedSelectedTrack.trackId] : []),
+      ]),
+    )
+    const suppressedIds = [...suppressedSet]
+    const filteredRevisions = allPublished.filter(rev => !suppressedSet.has(rev.trackId))
     const filteredEnrolled = (s?.enrolledTrackIds ?? []).filter(id => !suppressedSet.has(id))
-    const filteredDraft = s?.activeDraft && !suppressedSet.has(s.activeDraft.trackId) ? s.activeDraft : null
+    const draftLineage = s?.activeDraft?.forkLineage ?? null
+    const draftInheritsSuppressed = Boolean(
+      draftLineage && (
+        suppressedSet.has(draftLineage.parentTrackId)
+        || suppressedSet.has(draftLineage.rootTrackId)
+        || draftLineage.ancestorTrackIds.some(id => suppressedSet.has(id))
+      ),
+    )
+    const filteredDraft = s?.activeDraft && !suppressedSet.has(s.activeDraft.trackId) && !draftInheritsSuppressed
+      ? s.activeDraft
+      : null
     return {
       enabled: effectiveEnabled.value,
       checkingAccess: checking,

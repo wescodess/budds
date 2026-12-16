@@ -11,6 +11,18 @@ import {
   type NormalizedWithdrawnUrlIndex, type PublicCreatorTrackProjection, type PublishedCreatorTrackRevision,
 } from '#shared/learn-m5-creator-tracks'
 
+export function expandSuppressedDescendantTrackIds(revisions: readonly unknown[], seedIds: ReadonlySet<string>): Set<string> {
+  const expanded = new Set<string>(seedIds); if (expanded.size === 0 || revisions.length === 0) return expanded
+  for (let changed = true; changed;) {
+    changed = false
+    for (const raw of revisions) {
+      const rec = raw && typeof raw === 'object' ? raw as { readonly trackId?: unknown; readonly forkLineage?: { readonly rootTrackId?: unknown; readonly parentTrackId?: unknown; readonly ancestorTrackIds?: unknown } | null } : null
+      const id = typeof rec?.trackId === 'string' ? rec.trackId : null; const lin = rec?.forkLineage
+      if (id && !expanded.has(id) && lin && typeof lin === 'object' && ((typeof lin.parentTrackId === 'string' && expanded.has(lin.parentTrackId)) || (typeof lin.rootTrackId === 'string' && expanded.has(lin.rootTrackId)) || (Array.isArray(lin.ancestorTrackIds) && lin.ancestorTrackIds.some(a => typeof a === 'string' && expanded.has(a))))) { expanded.add(id); changed = true }
+    }
+  }
+  return expanded
+}
 export const CREATOR_TRACK_MODES = Object.freeze(['catalog', 'authoring', 'publish_review'] as const)
 export type CreatorTrackMode = typeof CREATOR_TRACK_MODES[number]
 export type CreatorTrackLifecycle = 'disabled' | 'unavailable' | 'withdrawn_suppressed' | 'empty' | 'pending_access' | 'ready'
@@ -188,9 +200,10 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const failInvalid = (msg = 'Published track payload could not be validated against budds.track.v1 and has been withheld.') => failClosedUnavailable('invalid_envelope', msg, checkingAccess, caps, parsedId.key)
     const rawRevisions = toValue(options.publishedRevisions)
     if (rawRevisions != null && !Array.isArray(rawRevisions)) { failInvalid(); return }
-    const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])].filter(r => r === null || typeof r !== 'object' || !serverSuppressedIds.has(String((r as { trackId?: unknown }).trackId ?? '')))
+    const effectiveServerSuppressedIds = expandSuppressedDescendantTrackIds([...(rawRevisions ?? []), ...localPublishedRevisions], serverSuppressedIds)
+    const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])].filter(r => r === null || typeof r !== 'object' || !effectiveServerSuppressedIds.has(String((r as { trackId?: unknown }).trackId ?? '')))
     for (const loc of localPublishedRevisions) {
-      if (serverSuppressedIds.has(loc.trackId)) continue
+      if (effectiveServerSuppressedIds.has(loc.trackId)) continue
       const idx = mergedRawRevisions.findIndex(r => r !== null && typeof r === 'object' && (r as { trackId?: unknown }).trackId === loc.trackId)
       if (idx >= 0) mergedRawRevisions[idx] = loc; else mergedRawRevisions.push(loc)
     }
@@ -201,7 +214,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
       try { validatedList.push(validatePublishedCreatorTrackRevision(rawRev)) }
       catch { failInvalid(); return }
     }
-    const suppressedIds = new Set<string>(); const nextRevMap = new Map<string, PublishedCreatorTrackRevision>(); const cleanProjections: PublicCreatorTrackProjection[] = []
+    const suppressedIds = new Set<string>(effectiveServerSuppressedIds); const nextRevMap = new Map<string, PublishedCreatorTrackRevision>(); const cleanProjections: PublicCreatorTrackProjection[] = []
     const primaryTrackId = validatedList[0]?.trackId ?? null
     let firstSuppressedHit: { count: number; inherited: boolean } | null = null; let targetSuppressedHit: { count: number; inherited: boolean } | null = null
     try {
@@ -220,11 +233,10 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
       }
     }
     catch { failInvalid(); return }
-    for (const sid of serverSuppressedIds) suppressedIds.add(sid)
     const suppressedCatalogHit = targetSuppressedHit ?? (cleanProjections.length === 0 ? firstSuppressedHit : null)
     validatedRevisionsById = nextRevMap
     const extEnrolled = options.enrolledTrackIds ? toValue(options.enrolledTrackIds) : undefined
-    enrolledTrackIds.value = [...new Set([...(Array.isArray(extEnrolled) ? extEnrolled : []), ...localEnrolledIds])].filter(id => !serverSuppressedIds.has(id))
+    enrolledTrackIds.value = [...new Set([...(Array.isArray(extEnrolled) ? extEnrolled : []), ...localEnrolledIds])].filter(id => !effectiveServerSuppressedIds.has(id))
     let resolvedDraft: CreatorTrackDraft | null = localDraftOverride
     if (!resolvedDraft && rawExternalDraft != null) {
       const parsedDraft = creatorTrackDraftSchema.safeParse(rawExternalDraft)

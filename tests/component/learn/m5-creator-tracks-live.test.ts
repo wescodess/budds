@@ -9,6 +9,8 @@ import {
   CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
   LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
   computeCreatorTrackCanonicalDigest,
+  deriveForkedTrackDraft,
+  publishCreatorTrackDraft,
   type CreatorTrackDraft,
   type CreatorTrackManifest,
   type PublishedCreatorTrackRevision,
@@ -999,5 +1001,92 @@ describe('useLearnM5CreatorTracksLive', () => {
     expect(wrapperOn.vm.live.controller.projectedCatalog.value.some(t => t.trackId === 'creator_track_0001')).toBe(false)
 
     wrapperOn.unmount()
+  })
+
+  it('[Fix Cycle 2 / Finding #3] parent withdrawal refusal immediately suppresses cached published descendants (fork + grandchild) before any new live snapshot arrives', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const harness = createFakeConvexHarness()
+
+    const parentRev = buildPublishedRevision('creator_track_parent_1')
+    const forkDraft = deriveForkedTrackDraft(parentRev, {
+      newDraftId: 'draft_fork_1',
+      newTrackId: 'creator_track_fork_1',
+      newSlug: 'linear-algebra-fork-1',
+      ownerWorkspaceRef: 'ws-ct-0001',
+      newCreatorDisplayName: 'Ada Reviewer',
+      newCreatorHandle: 'ada-reviewer',
+      updatedAtMs: BASE_NOW_MS,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+    })
+    const forkRev = publishCreatorTrackDraft(forkDraft, {
+      revisionId: 'rev-creator_track_fork_1-1',
+      revisionNumber: 1,
+      publishedAtMs: BASE_NOW_MS,
+      parentPublishedRevision: parentRev,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+    })
+    const childDraft = deriveForkedTrackDraft(forkRev, {
+      newDraftId: 'draft_fork_child',
+      newTrackId: 'creator_track_draft_child',
+      newSlug: 'linear-algebra-fork-child',
+      ownerWorkspaceRef: 'ws-ct-0001',
+      newCreatorDisplayName: 'Ada Reviewer',
+      newCreatorHandle: 'ada-reviewer',
+      updatedAtMs: BASE_NOW_MS,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+    })
+    const unrelatedRev = buildPublishedRevision('creator_track_unrelated_1')
+
+    const Host = defineComponent({
+      setup() {
+        const live = useLearnM5CreatorTracksLive({
+          allowed: true,
+          checkingAccess: false,
+          convexClient: harness.client,
+        })
+        return { live }
+      },
+      render() {
+        return h('div')
+      },
+    })
+    const wrapper = mount(Host)
+
+    // Hydrate cached snapshot containing parent + published descendant fork + descendant draft + unrelated clean track.
+    harness.subscriptions[0]!.emit(buildLiveDto({
+      publishedRevisions: [parentRev, forkRev, unrelatedRev],
+      enrolledTrackIds: [parentRev.trackId, forkRev.trackId, unrelatedRev.trackId],
+      activeDraft: childDraft,
+    }))
+    await nextTick()
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).toEqual([
+      'creator_track_parent_1',
+      'creator_track_fork_1',
+      'creator_track_unrelated_1',
+    ])
+
+    // Server refuses mutation on parent with source_withdrawn_suppressed WITHOUT emitting a new snapshot yet!
+    harness.setMutationHandler(async () => ({
+      ok: false,
+      enabled: true,
+      reason: 'source_withdrawn_suppressed',
+      detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+    }))
+    const enrollRefusal = await wrapper.vm.live.enrollTrack('creator_track_parent_1')
+    expect(enrollRefusal).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    await nextTick()
+
+    // BOTH parent AND cached published descendant fork (plus descendant draft & enrollments) MUST be suppressed immediately,
+    // while unrelated clean track remains visible!
+    expect(wrapper.vm.live.monographProps.value.liveSync?.suppressedTrackIds).toEqual(
+      expect.arrayContaining(['creator_track_parent_1', 'creator_track_fork_1']),
+    )
+    expect(wrapper.vm.live.monographProps.value.publishedRevisions.map(r => r.trackId)).toEqual(['creator_track_unrelated_1'])
+    expect(wrapper.vm.live.monographProps.value.enrolledTrackIds).toEqual(['creator_track_unrelated_1'])
+    expect(wrapper.vm.live.monographProps.value.draft).toBeNull()
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).toEqual(['creator_track_unrelated_1'])
+
+    wrapper.unmount()
   })
 })

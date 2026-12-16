@@ -1739,7 +1739,8 @@ export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
 
-    // Never double-grant an already active entitlement for the same (buyer, trackId).
+    // Reject distinct, unmatched payment confirmations while buyer already holds a valid active grant.
+    // Exact matching idempotencyKey or (paymentProvider, paymentConfirmationId) replays are handled above.
     const existingForTrack = await ctx.db
       .query('learnM5CreatorTrackEntitlements')
       .withIndex('by_userId_and_trackId', q => q.eq('userId', buyerUserId).eq('trackId', product.trackId))
@@ -1749,17 +1750,11 @@ export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
     }
     const activeExisting = resolveEffectiveTrackEntitlement(existingForTrack, nowMs).activeEntitlement
     if (activeExisting) {
-      const existingSale = singleOrThrow(
-        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${activeExisting.entitlementId}`)).take(2),
-        'sale settlement',
-      )
       return {
-        ok: true,
+        ok: false,
         enabled: true,
-        entitlementDocId: activeExisting._id,
-        entitlement: toEntitlementDto(activeExisting),
-        settlementId: existingSale?.settlementId ?? null,
-        idempotentReplay: true,
+        reason: 'active_entitlement_conflict',
+        detail: 'Buyer already holds an active entitlement for this creator track.',
       }
     }
 
