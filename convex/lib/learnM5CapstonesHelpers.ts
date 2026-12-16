@@ -7,10 +7,7 @@ import { readAuthority, readRepresentationAuthority } from './learnPhaseGSourceA
 import { privacyDigest } from './learnPrivacyDigest'
 import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
 import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
-import {
-  LEARN_M5_CAPSTONE_OWNER_COLLECTIONS,
-  type LearnM5CapstoneOwnerCollection,
-} from './learnV2PersonalExportCollections'
+import type { LearnM5CapstoneOwnerCollection } from './learnV2PersonalExportCollections'
 import {
   assertPilotGenerationAllowed,
   assertUnloadedPilotRoots,
@@ -2577,21 +2574,7 @@ export async function evaluateCompetenceLinkLiveInTx(
 // Account Deletion & Owner Data Export Helpers (Always Active — Incl. Rollback)
 // ============================================================================
 
-export async function drainLearnM5CapstonesForAccountDeletion(ctx: MutationCtx, userId: string, batchSize = 8): Promise<number> {
-  const limit = Math.max(1, Math.min(M5_CAPSTONE_BOUNDED_LIMITS.maxCleanupBatchSize, Math.floor(batchSize)))
-  let deleted = 0
-  for (const table of LEARN_M5_CAPSTONE_OWNER_COLLECTIONS) {
-    const remaining = limit - deleted
-    if (remaining <= 0) break
-    const rows = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(remaining)
-    for (const row of rows) {
-      await ctx.db.delete(row._id)
-      deleted += 1
-      if (deleted >= limit) return deleted
-    }
-  }
-  return deleted
-}
+export { drainLearnM5CapstonesForAccountDeletion } from './learnM5CapstonesDeletion'
 
 /**
  * Unified rollback-safe personal export withdrawal check.
