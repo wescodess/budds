@@ -7,12 +7,15 @@ import {
   LEARN_M5_TEAMS_CAPABILITIES,
   LEARN_M5_TEAMS_CONTRACT_VERSION,
   ORG_BYOK_ENVELOPE_PURPOSE,
+  ORG_COHORT_FORBIDDEN_LEARN20_KEYS,
   ORG_COHORT_MIN_DISTINCT_LEARNERS,
+  ORG_ROLES,
   ORG_SEAT_PRICE_CENTS_MONTHLY,
   ORG_ZDR_DEFAULT_MAX_VERIFICATION_AGE_MS,
   buildOrgByokAadDescriptor,
   computeOrgMonthlySeatCostCents,
   containsIndividualLearnerKeys,
+  containsLearn20ForbiddenKeys,
   evaluateOffboardingPortability,
   evaluateOrgTenantAccess,
   evaluateScimDeprovision,
@@ -27,6 +30,7 @@ import {
   isLearnM5SsoScimEnabled,
   isLearnM5TeamsCapabilityEnabled,
   isOrgZdrProviderModelSupported,
+  isSafeAnonymizedCohortLabel,
   orgByokEnvelopeMetadataSchema,
   orgCohortDashboardInputSchema,
   orgMembershipSchema,
@@ -45,6 +49,8 @@ import {
 } from './learn-m5-teams-academies'
 
 const BASE_NOW_MS = 1_765_000_000_000
+const DEFAULT_IDP_ISSUER = 'https://idp.acme-academy.example'
+const DEFAULT_TENANT_DOMAINS = ['acme-academy.example']
 
 function makeOrg(overrides: Partial<OrgRecord> = {}): OrgRecord {
   return {
@@ -52,6 +58,7 @@ function makeOrg(overrides: Partial<OrgRecord> = {}): OrgRecord {
     slug: 'acme-academy',
     displayName: 'Acme Academy',
     status: 'active',
+    allowedTenantDomains: [...DEFAULT_TENANT_DOMAINS],
     seatLimit: 25,
     seatUnitPriceCents: ORG_SEAT_PRICE_CENTS_MONTHLY,
     billingCurrency: 'USD',
@@ -67,7 +74,7 @@ function makeMembership(overrides: Partial<OrgMembership> = {}): OrgMembership {
     membershipId: 'mem-fixture-01',
     orgId: 'org-fixture-01',
     tokenIdentifier: 'issuer.example|learner-01',
-    role: 'learner',
+    role: 'org_learner',
     status: 'active',
     seatId: 'seat-fixture-01',
     assignedAtMs: BASE_NOW_MS - 5_000,
@@ -105,11 +112,12 @@ function makeOrgCredential(overrides: Partial<OrgByokEnvelopeMetadata> = {}): Or
     orgId: 'org-fixture-01',
     purpose: ORG_BYOK_ENVELOPE_PURPOSE,
     provider: 'openrouter',
-    credentialId: 'cred-fixture-01',
+    keyId: 'cred-fixture-01',
     keyVersion: 2,
     zdrVerified: true,
     zdrVerifiedAtMs: BASE_NOW_MS - 60_000,
     status: 'active',
+    allowedModels: ['anthropic/claude-sonnet-5.5'],
     ...overrides,
   }
 }
@@ -172,6 +180,7 @@ function makeSsoBinding(overrides: Partial<OrgSsoIdentityBinding> = {}): OrgSsoI
     bindingId: 'bind-fixture-01',
     orgId: 'org-fixture-01',
     idpId: 'idp-fixture-01',
+    idpIssuer: DEFAULT_IDP_ISSUER,
     externalSubject: 'subj-fixture-01',
     protocol: 'oidc',
     canonicalTokenIdentifier: 'issuer.example|learner-01',
@@ -225,16 +234,27 @@ describe('M5-03A pure module guarantees & default-off capability gate', () => {
 
 describe('M5-03A tenant isolation, seat validation & offboarding portability', () => {
   it('enforces strict schemas for org records, memberships, and $29/seat allocations', () => {
+    expect(ORG_ROLES).toEqual(['org_owner', 'org_admin', 'org_instructor', 'org_learner'])
     expect(orgRecordSchema.safeParse(makeOrg()).success).toBe(true)
+    expect(orgRecordSchema.safeParse({ ...makeOrg(), allowedTenantDomains: [] }).success).toBe(false)
+    expect(orgRecordSchema.safeParse({ ...makeOrg(), allowedTenantDomains: ['UPPER.EXAMPLE'] }).success).toBe(false)
     expect(orgRecordSchema.safeParse({ ...makeOrg(), seatUnitPriceCents: 1900 }).success).toBe(false)
     expect(orgRecordSchema.safeParse({ ...makeOrg(), extraField: true }).success).toBe(false)
     expect(orgRecordSchema.safeParse({ ...makeOrg(), updatedAtMs: BASE_NOW_MS - 20_000 }).success).toBe(false)
 
     expect(orgMembershipSchema.safeParse(makeMembership()).success).toBe(true)
-    expect(orgMembershipSchema.safeParse(makeMembership({ status: 'offboarded' })).success).toBe(false)
+    expect(orgMembershipSchema.safeParse({ ...makeMembership(), role: 'learner' }).success).toBe(false)
+    expect(orgMembershipSchema.safeParse(makeMembership({ status: 'offboarded', seatId: null })).success).toBe(false)
+    expect(orgMembershipSchema.safeParse(makeMembership({ status: 'offboarded', offboardedAtMs: BASE_NOW_MS - 10, seatId: 'seat-fixture-01' })).success).toBe(false)
+    expect(orgMembershipSchema.safeParse(makeMembership({ status: 'revoked', revokedAtMs: BASE_NOW_MS - 10, seatId: 'seat-fixture-01' })).success).toBe(false)
+    expect(orgMembershipSchema.safeParse(makeMembership({ status: 'offboarded', offboardedAtMs: BASE_NOW_MS - 10, seatId: null })).success).toBe(true)
     expect(orgMembershipSchema.safeParse(makeMembership({ status: 'active', revokedAtMs: BASE_NOW_MS })).success).toBe(false)
 
     expect(orgSeatAllocationSchema.safeParse(makeSeat()).success).toBe(true)
+    expect(orgSeatAllocationSchema.safeParse(makeSeat({ expiresAtMs: null })).success).toBe(true)
+    const seatMissingExpires = { ...makeSeat() } as Record<string, unknown>
+    delete seatMissingExpires.expiresAtMs
+    expect(orgSeatAllocationSchema.safeParse(seatMissingExpires).success).toBe(false)
     expect(orgSeatAllocationSchema.safeParse(makeSeat({ assignedTokenIdentifier: null })).success).toBe(false)
     expect(orgSeatAllocationSchema.safeParse(makeSeat({ status: 'unassigned', assignedTokenIdentifier: null })).success).toBe(true)
     expect(orgSeatAllocationSchema.safeParse(makeSeat({ status: 'revoked' })).success).toBe(false)
@@ -246,7 +266,7 @@ describe('M5-03A tenant isolation, seat validation & offboarding portability', (
       requestedOrgId: 'org-fixture-01',
       action: 'read',
       organization: makeOrg(),
-      membership: makeMembership({ role: 'learner' }),
+      membership: makeMembership({ role: 'org_learner' }),
       seat: makeSeat(),
       targetRecord: makeTargetRecord({ resourceScope: 'org_private_track' }),
       nowMs: BASE_NOW_MS,
@@ -255,7 +275,7 @@ describe('M5-03A tenant isolation, seat validation & offboarding portability', (
       allowed: true,
       reasonCode: 'allowed',
       orgId: 'org-fixture-01',
-      role: 'learner',
+      role: 'org_learner',
       seatId: 'seat-fixture-01',
       ownershipClass: 'org_owned_instructional',
     })
@@ -266,7 +286,7 @@ describe('M5-03A tenant isolation, seat validation & offboarding portability', (
       requestedOrgId: 'org-fixture-01',
       action: 'read',
       organization: makeOrg(),
-      membership: makeMembership({ tokenIdentifier: 'issuer.example|instructor-01', role: 'instructor' }),
+      membership: makeMembership({ tokenIdentifier: 'issuer.example|instructor-01', role: 'org_instructor' }),
       seat: makeSeat({ assignedTokenIdentifier: 'issuer.example|instructor-01' }),
       targetRecord: makeTargetRecord({ ownershipClass: 'org_owned_admin', resourceScope: 'org_cohort_dashboard' }),
       nowMs: BASE_NOW_MS,
@@ -313,14 +333,14 @@ describe('M5-03A tenant isolation, seat validation & offboarding portability', (
     // Personal portable records are isolated from org tenancy
     expect(evaluateOrgTenantAccess({
       ...base,
-      membership: makeMembership({ role: 'owner' }),
+      membership: makeMembership({ role: 'org_owner' }),
       targetRecord: makeTargetRecord({ ownershipClass: 'personal_portable' }),
     })).toMatchObject({ allowed: false, reasonCode: 'personal_record_isolated' })
 
     // Offboarded membership fails closed
     expect(evaluateOrgTenantAccess({
       ...base,
-      membership: makeMembership({ status: 'offboarded', offboardedAtMs: BASE_NOW_MS - 10 }),
+      membership: makeMembership({ status: 'offboarded', seatId: null, offboardedAtMs: BASE_NOW_MS - 10 }),
     })).toMatchObject({ allowed: false, reasonCode: 'membership_offboarded' })
 
     // Revoked seat fails closed
@@ -349,8 +369,8 @@ describe('M5-03A tenant isolation, seat validation & offboarding portability', (
     // Required roles narrows without widening
     expect(evaluateOrgTenantAccess({
       ...base,
-      membership: makeMembership({ role: 'instructor' }),
-      requiredRoles: ['owner', 'admin'],
+      membership: makeMembership({ role: 'org_instructor' }),
+      requiredRoles: ['org_owner', 'org_admin'],
     })).toMatchObject({ allowed: false, reasonCode: 'role_not_permitted' })
 
     // Suspended or archived organization fails closed
@@ -561,18 +581,18 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     const suppressedSlice = directComplement.filterSlices.find(s => s.sliceId === 'slice-large-complement-unsafe')!
     expect(suppressedSlice).toEqual({
       sliceId: 'slice-large-complement-unsafe',
-      label: 'Large Unsafe Complement',
       status: 'insufficient_data_suppressed',
     })
+    expect('label' in suppressedSlice).toBe(false)
     expect('distinctLearnerCount' in suppressedSlice).toBe(false)
     expect('masteryRatePercent' in suppressedSlice).toBe(false)
 
     const suppressedTrack = directComplement.trackCells[0]!
     expect(suppressedTrack).toEqual({
       trackId: 'track-unsafe-complement',
-      trackTitle: 'Near-Full Track',
       status: 'insufficient_data_suppressed',
     })
+    expect('trackTitle' in suppressedTrack).toBe(false)
     expect('completionRatePercent' in suppressedTrack).toBe(false)
   })
 
@@ -603,12 +623,111 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     expect(15 - publishedSum).toBeGreaterThanOrEqual(ORG_COHORT_MIN_DISTINCT_LEARNERS)
     expect(result.filterSlices.find(s => s.sliceId === 'slice-c')?.status).toBe('insufficient_data_suppressed')
   })
+
+  it('closes parentDistinctLearnerCount spoofing and unlisted small partition remainder differencing (#564)', () => {
+    // Case 1: cohort=20, pop=20, slice={19, parent:19} -> must be suppressed (complement 20 - 19 = 1 < 5)
+    const spoofedEqualParent = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 20,
+      publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
+      filterSlices: [{ sliceId: 'slice-spoof-19', label: 'Subset A', distinctLearnerCount: 19, parentDistinctLearnerCount: 19, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
+      trackCells: [],
+    }))
+    expect(spoofedEqualParent.status).toBe('published')
+    if (spoofedEqualParent.status !== 'published') throw new Error('expected published')
+    expect(spoofedEqualParent.filterSlices[0]).toEqual({ sliceId: 'slice-spoof-19', status: 'insufficient_data_suppressed' })
+
+    // Case 2: cohort=25, pop=20, slice={19, parent:25} -> must be suppressed (parent > pop AND 20 - 19 = 1 < 5)
+    const spoofedCohortParent = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 25,
+      publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
+      filterSlices: [{ sliceId: 'slice-spoof-25', label: 'Subset B', distinctLearnerCount: 19, parentDistinctLearnerCount: 25, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
+      trackCells: [],
+    }))
+    expect(spoofedCohortParent.status).toBe('published')
+    if (spoofedCohortParent.status !== 'published') throw new Error('expected published')
+    expect(spoofedCohortParent.filterSlices[0]).toEqual({ sliceId: 'slice-spoof-25', status: 'insufficient_data_suppressed' })
+
+    // Case 3: cohort=15, pop=15, slices=[6, 6] (unlisted 3-learner remainder) -> complementary suppression triggered
+    const unlistedRemainder = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 15,
+      publishedPopulation: { distinctLearnerCount: 15, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80, medianSessionsCompleted: 6 },
+      filterSlices: [
+        { sliceId: 'slice-a', label: 'Group A', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+      ],
+      trackCells: [],
+    }))
+    expect(unlistedRemainder.status).toBe('published')
+    if (unlistedRemainder.status !== 'published') throw new Error('expected published')
+    const publishedSlices = unlistedRemainder.filterSlices.filter(s => s.status === 'published')
+    expect(publishedSlices).toHaveLength(1)
+    expect(15 - publishedSlices[0]!.distinctLearnerCount).toBeGreaterThanOrEqual(ORG_COHORT_MIN_DISTINCT_LEARNERS)
+  })
+
+  it('rejects emails, URLs, IPv4/IPv6 addresses, and learner identifier tokens in cohort slice labels and track titles', () => {
+    expect(isSafeAnonymizedCohortLabel('Engineering')).toBe(true)
+    expect(isSafeAnonymizedCohortLabel('Module 1: SQL Foundations')).toBe(true)
+    for (const unsafeLabel of [
+      'alice@acme-academy.example',
+      'https://acme.example/learner',
+      'http://internal.example',
+      'mailto:alice@acme.example',
+      'ftp://files.acme.example',
+      'tel:+15551234567',
+      'data:text/plain,hello',
+      '192.168.1.42',
+      '2001:db8::1',
+      '::1',
+      '2001:0db8:85a3:0000:0000:8a2e:0370:7334',
+      'issuer.example|learner-01',
+      'Track learner-01',
+      '550e8400-e29b-41d4-a716-446655440000',
+    ]) {
+      expect(isSafeAnonymizedCohortLabel(unsafeLabel)).toBe(false)
+      const sliceAttempt = projectAnonymizedCohortDashboard(makeDashboardInput({
+        filterSlices: [{ sliceId: 'slice-bad', label: unsafeLabel, distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80 }],
+      }))
+      expect(sliceAttempt).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', publishedPopulation: null, filterSlices: [], trackCells: [] })
+
+      const trackAttempt = projectAnonymizedCohortDashboard(makeDashboardInput({
+        trackCells: [{ trackId: 'track-bad', trackTitle: unsafeLabel, distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, completionRatePercent: 80 }],
+      }))
+      expect(trackAttempt).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', publishedPopulation: null, filterSlices: [], trackCells: [] })
+    }
+  })
+
+  it('fails closed with learn20_forbidden_field when cohort analytics payloads contain Learn Standard #20 assessment keys', () => {
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('answerKey')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('rubricCriteria')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('criterionResults')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('heldOutPrompt')
+    expect(containsLearn20ForbiddenKeys(makeDashboardInput())).toBe(false)
+
+    for (const forbiddenPayload of [
+      { ...makeDashboardInput(), answerKey: 'B' },
+      { ...makeDashboardInput(), nested: { rubric_criteria: ['cite primary source'] } },
+      { ...makeDashboardInput(), nested: { criterionResults: [{ passed: true }] } },
+      { ...makeDashboardInput(), nested: { 'held-out-prompt': 'hidden prompt' } },
+      { ...makeDashboardInput(), nested: { scoringPrompt: 'score 0..4', rubricVersion: 'v2' } },
+      { ...makeDashboardInput(), nested: { referenceSolution: 'SELECT 1', scorerVersion: 's1' } },
+    ]) {
+      expect(containsLearn20ForbiddenKeys(forbiddenPayload)).toBe(true)
+      expect(projectAnonymizedCohortDashboard(forbiddenPayload)).toMatchObject({
+        status: 'disclosure_hold',
+        reasonCode: 'learn20_forbidden_field',
+        publishedPopulation: null,
+        filterSlices: [],
+        trackCells: [],
+      })
+    }
+  })
 })
 
 describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing', () => {
-  it('validates strict org BYOK AAD metadata and rejects plaintext key properties', () => {
+  it('validates strict org BYOK AAD metadata using keyId and rejects plaintext key properties', () => {
     const cred = makeOrgCredential()
     expect(orgByokEnvelopeMetadataSchema.safeParse(cred).success).toBe(true)
+    expect(orgByokEnvelopeMetadataSchema.safeParse({ ...cred, credentialId: 'legacy-field' }).success).toBe(false)
     expect(orgByokEnvelopeMetadataSchema.safeParse({ ...cred, apiKey: 'fixture-key-value' }).success).toBe(false)
     expect(orgByokEnvelopeMetadataSchema.safeParse({ ...cred, rawSecret: 'fixture-secret-value' }).success).toBe(false)
     expect(orgByokEnvelopeMetadataSchema.safeParse({ ...cred, purpose: 'personal_byok_v1' }).success).toBe(false)
@@ -616,14 +735,18 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
 
     const aadA = buildOrgByokAadDescriptor(cred)
     const aadB = buildOrgByokAadDescriptor(makeOrgCredential({ orgId: 'org-fixture-02' }))
+    const aadC = buildOrgByokAadDescriptor(makeOrgCredential({ keyId: 'cred-fixture-02' }))
     expect(aadA).toContain('org_byok_v1')
+    expect(aadA).toContain('cred-fixture-01')
     expect(aadA).not.toBe(aadB)
+    expect(aadA).not.toBe(aadC)
   })
 
   it('overrides personal/open-weight/hosted preferences when mandatoryZdr is enabled and enforces strict ZDR flags', () => {
     for (const requestedLane of ['personal_byok', 'open_weight_default', 'hosted_budds', 'budds_bridge', 'remote_mcp'] as const) {
       const decision = resolveOrgInferenceRoutingPolicy({
         orgId: 'org-fixture-01',
+        orgStatus: 'active',
         mandatoryZdr: true,
         requestedLane,
         requestedModel: 'anthropic/claude-sonnet-5.5',
@@ -637,7 +760,7 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
         overrodeRequestedLane: true,
         orgId: 'org-fixture-01',
         provider: 'openrouter',
-        credentialId: 'cred-fixture-01',
+        keyId: 'cred-fixture-01',
         keyVersion: 2,
         model: 'anthropic/claude-sonnet-5.5',
         requireZeroDataRetention: true,
@@ -649,9 +772,10 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
     }
   })
 
-  it('fails closed with zero silent fallback on missing verification, stale verification, revoked/rotated key, cross-org key, or unsupported model', () => {
+  it('fails closed with zero silent fallback on inactive org, missing allowlist, stale verification, openrouter/auto, cross-provider mismatch, or revoked key', () => {
     const base = {
       orgId: 'org-fixture-01',
+      orgStatus: 'active' as const,
       mandatoryZdr: true,
       requestedLane: 'open_weight_default' as const,
       requestedModel: 'anthropic/claude-sonnet-5.5',
@@ -660,6 +784,8 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
     }
 
     const cases = [
+      [{ ...base, orgStatus: 'suspended' as const }, 'org_inactive'],
+      [{ ...base, orgStatus: 'archived' as const }, 'org_inactive'],
       [{ ...base, orgCredential: null }, 'org_credential_missing'],
       [{ ...base, orgCredential: makeOrgCredential({ orgId: 'org-fixture-02' }) }, 'org_credential_cross_org_mismatch'],
       [{ ...base, orgCredential: makeOrgCredential({ status: 'revoked' }) }, 'org_credential_revoked'],
@@ -668,8 +794,13 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
       [{ ...base, orgCredential: makeOrgCredential({ zdrVerified: false, zdrVerifiedAtMs: BASE_NOW_MS - 1_000 }) }, 'zdr_verification_missing'],
       [{ ...base, orgCredential: makeOrgCredential({ zdrVerifiedAtMs: BASE_NOW_MS - ORG_ZDR_DEFAULT_MAX_VERIFICATION_AGE_MS - 1 }) }, 'zdr_verification_stale'],
       [{ ...base, orgCredential: makeOrgCredential({ zdrVerifiedAtMs: BASE_NOW_MS + 1_000 }) }, 'zdr_verification_stale'],
+      [{ ...base, requestedModel: 'openrouter/auto' }, 'zdr_provider_or_model_unsupported'],
       [{ ...base, requestedModel: 'meta-llama/llama-4-scout:free' }, 'zdr_provider_or_model_unsupported'],
-      [{ ...base, orgCredential: makeOrgCredential({ provider: 'openai' }), requestedModel: 'claude-sonnet-5-5' }, 'zdr_provider_or_model_unsupported'],
+      [{ ...base, requestedModel: 'anthropic/claude-sonnet-5.5:extended' }, 'zdr_provider_or_model_unsupported'],
+      [{ ...base, orgCredential: makeOrgCredential({ provider: 'openai', allowedModels: ['gpt-5.4-mini'] }), requestedModel: 'claude-sonnet-5-5' }, 'zdr_provider_or_model_unsupported'],
+      [{ ...base, orgCredential: makeOrgCredential({ allowedModels: undefined }) }, 'zdr_allowlist_required'],
+      [{ ...base, orgCredential: makeOrgCredential({ allowedModels: [] }) }, 'invalid_routing_request'],
+      [{ ...base, orgCredential: makeOrgCredential({ allowedModels: ['anthropic/claude-sonnet-5.5', 'openrouter/auto'] }) }, 'zdr_provider_or_model_unsupported'],
       [{ ...base, orgCredential: makeOrgCredential({ allowedModels: ['openai/gpt-5.4-mini'] }) }, 'zdr_model_not_in_org_allowlist'],
     ] as const
 
@@ -689,14 +820,18 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
     }
 
     expect(isOrgZdrProviderModelSupported('openrouter', 'anthropic/claude-sonnet-5.5')).toBe(true)
+    expect(isOrgZdrProviderModelSupported('openrouter', 'openrouter/auto')).toBe(false)
     expect(isOrgZdrProviderModelSupported('openrouter', 'qwen/qwen3-32b:free')).toBe(false)
+    expect(isOrgZdrProviderModelSupported('openrouter', 'anthropic/claude-sonnet-5.5:extended')).toBe(false)
+    expect(isOrgZdrProviderModelSupported('openrouter', 'anthropic/claude-sonnet-5.5:online')).toBe(false)
     expect(isOrgZdrProviderModelSupported('openai', 'gpt-5.4-mini')).toBe(true)
     expect(isOrgZdrProviderModelSupported('anthropic', 'claude-sonnet-5-5')).toBe(true)
     expect(isOrgZdrProviderModelSupported('gemini', 'gemini-4-neon')).toBe(true)
 
-    // Non-mandatory ZDR allows non-org lanes cleanly while still failing closed on revoked org_byok requests
+    // Non-mandatory ZDR allows non-org lanes cleanly on active orgs and fails closed on inactive orgs
     const nonZdrOpenWeight = resolveOrgInferenceRoutingPolicy({
       orgId: 'org-fixture-01',
+      orgStatus: 'active',
       mandatoryZdr: false,
       requestedLane: 'open_weight_default',
       requestedModel: 'qwen/qwen3-32b',
@@ -710,8 +845,51 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
       requireZeroDataRetention: false,
     })
 
+    expect(resolveOrgInferenceRoutingPolicy({
+      orgId: 'org-fixture-01',
+      orgStatus: 'suspended',
+      mandatoryZdr: false,
+      requestedLane: 'open_weight_default',
+      requestedModel: 'qwen/qwen3-32b',
+      orgCredential: null,
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: false, reasonCode: 'org_inactive', effectiveLane: null })
+
+    // Standard org_byok (mandatoryZdr: false) still rejects cross-provider model mismatches & openrouter/auto
+    expect(resolveOrgInferenceRoutingPolicy({
+      orgId: 'org-fixture-01',
+      orgStatus: 'active',
+      mandatoryZdr: false,
+      requestedLane: 'org_byok',
+      requestedModel: 'claude-sonnet-5-5',
+      orgCredential: makeOrgCredential({ provider: 'openai', allowedModels: undefined }),
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: false, reasonCode: 'zdr_provider_or_model_unsupported', effectiveLane: null })
+
+    // Standard org_byok checks zdrVerifiedAtMs freshness before emitting requireZeroDataRetention: true
+    expect(resolveOrgInferenceRoutingPolicy({
+      orgId: 'org-fixture-01',
+      orgStatus: 'active',
+      mandatoryZdr: false,
+      requestedLane: 'org_byok',
+      requestedModel: 'anthropic/claude-sonnet-5.5',
+      orgCredential: makeOrgCredential({ zdrVerified: true, zdrVerifiedAtMs: BASE_NOW_MS - ORG_ZDR_DEFAULT_MAX_VERIFICATION_AGE_MS - 1 }),
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: true, reasonCode: 'allowed_org_byok_standard', requireZeroDataRetention: false })
+
+    expect(resolveOrgInferenceRoutingPolicy({
+      orgId: 'org-fixture-01',
+      orgStatus: 'active',
+      mandatoryZdr: false,
+      requestedLane: 'org_byok',
+      requestedModel: 'anthropic/claude-sonnet-5.5',
+      orgCredential: makeOrgCredential({ zdrVerified: true, zdrVerifiedAtMs: BASE_NOW_MS - 1_000 }),
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: true, reasonCode: 'allowed_org_byok_standard', requireZeroDataRetention: true })
+
     const nonZdrRevokedOrgByok = resolveOrgInferenceRoutingPolicy({
       orgId: 'org-fixture-01',
+      orgStatus: 'active',
       mandatoryZdr: false,
       requestedLane: 'org_byok',
       requestedModel: 'anthropic/claude-sonnet-5.5',
@@ -727,22 +905,76 @@ describe('M5-03A Org BYOK envelope metadata & mandatory ZDR fail-closed routing'
 })
 
 describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM transitions', () => {
-  it('rejects implicit email-only or domain-only auto-merging and ambiguous duplicate bindings', () => {
+  it('enforces tenant domain match, idpIssuer, protocol parity, revoked-subject fail-closed, and rejects implicit email merging', () => {
     expect(orgSsoIdentityBindingSchema.safeParse(makeSsoBinding()).success).toBe(true)
+    const baseSso = {
+      orgId: 'org-fixture-01',
+      idpId: 'idp-fixture-01',
+      idpIssuer: DEFAULT_IDP_ISSUER,
+      externalSubject: 'subj-fixture-01',
+      protocol: 'oidc' as const,
+      verifiedEmail: 'learner@acme-academy.example',
+      verifiedEmailDomain: 'acme-academy.example',
+      allowedTenantDomains: [...DEFAULT_TENANT_DOMAINS],
+      authenticatedPersonalTokenIdentifier: null as string | null,
+      explicitLinkAuthorized: false,
+      existingBindingsForTuple: [] as OrgSsoIdentityBinding[],
+      existingPersonalAccountMatchedByEmailOnly: false,
+      nowMs: BASE_NOW_MS,
+    }
+
+    // Domain mismatch between verifiedEmail and verifiedEmailDomain -> rejected
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      verifiedEmail: 'learner@other.example',
+      verifiedEmailDomain: 'acme-academy.example',
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'verified_email_domain_mismatch', canonicalTokenIdentifier: null })
+
+    // External email domain not in allowedTenantDomains -> rejected
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      verifiedEmail: 'learner@external.example',
+      verifiedEmailDomain: 'external.example',
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'tenant_domain_not_allowed', canonicalTokenIdentifier: null })
+
+    // Protocol mismatch (oidc login against saml2 binding and vice versa) -> rejected
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      protocol: 'oidc',
+      existingBindingsForTuple: [makeSsoBinding({ protocol: 'saml2' })],
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'binding_protocol_mismatch', canonicalTokenIdentifier: null })
+
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      protocol: 'saml2',
+      existingBindingsForTuple: [makeSsoBinding({ protocol: 'oidc' })],
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'binding_protocol_mismatch', canonicalTokenIdentifier: null })
+
+    // idpIssuer mismatch -> rejected
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      idpIssuer: 'https://other-idp.acme-academy.example',
+      existingBindingsForTuple: [makeSsoBinding({ idpIssuer: DEFAULT_IDP_ISSUER })],
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'binding_tuple_mismatch', canonicalTokenIdentifier: null })
+
+    // Revoked external subject with no active binding fails closed unless explicitly re-authorized
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      existingBindingsForTuple: [makeSsoBinding({ bindingId: 'bind-revoked', status: 'revoked', revokedAtMs: BASE_NOW_MS - 1_000 })],
+    })).toEqual({ allowed: false, action: 'reject', reasonCode: 'external_subject_revoked', canonicalTokenIdentifier: null })
+
+    expect(evaluateSsoIdentityLink({
+      ...baseSso,
+      explicitReauthorizeRevokedSubject: true,
+      existingBindingsForTuple: [makeSsoBinding({ bindingId: 'bind-revoked', status: 'revoked', revokedAtMs: BASE_NOW_MS - 1_000 })],
+    })).toMatchObject({ allowed: true, action: 'provision_new_account_and_bind', reasonCode: 'new_verified_sso_binding' })
 
     // Implicit email-only merge onto existing personal account -> rejected
     const implicitMerge = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
-      protocol: 'oidc',
-      verifiedEmail: 'learner@acme-academy.example',
-      verifiedEmailDomain: 'acme-academy.example',
+      ...baseSso,
       authenticatedPersonalTokenIdentifier: 'issuer.example|learner-01',
       explicitLinkAuthorized: false,
-      existingBindingsForTuple: [],
       existingPersonalAccountMatchedByEmailOnly: true,
-      nowMs: BASE_NOW_MS,
     })
     expect(implicitMerge).toEqual({
       allowed: false,
@@ -751,20 +983,14 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       canonicalTokenIdentifier: null,
     })
 
-    // Ambiguous duplicate active bindings for same (orgId, idpId, externalSubject) -> rejected
+    // Ambiguous duplicate active bindings for same (orgId, idpId, idpIssuer, externalSubject, protocol) -> rejected
     const duplicate = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
+      ...baseSso,
       protocol: 'saml2',
-      authenticatedPersonalTokenIdentifier: null,
-      explicitLinkAuthorized: false,
       existingBindingsForTuple: [
-        makeSsoBinding({ bindingId: 'bind-fixture-01', canonicalTokenIdentifier: 'issuer.example|learner-01' }),
-        makeSsoBinding({ bindingId: 'bind-fixture-02', canonicalTokenIdentifier: 'issuer.example|learner-02' }),
+        makeSsoBinding({ bindingId: 'bind-fixture-01', protocol: 'saml2', canonicalTokenIdentifier: 'issuer.example|learner-01' }),
+        makeSsoBinding({ bindingId: 'bind-fixture-02', protocol: 'saml2', canonicalTokenIdentifier: 'issuer.example|learner-02' }),
       ],
-      existingPersonalAccountMatchedByEmailOnly: false,
-      nowMs: BASE_NOW_MS,
     })
     expect(duplicate).toEqual({
       allowed: false,
@@ -775,16 +1001,10 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
 
     // Explicit authorized link preserves canonical personal tokenIdentifier
     const explicitLink = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
-      protocol: 'oidc',
-      verifiedEmail: 'learner@acme-academy.example',
+      ...baseSso,
       authenticatedPersonalTokenIdentifier: 'issuer.example|learner-01',
       explicitLinkAuthorized: true,
-      existingBindingsForTuple: [],
       existingPersonalAccountMatchedByEmailOnly: true,
-      nowMs: BASE_NOW_MS,
     })
     expect(explicitLink).toEqual({
       allowed: true,
@@ -792,6 +1012,7 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       reasonCode: 'explicit_verified_link_authorized',
       orgId: 'org-fixture-01',
       idpId: 'idp-fixture-01',
+      idpIssuer: DEFAULT_IDP_ISSUER,
       externalSubject: 'subj-fixture-01',
       canonicalTokenIdentifier: 'issuer.example|learner-01',
       bindingId: null,
@@ -800,18 +1021,11 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
 
     // Existing single active verified binding authenticates while ignoring historical revoked bindings
     const existing = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
-      protocol: 'oidc',
-      authenticatedPersonalTokenIdentifier: null,
-      explicitLinkAuthorized: false,
+      ...baseSso,
       existingBindingsForTuple: [
         makeSsoBinding({ bindingId: 'bind-old', status: 'revoked', revokedAtMs: BASE_NOW_MS - 10_000 }),
         makeSsoBinding({ bindingId: 'bind-active', status: 'active' }),
       ],
-      existingPersonalAccountMatchedByEmailOnly: false,
-      nowMs: BASE_NOW_MS,
     })
     expect(existing).toMatchObject({
       allowed: true,
@@ -823,15 +1037,10 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
 
     // Cross-account hijack attempt against an already-bound subject -> rejected
     const hijack = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
-      protocol: 'oidc',
+      ...baseSso,
       authenticatedPersonalTokenIdentifier: 'issuer.example|learner-02',
       explicitLinkAuthorized: true,
       existingBindingsForTuple: [makeSsoBinding({ canonicalTokenIdentifier: 'issuer.example|learner-01' })],
-      existingPersonalAccountMatchedByEmailOnly: false,
-      nowMs: BASE_NOW_MS,
     })
     expect(hijack).toMatchObject({
       allowed: false,
@@ -842,15 +1051,9 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
 
     // Brand-new verified subject without email match provisions fresh account + binding
     const freshProvision = evaluateSsoIdentityLink({
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
+      ...baseSso,
       externalSubject: 'subj-fixture-new',
       protocol: 'saml2',
-      authenticatedPersonalTokenIdentifier: null,
-      explicitLinkAuthorized: false,
-      existingBindingsForTuple: [],
-      existingPersonalAccountMatchedByEmailOnly: false,
-      nowMs: BASE_NOW_MS,
     })
     expect(freshProvision).toMatchObject({
       allowed: true,
@@ -860,40 +1063,82 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     })
   })
 
-  it('runs idempotent SCIM provisioning and strictly org-scoped SCIM deprovisioning without deleting unrelated orgs or personal history', () => {
-    const seatLimitHit = evaluateScimProvision({
+  it('runs idempotent SCIM provisioning and strictly org-scoped SCIM deprovisioning with seat & terminal-state safety', () => {
+    const baseProv = {
       idempotencyKey: 'op-01',
-      transitionType: 'provision',
+      transitionType: 'provision' as const,
       orgId: 'org-fixture-01',
       idpId: 'idp-fixture-01',
       externalSubject: 'subj-fixture-01',
       canonicalTokenIdentifier: 'issuer.example|learner-01',
-      targetRole: 'learner',
-      existingMembership: null,
-      allocatedSeat: null,
-      activeOrgSeatCount: 25,
+      targetRole: 'org_learner' as const,
+      existingMembership: null as OrgMembership | null,
+      allocatedSeat: null as OrgSeatAllocation | null,
+      activeOrgSeatCount: 10,
       orgSeatLimit: 25,
       nowMs: BASE_NOW_MS,
-    })
-    expect(seatLimitHit).toEqual({ ok: false, reasonCode: 'seat_limit_exceeded' })
+    }
+
+    expect(evaluateScimProvision({ ...baseProv, activeOrgSeatCount: 25 })).toEqual({ ok: false, reasonCode: 'seat_limit_exceeded' })
+
+    // Cross-learner allocatedSeat, revoked seat, and expired seat fail closed
+    expect(evaluateScimProvision({
+      ...baseProv,
+      allocatedSeat: makeSeat({ seatId: 'seat-other', assignedTokenIdentifier: 'issuer.example|learner-02' }),
+    })).toEqual({ ok: false, reasonCode: 'seat_principal_mismatch' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      allocatedSeat: makeSeat({ seatId: 'seat-rev', status: 'revoked', assignedTokenIdentifier: null, revokedAtMs: BASE_NOW_MS - 1_000 }),
+    })).toEqual({ ok: false, reasonCode: 'seat_revoked' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      allocatedSeat: makeSeat({ seatId: 'seat-exp-status', status: 'expired' }),
+    })).toEqual({ ok: false, reasonCode: 'seat_expired' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      allocatedSeat: makeSeat({ seatId: 'seat-exp-ts', expiresAtMs: BASE_NOW_MS }),
+    })).toEqual({ ok: false, reasonCode: 'seat_expired' })
+
+    // Terminal suspend rejection on offboarded and revoked memberships
+    expect(evaluateScimProvision({
+      ...baseProv,
+      transitionType: 'suspend',
+      existingMembership: makeMembership({ status: 'offboarded', seatId: null, offboardedAtMs: BASE_NOW_MS - 500 }),
+    })).toEqual({ ok: false, reasonCode: 'membership_terminal_state' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      transitionType: 'suspend',
+      existingMembership: makeMembership({ status: 'revoked', seatId: null, revokedAtMs: BASE_NOW_MS - 500 }),
+    })).toEqual({ ok: false, reasonCode: 'membership_terminal_state' })
+
+    // Re-provisioning a suspended membership NEVER reuses stale existingMembership.seatId
+    expect(evaluateScimProvision({
+      ...baseProv,
+      existingMembership: makeMembership({ status: 'suspended', seatId: 'seat-stale-01' }),
+      allocatedSeat: null,
+    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: null })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      existingMembership: makeMembership({ status: 'suspended', seatId: 'seat-stale-01' }),
+      allocatedSeat: makeSeat({ seatId: 'seat-fresh-02', status: 'unassigned', assignedTokenIdentifier: null, expiresAtMs: null }),
+    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: 'seat-fresh-02' })
 
     const idempotentProv = evaluateScimProvision({
+      ...baseProv,
       idempotencyKey: 'op-02',
-      transitionType: 'provision',
-      orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
-      canonicalTokenIdentifier: 'issuer.example|learner-01',
-      targetRole: 'learner',
       existingMembership: makeMembership(),
       allocatedSeat: makeSeat(),
       activeOrgSeatCount: 25,
-      orgSeatLimit: 25,
-      nowMs: BASE_NOW_MS,
     })
-    expect(idempotentProv).toMatchObject({ ok: true, idempotentNoOp: true, nextMembershipStatus: 'active', nextRole: 'learner' })
+    expect(idempotentProv).toMatchObject({ ok: true, idempotentNoOp: true, nextMembershipStatus: 'active', nextRole: 'org_learner' })
 
     // Deprovision org-fixture-01 while learner is ALSO an active member of org-fixture-02 with 42 personal records
+    // AND a stale suspended membership references a seat recycled to learner-02 (must NOT revoke learner-02's seat!)
     const deprovInput = {
       idempotencyKey: 'op-03',
       orgId: 'org-fixture-01',
@@ -902,10 +1147,12 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       canonicalTokenIdentifier: 'issuer.example|learner-01',
       memberships: [
         makeMembership({ membershipId: 'mem-org1', orgId: 'org-fixture-01', seatId: 'seat-org1' }),
-        makeMembership({ membershipId: 'mem-org2', orgId: 'org-fixture-02', seatId: 'seat-org2', role: 'instructor' }),
+        makeMembership({ membershipId: 'mem-org1-stale', orgId: 'org-fixture-01', status: 'suspended', seatId: 'seat-recycled-other' }),
+        makeMembership({ membershipId: 'mem-org2', orgId: 'org-fixture-02', seatId: 'seat-org2', role: 'org_instructor' }),
       ],
       seats: [
         makeSeat({ seatId: 'seat-org1', orgId: 'org-fixture-01' }),
+        makeSeat({ seatId: 'seat-recycled-other', orgId: 'org-fixture-01', assignedTokenIdentifier: 'issuer.example|learner-02' }),
         makeSeat({ seatId: 'seat-org2', orgId: 'org-fixture-02' }),
       ],
       ssoBindings: [
@@ -920,7 +1167,7 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     expect(first.ok).toBe(true)
     if (!first.ok) throw new Error('expected ok')
     expect(first.idempotentNoOp).toBe(false)
-    expect(first.offboardedMembershipIds).toEqual(['mem-org1'])
+    expect(first.offboardedMembershipIds).toEqual(['mem-org1', 'mem-org1-stale'])
     expect(first.revokedSeatIds).toEqual(['seat-org1'])
     expect(first.revokedBindingIds).toEqual(['bind-org1'])
     expect(first.preservedOtherOrgMembershipIds).toEqual(['mem-org2'])
@@ -930,7 +1177,9 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     expect(first.personalHistoryDeletedCount).toBe(0)
     expect(first.retainedPersonalHistoryRecordCount).toBe(42)
 
-    // Org 2 membership/seat/binding remain active untouched
+    // Recycled seat belonging to learner-02 AND Org 2 membership/seat/binding remain active untouched
+    expect(first.updatedSeats.find(s => s.seatId === 'seat-recycled-other')?.status).toBe('active')
+    expect(first.updatedSeats.find(s => s.seatId === 'seat-recycled-other')?.assignedTokenIdentifier).toBe('issuer.example|learner-02')
     expect(first.updatedMemberships.find(m => m.membershipId === 'mem-org2')?.status).toBe('active')
     expect(first.updatedSeats.find(s => s.seatId === 'seat-org2')?.status).toBe('active')
     expect(first.updatedSsoBindings.find(b => b.bindingId === 'bind-org2')?.status).toBe('active')
