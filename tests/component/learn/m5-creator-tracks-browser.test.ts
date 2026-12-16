@@ -509,6 +509,8 @@ describe('M5-02B-UI Editorial Track Monograph real Chromium + WCAG 2.1 AA verifi
         name: 'publish-review-json',
         options: { ...baseMount, initialMode: 'publish_review' },
         afterMount: async () => {
+          await page.getByTestId('creator-track-json-unavailable').waitFor({ state: 'visible', timeout: 15_000 })
+          await page.getByTestId('creator-track-strip-held-out').click()
           await page.getByTestId('creator-track-toggle-json').click()
           await page.getByTestId('creator-track-json-preview').waitFor({ state: 'visible', timeout: 15_000 })
         },
@@ -633,7 +635,11 @@ describe('M5-02B-UI Editorial Track Monograph real Chromium + WCAG 2.1 AA verifi
     await page.getByTestId('creator-track-review-publish-cta').click()
     await page.getByTestId('creator-track-publish-frame').waitFor({ state: 'visible', timeout: 15_000 })
     await page.getByTestId('creator-track-toggle-json').click()
-    expect(await page.getByTestId('creator-track-json-preview').textContent()).toContain('Bayesian Modeling Field Edition')
+    const previewJson = await page.getByTestId('creator-track-json-preview').textContent() ?? ''
+    expect(previewJson).toContain('Bayesian Modeling Field Edition')
+    expect(previewJson).toContain('"instructionalMaterials"')
+    expect(previewJson).toContain('"canonicalDigest"')
+    expect(previewJson).toContain('"inheritedAttributionChain"')
     await page.getByTestId('creator-track-publish-cta').click()
     await page.getByTestId('creator-track-published-banner').waitFor({ state: 'visible', timeout: 15_000 })
 

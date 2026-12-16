@@ -9,7 +9,7 @@ const props = defineProps<{
   mode: 'authoring' | 'publish_review'; checkingAccess: boolean; canEdit: boolean; publishDisabled: boolean; showJsonPreview: boolean
   draft: CreatorTrackDraft; rights: CreatorTrackRightsVerificationResult | null
   standard20Violations: readonly CreatorTrackStandard20Violation[]; schemaIssues: readonly string[]
-  allowlistedPayloadJson: string; nextRevisionNumber: number; publishedSuccessRevision: number | null
+  allowlistedPayloadJson: string; jsonPreviewUnavailableReason: string | null; nextRevisionNumber: number; publishedSuccessRevision: number | null
 }>()
 
 const emit = defineEmits<{
@@ -45,8 +45,9 @@ const deltaCells = computed(() => [
 
 const publishGateBanner = computed(() => {
   if (props.standard20Violations.length > 0) return { role: 'alert', testId: 'creator-track-s20-alert', tone: 'error' as const, title: 'Learn Standard #20 structural isolation blocked publication', copy: `${props.standard20Violations[0]?.detail ?? ''} Remove private or assessment references in Private Draft before publishing.`, showStrip: false }
-  if (heldOutCount.value > 0) return { role: 'alert', testId: 'creator-track-held-out-alert', tone: 'attention' as const, title: `${heldOutCount.value} candidate ${heldOutCount.value === 1 ? 'reference is' : 'references are'} held out of T0 verification`, copy: 'Unverified references are excluded from T0 mastery authority. Remove held-out sources to publish a 100% verified revision.', showStrip: admittedCount.value > 0 }
+  if (heldOutCount.value > 0) return { role: 'alert', testId: 'creator-track-held-out-alert', tone: 'attention' as const, title: `${heldOutCount.value} candidate ${heldOutCount.value === 1 ? 'reference is' : 'references are'} held out of T0 verification`, copy: admittedCount.value > 0 ? 'Unverified references are excluded from T0 mastery authority. Remove held-out sources to publish a 100% verified revision.' : 'Unverified references are excluded from T0 mastery authority. Supply an authoritatively verified T0 source before publishing.', showStrip: admittedCount.value > 0 }
   if (props.schemaIssues.length > 0) return { role: 'alert', testId: 'creator-track-schema-alert', tone: 'error' as const, title: 'Draft schema check needs attention before publishing', copy: props.schemaIssues[0] ?? 'Draft manifest did not satisfy budds.track.v1 constraints.', showStrip: false }
+  if (!props.allowlistedPayloadJson && props.jsonPreviewUnavailableReason) return { role: 'alert', testId: 'creator-track-preview-unavailable-alert', tone: 'attention' as const, title: 'Draft is not yet ready for immutable publication', copy: props.jsonPreviewUnavailableReason, showStrip: false }
   return { role: 'status', testId: 'creator-track-verified-banner', tone: 'success' as const, title: `All attached sources verified for T0 OER publication (${admittedCount.value}/${props.draft.manifest.sources.length})`, copy: 'Approved OER licenses, canonical digests, and Standard #20 isolation are confirmed.', showStrip: false }
 })
 
@@ -184,8 +185,9 @@ const onNum = (field: 'estimatedWeeks' | 'weeklyMinutes' | 'minimumDayMinutes', 
             <FileCode class="size-4 shrink-0" aria-hidden="true" /><span>{{ showJsonPreview ? 'Hide JSON manifest' : 'Inspect exact JSON manifest' }}</span>
           </button>
         </div>
-        <pre v-if="showJsonPreview && allowlistedPayloadJson" data-testid="creator-track-json-preview" tabindex="0" role="region" aria-label="Allowlisted budds.track.v1 JSON manifest" :class="`max-h-[340px] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-background px-3.5 py-3.5 pb-4 font-mono text-xs leading-relaxed text-foreground [overflow-wrap:anywhere] ${ring}`">{{ allowlistedPayloadJson }}</pre>
-        <p v-else class="font-inter text-xs font-medium text-muted-foreground">Schema budds.track.v1 validated strictly against allowlisted keys · 0 private folder refs · 0 held-out rubric fields.</p>
+        <pre v-if="showJsonPreview && allowlistedPayloadJson" data-testid="creator-track-json-preview" tabindex="0" role="region" aria-label="Exact budds.track.v1 published revision JSON" :class="`max-h-[340px] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-background px-3.5 py-3.5 pb-4 font-mono text-xs leading-relaxed text-foreground [overflow-wrap:anywhere] ${ring}`">{{ allowlistedPayloadJson }}</pre>
+        <p v-else-if="!allowlistedPayloadJson" data-testid="creator-track-json-unavailable" class="font-inter text-xs font-medium text-muted-foreground break-words">{{ jsonPreviewUnavailableReason ?? 'Exact JSON preview unavailable until the draft passes all pre-publish verification checks.' }}</p>
+        <p v-else class="font-inter text-xs font-medium text-muted-foreground">Exact published revision JSON ready (budds.track.v1) · 0 private folder refs · 0 held-out rubric fields.</p>
       </section>
     </div>
 

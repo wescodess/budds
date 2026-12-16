@@ -116,7 +116,7 @@ const digestShort = (d?: string) => (d ? `sha256:${d.slice(0, 8)}…${d.slice(-4
 
     <div data-testid="creator-track-directory-dock" class="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-background px-4 py-4 sm:px-5">
       <div class="min-w-0 flex-1">
-        <p class="font-inter text-xs font-medium text-foreground">{{ isEnrolled ? 'Enrolled in your Today desk' : enrollment?.reason === 'eligible_free_public_track' ? 'Free public track · Zero paywall lock-in' : 'Public track enrollment' }}</p>
+        <p class="font-inter text-xs font-medium text-foreground">{{ isEnrolled ? 'Enrolled in your Today desk' : activeTrack.pricing.model === 'paid' ? (enrollment?.reason === 'eligible_paid_entitlement_confirmed' ? 'Paid track · Server-confirmed entitlement' : 'Paid creator track · Separate from free public tracks') : enrollment?.reason === 'eligible_free_public_track' ? 'Free public track · Zero paywall lock-in' : 'Public track enrollment' }}</p>
         <p class="font-inter text-xs font-medium text-muted-foreground break-words">Enrolling attaches verified T0 syllabus objectives without altering your private folders.</p>
       </div>
       <div class="flex flex-wrap items-center gap-2.5">
@@ -125,7 +125,7 @@ const digestShort = (d?: string) => (d ? `sha256:${d.slice(0, 8)}…${d.slice(-4
         </button>
         <button type="button" data-testid="creator-track-enroll-cta" :disabled="enrollDisabled" :aria-disabled="enrollDisabled ? 'true' : undefined" :class="`inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 ${ring}`" @click="emit('enroll')">
           <Check v-if="isEnrolled" class="size-4 shrink-0" aria-hidden="true" /><BookOpen v-else class="size-4 shrink-0" aria-hidden="true" />
-          <span>{{ isEnrolled ? 'Enrolled (Free)' : 'Enroll (Free)' }}</span>
+          <span>{{ activeTrack.pricing.model === 'paid' ? (isEnrolled ? 'Enrolled (Paid)' : 'Enroll (Paid)') : (isEnrolled ? 'Enrolled (Free)' : 'Enroll (Free)') }}</span>
         </button>
       </div>
     </div>

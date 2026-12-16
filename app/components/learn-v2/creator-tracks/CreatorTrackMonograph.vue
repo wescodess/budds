@@ -188,7 +188,7 @@ defineExpose({ controller })
         :can-edit="controller.canForkAndPublish.value" :publish-disabled="controller.publishDisabled.value"
         :show-json-preview="controller.showJsonPreview.value" :draft="controller.workingDraft.value"
         :rights="controller.draftRights.value" :standard20-violations="controller.draftStandard20Violations.value"
-        :schema-issues="controller.draftSchemaIssues.value" :allowlisted-payload-json="controller.allowlistedPayloadJson.value"
+        :schema-issues="controller.draftSchemaIssues.value" :allowlisted-payload-json="controller.allowlistedPayloadJson.value" :json-preview-unavailable-reason="controller.jsonPreviewUnavailableReason.value"
         :next-revision-number="controller.nextRevisionNumber.value" :published-success-revision="controller.publishedSuccessRevision.value"
         @update-field="controller.updateDraftField($event)" @remove-held-out="controller.removeHeldOutSources()"
         @toggle-json="controller.toggleJsonPreview()" @go-catalog="controller.setMode('catalog')"

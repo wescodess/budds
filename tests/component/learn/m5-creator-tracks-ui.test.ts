@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { nextTick, ref } from 'vue'
+import { nextTick, reactive, ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -217,6 +217,7 @@ describe('M5-02B-UI purity, budget, G-08 required booleans, and design-token gua
     expect(compSrc).not.toMatch(/#convex\/api|from\s+['"]convex\/|from\s+['"]nitropack|from\s+['"]node:|#imports/)
     expect(compSrc).not.toMatch(/\b(?:Math\.random|eval|Function)\s*\(/)
     expect(compSrc).not.toContain('DEFAULT_NOW_MS')
+    expect(compSrc).not.toMatch(/['"][a-f0-9]['"]\.repeat\(64\)/i)
 
     const dir = resolve(REPO_ROOT, 'app/components/learn-v2/creator-tracks')
     const vueFiles = readdirSync(dir).filter(f => f.endsWith('.vue'))
@@ -385,7 +386,17 @@ describe('M5-02B-UI Open Directory, Free Enrollment, Forking, Private Draft & Pu
     expect(wrapper.get('[data-testid="creator-track-held-out-alert"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="creator-track-publish-cta"]').attributes('disabled')).toBeDefined()
 
-    // Inspect exact allowlisted JSON manifest — verify ZERO private fields leak
+    // While unverified candidate remains held out, exact JSON preview fails closed (no fabricated synthetic JSON)
+    expect(wrapper.get('[data-testid="creator-track-toggle-json"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="creator-track-json-unavailable"]').text()).toContain('Exact JSON preview unavailable')
+    expect(wrapper.find('[data-testid="creator-track-json-preview"]').exists()).toBe(false)
+
+    // Strip unverified candidate -> publish & exact JSON preview enable
+    await wrapper.get('[data-testid="creator-track-strip-held-out"]').trigger('click')
+    expect(wrapper.get('[data-testid="creator-track-publish-cta"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="creator-track-toggle-json"]').attributes('disabled')).toBeUndefined()
+
+    // Inspect exact published revision JSON — verify ZERO private/synthetic fields and exact parity with published payload
     await wrapper.get('[data-testid="creator-track-toggle-json"]').trigger('click')
     const jsonText = wrapper.get('[data-testid="creator-track-json-preview"]').text()
     expect(jsonText).toContain('"schemaVersion": "budds.track.v1"')
@@ -395,14 +406,15 @@ describe('M5-02B-UI Open Directory, Free Enrollment, Forking, Private Draft & Pu
     expect(jsonText).not.toContain('privateAuthorNotes')
     expect(jsonText).not.toContain('Private workspace reminder')
     expect(jsonText).not.toContain(OER_URL_CANDIDATE)
+    expect(jsonText).not.toContain('"standard20Isolation"')
+    expect(jsonText).not.toContain('"nextRevisionNumber"')
+    const previewPayload = JSON.parse(jsonText) as PublishedCreatorTrackRevision
 
-    // Strip unverified candidate -> publish enables and freezes immutable v2
-    await wrapper.get('[data-testid="creator-track-strip-held-out"]').trigger('click')
-    expect(wrapper.get('[data-testid="creator-track-publish-cta"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-testid="creator-track-publish-cta"]').trigger('click')
-
     expect(wrapper.get('[data-testid="creator-track-published-banner"]').text()).toContain('Immutable revision v2')
     expect(wrapper.emitted('publish')?.length).toBe(1)
+    const emittedRev = (wrapper.emitted('publish')![0]![0] as { revision: PublishedCreatorTrackRevision }).revision
+    expect(previewPayload).toEqual(emittedRev)
   })
 
   it('blocks Learn Standard #20 violations during interactive editing and fails closed on external #20 leaks or authority loss', async () => {
@@ -873,5 +885,314 @@ describe('M5-02B-UI Stage 0 fail-closed regressions (authority, cascade/validato
     })
     expect(badDraftCtrl.lifecycle.value).toBe('unavailable')
     expect(badDraftCtrl.unavailableReason.value).toBe('invalid_envelope')
+  })
+})
+
+describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null withdrawal feed, source re-verification, exact publish JSON)', () => {
+  const CREATOR_A = { displayName: 'Creator Alpha', handle: 'creator-alpha', workspaceRef: 'ws_creator_alpha' } as const
+  const CREATOR_B = { displayName: 'Creator Beta', handle: 'creator-beta', workspaceRef: 'ws_creator_beta' } as const
+
+  it('P1 #1a: switching creatorIdentity workspace (ws_a -> ws_b and ws_a -> null) synchronously wipes local draft, JSON preview, local published revisions, and local enrollments', async () => {
+    const root = buildPublished()
+    const wrapper = mountMonograph({
+      publishedRevisions: [root],
+      draft: null,
+      creatorIdentity: CREATOR_A,
+      initialMode: 'catalog',
+    })
+
+    // Creator A enrolls locally, forks into private draft, edits, inspects JSON, and publishes locally
+    await wrapper.get('[data-testid="creator-track-enroll-cta"]').trigger('click')
+    expect(wrapper.vm.controller.isSelectedTrackEnrolled.value).toBe(true)
+    expect(wrapper.get('[data-testid="creator-track-enroll-cta"]').text()).toContain('Enrolled (Free)')
+
+    await wrapper.get('[data-testid="creator-track-fork-cta"]').trigger('click')
+    await wrapper.get('[data-testid="creator-track-draft-title"]').setValue('Creator Alpha Confidential Curriculum')
+    await wrapper.get('[data-testid="creator-track-review-publish-cta"]').trigger('click')
+    await wrapper.get('[data-testid="creator-track-toggle-json"]').trigger('click')
+    expect(wrapper.get('[data-testid="creator-track-json-preview"]').text()).toContain('Creator Alpha Confidential Curriculum')
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(true)
+
+    await wrapper.get('[data-testid="creator-track-publish-cta"]').trigger('click')
+    expect(wrapper.vm.controller.projectedCatalog.value.length).toBe(2)
+    expect(wrapper.vm.controller.publishedSuccessRevision.value).toBe(1)
+    const epochBeforeSwitch = wrapper.vm.controller.controllerEpoch.value
+
+    // Switch to Creator B while external draft prop remains null -> synchronous wipe of ALL Creator A state
+    await wrapper.setProps({ creatorIdentity: CREATOR_B })
+    expect(wrapper.vm.controller.controllerEpoch.value).toBeGreaterThan(epochBeforeSwitch)
+    expect(wrapper.vm.controller.workingDraft.value).toBeNull()
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(false)
+    expect(wrapper.vm.controller.allowlistedPayloadJson.value).toBe('')
+    expect(wrapper.vm.controller.publishedSuccessRevision.value).toBeNull()
+    expect(wrapper.vm.controller.statusMessage.value).toBe('')
+    expect(wrapper.vm.controller.actionError.value).toBeNull()
+    expect(wrapper.vm.controller.liveAnnouncement.value).toBe('')
+    expect(wrapper.vm.controller.isSelectedTrackEnrolled.value).toBe(false)
+    expect(wrapper.vm.controller.projectedCatalog.value.map(t => t.trackId)).toEqual([root.trackId])
+    expect(wrapper.vm.controller.lifecycle.value).toBe('empty')
+    expect(wrapper.vm.controller.publishWorkingDraft()).toBeNull()
+    expect(wrapper.html()).not.toContain('Creator Alpha Confidential Curriculum')
+    expect(wrapper.html()).not.toContain('creator-alpha')
+
+    // Creator B switches to catalog (confirming local enrollment was wiped in UI), enrolls & forks, then signs out (creatorIdentity -> null)
+    await wrapper.get('[data-testid="creator-track-mode-catalog"]').trigger('click')
+    expect(wrapper.get('[data-testid="creator-track-enroll-cta"]').text()).toContain('Enroll (Free)')
+    await wrapper.get('[data-testid="creator-track-enroll-cta"]').trigger('click')
+    expect(wrapper.vm.controller.isSelectedTrackEnrolled.value).toBe(true)
+    await wrapper.get('[data-testid="creator-track-fork-cta"]').trigger('click')
+    expect(wrapper.vm.controller.workingDraft.value?.ownerWorkspaceRef).toBe('ws_creator_beta')
+    await wrapper.setProps({ creatorIdentity: null })
+    expect(wrapper.vm.controller.workingDraft.value).toBeNull()
+    expect(wrapper.vm.controller.isSelectedTrackEnrolled.value).toBe(false)
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(false)
+    expect(wrapper.vm.controller.canForkAndPublish.value).toBe(false)
+    expect(wrapper.vm.controller.startBlankDraft()).toBeNull()
+    expect(wrapper.vm.controller.forkSelectedTrack()).toBeNull()
+    expect(wrapper.vm.controller.publishWorkingDraft()).toBeNull()
+
+    // In-place reactive mutation of creatorIdentity.workspaceRef also triggers synchronous wipe
+    const reactiveIdentity = reactive({ displayName: 'Creator Alpha', handle: 'creator-alpha', workspaceRef: 'ws_mut_a' })
+    const mutCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [root], draft: null, creatorIdentity: reactiveIdentity,
+      withdrawalAuthority: EMPTY_AUTH, nowMs: NOW_MS,
+    })
+    mutCtrl.enrollSelectedTrack()
+    mutCtrl.forkSelectedTrack()
+    expect(mutCtrl.workingDraft.value?.ownerWorkspaceRef).toBe('ws_mut_a')
+    reactiveIdentity.workspaceRef = 'ws_mut_b'
+    expect(mutCtrl.workingDraft.value).toBeNull()
+    expect(mutCtrl.isSelectedTrackEnrolled.value).toBe(false)
+    expect(mutCtrl.showJsonPreview.value).toBe(false)
+  })
+
+  it('P1 #1b: rejects external drafts whose ownerWorkspaceRef mismatches active creatorIdentity or when creatorIdentity is null', async () => {
+    const alphaDraft = buildDraft({ ownerWorkspaceRef: 'ws_creator_alpha' })
+
+    // Initial mount with mismatched workspace fails closed immediately
+    const mismatched = mountMonograph({
+      draft: alphaDraft,
+      creatorIdentity: CREATOR_B,
+      initialMode: 'authoring',
+    })
+    expect(mismatched.get('[data-testid="creator-track-monograph"]').attributes('data-lifecycle')).toBe('unavailable')
+    expect(mismatched.get('[data-testid="creator-track-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+    expect(mismatched.vm.controller.workingDraft.value).toBeNull()
+    expect(mismatched.vm.controller.allowlistedPayloadJson.value).toBe('')
+    expect(mismatched.vm.controller.publishWorkingDraft()).toBeNull()
+    expect(mismatched.html()).not.toContain('Applied Bayesian Statistics')
+
+    // Explicit null creatorIdentity also rejects any workspace-owned external draft
+    const nullIdentity = mountMonograph({
+      draft: alphaDraft,
+      creatorIdentity: null,
+      initialMode: 'authoring',
+    })
+    expect(nullIdentity.get('[data-testid="creator-track-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+    expect(nullIdentity.vm.controller.workingDraft.value).toBeNull()
+
+    // Matching workspace mounts cleanly, then switching workspace while stale external draft remains fails closed
+    const liveSwitch = mountMonograph({
+      draft: alphaDraft,
+      creatorIdentity: CREATOR_A,
+      initialMode: 'publish_review',
+    })
+    expect(liveSwitch.vm.controller.lifecycle.value).toBe('ready')
+    await liveSwitch.get('[data-testid="creator-track-toggle-json"]').trigger('click')
+    expect(liveSwitch.vm.controller.showJsonPreview.value).toBe(true)
+
+    await liveSwitch.setProps({ creatorIdentity: CREATOR_B })
+    expect(liveSwitch.vm.controller.lifecycle.value).toBe('unavailable')
+    expect(liveSwitch.vm.controller.unavailableReason.value).toBe('disclosure_rejected')
+    expect(liveSwitch.vm.controller.workingDraft.value).toBeNull()
+    expect(liveSwitch.vm.controller.showJsonPreview.value).toBe(false)
+    expect(liveSwitch.html()).not.toContain('Applied Bayesian Statistics')
+  })
+
+  it('P1 #2: explicit null withdrawnCanonicalUrls fails closed instead of dropping withdrawals and restoring tracks', async () => {
+    // 1. Complete empty withdrawalAuthority + supplemental withdrawnCanonicalUrls -> null MUST fail closed
+    const wrapper = mountMonograph({
+      publishedRevisions: [buildPublished()],
+      withdrawalAuthority: EMPTY_AUTH,
+      withdrawnCanonicalUrls: [OER_URL_1],
+      initialMode: 'catalog',
+    })
+    expect(wrapper.get('[data-testid="creator-track-monograph"]').attributes('data-lifecycle')).toBe('withdrawn_suppressed')
+
+    await wrapper.setProps({ withdrawnCanonicalUrls: null })
+    expect(wrapper.get('[data-testid="creator-track-monograph"]').attributes('data-lifecycle')).toBe('unavailable')
+    expect(wrapper.get('[data-testid="creator-track-unavailable-panel"]').attributes('data-reason')).toBe('withdrawal_authority_unavailable')
+    expect(wrapper.vm.controller.projectedCatalog.value).toEqual([])
+    expect(wrapper.vm.controller.activeTrack.value).toBeNull()
+    expect(wrapper.vm.controller.enrollSelectedTrack()).toBeNull()
+    expect(wrapper.html()).not.toContain('Applied Bayesian Statistics')
+    expect(wrapper.html()).not.toContain(OER_URL_1)
+
+    // 2. Initial explicit null supplemental withdrawnCanonicalUrls fails closed immediately
+    const urlsRef = ref<readonly string[] | null>(null)
+    const ctrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [buildPublished()], withdrawalAuthority: EMPTY_AUTH,
+      withdrawnCanonicalUrls: urlsRef, nowMs: NOW_MS,
+    })
+    expect(ctrl.lifecycle.value).toBe('unavailable')
+    expect(ctrl.unavailableReason.value).toBe('withdrawal_authority_unavailable')
+    expect(ctrl.projectedCatalog.value).toEqual([])
+  })
+
+  it('P1 #3: editing a source URL invalidates verification and blank/replacement drafts cannot publish fabricated starter evidence', async () => {
+    // (i) Editing a verified OER source canonicalUrl immediately strips verification & digests and blocks publication
+    const wrapper = mountMonograph({
+      draft: buildDraft(),
+      initialMode: 'authoring',
+    })
+    expect(wrapper.vm.controller.draftRights.value?.t0Eligible).toBe(true)
+    expect(wrapper.vm.controller.publishDisabled.value).toBe(false)
+
+    await wrapper.get('[data-testid="creator-track-draft-source-url"]').setValue('https://oer.example.org/unverified/edited-reference')
+    const editedSrc = wrapper.vm.controller.workingDraft.value!.manifest.sources[0]!
+    expect(editedSrc.rightsVerificationStatus).toBe('unverified_hold')
+    expect(editedSrc.rightsStatus).toBe('unknown')
+    expect(editedSrc.provenanceTier).toBe('T1')
+    expect(editedSrc.origin === 'oer_t0' ? editedSrc.licenseEvidenceDigest : null).toBe(CREATOR_TRACK_PENDING_EVIDENCE_DIGEST)
+    expect(editedSrc.origin === 'oer_t0' ? editedSrc.snapshotContentDigest : undefined).toBeUndefined()
+    expect(editedSrc.attribution).toContain('Pending')
+    expect(wrapper.vm.controller.workingDraft.value!.manifest.attributionChain[0]!.sourceCanonicalUrls).toEqual([])
+    expect(wrapper.vm.controller.draftRights.value?.t0Eligible).toBe(false)
+    expect(wrapper.vm.controller.publishDisabled.value).toBe(true)
+    expect(wrapper.vm.controller.allowlistedPayloadJson.value).toBe('')
+    expect(wrapper.vm.controller.publishWorkingDraft()).toBeNull()
+    expect(wrapper.text()).toContain('Held out of T0 · Pending verification')
+
+    // Editing URL back to original URL does NOT manufacture verification client-side
+    await wrapper.get('[data-testid="creator-track-draft-source-url"]').setValue(OER_URL_1)
+    expect(wrapper.vm.controller.workingDraft.value!.manifest.sources[0]!.rightsVerificationStatus).toBe('unverified_hold')
+    expect(wrapper.vm.controller.publishDisabled.value).toBe(true)
+    expect(wrapper.vm.controller.publishWorkingDraft()).toBeNull()
+
+    // Editing canonicalUrl on an original_work source also invalidates verified_original -> unverified_hold
+    const origDraft = buildDraft({
+      manifest: buildManifest({
+        sources: [{
+          sourceAlias: 'src-oer-bayes', origin: 'original_work', title: 'Original Course Notes', creator: 'Dr. Amara Osei',
+          canonicalUrl: OER_URL_1, licenseId: 'Budds-Creator-Original-1.0', licenseVersion: '1.0',
+          attribution: 'Original authored notes by Dr. Amara Osei.', rightsStatus: 'permitted',
+          rightsVerificationStatus: 'verified_original', provenanceTier: 'T0', rightsDependent: true,
+          originalWorkAuthorization: { declaration: 'expressly_authorized_original', authorAttestation: 'Expressly authored original instructional course notes.', authorizedAtMs: NOW_MS },
+        }],
+      }),
+    })
+    const origCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      draft: origDraft, withdrawalAuthority: EMPTY_AUTH, initialMode: 'authoring', nowMs: NOW_MS,
+    })
+    expect(origCtrl.draftRights.value?.t0Eligible).toBe(true)
+    origCtrl.updateDraftField({ sourceUrl: 'https://notes.example.org/changed-url' })
+    expect(origCtrl.workingDraft.value!.manifest.sources[0]!.rightsVerificationStatus).toBe('unverified_hold')
+    expect(origCtrl.draftRights.value?.t0Eligible).toBe(false)
+    expect(origCtrl.publishDisabled.value).toBe(true)
+    expect(origCtrl.publishWorkingDraft()).toBeNull()
+
+    // (ii) Blank draft starts unverified and CANNOT publish without authoritative verified source evidence
+    const blankCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      draft: null, withdrawalAuthority: EMPTY_AUTH, initialMode: 'authoring', nowMs: NOW_MS,
+    })
+    const blankDraft = blankCtrl.startBlankDraft()
+    expect(blankDraft).not.toBeNull()
+    expect(blankDraft!.manifest.sources[0]!.rightsVerificationStatus).toBe('unverified_hold')
+    expect(blankDraft!.manifest.sources[0]!.origin === 'oer_t0' ? blankDraft!.manifest.sources[0]!.licenseEvidenceDigest : null).toBe(CREATOR_TRACK_PENDING_EVIDENCE_DIGEST)
+    expect(blankDraft!.manifest.sources[0]!.origin === 'oer_t0' ? blankDraft!.manifest.sources[0]!.snapshotContentDigest : undefined).toBeUndefined()
+    expect(blankCtrl.draftRights.value?.t0Eligible).toBe(false)
+    expect(blankCtrl.publishDisabled.value).toBe(true)
+    expect(blankCtrl.allowlistedPayloadJson.value).toBe('')
+    expect(blankCtrl.publishWorkingDraft()).toBeNull()
+    blankCtrl.removeHeldOutSources()
+    expect(blankCtrl.publishWorkingDraft()).toBeNull()
+    expect(() => publishCreatorTrackDraft(blankDraft, { revisionId: 'rev-blank-v1', revisionNumber: 1, publishedAtMs: NOW_MS, withdrawalAuthority: EMPTY_AUTH })).toThrow()
+
+    // (iii) Replacement draft opened after withdrawal also starts unverified and CANNOT publish
+    const replaceCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [buildPublished()],
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [OER_URL_1] },
+      initialMode: 'catalog', nowMs: NOW_MS,
+    })
+    expect(replaceCtrl.lifecycle.value).toBe('withdrawn_suppressed')
+    const replacementDraft = replaceCtrl.openReplacementDraft()
+    expect(replacementDraft).not.toBeNull()
+    expect(replacementDraft!.manifest.sources[0]!.rightsVerificationStatus).toBe('unverified_hold')
+    expect(replaceCtrl.draftRights.value?.t0Eligible).toBe(false)
+    expect(replaceCtrl.publishDisabled.value).toBe(true)
+    expect(replaceCtrl.publishWorkingDraft()).toBeNull()
+    expect(() => publishCreatorTrackDraft(replacementDraft, { revisionId: 'rev-rep-v1', revisionNumber: 1, publishedAtMs: NOW_MS, withdrawalAuthority: EMPTY_AUTH })).toThrow()
+  })
+
+  it('P2 #4: exact JSON preview deep-equals emitted published revision (incl. instructionalMaterials, evidence digests, full forkLineage) and fails closed when unpublishable', async () => {
+    const root = buildPublished()
+    const wrapper = mountMonograph({
+      publishedRevisions: [root],
+      draft: null,
+      creatorIdentity: CREATOR_A,
+      initialMode: 'catalog',
+    })
+
+    // Fork verified root track -> edit title -> inspect exact JSON preview -> publish
+    await wrapper.get('[data-testid="creator-track-fork-cta"]').trigger('click')
+    await wrapper.get('[data-testid="creator-track-draft-title"]').setValue('Exact Preview Parity Fork')
+    await wrapper.get('[data-testid="creator-track-review-publish-cta"]').trigger('click')
+    await wrapper.get('[data-testid="creator-track-toggle-json"]').trigger('click')
+
+    const previewText = wrapper.get('[data-testid="creator-track-json-preview"]').text()
+    const previewParsed = JSON.parse(previewText) as PublishedCreatorTrackRevision
+    expect(previewParsed.manifest.instructionalMaterials.length).toBeGreaterThan(0)
+    expect(previewParsed.manifest.sources[0]!.origin === 'oer_t0' ? previewParsed.manifest.sources[0]!.licenseEvidenceDigest : null).toBe(DIGEST_A)
+    expect(previewParsed.manifest.sources[0]!.origin === 'oer_t0' ? previewParsed.manifest.sources[0]!.snapshotContentDigest : null).toBe(DIGEST_B)
+    expect(previewParsed.forkLineage?.inheritedAttributionChain.length).toBeGreaterThan(0)
+    expect(previewParsed.forkLineage?.inheritedSourceDependencies.length).toBeGreaterThan(0)
+    expect(previewParsed.forkLineage?.rootRevisionId).toBe(root.revisionId)
+    expect(previewParsed.sourceDependencies.length).toBeGreaterThan(0)
+    expect(previewParsed.canonicalDigest).toMatch(/^[a-f0-9]{64}$/)
+    expect('standard20Isolation' in (previewParsed as unknown as Record<string, unknown>)).toBe(false)
+    expect('immutable' in (previewParsed as unknown as Record<string, unknown>)).toBe(false)
+    expect('nextRevisionNumber' in (previewParsed as unknown as Record<string, unknown>)).toBe(false)
+    expect(previewText).not.toContain('ownerWorkspaceRef')
+    expect(previewText).not.toContain('ws_creator_alpha')
+
+    await wrapper.get('[data-testid="creator-track-publish-cta"]').trigger('click')
+    expect(wrapper.emitted('publish')?.length).toBe(1)
+    const emittedRevision = (wrapper.emitted('publish')![0]![0] as { revision: PublishedCreatorTrackRevision }).revision
+    expect(previewParsed).toEqual(emittedRevision)
+
+    // Missing authoritative parent revision for a forked draft fails closed on JSON preview and publish
+    const orphanForkDraft = deriveForkedTrackDraft(root, {
+      newDraftId: 'draft_orphan_fork', newTrackId: 'trk_orphan_fork', newSlug: 'orphan-fork',
+      newCreatorDisplayName: CREATOR_A.displayName, newCreatorHandle: CREATOR_A.handle,
+      ownerWorkspaceRef: CREATOR_A.workspaceRef, updatedAtMs: NOW_MS, withdrawalAuthority: EMPTY_AUTH,
+    })
+    const orphanWrapper = mountMonograph({
+      publishedRevisions: [],
+      draft: orphanForkDraft,
+      creatorIdentity: CREATOR_A,
+      initialMode: 'publish_review',
+    })
+    expect(orphanWrapper.get('[data-testid="creator-track-toggle-json"]').attributes('disabled')).toBeDefined()
+    expect(orphanWrapper.get('[data-testid="creator-track-json-unavailable"]').text()).toContain('parent published revision')
+    expect(orphanWrapper.get('[data-testid="creator-track-publish-cta"]').attributes('disabled')).toBeDefined()
+
+    // Paid track renders truthful paid enrollment label (not hardcoded free)
+    const paidTrack = buildPublished({
+      trackId: 'trk_paid_label_1', slug: 'paid-label-check',
+      pricing: { model: 'paid', currency: 'USD', priceCents: 1900 },
+      attributionChain: [{ entryId: 'attr-trk_paid_label_1-r1', trackId: 'trk_paid_label_1', revisionNumber: 1, creatorDisplayName: 'Dr. Amara Osei', licenseId: 'CC-BY-4.0', licenseVersion: '4.0', attributionText: 'Curated under CC-BY-4.0.', sourceCanonicalUrls: [OER_URL_1], inherited: false }],
+    })
+    const paidWrapper = mountMonograph({
+      publishedRevisions: [paidTrack],
+      paidCreatorCommerceEnabled: true,
+      initialMode: 'catalog',
+    })
+    expect(paidWrapper.get('[data-testid="creator-track-enroll-cta"]').text()).toContain('Enroll (Paid)')
+    expect(paidWrapper.get('[data-testid="creator-track-enroll-cta"]').text()).not.toContain('Free')
   })
 })
