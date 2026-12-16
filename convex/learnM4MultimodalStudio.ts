@@ -50,7 +50,6 @@ interface LiveCanonicalUrlAuthority {
   readonly pathRightsRevision: number
   readonly representationRightsRevision: number
   readonly denied: boolean
-  readonly hasPriorRevocation: boolean
 }
 interface LiveMasteryEligibility { readonly eligible: boolean, readonly masteryRung: string, readonly evidenceAvailability: MaintenanceDrillCandidate['evidenceAvailability'], readonly isWithdrawn: boolean }
 
@@ -181,25 +180,17 @@ async function readLiveCanonicalAuthorityMapInTx(
         pathRightsRevision: 0,
         representationRightsRevision: 0,
         denied: true,
-        hasPriorRevocation: true,
       })
       continue
     }
     const pathRightsRevision = pathAuth.revision
     const representationRightsRevision = reprAuth.revision
     const denied = pathAuth.denied || reprAuth.denied
-    const hasPriorRevocation = pathRightsRevision > 0
-      || representationRightsRevision > 0
-      || pathAuth.root?.rightsWithdrawnAt !== undefined
-      || pathAuth.cache?.rightsWithdrawnAt !== undefined
-      || reprAuth.root?.rightsWithdrawnAt !== undefined
-      || reprAuth.cache?.rightsWithdrawnAt !== undefined
     liveMap.set(key, {
       canonicalUrl: url,
       pathRightsRevision,
       representationRightsRevision,
       denied,
-      hasPriorRevocation,
     })
   }
   return liveMap
@@ -272,23 +263,20 @@ function evaluateRowWithdrawnUrls(
       continue
     }
     if (sourceAuthorityPins === undefined) {
-      // Legacy rows without persisted authority pins fail closed if live canonical
-      // authority has any non-initial revision or prior revocation.
-      if (live.hasPriorRevocation) rowWithdrawn.add(url)
-      continue
-    }
-    const pin = pinsByKey.get(url.toLowerCase())
-    if (!pin) {
+      // Source-backed rows lacking persisted authority pins fail closed at every revision, including revision 0.
       rowWithdrawn.add(url)
       continue
     }
-    const pathStale = pin.pathRightsRevision === null
-      ? (live.pathRightsRevision > 0 || live.hasPriorRevocation)
-      : live.pathRightsRevision !== pin.pathRightsRevision
-    const reprStale = pin.representationRightsRevision === null
-      ? (live.representationRightsRevision > 0 || live.hasPriorRevocation)
-      : live.representationRightsRevision !== pin.representationRightsRevision
-    if (pathStale || reprStale) rowWithdrawn.add(url)
+    const pin = pinsByKey.get(url.toLowerCase())
+    if (
+      !pin
+      || pin.pathRightsRevision === null
+      || pin.representationRightsRevision === null
+      || live.pathRightsRevision !== pin.pathRightsRevision
+      || live.representationRightsRevision !== pin.representationRightsRevision
+    ) {
+      rowWithdrawn.add(url)
+    }
   }
   return rowWithdrawn
 }

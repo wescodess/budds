@@ -1970,4 +1970,279 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
     expect(stateAfterFeedbackB!.oralTeachBackFeedback?.conceptId).toBe('likelihood-ratio')
     expect(stateAfterFeedbackB!.oralTeachBackFeedbackHistory.map(f => f.feedbackId)).toEqual(['speak-fb-b', 'speak-fb-a'])
   })
+
+  test('Fix Cycle 2 P1 #2: fails closed at initial revision 0 when sourceAuthorityPins are absent, incomplete, or null across query, rating, and off-mode export', async () => {
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Confirm live canonical authority for SOURCE_A is at initial revision 0 with zero prior revocations
+    const initialAuth = await t.run(async (ctx) => {
+      const pathAuth = await readAuthority(ctx, SOURCE_A)
+      const reprAuth = await readRepresentationAuthority(ctx, SOURCE_A, pathAuth?.cache ?? null)
+      return {
+        pathDenied: pathAuth?.denied,
+        pathRev: pathAuth?.revision,
+        reprDenied: reprAuth?.denied,
+        reprRev: reprAuth?.revision,
+        pathWithdrawnAt: pathAuth?.root?.rightsWithdrawnAt,
+        reprWithdrawnAt: reprAuth?.root?.rightsWithdrawnAt,
+      }
+    })
+    expect(initialAuth).toEqual({
+      pathDenied: false,
+      pathRev: 0,
+      reprDenied: false,
+      reprRev: 0,
+      pathWithdrawnAt: undefined,
+      reprWithdrawnAt: undefined,
+    })
+
+    // Seed legacy/malformed source-backed rows at rev 0 across all 3 M4 tables:
+    // - absent pins (undefined)
+    // - incomplete pins (empty array)
+    // - null pathRightsRevision / null representationRightsRevision
+    // Plus one non-source-backed T2 row (sourceCanonicalUrls: []) to verify it stays available.
+    await t.run(async (ctx) => {
+      const owner = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .first()
+      if (owner) await ctx.db.patch(owner._id, { hasLearnM4MultimodalRecords: true })
+
+      await ctx.db.insert('learnM4MultimodalArtifacts', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        artifactKind: 'audio_milestone_lecture',
+        artifactKey: 'lec-rev0-missing-pins',
+        conceptIds: ['base-rate-dominance'],
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceCanonicalUrls: [SOURCE_A],
+        payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-rev0-missing-pins', sourceUrl: SOURCE_A })),
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+
+      await ctx.db.insert('learnM4MultimodalArtifacts', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        artifactKind: 'audio_milestone_lecture',
+        artifactKey: 'lec-rev0-null-path-pin',
+        conceptIds: ['base-rate-dominance'],
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceCanonicalUrls: [SOURCE_A],
+        sourceAuthorityPins: [{ canonicalUrl: SOURCE_A, pathRightsRevision: null, representationRightsRevision: 0 }],
+        payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-rev0-null-path-pin', sourceUrl: SOURCE_A })),
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 100,
+        updatedAt: BASE_TIME + 100,
+      })
+
+      await ctx.db.insert('learnM4MultimodalArtifacts', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        artifactKind: 'active_viewing_video',
+        artifactKey: 'vid-rev0-incomplete-pins',
+        conceptIds: ['base-rate-dominance'],
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceCanonicalUrls: [SOURCE_A],
+        sourceAuthorityPins: [],
+        payloadJson: JSON.stringify(buildActiveViewingPayload({ lessonId: 'vid-rev0-incomplete-pins', sourceUrl: SOURCE_A })),
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 200,
+        updatedAt: BASE_TIME + 200,
+      })
+
+      await ctx.db.insert('learnM4MultimodalArtifacts', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        artifactKind: 'oral_teach_back_prompt',
+        artifactKey: 'speak-rev0-t2-unpinned',
+        conceptIds: ['base-rate-dominance'],
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceCanonicalUrls: [],
+        payloadJson: JSON.stringify({
+          ...buildOralPromptPayload({ promptId: 'speak-rev0-t2-unpinned', sourceUrl: SOURCE_A }),
+          provenanceTier: 'T2' as const,
+          rightsDependent: false,
+          sourceDependencies: [],
+        }),
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 250,
+        updatedAt: BASE_TIME + 250,
+      })
+
+      const drillBase = buildDrillCardPayload({ cardId: 'card-rev0-missing-pins', sourceUrl: SOURCE_A })
+      await ctx.db.insert('learnM4MaintenanceDrillStates', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        cardId: 'card-rev0-missing-pins',
+        conceptId: drillBase.conceptId,
+        conceptLabel: 'Base-rate dominance',
+        prompt: drillBase.prompt,
+        explanation: 'Compare prior odds against the likelihood ratio.',
+        estimatedSeconds: drillBase.estimatedSeconds,
+        dueAtMs: drillBase.dueAtMs,
+        stabilityDays: drillBase.stabilityDays,
+        easeFactor: drillBase.easeFactor,
+        repetitions: drillBase.repetitions,
+        intervalDays: drillBase.intervalDays,
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceDependenciesJson: JSON.stringify(drillBase.sourceDependencies),
+        sourceCanonicalUrls: [SOURCE_A],
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 300,
+        updatedAt: BASE_TIME + 300,
+      })
+
+      await ctx.db.insert('learnM4MaintenanceDrillStates', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        cardId: 'card-rev0-null-repr-pin',
+        conceptId: drillBase.conceptId,
+        conceptLabel: 'Base-rate dominance',
+        prompt: drillBase.prompt,
+        explanation: 'Compare prior odds against the likelihood ratio.',
+        estimatedSeconds: drillBase.estimatedSeconds,
+        dueAtMs: drillBase.dueAtMs,
+        stabilityDays: drillBase.stabilityDays,
+        easeFactor: drillBase.easeFactor,
+        repetitions: drillBase.repetitions,
+        intervalDays: drillBase.intervalDays,
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceDependenciesJson: JSON.stringify(drillBase.sourceDependencies),
+        sourceCanonicalUrls: [SOURCE_A],
+        sourceAuthorityPins: [{ canonicalUrl: SOURCE_A, pathRightsRevision: 0, representationRightsRevision: null }],
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 350,
+        updatedAt: BASE_TIME + 350,
+      })
+
+      const cachePayload = buildConceptLabCachePayload({ conceptSlug: 'cs-rev0-missing-pins', sourceUrl: SOURCE_A })
+      await ctx.db.insert('learnM4ConceptLabCache', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        cacheKey: 'concept-lab:cs-rev0-missing-pins:graph_bfs:1:digest-rev0:verified',
+        conceptSlug: cachePayload.conceptSlug,
+        engineKind: 'algorithm_stepper' as const,
+        schemaVersion: cachePayload.schemaVersion,
+        sourceDigest: cachePayload.sourceDigest,
+        verifiedTrackSlug: cachePayload.verifiedTrackSlug,
+        provenanceTier: 'T0',
+        rightsDependent: true,
+        sourceCanonicalUrls: [SOURCE_A],
+        payloadJson: JSON.stringify(cachePayload),
+        cachedAtMs: cachePayload.cachedAtMs,
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_TIME + 400,
+        updatedAt: BASE_TIME + 400,
+      })
+    })
+
+    // 1. Studio query MUST suppress all source-backed rows with missing/incomplete/null pins at rev 0, while keeping T2 non-source row available
+    m4Flags.enabled = true
+    const state = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(state!.withdrawnSourceDetected).toBe(true)
+    expect(state!.audioLectures).toHaveLength(2)
+    for (const lec of state!.audioLectures) {
+      expect(lec).toMatchObject({ availability: 'source_withdrawn_suppressed', audioUrl: null, transcriptSegments: [] })
+    }
+    expect(state!.activeViewingLesson).toMatchObject({
+      lessonId: 'vid-rev0-incomplete-pins',
+      availability: 'source_withdrawn_suppressed',
+      videoUrl: null,
+    })
+    expect(state!.oralTeachBackPrompt).toMatchObject({
+      promptId: 'speak-rev0-t2-unpinned',
+      availability: 'available',
+    })
+    expect(state!.maintenanceDrillQueue.selectedCards).toEqual([])
+    expect(state!.maintenanceDrillQueue.excludedReasons).toEqual(expect.arrayContaining([
+      { cardId: 'card-rev0-missing-pins', conceptId: 'base-rate-dominance', reason: 'source_withdrawn_suppressed' },
+      { cardId: 'card-rev0-null-repr-pin', conceptId: 'base-rate-dominance', reason: 'source_withdrawn_suppressed' },
+    ]))
+    expect(state!.conceptLabCacheEntries[0]).toMatchObject({
+      conceptSlug: 'cs-rev0-missing-pins',
+      availability: 'source_withdrawn_suppressed',
+      cacheHitValid: false,
+      invalidatedByRightsWithdrawal: true,
+      template: null,
+    })
+
+    // 2. Rating either unpinned or null-pinned drill card at rev 0 MUST fail closed
+    for (const cardId of ['card-rev0-missing-pins', 'card-rev0-null-repr-pin']) {
+      expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        cardId,
+        quality: 4,
+      })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+    }
+
+    // 3. Off-mode personal dataExport MUST suppress all source-backed rows with missing/incomplete/null pins at rev 0 (and keep T2 non-source row available)
+    m4Flags.enabled = false
+    const authId = await authorizeExport(asA)
+    const exportedArtifacts = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MultimodalArtifacts',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const exportedArtifactRows = exportedArtifacts.page as Array<Record<string, unknown>>
+    expect(exportedArtifactRows.find(r => r.artifactKey === 'lec-rev0-missing-pins')?.availability).toBe('source_withdrawn_suppressed')
+    expect(exportedArtifactRows.find(r => r.artifactKey === 'lec-rev0-null-path-pin')?.availability).toBe('source_withdrawn_suppressed')
+    expect(exportedArtifactRows.find(r => r.artifactKey === 'vid-rev0-incomplete-pins')?.availability).toBe('source_withdrawn_suppressed')
+    expect(exportedArtifactRows.find(r => r.artifactKey === 'speak-rev0-t2-unpinned')?.availability).toBe('available')
+
+    for (const collection of ['learnM4MaintenanceDrillStates', 'learnM4ConceptLabCache'] as const) {
+      const exported = await asA.query(api.dataExport.getUserDataPage, {
+        collection,
+        authorizationId: authId,
+        paginationOpts: { cursor: null, numItems: 10 },
+      })
+      expect(exported.page.length).toBeGreaterThan(0)
+      for (const row of exported.page as Array<Record<string, unknown>>) {
+        expect(row.availability).toBe('source_withdrawn_suppressed')
+      }
+    }
+  })
 })
