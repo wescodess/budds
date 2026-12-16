@@ -47,12 +47,9 @@ const SKIP_METADATA_KEYS = new Set<string>([
   'feedbackId',
   'cardId',
   'lessonId',
-  'conceptId',
-  'conceptIds',
   'labId',
   'objectiveKey',
   'cacheKey',
-  'conceptSlug',
   'engineKind',
   'schemaVersion',
   'sourceDigest',
@@ -73,6 +70,16 @@ const SKIP_METADATA_KEYS = new Set<string>([
   'citedSourceUrls',
 ])
 
+const CONCEPT_LABEL_FALLBACK_KEYS = new Set<string>([
+  'conceptId',
+  'conceptIds',
+  'conceptSlug',
+])
+
+const MAX_ORDERED_STEP_GAP_TOKENS = 6
+const MAX_ORDERED_STEP_GAP_CJK_CHARS = 12
+const MAX_ORDERED_STEP_GAP_SYMBOL_CHARS = 8
+
 const INVISIBLE_FORMAT_RE = /\p{Cf}/gu
 const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/gu
 const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u
@@ -90,6 +97,9 @@ interface CompiledHeldOutMatcher {
   readonly tokenWindows: readonly string[]
   readonly cjkCompact: string | null
   readonly cjkWindows: readonly string[]
+  readonly orderedStepTokens?: readonly (readonly string[])[]
+  readonly orderedStepCjk?: readonly string[]
+  readonly orderedStepSymbols?: readonly string[]
 }
 
 const HELD_OUT_STOPWORDS = new Set([
@@ -124,6 +134,25 @@ export interface MultimodalStoredStandard20Guards {
 
 function stripInvisibleAndNfkc(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '').replace(UNICODE_DASH_RE, '-')
+}
+
+/**
+ * Formats identifier-style concept keys (`conceptId`, `conceptIds`, `conceptSlug`) into the
+ * human-readable fallback label rendered by Multimodal Studio UI (`formatConceptIdAsLabel`),
+ * also splitting camelCase/snake_case/kebab-case boundaries so Standard #20 echo detection
+ * matches the exact visible text shown when `conceptLabel` is omitted.
+ */
+export function formatMultimodalConceptIdentifier(raw: string): string {
+  const cleaned = stripInvisibleAndNfkc(raw)
+    .trim()
+    .replace(/^concept[.:_-]+/iu, '')
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .replace(/[-_.:/]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (!cleaned) return ''
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
 }
 
 function normalizeSymbolPreserving(text: string): { readonly spaced: string, readonly compact: string } {
@@ -211,6 +240,83 @@ function compileHeldOutText(raw: string): CompiledHeldOutMatcher | null {
   }
 }
 
+function compileOrderedSequenceMatcher(expected: readonly string[]): CompiledHeldOutMatcher | null {
+  const entries = expected
+    .map(entry => stripInvisibleAndNfkc(entry).trim())
+    .filter(entry => entry.length > 0)
+  if (entries.length < 2) return null
+
+  const joinedSpace = entries.join(' ')
+  const joinedArrow = entries.join(' -> ')
+  const allTokens = entries.flatMap(entry => tokenizeNormalized(entry))
+  const tokenJoined = allTokens.join(' ')
+  const tokenCompactRaw = allTokens.join('')
+  const hasNonSpaced = NON_SPACED_SCRIPT_RE.test(tokenCompactRaw)
+  const symSpace = normalizeSymbolPreserving(joinedSpace)
+  const symArrow = normalizeSymbolPreserving(joinedArrow)
+
+  if (allTokens.length === 0) {
+    const symbolSteps = entries
+      .map(entry => normalizeSymbolPreserving(entry).compact)
+      .filter(step => step.length > 0)
+    if (symbolSteps.length < 2) return null
+    return {
+      raw: joinedArrow,
+      symbolSpaced: symArrow.spaced.length >= 2 ? symArrow.spaced : null,
+      symbolCompact: symSpace.compact.length >= 2 ? symSpace.compact : null,
+      tokenPhrase: null,
+      tokenCompact: null,
+      tokenWindows: [],
+      cjkCompact: null,
+      cjkWindows: [],
+      orderedStepSymbols: symbolSteps,
+    }
+  }
+
+  if (hasNonSpaced) {
+    const cjkSteps = entries
+      .map(entry => tokenizeNormalized(entry).join(''))
+      .filter(step => step.length > 0)
+    if (cjkSteps.length < 2 || Array.from(tokenCompactRaw).length < 2) return null
+    return {
+      raw: joinedArrow,
+      symbolSpaced: symArrow.spaced,
+      symbolCompact: symArrow.compact,
+      tokenPhrase: null,
+      tokenCompact: null,
+      tokenWindows: [],
+      cjkCompact: tokenCompactRaw,
+      cjkWindows: Array.from(tokenCompactRaw).length >= 12 ? buildCompactCharWindows(tokenCompactRaw, 8) : [],
+      orderedStepCjk: cjkSteps,
+    }
+  }
+
+  // Multi-item ordered sequence (expected.length >= 2): bypass single-token 12-char threshold so
+  // sequences of short entries (e.g. ["prophase", "metaphase", "anaphase", "telophase"]) are always caught.
+  const stepTokenGroups = entries
+    .map(entry => tokenizeNormalized(entry))
+    .filter(group => group.length > 0)
+  if (stepTokenGroups.length < 2) return null
+
+  const substantiveSteps = stepTokenGroups.filter(group =>
+    group.some(tok => tok.length >= 3 && !HELD_OUT_STOPWORDS.has(tok)),
+  ).length
+  const allowGappedOrder = substantiveSteps >= Math.min(stepTokenGroups.length, 2)
+    || (stepTokenGroups.length >= 3 && tokenCompactRaw.length >= 6)
+
+  return {
+    raw: joinedArrow,
+    symbolSpaced: symArrow.spaced.length >= 4 ? symArrow.spaced : null,
+    symbolCompact: symArrow.compact.length >= 4 ? symArrow.compact : null,
+    tokenPhrase: allTokens.length >= 2 ? tokenJoined : null,
+    tokenCompact: allTokens.length >= 2 && tokenCompactRaw.length >= 6 ? tokenCompactRaw : null,
+    tokenWindows: buildTokenWindowPhrases(allTokens, 6),
+    cjkCompact: null,
+    cjkWindows: [],
+    ...(allowGappedOrder ? { orderedStepTokens: stepTokenGroups } : {}),
+  }
+}
+
 const HELD_OUT_STRUCTURAL_KEYS = new Set<string>([
   'version',
   'kind',
@@ -264,6 +370,16 @@ export async function loadMultimodalStoredStandard20GuardsInTx(
     if (!trimmed || seenHeldOut.has(trimmed)) return
     seenHeldOut.add(trimmed)
     const compiled = compileHeldOutText(trimmed)
+    if (compiled) heldOutMatchers.push(compiled)
+  }
+
+  const addOrderedSequenceHeldOut = (expected: readonly string[]): void => {
+    const cleaned = expected.map(entry => entry.trim()).filter(entry => entry.length > 0)
+    if (cleaned.length < 2) return
+    const seqKey = `ordered_seq:${cleaned.join('\u001f')}`
+    if (seenHeldOut.has(seqKey)) return
+    seenHeldOut.add(seqKey)
+    const compiled = compileOrderedSequenceMatcher(cleaned)
     if (compiled) heldOutMatchers.push(compiled)
   }
 
@@ -379,6 +495,7 @@ export async function loadMultimodalStoredStandard20GuardsInTx(
       for (const entry of spec.payload.expected) {
         addHeldOut(entry)
       }
+      addOrderedSequenceHeldOut(spec.payload.expected)
     }
   }
 
@@ -475,29 +592,36 @@ function collectDisplayOrderTextEntries(payload: unknown): LearnRubricEchoTextEn
   const orderedStrings: string[] = []
   const seenObjects = new WeakSet<object>()
 
-  const walk = (value: unknown, path: string, depth: number): void => {
+  const walk = (value: unknown, path: string, depth: number, parentKey: string | null): void => {
     if (value === null || value === undefined || depth > M4_MULTIMODAL_STANDARD20_LIMITS.maxTextScanDepth) return
     if (typeof value === 'string') {
       const trimmed = value.trim()
       if (!trimmed) return
       leafEntries.push({ label: path, text: trimmed })
       orderedStrings.push(trimmed)
+      if (parentKey !== null && CONCEPT_LABEL_FALLBACK_KEYS.has(parentKey)) {
+        const formatted = formatMultimodalConceptIdentifier(trimmed)
+        if (formatted && formatted !== trimmed) {
+          leafEntries.push({ label: `${path}:formatted`, text: formatted })
+          orderedStrings.push(formatted)
+        }
+      }
       return
     }
     if (typeof value !== 'object') return
     if (seenObjects.has(value)) return
     seenObjects.add(value)
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) walk(value[i], `${path}[${i}]`, depth + 1)
+      for (let i = 0; i < value.length; i++) walk(value[i], `${path}[${i}]`, depth + 1, parentKey)
       return
     }
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (SKIP_METADATA_KEYS.has(key)) continue
-      walk(entry, `${path}.${key}`, depth + 1)
+      walk(entry, `${path}.${key}`, depth + 1, key)
     }
   }
 
-  walk(payload, '$', 0)
+  walk(payload, '$', 0, null)
 
   const combinedEntries: LearnRubricEchoTextEntry[] = [...leafEntries]
   if (orderedStrings.length >= 2) {
@@ -510,6 +634,80 @@ function collectDisplayOrderTextEntries(payload: unknown): LearnRubricEchoTextEn
     combinedEntries.push({ label: '$<display_tight>', text: orderedStrings.join('') })
   }
   return combinedEntries
+}
+
+function matchStepTokensAt(textTokens: readonly string[], pos: number, step: readonly string[]): boolean {
+  if (pos + step.length > textTokens.length) return false
+  for (let i = 0; i < step.length; i++) {
+    if (textTokens[pos + i] !== step[i]) return false
+  }
+  return true
+}
+
+function matchesOrderedTokenSteps(
+  textTokens: readonly string[],
+  steps: readonly (readonly string[])[],
+  maxGapTokens: number,
+): boolean {
+  if (steps.length < 2 || textTokens.length < steps.length) return false
+  const firstStep = steps[0]!
+  const failed = new Set<number>()
+  const stride = textTokens.length + 1
+
+  const search = (stepIdx: number, prevEnd: number): boolean => {
+    if (stepIdx >= steps.length) return true
+    const key = stepIdx * stride + prevEnd
+    if (failed.has(key)) return false
+    const step = steps[stepIdx]!
+    const maxStart = Math.min(textTokens.length - step.length, prevEnd + maxGapTokens)
+    for (let pos = prevEnd; pos <= maxStart; pos++) {
+      if (matchStepTokensAt(textTokens, pos, step)) {
+        if (search(stepIdx + 1, pos + step.length)) return true
+      }
+    }
+    failed.add(key)
+    return false
+  }
+
+  for (let start = 0; start <= textTokens.length - firstStep.length; start++) {
+    if (matchStepTokensAt(textTokens, start, firstStep)) {
+      if (search(1, start + firstStep.length)) return true
+    }
+  }
+  return false
+}
+
+function matchesOrderedSubstringSteps(
+  haystack: string,
+  steps: readonly string[],
+  maxGapChars: number,
+): boolean {
+  if (steps.length < 2 || haystack.length < steps.length) return false
+  const firstStep = steps[0]!
+  const failed = new Set<number>()
+  const stride = haystack.length + 1
+
+  const search = (stepIdx: number, prevEnd: number): boolean => {
+    if (stepIdx >= steps.length) return true
+    const key = stepIdx * stride + prevEnd
+    if (failed.has(key)) return false
+    const step = steps[stepIdx]!
+    const maxStart = Math.min(haystack.length - step.length, prevEnd + maxGapChars)
+    let pos = haystack.indexOf(step, prevEnd)
+    while (pos !== -1 && pos <= maxStart) {
+      if (search(stepIdx + 1, pos + step.length)) return true
+      pos = haystack.indexOf(step, pos + 1)
+    }
+    failed.add(key)
+    return false
+  }
+
+  let start = haystack.indexOf(firstStep, 0)
+  while (start !== -1) {
+    if (search(1, start + firstStep.length)) return true
+    start = haystack.indexOf(firstStep, start + 1)
+  }
+  return false
 }
 
 function matchHeldOutInText(text: string, matchers: readonly CompiledHeldOutMatcher[]): string | null {
@@ -540,6 +738,24 @@ function matchHeldOutInText(text: string, matchers: readonly CompiledHeldOutMatc
     }
     for (const win of matcher.tokenWindows) {
       if (paddedTokens.includes(` ${win} `)) return win
+    }
+    if (
+      matcher.orderedStepTokens
+      && matchesOrderedTokenSteps(tokens, matcher.orderedStepTokens, MAX_ORDERED_STEP_GAP_TOKENS)
+    ) {
+      return matcher.raw.slice(0, 64)
+    }
+    if (
+      matcher.orderedStepCjk
+      && matchesOrderedSubstringSteps(compactTokens, matcher.orderedStepCjk, MAX_ORDERED_STEP_GAP_CJK_CHARS)
+    ) {
+      return matcher.raw.slice(0, 64)
+    }
+    if (
+      matcher.orderedStepSymbols
+      && matchesOrderedSubstringSteps(sym.compact, matcher.orderedStepSymbols, MAX_ORDERED_STEP_GAP_SYMBOL_CHARS)
+    ) {
+      return matcher.raw.slice(0, 64)
     }
   }
   return null

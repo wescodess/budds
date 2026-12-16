@@ -2898,4 +2898,218 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
     )
     expect(feedbackRows).toHaveLength(0)
   })
+
+  test('Astra P1 #2 regression: stored #20 guard scans visible fallback conceptId/conceptIds/conceptSlug labels and complete short-token ordered answer sequences at admission and read projection', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed stored objective rubric criterion "Normalize baseline vector" AND ordered scoring spec
+    // with 4 short tokens (< 12 chars each!): ['prophase', 'metaphase', 'anaphase', 'telophase'].
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objIndependent, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: 'Apply unit-norm scaling before computing covariance.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'norm_vec', description: 'Normalize baseline vector', weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['prophase', 'metaphase', 'anaphase', 'telophase'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Complete mitotic phase progression.',
+      })
+    })
+
+    // 1a. Admission rejects stored rubric criterion placed in fallback conceptId (with conceptLabel omitted)!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-concept-id-echo',
+        conceptId: 'normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 1b. Admission rejects concept-prefixed conceptId ("concept-normalize-baseline-vector") & audio conceptIds!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-concept-prefix-echo',
+        conceptId: 'concept-normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-concept-ids-echo', sourceUrl: SOURCE_B }),
+        conceptIds: ['normalize-baseline-vector'],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({
+        conceptSlug: 'normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2a. Admission rejects complete short-token ordered answer sequence in drill explanation (both prose & arrow forms)!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First prophase, then metaphase, anaphase, and telophase.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-ordered-prose-echo',
+        conceptId: 'mitotic-spindle-review',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'prophase -> metaphase -> anaphase -> telophase',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-ordered-arrow-echo',
+        conceptId: 'mitotic-spindle-arrow',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2b. Single-phase conceptual teaching note does NOT false-positive!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'During prophase, chromatin condenses into visible sister chromatids.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-single-phase-ok',
+        conceptId: 'chromatin-condensation',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // 3. Post-admission read projection & rating suppression for BOTH fallback conceptId AND short-token ordered sequence!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      // conceptLabel deliberately omitted — relies on formatConceptIdAsLabel(conceptId)!
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-concept-id',
+        conceptId: 'orthogonal-residual-projection',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First glycol, then pyruvate, acetyl, and citrate complete the pathway.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-ordered-seq',
+        conceptId: 'metabolic-pathway-check',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-clean-control',
+        conceptId: 'cond-indep',
+        masteryRung: 'retained',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // Post-admission: store rubric criterion matching 'orthogonal-residual-projection' AND
+    // short-token ordered scoring spec ['glycol', 'pyruvate', 'acetyl', 'citrate']!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objRetained, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: 'Verify least-squares residual geometry.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'ortho_proj', description: 'Orthogonal residual projection', weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['glycol', 'pyruvate', 'acetyl', 'citrate'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Metabolic intermediate order.',
+      })
+    })
+
+    const stateAfter = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(stateAfter!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()).toEqual([
+      'card-clean-control',
+      'card-single-phase-ok',
+    ])
+    const serialized = JSON.stringify(stateAfter)
+    expect(serialized).not.toContain('orthogonal-residual-projection')
+    expect(serialized).not.toContain('card-post-concept-id')
+    expect(serialized).not.toContain('card-post-ordered-seq')
+    expect(serialized).not.toContain('pyruvate')
+
+    // Rating either post-admission echoing drill fails closed with standard20_isolation_suppressed!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-concept-id',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-ordered-seq',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+  })
 })

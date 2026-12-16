@@ -13,6 +13,7 @@ import {
 import {
   assertMultimodalPayloadCleanAgainstStoredAssessments,
   detectMultimodalStoredStandard20Echo,
+  formatMultimodalConceptIdentifier,
   loadMultimodalStoredStandard20GuardsInTx,
 } from './lib/learnM4MultimodalStandard20'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -612,7 +613,8 @@ export const getMultimodalStudioState = query({
             ? { ...ladder, eligible: false, evidenceAvailability: 'source_withdrawn_suppressed', isWithdrawn: true }
             : ladder
           const candidate = toDrillCandidate(row, effectiveLadder, deps)
-          if (detectMultimodalStoredStandard20Echo([row.conceptLabel ?? '', row.prompt, row.explanation ?? '', candidate], storedGuards).leaked) {
+          const effectiveConceptLabel = row.conceptLabel ?? formatMultimodalConceptIdentifier(row.conceptId)
+          if (detectMultimodalStoredStandard20Echo([effectiveConceptLabel, row.prompt, row.explanation ?? '', candidate], storedGuards).leaked) {
             continue
           }
           drillCandidates.push(candidate)
@@ -689,7 +691,8 @@ export const upsertMultimodalArtifact = mutation({
       const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.objectiveId)
       if (!scope || !scope.objective) throw new LearnAccessError('Multimodal Studio resource access denied')
       const storedGuards = await loadMultimodalStoredStandard20GuardsInTx(ctx, userId, scope.learningVoid._id, scope.blueprintRevision._id)
-      assertMultimodalPayloadCleanAgainstStoredAssessments([conceptLabel ?? '', candidate.prompt, explanation ?? '', candidate], 'maintenance_drill_card', storedGuards)
+      const effectiveConceptLabel = conceptLabel ?? formatMultimodalConceptIdentifier(candidate.conceptId)
+      assertMultimodalPayloadCleanAgainstStoredAssessments([effectiveConceptLabel, candidate.prompt, explanation ?? '', candidate], 'maintenance_drill_card', storedGuards)
       const ladder = await resolveLiveObjectiveMasteryEligibilityInTx(ctx, userId, scope.learningVoid, scope.blueprintRevision._id, scope.objective._id)
       if (ladder.isWithdrawn) return failReason('source_withdrawn_suppressed')
       if (!ladder.eligible) return { ok: false as const, enabled: true as const, reason: 'ineligible_mastery_rung' as const, masteryRung: ladder.masteryRung }
@@ -855,7 +858,8 @@ export const recordMaintenanceDrillRating = mutation({
     if (rowWithdrawn.size > 0 || countWithdrawnSourceDependencies(sourceDeps, rowWithdrawn) > 0) return failReason('source_withdrawn_suppressed')
 
     const storedGuards = await loadMultimodalStoredStandard20GuardsInTx(ctx, userId, scope.learningVoid._id, scope.blueprintRevision._id)
-    if (storedGuards.overflow || detectMultimodalStoredStandard20Echo([drillRow.conceptLabel ?? '', drillRow.prompt, drillRow.explanation ?? '', drillRow], storedGuards).leaked) {
+    const effectiveConceptLabel = drillRow.conceptLabel ?? formatMultimodalConceptIdentifier(drillRow.conceptId)
+    if (storedGuards.overflow || detectMultimodalStoredStandard20Echo([effectiveConceptLabel, drillRow.prompt, drillRow.explanation ?? '', drillRow], storedGuards).leaked) {
       return failReason('standard20_isolation_suppressed')
     }
 

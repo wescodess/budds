@@ -60,11 +60,7 @@ import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
-import {
-  HAS_M4_PHASE_F_CAPABILITIES,
-  isPhaseFMilestoneSequencingExperimentEnabled,
-  isPhaseFNextMovePlannerEnabled,
-} from '../shared/learn-m4-phase-f-planner'
+import { HAS_M4_PHASE_F_CAPABILITIES } from '../shared/learn-m4-phase-f-planner'
 import { LEARN_REVIEW_CLOCK_STORAGE_LIMITS } from '../shared/learn-review-clock'
 import { computeClockRetrievabilityAt, listDueReviewClocksForUserInTx } from './lib/learnReviewClock'
 
@@ -1504,12 +1500,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           }
         }
       }
-      const phaseFLearningVoid: { readonly learningVoidId?: Id<'learningVoids'> } = !candidate.pilot && (
-        HAS_M4_PHASE_F_CAPABILITIES
-        || isPhaseFNextMovePlannerEnabled()
-        || isPhaseFMilestoneSequencingExperimentEnabled()
-        || LEARN_MEASUREMENT_CAPABILITIES.responses
-      )
+      const phaseFLearningVoid: { readonly learningVoidId?: Id<'learningVoids'> } = !candidate.pilot && HAS_M4_PHASE_F_CAPABILITIES
         ? { learningVoidId: candidate.voidRow._id }
         : {}
       return { status: 'ready' as const, ...phaseFLearningVoid, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
@@ -1609,12 +1600,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const phaseDV2Status = isPhaseDTeachingRuntimeActive() && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
       ? { sessionStatus: candidate.session.status }
       : {}
-    const phaseFLearningVoid: { readonly learningVoidId?: Id<'learningVoids'> } = !candidate.pilot && (
-      HAS_M4_PHASE_F_CAPABILITIES
-      || isPhaseFNextMovePlannerEnabled()
-      || isPhaseFMilestoneSequencingExperimentEnabled()
-      || LEARN_MEASUREMENT_CAPABILITIES.responses
-    )
+    const phaseFLearningVoid: { readonly learningVoidId?: Id<'learningVoids'> } = !candidate.pilot && HAS_M4_PHASE_F_CAPABILITIES
       ? { learningVoidId: candidate.voidRow._id }
       : {}
     return { status: 'ready' as const, ...phaseFLearningVoid, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, ...phaseDV2Status, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: projectedEstimatedMinutes }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
