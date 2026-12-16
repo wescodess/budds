@@ -736,11 +736,17 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
     if (duringFuture.status !== 'available') throw new Error('expected available redacted mission')
     expect(duringFuture.mission.sources.items.every(item => item.excerpt === null)).toBe(true)
 
-    // 3. Open the test-only delayed check (openAt <= now < closeAt, phase: test_open): getMission MUST fail closed (#20)!
+    // 3. Open the test-only delayed check (openAt <= now < closeAt, phase: test_open): getMission & getCalibrationState fail closed (#20) with owner-authorized paused notice (zero mission/objective leak), while missing/foreign stay plain unavailable!
     await t.run(async (ctx) => {
       await ctx.db.patch(futureOppId, { openAt: now - 60_000, closeAt: now + 3_600_000, phase: 'test_open' })
     })
-    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+    const pausedMission = await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId })
+    expect(pausedMission).toMatchObject({ status: 'paused', reason: 'test_open' })
+    expect('mission' in pausedMission).toBe(false)
+    const pausedCalibration = await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId })
+    expect(pausedCalibration).toMatchObject({ status: 'paused', reason: 'test_open' })
+    expect('calibrationState' in pausedCalibration).toBe(false)
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: 'invalid-missing-void-id' }))
       .toEqual({ status: 'unavailable' })
 
     // 4. Close the check -> mission recovers cleanly.
@@ -750,7 +756,7 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
     expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
       .toMatchObject({ status: 'available' })
 
-    // 5. Mixed-lineage / blueprint-only pilot marker fails closed consistently across getMission, listHub, and getSessionCandidate!
+    // 5. Mixed-lineage / blueprint-only pilot marker fails closed consistently across getMission, listHub, and getSessionCandidate (never paused or recovery)!
     await t.run(async (ctx) => {
       await ctx.db.patch(seeded.blueprintRevisionId, { pilotScoped: true })
     })
@@ -759,6 +765,60 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
     expect(await owner.query(api.learnV2Teaching.listHub, { contract: CONTRACT }))
       .toEqual({ status: 'available', contract: CONTRACT, hub: { items: [] } })
     expect(await owner.query(api.learnV2Teaching.getSessionCandidate, { contract: CONTRACT, learningVoidId: seeded.voidId, studySessionId: seeded.sessionId }))
+      .toEqual({ status: 'unavailable' })
+  }, 60_000)
+
+  test('Treatment calibration partial withdrawal returns recovery discriminator on getMission while missing/foreign stay plain unavailable and test_open returns paused', async () => {
+    enableFullM1Activation()
+    const t = convexTest(schema, modules)
+    const { seeded, stamp, now, owner } = await seedStampedTreatmentPhaseDGraph(t)
+    const foreign = t.withIdentity({ subject: 'foreign_treatment_cal', tokenIdentifier: 'https://clerk.test|foreign_treatment_cal' })
+
+    // Put void in pre-plan calibration status and withdraw srcSnapshotB while srcSnapshotA survives with excerpt
+    await t.run(async (ctx) => {
+      for (const row of await ctx.db.query('studySessions').collect()) await ctx.db.delete(row._id)
+      for (const row of await ctx.db.query('studyPlanRevisions').collect()) await ctx.db.delete(row._id)
+      for (const row of await ctx.db.query('studyPlans').collect()) await ctx.db.delete(row._id)
+      await ctx.db.patch(seeded.voidId, { status: 'calibration' })
+      await ctx.db.patch(seeded.srcSnapshotB, { rightsStatus: 'prohibited' })
+    })
+
+    // 1. Owned treatment void in calibration after partial withdrawal -> owner-authorized calibration_state recovery discriminator
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable', recovery: 'calibration_state' })
+    const calState = await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId })
+    expect(calState).toMatchObject({
+      status: 'available',
+      contract: CONTRACT,
+      calibrationState: {
+        learningVoid: { _id: seeded.voidId, status: 'calibration' },
+      },
+    })
+
+    // 2. Missing, invalid, and foreign callers receive plain `{ status: 'unavailable' }` (zero recovery or existence leak)
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: 'not-a-valid-void-id' }))
+      .toEqual({ status: 'unavailable' })
+    expect(await foreign.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+    expect(await foreign.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+
+    // 3. Open check (`test_open`) supersedes partial withdrawal with safe paused denials on BOTH getMission (disclosure_unknown because teachingReadScope is unavailable under withdrawal) and getCalibrationState (test_open)
+    await insertStampedDelayedOpportunity(t, {
+      seeded,
+      stamp,
+      now,
+      delayedCheckId: 'dc_open_during_cal_withdrawal',
+      phase: 'test_open',
+      openAt: now - 60_000,
+      closeAt: now + 3_600_000,
+    })
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toMatchObject({ status: 'paused', reason: 'disclosure_unknown' })
+    expect(await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toMatchObject({ status: 'paused', reason: 'test_open' })
+    // Foreign caller still gets plain unavailable even while owner has an open check
+    expect(await foreign.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
       .toEqual({ status: 'unavailable' })
   }, 60_000)
 

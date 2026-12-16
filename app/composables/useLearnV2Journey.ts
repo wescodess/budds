@@ -1,5 +1,6 @@
-import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { TeachingReadDeniedError, teachingReadFailure, useTeachingQuery, type TeachingReadFailure } from '~/composables/useTeachingQuery'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
+import { normalizeOpenCheckDestination } from '#shared/learn-open-check-destination'
 import { isConvexIdValidationError, isInvalidLearnDeepLinkParam } from '~/utils/learn-deep-link-recovery'
 /* eslint-disable @typescript-eslint/no-explicit-any -- Convex generated journey projection is intentionally adapted at this single boundary. */
 import { computed, ref, toValue, watch, type MaybeRef } from 'vue'
@@ -10,6 +11,22 @@ import { applyLearnMapEdit, isLearnMapChangedError, LearnMapChangedError, type L
 import { readTeachingContract, routeTeachingCommand, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
 type Mission = any
+
+function treatmentPausedFailure(payload: unknown): TeachingReadFailure | null {
+  if (!payload || typeof payload !== 'object') return null
+  const record = payload as { status?: unknown; reason?: unknown; checkDestination?: unknown }
+  if (record.status !== 'paused') return null
+  if (record.reason !== 'test_open' && record.reason !== 'disclosure_unknown') return null
+  return teachingReadFailure(
+    new TeachingReadDeniedError(record.reason, normalizeOpenCheckDestination(record.checkDestination)),
+  )
+}
+
+function isTreatmentCalibrationRecoveryPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false
+  const record = payload as { status?: unknown; recovery?: unknown }
+  return record.status === 'unavailable' && record.recovery === 'calibration_state'
+}
 
 export function resolveMissionSourceLinkEvidenceStatus(
   link: { coverage?: string, evidenceStatus?: string },
@@ -127,7 +144,11 @@ export function useLearnV2Journey(
       const source = treatment.value ? treatmentMissionQuery : ordinaryMissionQuery
       return ('error' in source ? source.error.value : null) ?? null
     }),
-    failure: computed(() => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).failure.value),
+    failure: computed(() =>
+      treatment.value
+        ? (treatmentMissionQuery.failure.value ?? treatmentPausedFailure(treatmentMissionQuery.data.value))
+        : ordinaryMissionQuery.failure.value,
+    ),
     refresh: () => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).refresh(),
   }
   const ordinaryCalibrationEnabled = computed(() =>
@@ -145,7 +166,7 @@ export function useLearnV2Journey(
     && !isInvalidLearnDeepLinkParam(id.value)
     && (
       treatmentMissionQuery.failure.value?.reason === 'unavailable'
-      || (treatmentMissionQuery.data.value as { status?: unknown } | null | undefined)?.status === 'unavailable'
+      || isTreatmentCalibrationRecoveryPayload(treatmentMissionQuery.data.value)
     ),
   )
   const treatmentCalibrationQuery = import.meta.client
@@ -165,7 +186,12 @@ export function useLearnV2Journey(
       const source = treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery
       return ('error' in source ? source.error.value : null) ?? null
     }),
-    failure: computed(() => calibrationFallbackActive.value ? (treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery).failure.value : null),
+    failure: computed(() => {
+      if (!calibrationFallbackActive.value) return null
+      return treatment.value
+        ? (treatmentCalibrationQuery.failure.value ?? treatmentPausedFailure(treatmentCalibrationQuery.data.value))
+        : ordinaryCalibrationQuery.failure.value
+    }),
     refresh: () => (treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery).refresh(),
   }
   const sourceReviewArgs = ref<{ blueprintRevisionId: string | null; paginationOpts: { cursor: null; numItems: number } }>({ blueprintRevisionId: null, paginationOpts: { cursor: null, numItems: 64 } })

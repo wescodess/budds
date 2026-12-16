@@ -334,7 +334,7 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     ]
     queryResolver = (name) => {
       if (name === 'learnV2Teaching:getMission') {
-        return { kind: 'value', value: { status: 'unavailable' } }
+        return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
       }
       if (name === 'learnV2Teaching:getCalibrationState') {
         return {
@@ -870,7 +870,7 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     mutationCalls.length = 0
     treatmentContract.value = CONTRACT
     queryResolver = (name) => {
-      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
       if (name === 'learnV2Teaching:getCalibrationState') {
         return {
           kind: 'value',

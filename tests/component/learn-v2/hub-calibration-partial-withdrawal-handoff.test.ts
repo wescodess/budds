@@ -252,7 +252,7 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     // 1. Calibration status — hold getCalibrationState pending first to prove zero unavailable flash
     queryResolver = (name) => {
       if (name === 'learnV2Journey:getMission') return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
-      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
       if (name === 'learnV2Journey:getCalibrationState' || name === 'learnV2Teaching:getCalibrationState') {
         return { kind: 'pending' }
       }
@@ -302,7 +302,7 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     })
     queryResolver = (name) => {
       if (name === 'learnV2Journey:getMission') return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
-      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
       if (name === 'learnV2Journey:getCalibrationState') return { kind: 'value', value: planReviewPayload }
       if (name === 'learnV2Teaching:getCalibrationState') {
         return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: planReviewPayload } }
@@ -357,7 +357,7 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
         return { kind: 'value', value: { status: 'available', contract: CONTRACT, hub: hubResponse() } }
       }
       if (name === 'learnV2Journey:getMission') return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
-      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
       if (name === 'learnV2Journey:getCalibrationState') return { kind: 'value', value: calibrationResponse() }
       if (name === 'learnV2Teaching:getCalibrationState') {
         return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: calibrationResponse() } }
@@ -588,5 +588,64 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     expect(healthyVoid.find('[data-testid="learn-v2-workspace-calibration-recovery"]').exists()).toBe(false)
     expect(subscribedNames).not.toContain('learnV2Journey:getCalibrationState')
     healthyVoid.unmount()
+  })
+
+  it('preserves treatment cohort paused (test_open / disclosure_unknown) and plain unavailable states without extra getCalibrationState subscriptions', async () => {
+    treatmentContract.value = CONTRACT
+
+    // 1. Treatment missing/foreign/invalid void returns plain `{ status: 'unavailable' }` (no recovery discriminator) -> zero getCalibrationState subscriptions
+    subscribedNames.length = 0
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    const treatmentMissing = await mountPage(LearnWorkspacePage, '/app/learn/void_missing')
+    await vi.waitFor(() => expect(treatmentMissing.find('[data-testid="learn-v2-workspace-unavailable"]').exists()).toBe(true))
+    expect(treatmentMissing.find('[data-testid="learn-v2-workspace-calibration-recovery"]').exists()).toBe(false)
+    expect(subscribedNames).not.toContain('learnV2Teaching:getCalibrationState')
+    treatmentMissing.unmount()
+
+    // 2. Treatment direct test_open on getMission -> paused notice with check destination, zero getCalibrationState subscriptions
+    subscribedNames.length = 0
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') {
+        return { kind: 'value', value: { status: 'paused', reason: 'test_open', checkDestination: { href: '/app/learn/void_cs/today', topicLabel: 'Core check' } } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    const treatmentPausedDirect = await mountPage(LearnWorkspacePage, '/app/learn/void_cs')
+    await vi.waitFor(() => expect(treatmentPausedDirect.find('[data-testid="learn-v2-workspace-read-paused"]').exists()).toBe(true))
+    expect(treatmentPausedDirect.find('[data-testid="learn-v2-workspace-calibration-recovery"]').exists()).toBe(false)
+    expect(subscribedNames).not.toContain('learnV2Teaching:getCalibrationState')
+    treatmentPausedDirect.unmount()
+
+    // 3. Treatment disclosure_unknown on getMission -> paused notice, zero getCalibrationState subscriptions
+    subscribedNames.length = 0
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') {
+        return { kind: 'value', value: { status: 'paused', reason: 'disclosure_unknown' } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    const treatmentDisclosureUnknown = await mountPage(LearnWorkspacePage, '/app/learn/void_cs')
+    await vi.waitFor(() => expect(treatmentDisclosureUnknown.find('[data-testid="learn-v2-workspace-read-paused"]').exists()).toBe(true))
+    expect(treatmentDisclosureUnknown.find('[data-testid="learn-v2-workspace-calibration-recovery"]').exists()).toBe(false)
+    expect(subscribedNames).not.toContain('learnV2Teaching:getCalibrationState')
+    treatmentDisclosureUnknown.unmount()
+
+    // 4. Treatment test_open on getCalibrationState (after getMission recovery discriminator) -> paused notice, recovery card hidden
+    subscribedNames.length = 0
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return { kind: 'value', value: { status: 'paused', reason: 'test_open', checkDestination: { href: '/app/learn/void_cs/today' } } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    const treatmentPausedFallback = await mountPage(LearnWorkspacePage, '/app/learn/void_cs')
+    await vi.waitFor(() => expect(treatmentPausedFallback.find('[data-testid="learn-v2-workspace-read-paused"]').exists()).toBe(true))
+    expect(treatmentPausedFallback.find('[data-testid="learn-v2-workspace-calibration-recovery"]').exists()).toBe(false)
+    expect(subscribedNames).toContain('learnV2Teaching:getCalibrationState')
+    treatmentPausedFallback.unmount()
   })
 })

@@ -671,6 +671,40 @@ async function readCalibrationPlanPreview(
   }
 }
 
+export async function inspectOwnedJourneyVoidForTreatment(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  id: Id<'learningVoids'>,
+  cohort: JourneyTeachingCohort,
+): Promise<{ readonly owned: boolean; readonly calibrationRecoverable: boolean }> {
+  try {
+    const owned = await ownedVoid(ctx, userId, id, LEARN_MEASUREMENT_CAPABILITIES.responses, cohort)
+    if (!owned || owned.row.status === 'archived') return { owned: false, calibrationRecoverable: false }
+    let blueprint: BlueprintRow | null = null
+    try {
+      blueprint = await currentBlueprint(ctx, userId, owned.row)
+    }
+    catch (error) {
+      if (error instanceof LearnBlueprintAuthorityError || error instanceof LearnTeachingScopeError) {
+        return { owned: true, calibrationRecoverable: false }
+      }
+      if (error instanceof Error && error.message === 'Active Blueprint pointer is unavailable') {
+        return { owned: true, calibrationRecoverable: false }
+      }
+      throw error
+    }
+    if (blueprint && (!cohort.allows([owned.row.teachingExecutionRef, blueprint.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(blueprint)))) {
+      return { owned: false, calibrationRecoverable: false }
+    }
+    const calibrationRecoverable = Boolean(blueprint) && (owned.row.status === 'calibration' || owned.row.status === 'plan_review')
+    return { owned: true, calibrationRecoverable }
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingScopeError) return { owned: false, calibrationRecoverable: false }
+    throw error
+  }
+}
+
 export async function readJourneyCalibrationState(
   ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
   id: Id<'learningVoids'> | string | null,
