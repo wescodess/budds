@@ -18,6 +18,7 @@ import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAcco
 import { drainM2DailyLoopForAccountDeletion } from './learnM2DailyLoop'
 import { drainM3HarnessForAccountDeletion } from './learnM3HarnessFoundation'
 import { drainM3BillingForAccountDeletion } from './learnM3Billing'
+import { drainLearnM4MultimodalForAccountDeletion } from './learnM4MultimodalStudio'
 import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
@@ -945,6 +946,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasM3BillingRecords === true) {
     const drainedM3Billing = await drainM3BillingForAccountDeletion(ctx, userRow._id, DELETE_BATCH_SIZE)
     if (drainedM3Billing.deleted > 0 || drainedM3Billing.hasMore) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasLearnM4MultimodalRecords === true) {
+    const drainedM4Multimodal = await drainLearnM4MultimodalForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
+    if (drainedM4Multimodal > 0) {
       await continuePhase(ctx, job)
       return
     }

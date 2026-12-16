@@ -553,6 +553,13 @@ learnM3StarterTracks
   enrollInStarterTrack [shared guard]: idempotencyKey -> identifier or key
   getPublicStarterTrackCatalog [shared guard]
 
+learnM4MultimodalStudio
+  getMultimodalStudioState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  recordMaintenanceDrillRating [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, cardId -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives
+  recordOralTeachBackFeedback [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  upsertConceptLabCacheEntry [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  upsertMultimodalArtifact [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, objectiveId -> learnObjectives
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
@@ -1605,6 +1612,17 @@ learnLearnerModelEvents [owner]
 learnLifecycleReceipts [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
+learnM4ConceptLabCache [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+learnM4MaintenanceDrillStates [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+learnM4MultimodalArtifacts [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
 learnMasteryLadderAuditSlots [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   firstCheckOpportunityId -> learnAssessmentOpportunities

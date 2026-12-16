@@ -1,0 +1,569 @@
+import { v } from 'convex/values'
+import type { Doc, Id } from './_generated/dataModel'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { getLiveFolder } from './lib/folderAncestry'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import { readAuthority, readRepresentationAuthority } from './lib/learnPhaseGSourceAuthority'
+import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { LearnAccessError } from './learnM2DailyLoop'
+import { resolveAuthoritativeLearnerEntitlementInTx } from './learnM3Billing'
+import {
+  LEARN_M4_MULTIMODAL_CLEANUP_BATCH_SIZE, LEARN_M4_MULTIMODAL_OWNER_COLLECTIONS,
+  LEARN_M4_MULTIMODAL_POLICY_VERSION, LEARN_M4_MULTIMODAL_STORAGE_VERSION,
+  isLearnM4ActiveViewingVideoEnabled, isLearnM4AudioMilestoneLecturesEnabled,
+  isLearnM4ConceptLabCacheEnabled, isLearnM4MaintenanceDrillsEnabled,
+  isLearnM4MultimodalStudioBackendEnabled, isLearnM4OralTeachBackEnabled,
+  type LearnM4MultimodalOwnerCollection,
+} from '../shared/learn-m4-multimodal-capabilities'
+import {
+  AUDIO_MILESTONE_LECTURE_LIMITS, LEARN_M4_MULTIMODAL_CONTRACT_VERSION, MAINTENANCE_DRILL_LIMITS,
+  assertMultimodalStandard20Clean, buildConceptMicroLabCacheKey, buildWithdrawnCanonicalUrlIndex,
+  computeMaintenanceDrillNextReview, countWithdrawnSourceDependencies, evaluateAudioMilestoneQuota,
+  isCanonicalSourceUrlWithdrawn, isMasteryRungEligibleForMaintenanceDrill, isSafeMicroLabText,
+  microLabSourceDependencySchema, normalizeCanonicalSourceUrl, projectCachedConceptMicroLab,
+  projectPublicActiveViewingLesson, projectPublicMaintenanceDrillCard, projectPublicMilestoneLecture,
+  projectPublicOralTeachBackFeedback, projectPublicOralTeachBackPrompt, selectMaintenanceDrillQueue,
+  validateActiveViewingVideoLesson, validateAudioMilestoneLecture, validateConceptMicroLabCacheEntry,
+  validateMaintenanceDrillCandidate, validateOralTeachBackFeedback, validateOralTeachBackPrompt,
+  type AudioMilestoneQuotaInput, type AudioMilestoneQuotaResult, type MaintenanceDrillCandidate,
+  type MicroLabSourceDependency, type PublicActiveViewingLesson, type PublicCachedConceptMicroLab,
+  type PublicMaintenanceDrillCard, type PublicMilestoneLecture,
+  type PublicOralTeachBackFeedback, type PublicOralTeachBackPrompt,
+} from '../shared/learn-m4-multimodal-voids'
+import { LearnInputValidationError } from '../shared/learn-v2-errors'
+
+type ReadCtx = QueryCtx | MutationCtx
+type StoredArtifactKind = 'audio_milestone_lecture' | 'active_viewing_video' | 'oral_teach_back_prompt'
+type ArtifactKindDoc = StoredArtifactKind | 'oral_teach_back_feedback'
+type ExportOpts = { readonly openAssessmentActive: boolean, readonly sourceWithdrawn: boolean }
+interface LiveMasteryEligibility { readonly eligible: boolean, readonly masteryRung: string, readonly evidenceAvailability: MaintenanceDrillCandidate['evidenceAvailability'], readonly isWithdrawn: boolean }
+
+export const M4_MULTIMODAL_BOUNDED_LIMITS = Object.freeze({
+  maxArtifactsPerVoid: 24, maxAudioLecturesPerPeriod: 64, maxDrillStatesPerVoid: 64,
+  maxConceptLabCachePerVoid: 32, maxSourceIdentitiesPerVoid: 128, maxSnapshotsPerIdentity: 8,
+  maxLadderDepsPerRecord: 32, maxPayloadJsonBytes: 96_000, maxConceptLabelChars: 120,
+  maxExplanationChars: 1_200, maxCleanupBatchSize: 32,
+} as const)
+
+const STABLE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/u
+const disabledResp = () => ({ ok: false as const, enabled: false as const, policyVersion: LEARN_M4_MULTIMODAL_POLICY_VERSION, reason: 'multimodal_studio_disabled' as const })
+const failReason = <R extends string>(reason: R) => ({ ok: false as const, enabled: true as const, reason })
+const cmpUpdatedKey = (a: { updatedAt: number }, b: { updatedAt: number }, ka: string, kb: string) => (b.updatedAt - a.updatedAt) || (ka < kb ? -1 : ka > kb ? 1 : 0)
+
+function singleOrThrow<T>(rows: readonly T[], label: string): T | null {
+  if (rows.length > 1) throw new LearnAccessError(`Duplicate ${label} records detected`)
+  return rows[0] ?? null
+}
+
+function parsePayloadJsonPreDb(payloadJson: string, label: string): unknown {
+  if (typeof payloadJson !== 'string' || payloadJson.length === 0 || payloadJson.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxPayloadJsonBytes) {
+    throw new LearnInputValidationError(`${label} payloadJson must be a non-empty JSON string within size bounds`)
+  }
+  let parsed: unknown
+  try { parsed = JSON.parse(payloadJson) }
+  catch { throw new LearnInputValidationError(`${label} payloadJson is not valid JSON`) }
+  assertMultimodalStandard20Clean(parsed, label)
+  return parsed
+}
+
+function validateOptionalCompanionText(value: string | undefined, label: string, min: number, max: number): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value !== value.trim() || value.length < min || value.length > max || !isSafeMicroLabText(value)) {
+    throw new LearnInputValidationError(`${label} must be safe trimmed text (${min}..${max} chars)`)
+  }
+  assertMultimodalStandard20Clean(value, label)
+  return value
+}
+
+function normalizeUniqueUrls(urls: readonly (string | null | undefined)[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of urls) {
+    if (typeof raw !== 'string' || !raw.trim()) continue
+    const normalized = normalizeCanonicalSourceUrl(raw.trim())
+    const key = normalized.toLowerCase()
+    if (!seen.has(key)) { seen.add(key); out.push(normalized) }
+  }
+  return out
+}
+
+function extractDeclaredUrls(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object') return []
+  const rec = payload as Record<string, unknown>
+  const urls: string[] = []
+  if (typeof rec.audioUrl === 'string') urls.push(rec.audioUrl)
+  if (typeof rec.videoUrl === 'string') urls.push(rec.videoUrl)
+  const tpl = rec.template && typeof rec.template === 'object' ? rec.template as Record<string, unknown> : null
+  const deps = Array.isArray(rec.sourceDependencies) ? rec.sourceDependencies : (Array.isArray(tpl?.sourceDependencies) ? tpl.sourceDependencies : [])
+  for (const dep of deps) {
+    if (dep && typeof dep === 'object' && typeof (dep as Record<string, unknown>).canonicalUrl === 'string') urls.push((dep as Record<string, unknown>).canonicalUrl as string)
+  }
+  return urls
+}
+
+function parseStoredSourceDependencies(json: string): MicroLabSourceDependency[] {
+  let parsed: unknown
+  try { parsed = JSON.parse(json) }
+  catch { throw new LearnInputValidationError('Stored maintenance drill sourceDependenciesJson is malformed') }
+  if (!Array.isArray(parsed)) throw new LearnInputValidationError('Stored sourceDependenciesJson must be an array')
+  return parsed.map((item) => {
+    const validated = microLabSourceDependencySchema.safeParse(item)
+    if (!validated.success) throw new LearnInputValidationError('Stored maintenance drill sourceDependency failed validation')
+    return validated.data
+  })
+}
+
+async function resolveOwnerUserRowInTx(ctx: ReadCtx, userId: string): Promise<Doc<'users'>> {
+  const ownerRow = singleOrThrow(await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).take(2), 'user authority')
+  if (!ownerRow) throw new LearnAccessError('Owner user record is required for Multimodal Studio access')
+  if (await hasAccountDeletionTombstone(ctx, ownerRow.tokenIdentifier)) throw new LearnAccessError('Account deletion is active or completed')
+  return ownerRow
+}
+
+export async function markOwnerHasLearnM4MultimodalRecords(ctx: MutationCtx, userId: string): Promise<Doc<'users'>> {
+  const ownerRow = await resolveOwnerUserRowInTx(ctx, userId)
+  if (ownerRow.hasLearnM4MultimodalRecords !== true) await ctx.db.patch(ownerRow._id, { hasLearnM4MultimodalRecords: true })
+  return ownerRow
+}
+
+async function resolveOwnedStudioScopeInTx(
+  ctx: ReadCtx, userId: string, learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId?: Id<'learnBlueprintRevisions'>, objectiveId?: Id<'learnObjectives'>,
+) {
+  const learningVoid = await ctx.db.get(learningVoidId)
+  if (!learningVoid || learningVoid.userId !== userId || hasStoredPilotScope(learningVoid) || learningVoid.status === 'archived') return null
+  if (!(await getLiveFolder(ctx, userId, learningVoid.folderId))) return null
+  const targetRevisionId = blueprintRevisionId ?? learningVoid.activeBlueprintRevisionId
+  if (!targetRevisionId) return null
+  const blueprintRevision = await ctx.db.get(targetRevisionId)
+  if (!blueprintRevision || blueprintRevision.userId !== userId || blueprintRevision.learningVoidId !== learningVoidId || hasStoredPilotScope(blueprintRevision)) return null
+  const blueprint = await ctx.db.get(blueprintRevision.blueprintId)
+  if (!blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoidId || hasStoredPilotScope(blueprint)) return null
+  let objective: Doc<'learnObjectives'> | null = null
+  if (objectiveId !== undefined) {
+    const loaded = await ctx.db.get(objectiveId)
+    if (!loaded || loaded.userId !== userId || loaded.blueprintRevisionId !== blueprintRevision._id || hasStoredPilotScope(loaded)) return null
+    objective = loaded
+  }
+  return { learningVoid, blueprintRevision, blueprint, objective }
+}
+
+const isVoidAtCapInTx = async (ctx: ReadCtx, table: LearnM4MultimodalOwnerCollection, userId: string, learningVoidId: Id<'learningVoids'>, cap: number) =>
+  (await ctx.db.query(table).withIndex('by_userId_and_learningVoidId_and_blueprintRevisionId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(cap + 1)).length >= cap
+
+const findArtifactByKeyInTx = async (ctx: ReadCtx, userId: string, learningVoidId: Id<'learningVoids'>, artifactKind: ArtifactKindDoc, artifactKey: string) =>
+  singleOrThrow(await ctx.db.query('learnM4MultimodalArtifacts').withIndex('by_userId_and_learningVoidId_and_artifactKind_and_artifactKey', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId).eq('artifactKind', artifactKind).eq('artifactKey', artifactKey)).take(2), `${artifactKind} artifact`)
+
+const findDrillByKeyInTx = async (ctx: ReadCtx, userId: string, blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'>, cardId: string) =>
+  singleOrThrow(await ctx.db.query('learnM4MaintenanceDrillStates').withIndex('by_userId_and_blueprintRevisionId_and_objectiveId_and_cardId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId).eq('cardId', cardId)).take(2), 'maintenance drill state')
+
+async function collectWithdrawnCanonicalUrlsLiveInTx(
+  ctx: ReadCtx, userId: string, learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'phaseGDownstreamAuditPending'>, candidateUrls: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const uniqueUrls = normalizeUniqueUrls(candidateUrls)
+  const withdrawn = new Set<string>()
+  if (uniqueUrls.length === 0) return withdrawn
+  for (const url of uniqueUrls) {
+    const pathAuth = await readAuthority(ctx, url)
+    const reprAuth = await readRepresentationAuthority(ctx, url, pathAuth?.cache ?? null)
+    if (!pathAuth || pathAuth.denied || !reprAuth || reprAuth.denied) withdrawn.add(url)
+  }
+  const identities = await ctx.db.query('learnSourceIdentities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxSourceIdentitiesPerVoid + 1)
+  if (identities.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxSourceIdentitiesPerVoid) { for (const u of uniqueUrls) withdrawn.add(u); return withdrawn }
+  for (const identity of identities) {
+    const idUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
+    if (!idUrl) continue
+    const matched = uniqueUrls.filter(c => isCanonicalSourceUrlWithdrawn(c, buildWithdrawnCanonicalUrlIndex([idUrl])))
+    if (matched.length === 0) continue
+    const markAll = () => { withdrawn.add(normalizeCanonicalSourceUrl(idUrl)); for (const u of matched) withdrawn.add(u) }
+    if (identity.tombstonedAt !== undefined) { markAll(); continue }
+    const snapshots = await ctx.db.query('learnSourceSnapshots').withIndex('by_userId_and_sourceIdentityId_and_revision', q => q.eq('userId', userId).eq('sourceIdentityId', identity._id)).order('desc').take(M4_MULTIMODAL_BOUNDED_LIMITS.maxSnapshotsPerIdentity + 1)
+    if (snapshots.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxSnapshotsPerIdentity) { markAll(); continue }
+    for (const snap of snapshots) {
+      const eff = snap.effectiveStatus ?? snap.status
+      if (snap.rightsStatus === 'prohibited' || snap.evidencePurgedAt !== undefined || snap.status === 'unavailable' || eff === 'unavailable' || await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true, learningVoid })) {
+        markAll(); break
+      }
+    }
+  }
+  return withdrawn
+}
+
+async function resolveLiveObjectiveMasteryEligibilityInTx(
+  ctx: ReadCtx, userId: string, learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'phaseGDownstreamAuditPending'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'>,
+): Promise<LiveMasteryEligibility> {
+  const rows = await ctx.db.query('learnMasteryLadderRecords').withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId)).take(2)
+  if (rows.length > 1) return { eligible: false, masteryRung: 'needs_review', evidenceAvailability: 'evidence_unavailable', isWithdrawn: false }
+  const record = rows[0]
+  if (!record || record.learningVoidId !== learningVoid._id) return { eligible: false, masteryRung: 'unseen', evidenceAvailability: 'evidence_unavailable', isWithdrawn: false }
+
+  const deps = await ctx.db.query('learnMasteryLadderDependencies').withIndex('by_userId_and_ladderRecordId', q => q.eq('userId', userId).eq('ladderRecordId', record._id)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxLadderDepsPerRecord + 1)
+  const suppressed: LiveMasteryEligibility = { eligible: false, masteryRung: record.rung, evidenceAvailability: 'source_withdrawn_suppressed', isWithdrawn: true }
+  if (deps.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxLadderDepsPerRecord) return suppressed
+  for (const dep of deps) {
+    if (dep.invalidatedAt !== undefined) return suppressed
+    if (dep.sourceSnapshotId !== undefined) {
+      const snap = await ctx.db.get(dep.sourceSnapshotId)
+      const identity = snap ? await ctx.db.get(snap.sourceIdentityId) : null
+      if (!snap || snap.userId !== userId || snap.learningVoidId !== learningVoid._id || !identity || identity.userId !== userId || identity.tombstonedAt !== undefined || await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true, learningVoid })) return suppressed
+    }
+  }
+  return { eligible: isMasteryRungEligibleForMaintenanceDrill(record.rung) && record.evidenceAvailability === 'available' && record.revokedAtUtcMs === undefined, masteryRung: record.rung, evidenceAvailability: record.evidenceAvailability, isWithdrawn: false }
+}
+
+async function evaluateOwnerAudioQuotaInTx(
+  ctx: ReadCtx, userId: string, ownerRow: Doc<'users'>, requestedDurationMinutes: number, nowMs: number, excludeArtifactId?: Id<'learnM4MultimodalArtifacts'>,
+): Promise<{ readonly quotaPeriodKey: string, readonly quotaInput: AudioMilestoneQuotaInput, readonly audioQuota: AudioMilestoneQuotaResult }> {
+  const entitlement = await resolveAuthoritativeLearnerEntitlementInTx(ctx, ownerRow._id, nowMs)
+  const quotaPeriodKey = new Date(nowMs).toISOString().slice(0, 7)
+  const periodLectures = await ctx.db.query('learnM4MultimodalArtifacts').withIndex('by_userId_and_artifactKind_and_quotaPeriodKey', q => q.eq('userId', userId).eq('artifactKind', 'audio_milestone_lecture').eq('quotaPeriodKey', quotaPeriodKey)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxAudioLecturesPerPeriod + 1)
+  const limit = AUDIO_MILESTONE_LECTURE_LIMITS.studioMonthlyIncludedMinutes
+  let used = periodLectures.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxAudioLecturesPerPeriod ? limit : 0
+  if (used === 0) {
+    for (const row of periodLectures) {
+      if (excludeArtifactId !== undefined && row._id === excludeArtifactId) continue
+      if (typeof row.targetDurationMinutes === 'number' && Number.isSafeInteger(row.targetDurationMinutes) && row.targetDurationMinutes > 0) used += row.targetDurationMinutes
+    }
+  }
+  const quotaInput: AudioMilestoneQuotaInput = { entitlement, requestedDurationMinutes, studioIncludedMinutesLimit: limit, studioMinutesUsedThisPeriod: Math.min(AUDIO_MILESTONE_LECTURE_LIMITS.maxMediaPackBalanceMinutes, used), mediaPackRemainingMinutes: 0 }
+  return { quotaPeriodKey, quotaInput, audioQuota: evaluateAudioMilestoneQuota(quotaInput) }
+}
+
+function resolveLectureMinutesForQuota(lecture: PublicMilestoneLecture | null): number {
+  if (!lecture || lecture.availability !== 'available') return AUDIO_MILESTONE_LECTURE_LIMITS.minDurationMinutes
+  const segmentMax = lecture.transcriptSegments.reduce((max, seg) => Math.max(max, seg.endSeconds), 0)
+  return Math.max(AUDIO_MILESTONE_LECTURE_LIMITS.minDurationMinutes, Math.ceil(Math.max(1, segmentMax, lecture.targetDurationMinutes * 60) / 60))
+}
+
+function toDrillCandidate(row: Doc<'learnM4MaintenanceDrillStates'>, ladder: LiveMasteryEligibility, deps: readonly MicroLabSourceDependency[], sm2?: { dueAtMs: number, stabilityDays: number, easeFactor: number, repetitions: number, intervalDays: number }): MaintenanceDrillCandidate {
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION, mode: 'maintenance_drill', cardId: row.cardId, conceptId: row.conceptId,
+    masteryRung: ladder.masteryRung, evidenceAvailability: sm2 ? 'available' : ladder.evidenceAvailability, prompt: row.prompt,
+    estimatedSeconds: row.estimatedSeconds, dueAtMs: sm2?.dueAtMs ?? row.dueAtMs, stabilityDays: sm2?.stabilityDays ?? row.stabilityDays,
+    easeFactor: sm2?.easeFactor ?? row.easeFactor, repetitions: sm2?.repetitions ?? row.repetitions, intervalDays: sm2?.intervalDays ?? row.intervalDays,
+    isWithdrawn: ladder.isWithdrawn, provenanceTier: row.provenanceTier, rightsDependent: row.rightsDependent, sourceDependencies: [...deps], awardsMastery: false,
+  }
+}
+
+function validateStoredArtifactPayload(storedKind: StoredArtifactKind, rawPayload: unknown) {
+  if (storedKind === 'audio_milestone_lecture') {
+    const l = validateAudioMilestoneLecture(rawPayload)
+    return { artifactKey: l.lectureId, conceptIds: l.conceptIds, provenanceTier: l.provenanceTier, rightsDependent: l.rightsDependent, targetDurationMinutes: l.targetDurationMinutes, sourceUrls: normalizeUniqueUrls([...l.sourceDependencies.map(d => d.canonicalUrl), l.audioUrl]), canonicalPayloadJson: JSON.stringify(l), projected: projectPublicMilestoneLecture(l) as PublicMilestoneLecture | PublicActiveViewingLesson | PublicOralTeachBackPrompt }
+  }
+  if (storedKind === 'active_viewing_video') {
+    const vDoc = validateActiveViewingVideoLesson(rawPayload)
+    return { artifactKey: vDoc.lessonId, conceptIds: vDoc.conceptIds, provenanceTier: vDoc.provenanceTier, rightsDependent: vDoc.rightsDependent, targetDurationMinutes: undefined, sourceUrls: normalizeUniqueUrls([...vDoc.sourceDependencies.map(d => d.canonicalUrl), vDoc.videoUrl]), canonicalPayloadJson: JSON.stringify(vDoc), projected: projectPublicActiveViewingLesson(vDoc) as PublicMilestoneLecture | PublicActiveViewingLesson | PublicOralTeachBackPrompt }
+  }
+  const p = validateOralTeachBackPrompt(rawPayload)
+  return { artifactKey: p.promptId, conceptIds: [p.conceptId] as readonly string[], provenanceTier: p.provenanceTier, rightsDependent: p.rightsDependent, targetDurationMinutes: undefined, sourceUrls: normalizeUniqueUrls(p.sourceDependencies.map(d => d.canonicalUrl)), canonicalPayloadJson: JSON.stringify(p), projected: projectPublicOralTeachBackPrompt(p) as PublicMilestoneLecture | PublicActiveViewingLesson | PublicOralTeachBackPrompt }
+}
+
+export const getMultimodalStudioState = query({
+  args: { learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')) },
+  handler: async (ctx, args) => {
+    if (!isLearnM4MultimodalStudioBackendEnabled()) return null
+    const userId = await requireLearnV2QueryAccess(ctx)
+
+    return await withLearnReadBudget(ctx, async (budgetCtx) => {
+      const ownerRow = await resolveOwnerUserRowInTx(budgetCtx, userId)
+      const scope = await resolveOwnedStudioScopeInTx(budgetCtx, userId, args.learningVoidId, args.blueprintRevisionId)
+      if (!scope) return null
+
+      const nowMs = Date.now()
+      const vid = scope.learningVoid._id
+      const revId = scope.blueprintRevision._id
+      const [scopedArtifactsRaw, scopedDrills, scopedCachesRaw] = await Promise.all([
+        budgetCtx.db.query('learnM4MultimodalArtifacts').withIndex('by_userId_and_learningVoidId_and_blueprintRevisionId', q => q.eq('userId', userId).eq('learningVoidId', vid).eq('blueprintRevisionId', revId)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxArtifactsPerVoid + 1),
+        budgetCtx.db.query('learnM4MaintenanceDrillStates').withIndex('by_userId_and_learningVoidId_and_blueprintRevisionId', q => q.eq('userId', userId).eq('learningVoidId', vid).eq('blueprintRevisionId', revId)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxDrillStatesPerVoid + 1),
+        budgetCtx.db.query('learnM4ConceptLabCache').withIndex('by_userId_and_learningVoidId_and_blueprintRevisionId', q => q.eq('userId', userId).eq('learningVoidId', vid).eq('blueprintRevisionId', revId)).take(M4_MULTIMODAL_BOUNDED_LIMITS.maxConceptLabCachePerVoid + 1),
+      ])
+      if (scopedArtifactsRaw.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxArtifactsPerVoid || scopedDrills.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxDrillStatesPerVoid || scopedCachesRaw.length > M4_MULTIMODAL_BOUNDED_LIMITS.maxConceptLabCachePerVoid) return null
+
+      const candidateUrls: string[] = []
+      const parsedArtifacts = [...scopedArtifactsRaw].sort((a, b) => cmpUpdatedKey(a, b, a.artifactKey, b.artifactKey)).map((row) => {
+        const rawPayload = parsePayloadJsonPreDb(row.payloadJson, `Stored ${row.artifactKind}`)
+        candidateUrls.push(...row.sourceCanonicalUrls, ...extractDeclaredUrls(rawPayload))
+        return { row, rawPayload }
+      })
+      const parsedDrills = scopedDrills.map((row) => {
+        const deps = parseStoredSourceDependencies(row.sourceDependenciesJson)
+        candidateUrls.push(...row.sourceCanonicalUrls, ...deps.map(d => d.canonicalUrl))
+        return { row, deps }
+      })
+      const parsedCaches = [...scopedCachesRaw].sort((a, b) => cmpUpdatedKey(a, b, a.cacheKey, b.cacheKey)).map((row) => {
+        const rawEntry = parsePayloadJsonPreDb(row.payloadJson, 'Stored concept_lab_cache')
+        candidateUrls.push(...row.sourceCanonicalUrls, ...extractDeclaredUrls(rawEntry))
+        return { row, rawEntry }
+      })
+
+      const withdrawnUrls = await collectWithdrawnCanonicalUrlsLiveInTx(budgetCtx, userId, scope.learningVoid, candidateUrls)
+      const audioLectures: PublicMilestoneLecture[] = []
+      const activeViewingLessons: PublicActiveViewingLesson[] = []
+      const oralTeachBackPrompts: PublicOralTeachBackPrompt[] = []
+      const oralTeachBackFeedback: PublicOralTeachBackFeedback[] = []
+      for (const { row, rawPayload } of parsedArtifacts) {
+        if (row.artifactKind === 'audio_milestone_lecture' && isLearnM4AudioMilestoneLecturesEnabled()) audioLectures.push(projectPublicMilestoneLecture(rawPayload, withdrawnUrls))
+        else if (row.artifactKind === 'active_viewing_video' && isLearnM4ActiveViewingVideoEnabled()) activeViewingLessons.push(projectPublicActiveViewingLesson(rawPayload, withdrawnUrls))
+        else if (row.artifactKind === 'oral_teach_back_prompt' && isLearnM4OralTeachBackEnabled()) oralTeachBackPrompts.push(projectPublicOralTeachBackPrompt(rawPayload, withdrawnUrls))
+        else if (row.artifactKind === 'oral_teach_back_feedback' && isLearnM4OralTeachBackEnabled()) oralTeachBackFeedback.push(projectPublicOralTeachBackFeedback(rawPayload, withdrawnUrls))
+      }
+
+      const ladderCache = new Map<string, LiveMasteryEligibility>()
+      const drillCandidates: MaintenanceDrillCandidate[] = []
+      const drillMetaByCardId = new Map<string, { objectiveId: Id<'learnObjectives'>, conceptLabel?: string, explanation?: string }>()
+      if (isLearnM4MaintenanceDrillsEnabled()) {
+        for (const { row, deps } of parsedDrills) {
+          const objKey = String(row.objectiveId)
+          const ladder = ladderCache.get(objKey) ?? await resolveLiveObjectiveMasteryEligibilityInTx(budgetCtx, userId, scope.learningVoid, row.blueprintRevisionId, row.objectiveId)
+          ladderCache.set(objKey, ladder)
+          drillCandidates.push(toDrillCandidate(row, ladder, deps))
+          drillMetaByCardId.set(row.cardId, { objectiveId: row.objectiveId, ...(row.conceptLabel !== undefined ? { conceptLabel: row.conceptLabel } : {}), ...(row.explanation !== undefined ? { explanation: row.explanation } : {}) })
+        }
+      }
+
+      const maintenanceDrillQueue = selectMaintenanceDrillQueue(drillCandidates, { nowMs, withdrawnCanonicalUrls: withdrawnUrls })
+      const maintenanceDrillItems = maintenanceDrillQueue.selectedCards.map(card => ({ card, ...drillMetaByCardId.get(card.cardId)! }))
+      const conceptLabCacheEntries: PublicCachedConceptMicroLab[] = isLearnM4ConceptLabCacheEnabled() ? parsedCaches.map(({ rawEntry }) => projectCachedConceptMicroLab(rawEntry, withdrawnUrls)) : []
+      const primaryAudioLecture = audioLectures[0] ?? null
+      const { quotaInput, audioQuota } = await evaluateOwnerAudioQuotaInTx(budgetCtx, userId, ownerRow, resolveLectureMinutesForQuota(primaryAudioLecture), nowMs)
+
+      const response = {
+        enabled: true as const, contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        learningVoidId: vid, blueprintRevisionId: revId, subjectTitle: scope.learningVoid.title,
+        milestoneTitle: primaryAudioLecture && primaryAudioLecture.availability === 'available' ? primaryAudioLecture.title : scope.learningVoid.title,
+        awardsMastery: false as const, evaluatedAtMs: nowMs, withdrawnSourceDetected: withdrawnUrls.size > 0,
+        audioLecture: primaryAudioLecture, audioLectures, activeViewingLesson: activeViewingLessons[0] ?? null, activeViewingLessons,
+        oralTeachBackPrompt: oralTeachBackPrompts[0] ?? null, oralTeachBackPrompts, oralTeachBackFeedback: oralTeachBackFeedback[0] ?? null,
+        oralTeachBackFeedbackHistory: oralTeachBackFeedback, maintenanceDrillQueue, maintenanceDrillItems, conceptLabCacheEntries, quotaInput, audioQuota,
+      }
+      assertMultimodalStandard20Clean(response, 'Multimodal Studio state response')
+      return response
+    }, null)
+  },
+})
+
+export const upsertMultimodalArtifact = mutation({
+  args: {
+    learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.optional(v.id('learnObjectives')),
+    artifactKind: v.union(v.literal('audio_milestone_lecture'), v.literal('active_viewing_video'), v.literal('oral_teach_back_prompt'), v.literal('maintenance_drill_card')),
+    payloadJson: v.string(), conceptLabel: v.optional(v.string()), explanation: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLearnM4MultimodalStudioBackendEnabled()
+      || (args.artifactKind === 'audio_milestone_lecture' && !isLearnM4AudioMilestoneLecturesEnabled())
+      || (args.artifactKind === 'active_viewing_video' && !isLearnM4ActiveViewingVideoEnabled())
+      || (args.artifactKind === 'oral_teach_back_prompt' && !isLearnM4OralTeachBackEnabled())
+      || (args.artifactKind === 'maintenance_drill_card' && !isLearnM4MaintenanceDrillsEnabled())) return disabledResp()
+
+    const userId = await requireLearnV2MutationAccess(ctx)
+    const rawPayload = parsePayloadJsonPreDb(args.payloadJson, args.artifactKind)
+    const conceptLabel = validateOptionalCompanionText(args.conceptLabel, 'conceptLabel', 1, M4_MULTIMODAL_BOUNDED_LIMITS.maxConceptLabelChars)
+    const explanation = validateOptionalCompanionText(args.explanation, 'explanation', 4, M4_MULTIMODAL_BOUNDED_LIMITS.maxExplanationChars)
+    if (conceptLabel !== undefined || explanation !== undefined) assertMultimodalStandard20Clean([rawPayload, conceptLabel ?? '', explanation ?? ''], `${args.artifactKind} companion`)
+
+    if (args.artifactKind === 'maintenance_drill_card') {
+      const candidate = validateMaintenanceDrillCandidate(rawPayload)
+      if (!args.objectiveId) throw new LearnInputValidationError('maintenance_drill_card requires objectiveId')
+      const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.objectiveId)
+      if (!scope || !scope.objective) throw new LearnAccessError('Multimodal Studio resource access denied')
+
+      const ladder = await resolveLiveObjectiveMasteryEligibilityInTx(ctx, userId, scope.learningVoid, scope.blueprintRevision._id, scope.objective._id)
+      if (ladder.isWithdrawn) return failReason('source_withdrawn_suppressed')
+      if (!ladder.eligible) return { ok: false as const, enabled: true as const, reason: 'ineligible_mastery_rung' as const, masteryRung: ladder.masteryRung }
+
+      const sourceUrls = normalizeUniqueUrls(candidate.sourceDependencies.map(dep => dep.canonicalUrl))
+      const withdrawn = await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, scope.learningVoid, sourceUrls)
+      if (countWithdrawnSourceDependencies(candidate.sourceDependencies, withdrawn) > 0) return failReason('source_withdrawn_suppressed')
+
+      const existing = await findDrillByKeyInTx(ctx, userId, scope.blueprintRevision._id, scope.objective._id, candidate.cardId)
+      if (existing && existing.learningVoidId !== scope.learningVoid._id) throw new LearnAccessError('Multimodal Studio resource access denied')
+      if (!existing && await isVoidAtCapInTx(ctx, 'learnM4MaintenanceDrillStates', userId, scope.learningVoid._id, M4_MULTIMODAL_BOUNDED_LIMITS.maxDrillStatesPerVoid)) return failReason('void_drill_cap_exceeded')
+
+      await markOwnerHasLearnM4MultimodalRecords(ctx, userId)
+      const nowMs = Date.now()
+      const nextRevision = (existing?.revision ?? 0) + 1
+      const fields = { conceptId: candidate.conceptId, conceptLabel, prompt: candidate.prompt, explanation, estimatedSeconds: candidate.estimatedSeconds, dueAtMs: candidate.dueAtMs, stabilityDays: candidate.stabilityDays, easeFactor: candidate.easeFactor, repetitions: candidate.repetitions, intervalDays: candidate.intervalDays, provenanceTier: candidate.provenanceTier, rightsDependent: candidate.rightsDependent, sourceDependenciesJson: JSON.stringify(candidate.sourceDependencies), sourceCanonicalUrls: sourceUrls, revision: nextRevision, updatedAt: nowMs }
+      const drillStateId = existing
+        ? (await ctx.db.patch(existing._id, fields), existing._id)
+        : await ctx.db.insert('learnM4MaintenanceDrillStates', { ...fields, userId, learningVoidId: scope.learningVoid._id, blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective._id, storageVersion: LEARN_M4_MULTIMODAL_STORAGE_VERSION, contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION, cardId: candidate.cardId, awardsMastery: false, createdAt: nowMs })
+      return { ok: true as const, enabled: true as const, artifactKind: 'maintenance_drill_card' as const, artifactKey: candidate.cardId, drillStateId, revision: nextRevision, awardsMastery: false as const, projected: projectPublicMaintenanceDrillCard({ ...candidate, masteryRung: ladder.masteryRung, evidenceAvailability: 'available' }, { nowMs, withdrawnCanonicalUrls: withdrawn }) }
+    }
+
+    const storedKind: StoredArtifactKind = args.artifactKind
+    const parsed = validateStoredArtifactPayload(storedKind, rawPayload)
+    const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.objectiveId)
+    if (!scope) throw new LearnAccessError('Multimodal Studio resource access denied')
+
+    const withdrawn = await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, scope.learningVoid, parsed.sourceUrls)
+    if (withdrawn.size > 0) return failReason('source_withdrawn_suppressed')
+
+    const existing = await findArtifactByKeyInTx(ctx, userId, scope.learningVoid._id, storedKind, parsed.artifactKey)
+    if (!existing && await isVoidAtCapInTx(ctx, 'learnM4MultimodalArtifacts', userId, scope.learningVoid._id, M4_MULTIMODAL_BOUNDED_LIMITS.maxArtifactsPerVoid)) return failReason('void_artifact_cap_exceeded')
+
+    const ownerRow = await resolveOwnerUserRowInTx(ctx, userId)
+    const nowMs = Date.now()
+    let quotaPeriodKey: string | undefined
+    let audioQuota: AudioMilestoneQuotaResult | undefined
+    if (storedKind === 'audio_milestone_lecture') {
+      const evaluated = await evaluateOwnerAudioQuotaInTx(ctx, userId, ownerRow, parsed.targetDurationMinutes!, nowMs, existing?._id)
+      if (!evaluated.audioQuota.allowed) return { ok: false as const, enabled: true as const, reason: evaluated.audioQuota.reason, audioQuota: evaluated.audioQuota }
+      quotaPeriodKey = evaluated.quotaPeriodKey
+      audioQuota = evaluated.audioQuota
+    }
+
+    await markOwnerHasLearnM4MultimodalRecords(ctx, userId)
+    const nextRevision = (existing?.revision ?? 0) + 1
+    const fields = { blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective?._id, conceptIds: [...parsed.conceptIds], provenanceTier: parsed.provenanceTier, rightsDependent: parsed.rightsDependent, sourceCanonicalUrls: parsed.sourceUrls, targetDurationMinutes: parsed.targetDurationMinutes, quotaPeriodKey, payloadJson: parsed.canonicalPayloadJson, revision: nextRevision, updatedAt: nowMs }
+    const artifactId = existing
+      ? (await ctx.db.patch(existing._id, fields), existing._id)
+      : await ctx.db.insert('learnM4MultimodalArtifacts', { ...fields, userId, learningVoidId: scope.learningVoid._id, storageVersion: LEARN_M4_MULTIMODAL_STORAGE_VERSION, contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION, artifactKind: storedKind, artifactKey: parsed.artifactKey, awardsMastery: false, createdAt: nowMs })
+    return { ok: true as const, enabled: true as const, artifactKind: storedKind, artifactKey: parsed.artifactKey, artifactId, revision: nextRevision, awardsMastery: false as const, projected: parsed.projected, ...(audioQuota ? { audioQuota } : {}) }
+  },
+})
+
+export const recordOralTeachBackFeedback = mutation({
+  args: { learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), payloadJson: v.string() },
+  handler: async (ctx, args) => {
+    if (!isLearnM4OralTeachBackEnabled()) return disabledResp()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    const feedback = validateOralTeachBackFeedback(parsePayloadJsonPreDb(args.payloadJson, 'oral_teach_back_feedback'))
+    const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId)
+    if (!scope) throw new LearnAccessError('Multimodal Studio resource access denied')
+
+    const parentPrompt = await findArtifactByKeyInTx(ctx, userId, scope.learningVoid._id, 'oral_teach_back_prompt', feedback.promptId)
+    if (!parentPrompt) return failReason('prompt_not_found')
+    if (parentPrompt.blueprintRevisionId !== scope.blueprintRevision._id || !parentPrompt.conceptIds.includes(feedback.conceptId)) {
+      throw new LearnAccessError('Oral teach-back feedback does not match owning prompt scope')
+    }
+
+    const parentParsed = validateOralTeachBackPrompt(parsePayloadJsonPreDb(parentPrompt.payloadJson, 'Stored oral_teach_back_prompt'))
+    const feedbackUrls = normalizeUniqueUrls(feedback.sourceDependencies.map(dep => dep.canonicalUrl))
+    const combinedUrls = normalizeUniqueUrls([...feedbackUrls, ...parentPrompt.sourceCanonicalUrls, ...parentParsed.sourceDependencies.map(d => d.canonicalUrl)])
+    const withdrawn = await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, scope.learningVoid, combinedUrls)
+    if (withdrawn.size > 0) return failReason('source_withdrawn_suppressed')
+
+    const existing = await findArtifactByKeyInTx(ctx, userId, scope.learningVoid._id, 'oral_teach_back_feedback', feedback.feedbackId)
+    if (!existing && await isVoidAtCapInTx(ctx, 'learnM4MultimodalArtifacts', userId, scope.learningVoid._id, M4_MULTIMODAL_BOUNDED_LIMITS.maxArtifactsPerVoid)) return failReason('void_artifact_cap_exceeded')
+
+    await markOwnerHasLearnM4MultimodalRecords(ctx, userId)
+    const nowMs = Date.now()
+    const nextRevision = (existing?.revision ?? 0) + 1
+    const fields = { promptId: feedback.promptId, conceptIds: [feedback.conceptId], provenanceTier: feedback.provenanceTier, rightsDependent: feedback.rightsDependent, sourceCanonicalUrls: feedbackUrls, payloadJson: JSON.stringify(feedback), revision: nextRevision, updatedAt: nowMs }
+    const artifactId = existing
+      ? (await ctx.db.patch(existing._id, fields), existing._id)
+      : await ctx.db.insert('learnM4MultimodalArtifacts', { ...fields, userId, learningVoidId: scope.learningVoid._id, blueprintRevisionId: scope.blueprintRevision._id, storageVersion: LEARN_M4_MULTIMODAL_STORAGE_VERSION, contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION, artifactKind: 'oral_teach_back_feedback', artifactKey: feedback.feedbackId, awardsMastery: false, createdAt: nowMs })
+    return { ok: true as const, enabled: true as const, artifactId, feedbackId: feedback.feedbackId, promptId: feedback.promptId, revision: nextRevision, awardsMastery: false as const, projected: projectPublicOralTeachBackFeedback(feedback, withdrawn) }
+  },
+})
+
+export const recordMaintenanceDrillRating = mutation({
+  args: { learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'), cardId: v.string(), quality: v.number() },
+  handler: async (ctx, args) => {
+    if (!isLearnM4MaintenanceDrillsEnabled()) return disabledResp()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    if (typeof args.cardId !== 'string' || !STABLE_ID_RE.test(args.cardId) || !isSafeMicroLabText(args.cardId)) throw new LearnInputValidationError('cardId must match stable identifier format')
+    if (typeof args.quality !== 'number' || !Number.isSafeInteger(args.quality) || args.quality < MAINTENANCE_DRILL_LIMITS.minSm2Quality || args.quality > MAINTENANCE_DRILL_LIMITS.maxSm2Quality) throw new LearnInputValidationError('quality must be an integer between 0 and 5')
+
+    const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.objectiveId)
+    if (!scope || !scope.objective) throw new LearnAccessError('Multimodal Studio resource access denied')
+
+    const drillRow = await findDrillByKeyInTx(ctx, userId, scope.blueprintRevision._id, scope.objective._id, args.cardId)
+    if (!drillRow || drillRow.learningVoidId !== scope.learningVoid._id) return failReason('drill_card_not_found')
+
+    const ladder = await resolveLiveObjectiveMasteryEligibilityInTx(ctx, userId, scope.learningVoid, scope.blueprintRevision._id, scope.objective._id)
+    if (ladder.isWithdrawn) return failReason('source_withdrawn_suppressed')
+    if (!ladder.eligible) return { ok: false as const, enabled: true as const, reason: 'ineligible_mastery_rung' as const, masteryRung: ladder.masteryRung }
+
+    const sourceDeps = parseStoredSourceDependencies(drillRow.sourceDependenciesJson)
+    const withdrawn = await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, scope.learningVoid, normalizeUniqueUrls([...drillRow.sourceCanonicalUrls, ...sourceDeps.map(d => d.canonicalUrl)]))
+    if (countWithdrawnSourceDependencies(sourceDeps, withdrawn) > 0) return failReason('source_withdrawn_suppressed')
+
+    const nowMs = Date.now()
+    const sm2Result = computeMaintenanceDrillNextReview({ quality: args.quality, repetitions: drillRow.repetitions, intervalDays: drillRow.intervalDays, easeFactor: drillRow.easeFactor, reviewedAtMs: nowMs, masteryRung: ladder.masteryRung })
+    await markOwnerHasLearnM4MultimodalRecords(ctx, userId)
+    const nextRevision = drillRow.revision + 1
+    // Strictly patch SM-2 maintenance state only — ZERO writes to masteryRecords / learnMasteryLadderRecords / masteryAttempts.
+    await ctx.db.patch(drillRow._id, { dueAtMs: sm2Result.nextDueAtMs, stabilityDays: sm2Result.stabilityDays, easeFactor: sm2Result.easeFactor, repetitions: sm2Result.repetitions, intervalDays: sm2Result.intervalDays, lastQuality: sm2Result.quality, lastReviewedAtMs: nowMs, revision: nextRevision, updatedAt: nowMs })
+    const projectedCard: PublicMaintenanceDrillCard = projectPublicMaintenanceDrillCard(toDrillCandidate(drillRow, ladder, sourceDeps, { dueAtMs: sm2Result.nextDueAtMs, stabilityDays: sm2Result.stabilityDays, easeFactor: sm2Result.easeFactor, repetitions: sm2Result.repetitions, intervalDays: sm2Result.intervalDays }), { nowMs, withdrawnCanonicalUrls: withdrawn })
+    return { ok: true as const, enabled: true as const, drillStateId: drillRow._id, cardId: drillRow.cardId, revision: nextRevision, awardsMastery: false as const, sm2Result, projectedCard }
+  },
+})
+
+export const upsertConceptLabCacheEntry = mutation({
+  args: { learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), payloadJson: v.string() },
+  handler: async (ctx, args) => {
+    if (!isLearnM4ConceptLabCacheEnabled()) return disabledResp()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    const entry = validateConceptMicroLabCacheEntry(parsePayloadJsonPreDb(args.payloadJson, 'concept_lab_cache'))
+    const canonicalKey = buildConceptMicroLabCacheKey({ conceptSlug: entry.conceptSlug, engineKind: entry.engineKind, schemaVersion: entry.schemaVersion, sourceDigest: entry.sourceDigest })
+    if (entry.cacheKey !== canonicalKey) throw new LearnInputValidationError('Concept micro-lab cacheKey mismatch')
+
+    const scope = await resolveOwnedStudioScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId)
+    if (!scope) throw new LearnAccessError('Multimodal Studio resource access denied')
+
+    const sourceUrls = normalizeUniqueUrls(entry.template.sourceDependencies.map(dep => dep.canonicalUrl))
+    const withdrawn = await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, scope.learningVoid, sourceUrls)
+    if (countWithdrawnSourceDependencies(entry.template.sourceDependencies, withdrawn) > 0) return failReason('source_withdrawn_suppressed')
+
+    const existing = singleOrThrow(await ctx.db.query('learnM4ConceptLabCache').withIndex('by_userId_and_learningVoidId_and_cacheKey', q => q.eq('userId', userId).eq('learningVoidId', scope.learningVoid._id).eq('cacheKey', canonicalKey)).take(2), 'concept micro-lab cache')
+    if (!existing && await isVoidAtCapInTx(ctx, 'learnM4ConceptLabCache', userId, scope.learningVoid._id, M4_MULTIMODAL_BOUNDED_LIMITS.maxConceptLabCachePerVoid)) return failReason('void_cache_cap_exceeded')
+
+    await markOwnerHasLearnM4MultimodalRecords(ctx, userId)
+    const nowMs = Date.now()
+    const nextRevision = (existing?.revision ?? 0) + 1
+    const fields = { blueprintRevisionId: scope.blueprintRevision._id, conceptSlug: entry.conceptSlug, engineKind: entry.engineKind, schemaVersion: entry.schemaVersion, sourceDigest: entry.sourceDigest, verifiedTrackSlug: entry.verifiedTrackSlug, provenanceTier: entry.template.provenanceTier, rightsDependent: entry.template.rightsDependent, sourceCanonicalUrls: sourceUrls, payloadJson: JSON.stringify(entry), cachedAtMs: entry.cachedAtMs, revision: nextRevision, updatedAt: nowMs }
+    const cacheEntryId = existing
+      ? (await ctx.db.patch(existing._id, fields), existing._id)
+      : await ctx.db.insert('learnM4ConceptLabCache', { ...fields, userId, learningVoidId: scope.learningVoid._id, storageVersion: LEARN_M4_MULTIMODAL_STORAGE_VERSION, contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION, cacheKey: canonicalKey, awardsMastery: false, createdAt: nowMs })
+    return { ok: true as const, enabled: true as const, cacheEntryId, cacheKey: canonicalKey, revision: nextRevision, awardsMastery: false as const, projected: projectCachedConceptMicroLab(entry, withdrawn) }
+  },
+})
+
+export async function drainLearnM4MultimodalForAccountDeletion(ctx: MutationCtx, userId: string, batchSize: number = LEARN_M4_MULTIMODAL_CLEANUP_BATCH_SIZE): Promise<number> {
+  const limit = Math.max(1, Math.min(M4_MULTIMODAL_BOUNDED_LIMITS.maxCleanupBatchSize, Math.floor(batchSize)))
+  let deleted = 0
+  for (const table of LEARN_M4_MULTIMODAL_OWNER_COLLECTIONS) {
+    const remaining = limit - deleted
+    if (remaining <= 0) break
+    const rows = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(remaining)
+    for (const row of rows) { await ctx.db.delete(row._id); deleted += 1; if (deleted >= limit) return deleted }
+  }
+  return deleted
+}
+
+export async function isMultimodalRowSourceWithdrawnForExportInTx(
+  ctx: QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>, sourceCanonicalUrls: readonly string[], rightsDependent = false,
+): Promise<boolean> {
+  if (sourceCanonicalUrls.length === 0) return rightsDependent
+  const learningVoid = await ctx.db.get(learningVoidId)
+  if (!learningVoid || learningVoid.userId !== userId) return true
+  return (await collectWithdrawnCanonicalUrlsLiveInTx(ctx, userId, learningVoid, sourceCanonicalUrls)).size > 0
+}
+
+export function projectLearnM4MultimodalRowForOwnerExport(
+  collection: LearnM4MultimodalOwnerCollection,
+  row: Doc<'learnM4MultimodalArtifacts'> | Doc<'learnM4MaintenanceDrillStates'> | Doc<'learnM4ConceptLabCache'>,
+  opts: ExportOpts,
+) {
+  const base = {
+    _id: row._id, _creationTime: row._creationTime, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId,
+    contractVersion: row.contractVersion, provenanceTier: row.provenanceTier, rightsDependent: row.rightsDependent, awardsMastery: false as const,
+    availability: opts.sourceWithdrawn ? ('source_withdrawn_suppressed' as const) : ('available' as const),
+    ...(opts.openAssessmentActive ? { contentRedactedForAssessment: true as const } : {}),
+    revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
+  }
+  if (collection === 'learnM4MultimodalArtifacts') {
+    const r = row as Doc<'learnM4MultimodalArtifacts'>
+    return { ...base, artifactKind: r.artifactKind, artifactKey: r.artifactKey, ...(r.objectiveId !== undefined ? { objectiveId: r.objectiveId } : {}), ...(r.promptId !== undefined ? { promptId: r.promptId } : {}), ...(r.targetDurationMinutes !== undefined ? { targetDurationMinutes: r.targetDurationMinutes } : {}) }
+  }
+  if (collection === 'learnM4MaintenanceDrillStates') {
+    const r = row as Doc<'learnM4MaintenanceDrillStates'>
+    return { ...base, objectiveId: r.objectiveId, cardId: r.cardId, conceptId: r.conceptId, estimatedSeconds: r.estimatedSeconds, dueAtMs: r.dueAtMs, stabilityDays: r.stabilityDays, easeFactor: r.easeFactor, repetitions: r.repetitions, intervalDays: r.intervalDays, ...(r.lastQuality !== undefined ? { lastQuality: r.lastQuality } : {}), ...(r.lastReviewedAtMs !== undefined ? { lastReviewedAtMs: r.lastReviewedAtMs } : {}) }
+  }
+  const r = row as Doc<'learnM4ConceptLabCache'>
+  return { ...base, cacheKey: r.cacheKey, conceptSlug: r.conceptSlug, engineKind: r.engineKind, schemaVersion: r.schemaVersion, sourceDigest: r.sourceDigest, cachedAtMs: r.cachedAtMs, ...(r.verifiedTrackSlug !== undefined ? { verifiedTrackSlug: r.verifiedTrackSlug } : {}) }
+}

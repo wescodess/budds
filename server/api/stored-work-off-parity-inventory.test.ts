@@ -19,6 +19,7 @@ import {
   LEARN_M3_STARTER_TRACK_POLICY_VERSION,
 } from '../../shared/learn-m3-capabilities'
 import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
+import { LEARN_M4_MULTIMODAL_POLICY_VERSION } from '../../shared/learn-m4-multimodal-capabilities'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -184,6 +185,21 @@ const m3StarterTrackEnrollmentDisabledOutcome: Sample['outcome'] = {
     policyVersion: LEARN_M3_STARTER_TRACK_POLICY_VERSION,
     reason: 'm3_starter_track_enrollment_disabled',
   },
+}
+
+const m4MultimodalMutationDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M4_MULTIMODAL_POLICY_VERSION,
+    reason: 'multimodal_studio_disabled',
+  },
+}
+
+const m4MultimodalQueryDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: null,
 }
 
 const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
@@ -375,6 +391,11 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM3OAuth:listHarnessOAuthGrants': m3RemoteMcpDisabledOutcome,
   'learnM3OAuth:revokeHarnessOAuthGrant': m3RemoteMcpDisabledOutcome,
   'learnM3StarterTracks:enrollInStarterTrack': m3StarterTrackEnrollmentDisabledOutcome,
+  'learnM4MultimodalStudio:getMultimodalStudioState': m4MultimodalQueryDisabledOutcome,
+  'learnM4MultimodalStudio:recordMaintenanceDrillRating': m4MultimodalMutationDisabledOutcome,
+  'learnM4MultimodalStudio:recordOralTeachBackFeedback': m4MultimodalMutationDisabledOutcome,
+  'learnM4MultimodalStudio:upsertConceptLabCacheEntry': m4MultimodalMutationDisabledOutcome,
+  'learnM4MultimodalStudio:upsertMultimodalArtifact': m4MultimodalMutationDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

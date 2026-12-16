@@ -133,6 +133,7 @@ export default defineSchema({
     hasM2DailyLoopRecords: v.optional(v.boolean()),
     hasM3HarnessRecords: v.optional(v.boolean()),
     hasM3BillingRecords: v.optional(v.boolean()),
+    hasLearnM4MultimodalRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3553,4 +3554,91 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_user_day_status', ['userId', 'utcDayKey', 'status'])
     .index('by_user_reservation_key', ['userId', 'reservationKey']),
+
+  // Milestone M4-05B Multimodal Studio Void Persistence & Concept Micro-Lab Cache (strictly additive).
+  learnM4MultimodalArtifacts: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    storageVersion: v.literal('learn-v2.m4-multimodal-storage.v1'),
+    contractVersion: v.literal('learn-v2.m4-multimodal.v1'),
+    artifactKind: v.union(v.literal('audio_milestone_lecture'), v.literal('active_viewing_video'), v.literal('oral_teach_back_prompt'), v.literal('oral_teach_back_feedback')),
+    artifactKey: v.string(),
+    promptId: v.optional(v.string()),
+    conceptIds: v.array(v.string()),
+    provenanceTier: v.union(v.literal('T0'), v.literal('T1'), v.literal('T2')),
+    rightsDependent: v.boolean(),
+    sourceCanonicalUrls: v.array(v.string()),
+    targetDurationMinutes: v.optional(v.number()),
+    quotaPeriodKey: v.optional(v.string()),
+    payloadJson: v.string(),
+    awardsMastery: v.literal(false),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_learningVoidId_and_artifactKind_and_artifactKey', ['userId', 'learningVoidId', 'artifactKind', 'artifactKey'])
+    .index('by_userId_and_artifactKind_and_quotaPeriodKey', ['userId', 'artifactKind', 'quotaPeriodKey']),
+
+  learnM4MaintenanceDrillStates: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    objectiveId: v.id('learnObjectives'),
+    storageVersion: v.literal('learn-v2.m4-multimodal-storage.v1'),
+    contractVersion: v.literal('learn-v2.m4-multimodal.v1'),
+    cardId: v.string(),
+    conceptId: v.string(),
+    conceptLabel: v.optional(v.string()),
+    prompt: v.string(),
+    explanation: v.optional(v.string()),
+    estimatedSeconds: v.number(),
+    dueAtMs: v.number(),
+    stabilityDays: v.number(),
+    easeFactor: v.number(),
+    repetitions: v.number(),
+    intervalDays: v.number(),
+    lastQuality: v.optional(v.number()),
+    lastReviewedAtMs: v.optional(v.number()),
+    provenanceTier: v.union(v.literal('T0'), v.literal('T1'), v.literal('T2')),
+    rightsDependent: v.boolean(),
+    sourceDependenciesJson: v.string(),
+    sourceCanonicalUrls: v.array(v.string()),
+    awardsMastery: v.literal(false),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_blueprintRevisionId_and_objectiveId_and_cardId', ['userId', 'blueprintRevisionId', 'objectiveId', 'cardId']),
+
+  learnM4ConceptLabCache: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    storageVersion: v.literal('learn-v2.m4-multimodal-storage.v1'),
+    contractVersion: v.literal('learn-v2.m4-multimodal.v1'),
+    cacheKey: v.string(),
+    conceptSlug: v.string(),
+    engineKind: v.union(v.literal('curve_slider_plotter'), v.literal('algorithm_stepper'), v.literal('probability_bayes_simulator')),
+    schemaVersion: v.literal('learn-v2.m4-microlab.v1'),
+    sourceDigest: v.string(),
+    verifiedTrackSlug: v.optional(v.string()),
+    provenanceTier: v.union(v.literal('T0'), v.literal('T1'), v.literal('T2')),
+    rightsDependent: v.boolean(),
+    sourceCanonicalUrls: v.array(v.string()),
+    payloadJson: v.string(),
+    awardsMastery: v.literal(false),
+    cachedAtMs: v.number(),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_learningVoidId_and_cacheKey', ['userId', 'learningVoidId', 'cacheKey']),
 })

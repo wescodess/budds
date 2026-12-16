@@ -1,0 +1,1075 @@
+/// <reference types="vite/client" />
+import { convexTest, type TestConvex } from 'convex-test'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { api } from './_generated/api'
+import type { Id } from './_generated/dataModel'
+import schema from './schema'
+import { withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
+import { drainLearnM4MultimodalForAccountDeletion } from './learnM4MultimodalStudio'
+import {
+  LEARN_M4_MULTIMODAL_OWNER_COLLECTIONS,
+  LEARN_M4_MULTIMODAL_POLICY_VERSION,
+} from '../shared/learn-m4-multimodal-capabilities'
+import {
+  LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+  buildConceptMicroLabCacheKey,
+} from '../shared/learn-m4-multimodal-voids'
+import {
+  LEARN_M4_MICROLAB_CONTRACT_VERSION,
+  MICROLAB_T0_PROVENANCE_LABEL,
+  getDeclarativeMicroLabTemplateById,
+} from '../shared/learn-m4-microlabs'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+  LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+} from '../shared/learn-v2-mastery-ladder'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+
+const m4Flags = vi.hoisted(() => ({
+  enabled: false,
+  actualHasM4: true,
+  actualStudioBackend: true,
+}))
+
+vi.mock('../shared/learn-m4-multimodal-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-m4-multimodal-capabilities')>()
+  m4Flags.actualHasM4 = actual.HAS_M4_MULTIMODAL_CAPABILITIES
+  m4Flags.actualStudioBackend = actual.LEARN_M4_MULTIMODAL_CAPABILITIES.studioBackend
+  return {
+    ...actual,
+    get HAS_M4_MULTIMODAL_CAPABILITIES() { return m4Flags.enabled },
+    get LEARN_M4_MULTIMODAL_CAPABILITIES() {
+      return Object.freeze({
+        studioBackend: m4Flags.enabled,
+        audioMilestoneLectures: m4Flags.enabled,
+        oralTeachBack: m4Flags.enabled,
+        maintenanceDrills: m4Flags.enabled,
+        activeViewingVideo: m4Flags.enabled,
+        conceptLabCache: m4Flags.enabled,
+      })
+    },
+    isLearnM4MultimodalStudioBackendEnabled: () => m4Flags.enabled,
+    isLearnM4AudioMilestoneLecturesEnabled: () => m4Flags.enabled,
+    isLearnM4OralTeachBackEnabled: () => m4Flags.enabled,
+    isLearnM4MaintenanceDrillsEnabled: () => m4Flags.enabled,
+    isLearnM4ActiveViewingVideoEnabled: () => m4Flags.enabled,
+    isLearnM4ConceptLabCacheEnabled: () => m4Flags.enabled,
+  }
+})
+
+const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
+const BASE_TIME = Date.UTC(2026, 11, 15, 14, 0, 0)
+const SOURCE_A = 'https://openstax.org/details/books/introductory-statistics-2e'
+const SOURCE_B = 'https://ocw.mit.edu/courses/18-05-introduction-to-probability-and-statistics-spring-2022'
+
+const USER_A = { tokenIdentifier: 'https://m4-studio.example|owner_a', name: 'Owner A', email: 'a@example.com' }
+const USER_B = { tokenIdentifier: 'https://m4-studio.example|owner_b', name: 'Owner B', email: 'b@example.com' }
+const USER_UNENTITLED = { tokenIdentifier: 'https://m4-studio.example|no_v2', name: 'No V2', email: 'nov2@example.com' }
+
+async function seedStudioOwner(
+  t: TestConvex<typeof schema>,
+  identity: { tokenIdentifier: string, name: string, email: string },
+  options: {
+    readonly learnV2Enabled?: boolean
+    readonly planTier?: 'free' | 'harness_pro' | 'studio'
+    readonly subscriptionStatus?: 'active' | 'canceled_immediately'
+    readonly voidStatus?: 'active' | 'archived'
+  } = {},
+) {
+  return await t.run(async (ctx) => {
+    const userId = identity.tokenIdentifier
+    const userDocId = await ctx.db.insert('users', {
+      tokenIdentifier: userId,
+      name: identity.name,
+      email: identity.email,
+      ...(options.learnV2Enabled !== false
+        ? { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } }
+        : {}),
+    })
+
+    if (options.planTier === 'harness_pro' || options.planTier === 'studio') {
+      await ctx.db.insert('learnM3BillingSubscriptions', {
+        userId: userDocId,
+        provider: 'stripe',
+        providerCustomerId: `cus_${identity.name.toLowerCase().replace(/\s+/g, '_')}`,
+        providerSubscriptionId: `sub_${identity.name.toLowerCase().replace(/\s+/g, '_')}`,
+        planTier: options.planTier,
+        billingInterval: 'monthly',
+        status: options.subscriptionStatus ?? 'active',
+        currentPeriodStartMs: BASE_TIME - 86_400_000,
+        currentPeriodEndMs: BASE_TIME + 29 * 86_400_000,
+        cancelAtPeriodEnd: false,
+        lastEventCreatedMs: BASE_TIME,
+        lastProviderEventId: `evt_${identity.name.toLowerCase().replace(/\s+/g, '_')}`,
+        generation: 1,
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    }
+
+    const folderId = await ctx.db.insert('folders', {
+      userId,
+      name: `${identity.name} Folder`,
+      documentCount: 0,
+    })
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId,
+      folderId,
+      title: 'Probability & Bayes',
+      status: options.voidStatus ?? 'active',
+      revision: 1,
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', {
+      userId,
+      learningVoidId,
+      revision: 1,
+      createdAt: BASE_TIME,
+    })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId,
+      blueprintId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'active',
+      sourcePolicy: 'folder_plus_web',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+    await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+
+    const objIndependent = await ctx.db.insert('learnObjectives', {
+      userId,
+      blueprintRevisionId,
+      order: 0,
+      title: 'Bayes Odds Updating',
+      capability: 'Apply prior odds and likelihood ratios to update beliefs',
+      depth: 'working',
+    })
+    const objRetained = await ctx.db.insert('learnObjectives', {
+      userId,
+      blueprintRevisionId,
+      order: 1,
+      title: 'Conditional Independence',
+      capability: 'Distinguish marginal from conditional independence',
+      depth: 'working',
+    })
+    const objPractising = await ctx.db.insert('learnObjectives', {
+      userId,
+      blueprintRevisionId,
+      order: 2,
+      title: 'Markov Chains',
+      capability: 'Identify stationary distributions',
+      depth: 'working',
+    })
+    const objNeedsReview = await ctx.db.insert('learnObjectives', {
+      userId,
+      blueprintRevisionId,
+      order: 3,
+      title: 'Law of Total Probability',
+      capability: 'Partition event space cleanly',
+      depth: 'working',
+    })
+    const objUnseen = await ctx.db.insert('learnObjectives', {
+      userId,
+      blueprintRevisionId,
+      order: 4,
+      title: 'Poisson Processes',
+      capability: 'Model arrival rates',
+      depth: 'working',
+    })
+
+    const insertLadder = async (
+      objectiveId: Id<'learnObjectives'>,
+      rung: 'practising' | 'independent' | 'retained' | 'needs_review',
+    ) => {
+      return await ctx.db.insert('learnMasteryLadderRecords', {
+        userId,
+        scopeKey: `${blueprintRevisionId}:${objectiveId}`,
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung,
+        liveReadiness: rung === 'independent' || rung === 'retained',
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 1,
+        recordRevision: 1,
+        lastDecisionSequence: 1,
+        independentBasis: [],
+        retainedBasis: [],
+        createdAt: BASE_TIME,
+        updatedAt: BASE_TIME,
+      })
+    }
+
+    const ladderIndependentId = await insertLadder(objIndependent, 'independent')
+    const ladderRetainedId = await insertLadder(objRetained, 'retained')
+    await insertLadder(objPractising, 'practising')
+    await insertLadder(objNeedsReview, 'needs_review')
+
+    return {
+      userDocId,
+      folderId,
+      learningVoidId,
+      blueprintId,
+      blueprintRevisionId,
+      objIndependent,
+      objRetained,
+      objPractising,
+      objNeedsReview,
+      objUnseen,
+      ladderIndependentId,
+      ladderRetainedId,
+    }
+  })
+}
+
+function buildAudioLecturePayload(overrides: {
+  readonly lectureId?: string
+  readonly title?: string
+  readonly sourceUrl?: string
+  readonly durationMinutes?: number
+  readonly extra?: Record<string, unknown>
+} = {}) {
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_A
+  const mins = overrides.durationMinutes ?? 8
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'audio_milestone_lecture',
+    lectureId: overrides.lectureId ?? 'lec-bayes-1',
+    subjectId: 'subj-prob',
+    milestoneId: 'ms-bayes-1',
+    title: overrides.title ?? 'Rare Base Rates and Posterior Odds',
+    summary: 'Grounded two-host walkthrough connecting prevalence, sensitivity, and specificity.',
+    conceptIds: ['base-rate-dominance'],
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: sourceUrl,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+    targetDurationMinutes: mins,
+    hostFormat: 'two_host_grounded',
+    awardsMastery: false,
+    audioUrl: 'https://media.budds.example.org/audio/bayes-1.mp3',
+    transcriptSegments: [
+      {
+        segmentIndex: 0,
+        speaker: 'host_a',
+        startSeconds: 0,
+        endSeconds: 60,
+        text: 'A sensitive test on a rare condition still yields many false positives.',
+        citedSourceUrls: [sourceUrl],
+      },
+      {
+        segmentIndex: 1,
+        speaker: 'host_b',
+        startSeconds: 60,
+        endSeconds: 120,
+        text: 'Updating odds via the likelihood ratio makes the trade-off immediate.',
+        citedSourceUrls: [sourceUrl],
+      },
+    ],
+    ...(overrides.extra ?? {}),
+  }
+}
+
+function buildActiveViewingPayload(overrides: { readonly lessonId?: string, readonly sourceUrl?: string } = {}) {
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_B
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'active_viewing_video',
+    lessonId: overrides.lessonId ?? 'vid-bayes-1',
+    title: 'Visual Odds Updating Walkthrough',
+    conceptIds: ['base-rate-dominance'],
+    videoUrl: 'https://media.budds.example.org/video/bayes-1.mp4',
+    durationSeconds: 300,
+    captionTrack: {
+      language: 'en',
+      cues: [{ startSeconds: 0, endSeconds: 60, text: 'Compare prior odds and likelihood ratio visually.' }],
+    },
+    accessibleTranscript: 'Compare prior odds and likelihood ratio visually across the area diagram.',
+    preWatchPredictionPrompt: 'Predict whether false alarms outnumber true hits at 1% prevalence.',
+    takeawaysPrompt: 'Summarize why specificity controls false-alarm volume.',
+    uncertaintyPrompt: 'Name one edge case where test errors are correlated.',
+    freshTransferPrompt: 'Apply the same odds diagram to email filtering.',
+    textOnlyFallbackSummary: 'Text-only summary describing prior odds scaling by likelihood ratio.',
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: sourceUrl,
+        license: 'CC-BY-4.0',
+        attribution: 'MIT OpenCourseWare 18.05',
+      },
+    ],
+    awardsMastery: false,
+  }
+}
+
+function buildOralPromptPayload(overrides: { readonly promptId?: string, readonly sourceUrl?: string } = {}) {
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_A
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'oral_teach_back',
+    protocolCode: 'SPEAK',
+    promptId: overrides.promptId ?? 'speak-prompt-1',
+    conceptId: 'base-rate-dominance',
+    title: 'Explain Base-Rate Dominance Aloud',
+    prompt: 'Explain in your own words why rare prevalence creates high false-positive volume.',
+    targetDurationSeconds: 60,
+    supportsTranscriptFallback: true,
+    awardsMastery: false,
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: sourceUrl,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+  }
+}
+
+function buildOralFeedbackPayload(overrides: { readonly feedbackId?: string, readonly promptId?: string, readonly sourceUrl?: string } = {}) {
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_A
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'oral_teach_back',
+    protocolCode: 'SPEAK',
+    feedbackId: overrides.feedbackId ?? 'speak-fb-1',
+    promptId: overrides.promptId ?? 'speak-prompt-1',
+    conceptId: 'base-rate-dominance',
+    intelligibilityBand: 'clear',
+    organizationBand: 'well_structured',
+    conceptCoverageNotes: ['Accurately connected prior prevalence to false-positive count.'],
+    followUpPrompt: 'What happens if a second independent test is applied?',
+    transcriptExcerpt: 'When prevalence is one percent, ninety-nine percent of people are unaffected.',
+    awardsMastery: false,
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: sourceUrl,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+  }
+}
+
+function buildDrillCardPayload(overrides: {
+  readonly cardId?: string
+  readonly conceptId?: string
+  readonly masteryRung?: string
+  readonly sourceUrl?: string
+  readonly dueAtMs?: number
+} = {}) {
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_A
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'maintenance_drill',
+    cardId: overrides.cardId ?? 'card-bayes-1',
+    conceptId: overrides.conceptId ?? 'base-rate-dominance',
+    masteryRung: overrides.masteryRung ?? 'independent',
+    evidenceAvailability: 'available',
+    prompt: 'Write the Bayes rule relationship connecting prior odds and likelihood ratio.',
+    estimatedSeconds: 45,
+    dueAtMs: overrides.dueAtMs ?? BASE_TIME - 1_000,
+    stabilityDays: 1,
+    easeFactor: 2.5,
+    repetitions: 1,
+    intervalDays: 1,
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: sourceUrl,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+    awardsMastery: false,
+  }
+}
+
+function buildConceptLabCachePayload(overrides: {
+  readonly conceptSlug?: string
+  readonly sourceUrl?: string
+  readonly digestChar?: string
+} = {}) {
+  const conceptSlug = overrides.conceptSlug ?? 'cs-graph-bfs-traversal'
+  const sourceUrl = overrides.sourceUrl ?? SOURCE_A
+  const sourceDigest = (overrides.digestChar ?? 'a').repeat(64)
+  const baseTemplate = structuredClone(getDeclarativeMicroLabTemplateById('bfs-queue-traversal')!)
+  const cacheKey = buildConceptMicroLabCacheKey({
+    conceptSlug,
+    engineKind: 'algorithm_stepper',
+    schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+    sourceDigest,
+  })
+  return {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'concept_lab_cache',
+    cacheKey,
+    conceptSlug,
+    engineKind: 'algorithm_stepper',
+    schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+    sourceDigest,
+    verifiedTrackSlug: 'introductory-statistics',
+    cachedAtMs: BASE_TIME,
+    awardsMastery: false,
+    template: {
+      ...baseTemplate,
+      provenanceTier: 'T0',
+      provenanceLabel: MICROLAB_T0_PROVENANCE_LABEL,
+      rightsDependent: true,
+      sourceDependencies: [
+        {
+          canonicalUrl: sourceUrl,
+          license: 'CC-BY-4.0',
+          attribution: 'OpenStax Introductory Statistics 2e',
+        },
+      ],
+    },
+  }
+}
+
+describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-m4-export-secret')
+    m4Flags.enabled = false
+  })
+
+  afterEach(() => {
+    m4Flags.enabled = false
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  test('ships strictly default-off with additive schema, zero DB writes, and exact disabled envelopes', async () => {
+    expect(m4Flags.actualHasM4).toBe(false)
+    expect(m4Flags.actualStudioBackend).toBe(false)
+    expect(schema.tables.users.validator.fields.hasLearnM4MultimodalRecords).toBeDefined()
+    for (const table of LEARN_M4_MULTIMODAL_OWNER_COLLECTIONS) {
+      expect(schema.tables[table]).toBeDefined()
+      expect(JSON.stringify(schema.tables[table].validator)).not.toContain('"kind":"any"')
+    }
+
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const disabledMutation = {
+      ok: false,
+      enabled: false,
+      policyVersion: LEARN_M4_MULTIMODAL_POLICY_VERSION,
+      reason: 'multimodal_studio_disabled',
+    }
+
+    expect(await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })).toBeNull()
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload()),
+    })).toEqual(disabledMutation)
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildOralFeedbackPayload()),
+    })).toEqual(disabledMutation)
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-bayes-1',
+      quality: 4,
+    })).toEqual(disabledMutation)
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload()),
+    })).toEqual(disabledMutation)
+
+    const counts = await t.run(async ctx => ({
+      artifacts: (await ctx.db.query('learnM4MultimodalArtifacts').take(5)).length,
+      drills: (await ctx.db.query('learnM4MaintenanceDrillStates').take(5)).length,
+      cache: (await ctx.db.query('learnM4ConceptLabCache').take(5)).length,
+      marker: (await ctx.db.get(seeded.userDocId))?.hasLearnM4MultimodalRecords,
+    }))
+    expect(counts).toEqual({ artifacts: 0, drills: 0, cache: 0, marker: undefined })
+  })
+
+  test('enforces auth, Learn V2 access, foreign-owner isolation, and archived-void fail-closed', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seededA = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    await seedStudioOwner(t, USER_B, { planTier: 'studio' })
+    await seedStudioOwner(t, USER_UNENTITLED, { learnV2Enabled: false })
+    const archived = await seedStudioOwner(t, {
+      tokenIdentifier: 'https://m4-studio.example|archived',
+      name: 'Archived User',
+      email: 'arch@example.com',
+    }, { planTier: 'studio', voidStatus: 'archived' })
+
+    const asB = t.withIdentity(USER_B)
+    const asUnentitled = t.withIdentity(USER_UNENTITLED)
+    const asArchived = t.withIdentity({ tokenIdentifier: 'https://m4-studio.example|archived' })
+
+    // Anonymous and unentitled callers fail closed
+    await expect(t.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seededA.learningVoidId,
+    })).rejects.toThrow(/Learn V2 access denied/i)
+    await expect(asUnentitled.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seededA.learningVoidId,
+    })).rejects.toThrow(/Learn V2 access denied/i)
+    await expect(asUnentitled.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededA.learningVoidId,
+      artifactKind: 'active_viewing_video',
+      payloadJson: JSON.stringify(buildActiveViewingPayload()),
+    })).rejects.toThrow(/Learn V2 access denied/i)
+
+    // Foreign owner query returns null (non-disclosing) and mutations fail closed
+    expect(await asB.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seededA.learningVoidId,
+    })).toBeNull()
+    await expect(asB.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededA.learningVoidId,
+      artifactKind: 'active_viewing_video',
+      payloadJson: JSON.stringify(buildActiveViewingPayload()),
+    })).rejects.toThrow(/access denied/i)
+
+    // Archived void returns null on read and fails closed on write
+    expect(await asArchived.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: archived.learningVoidId,
+    })).toBeNull()
+    await expect(asArchived.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: archived.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload()),
+    })).rejects.toThrow(/access denied/i)
+  })
+
+  test('executes full E2E round-trip across all 5 surfaces with B2 billing quota, Phase E ladder gate, SM-2, and zero mastery writes', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const freeSeed = await seedStudioOwner(t, USER_B, { planTier: 'free' })
+    const proIdentity = { tokenIdentifier: 'https://m4-studio.example|pro_user', name: 'Pro User', email: 'pro@example.com' }
+    const proSeed = await seedStudioOwner(t, proIdentity, { planTier: 'harness_pro' })
+    const studioSeed = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+
+    const asFree = t.withIdentity(USER_B)
+    const asPro = t.withIdentity(proIdentity)
+    const asStudio = t.withIdentity(USER_A)
+
+    // 1. Authoritative B2 billing audio quota enforcement: Free & Harness Pro denied with zero writes; Studio allowed up to 120 min/mo.
+    const freeDenied = await asFree.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: freeSeed.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ durationMinutes: 8 })),
+    })
+    expect(freeDenied).toMatchObject({
+      ok: false,
+      reason: 'studio_or_media_pack_required',
+      audioQuota: { allowed: false, effectiveTier: 'free', upgradeRequired: true },
+    })
+    expect((await t.run(ctx => ctx.db.get(freeSeed.userDocId)))?.hasLearnM4MultimodalRecords).toBeUndefined()
+
+    const proDenied = await asPro.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: proSeed.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ durationMinutes: 8 })),
+    })
+    expect(proDenied).toMatchObject({
+      ok: false,
+      reason: 'studio_or_media_pack_required',
+      audioQuota: { allowed: false, effectiveTier: 'harness_pro', upgradeRequired: true },
+    })
+
+    const studioAudio = await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-1', durationMinutes: 20 })),
+    })
+    expect(studioAudio).toMatchObject({
+      ok: true,
+      awardsMastery: false,
+      audioQuota: { allowed: true, reason: 'allowed_studio_included', remainingStudioMinutesAfter: 100 },
+    })
+    expect((await t.run(ctx => ctx.db.get(studioSeed.userDocId)))?.hasLearnM4MultimodalRecords).toBe(true)
+
+    // Exhaust Studio 120-min monthly allowance (5 more 20-min lectures = 120 min total), then 7th fails closed.
+    for (let i = 2; i <= 6; i++) {
+      const okRes = await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: studioSeed.learningVoidId,
+        artifactKind: 'audio_milestone_lecture',
+        payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: `lec-${i}`, durationMinutes: 20 })),
+      })
+      expect(okRes).toMatchObject({ ok: true })
+    }
+    const studioExhausted = await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-7', durationMinutes: 5 })),
+    })
+    expect(studioExhausted).toMatchObject({
+      ok: false,
+      reason: 'insufficient_media_minutes',
+      audioQuota: { allowed: false, remainingStudioMinutes: 0 },
+    })
+
+    // 2. Oral teach-back prompt & feedback
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload()),
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: studioSeed.learningVoidId,
+      payloadJson: JSON.stringify(buildOralFeedbackPayload()),
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    // 3. Maintenance drills: Phase E Mastery Ladder admits ONLY `independent` & `retained`, rejects `unseen`/`practising`/`needs_review`
+    for (const [objId, expectedRung] of [
+      [studioSeed.objUnseen, 'unseen'],
+      [studioSeed.objPractising, 'practising'],
+      [studioSeed.objNeedsReview, 'needs_review'],
+    ] as const) {
+      const rejected = await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: studioSeed.learningVoidId,
+        objectiveId: objId,
+        artifactKind: 'maintenance_drill_card',
+        payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: `card-${expectedRung}` })),
+      })
+      expect(rejected).toMatchObject({ ok: false, reason: 'ineligible_mastery_rung', masteryRung: expectedRung })
+    }
+
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      objectiveId: studioSeed.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-ind-1', sourceUrl: SOURCE_A })),
+      conceptLabel: 'Bayes Odds Updating',
+      explanation: 'Posterior odds equal prior odds times the likelihood ratio.',
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      objectiveId: studioSeed.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-ret-1', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    // 4. Active viewing video lesson
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: studioSeed.learningVoidId,
+      artifactKind: 'active_viewing_video',
+      payloadJson: JSON.stringify(buildActiveViewingPayload({ sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    // 5. Concept-linked micro-lab cache entry
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: studioSeed.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({ sourceUrl: SOURCE_A })),
+    })).toMatchObject({ ok: true, awardsMastery: false })
+
+    // Snapshot mastery tables before SM-2 rating to prove ZERO mastery mutation (`awardsMastery: false`).
+    const masteryBefore = await t.run(async ctx => ({
+      masteryRecords: await ctx.db.query('masteryRecords').take(10),
+      masteryAttempts: await ctx.db.query('masteryAttempts').take(10),
+      ladderInd: await ctx.db.get(studioSeed.ladderIndependentId),
+      ladderRet: await ctx.db.get(studioSeed.ladderRetainedId),
+    }))
+
+    const rated = await asStudio.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: studioSeed.learningVoidId,
+      blueprintRevisionId: studioSeed.blueprintRevisionId,
+      objectiveId: studioSeed.objIndependent,
+      cardId: 'card-ind-1',
+      quality: 4,
+    })
+    expect(rated).toMatchObject({
+      ok: true,
+      awardsMastery: false,
+      sm2Result: { repetitions: 2, intervalDays: 6, lapsed: false, awardsMastery: false },
+    })
+
+    const masteryAfter = await t.run(async ctx => ({
+      masteryRecords: await ctx.db.query('masteryRecords').take(10),
+      masteryAttempts: await ctx.db.query('masteryAttempts').take(10),
+      ladderInd: await ctx.db.get(studioSeed.ladderIndependentId),
+      ladderRet: await ctx.db.get(studioSeed.ladderRetainedId),
+    }))
+    expect(masteryAfter).toEqual(masteryBefore)
+
+    // Full query projects all 5 surfaces cleanly
+    const state = await asStudio.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: studioSeed.learningVoidId,
+    })
+    expect(state).not.toBeNull()
+    expect(state!.awardsMastery).toBe(false)
+    expect(state!.audioLecture?.availability).toBe('available')
+    expect(state!.activeViewingLesson?.availability).toBe('available')
+    expect(state!.oralTeachBackPrompt?.availability).toBe('available')
+    expect(state!.oralTeachBackFeedback?.availability).toBe('available')
+    expect(state!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()).toEqual(['card-ind-1', 'card-ret-1'])
+    expect(state!.conceptLabCacheEntries[0]).toMatchObject({
+      availability: 'available',
+      cacheHitValid: true,
+      repeatGenerationCostUsd: 0,
+    })
+
+    // Demoting ladder rung to `needs_review` immediately omits card from query & blocks further ratings
+    await t.run(async (ctx) => {
+      await ctx.db.patch(studioSeed.ladderIndependentId, { rung: 'needs_review', liveReadiness: false })
+    })
+    const stateAfterDemote = await asStudio.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: studioSeed.learningVoidId,
+    })
+    expect(stateAfterDemote!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-ret-1'])
+    expect(await asStudio.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: studioSeed.learningVoidId,
+      blueprintRevisionId: studioSeed.blueprintRevisionId,
+      objectiveId: studioSeed.objIndependent,
+      cardId: 'card-ind-1',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'ineligible_mastery_rung', masteryRung: 'needs_review' })
+  })
+
+  test('enforces live canonical rights-withdrawal suppression across affected surfaces while preserving unaffected surfaces (G-01 / Invariant #2)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed Source A surfaces (audio lecture, oral prompt/feedback, drill card A, concept lab cache A)
+    // AND Source B surfaces (active viewing video, drill card B)
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ sourceUrl: SOURCE_A })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ sourceUrl: SOURCE_A })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildOralFeedbackPayload({ sourceUrl: SOURCE_A })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-a', sourceUrl: SOURCE_A })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-b', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'active_viewing_video',
+      payloadJson: JSON.stringify(buildActiveViewingPayload({ sourceUrl: SOURCE_B })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({ sourceUrl: SOURCE_A })),
+    })
+
+    // Canonically withdraw Source A ONLY in phaseGSharedPublicSources!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [SOURCE_A],
+        reason: 'noarchive',
+        now: BASE_TIME + 5_000,
+      })
+    })
+
+    const state = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(state).not.toBeNull()
+    expect(state!.withdrawnSourceDetected).toBe(true)
+
+    // Every Source A surface is immediately suppressed with zero leaked text or URLs
+    expect(state!.audioLecture).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      summary: null,
+      audioUrl: null,
+      transcriptSegments: [],
+      accessibleTranscriptText: null,
+      sourceDependencies: [],
+    })
+    expect(state!.oralTeachBackPrompt).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      prompt: null,
+      sourceDependencies: [],
+    })
+    expect(state!.oralTeachBackFeedback).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      transcriptExcerpt: null,
+      conceptCoverageNotes: [],
+      sourceDependencies: [],
+    })
+    expect(state!.conceptLabCacheEntries[0]).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      cacheHitValid: false,
+      invalidatedByRightsWithdrawal: true,
+      template: null,
+    })
+    expect(state!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-b'])
+    expect(state!.maintenanceDrillQueue.excludedReasons).toContainEqual({
+      cardId: 'card-a',
+      conceptId: 'base-rate-dominance',
+      reason: 'source_withdrawn_suppressed',
+    })
+
+    // Unaffected Source B surface remains fully available
+    expect(state!.activeViewingLesson).toMatchObject({
+      availability: 'available',
+      title: 'Visual Odds Updating Walkthrough',
+    })
+
+    // Zero withdrawn URL or transcript leakage anywhere in serialized state
+    const serialized = JSON.stringify(state)
+    expect(serialized).not.toContain(SOURCE_A)
+    expect(serialized).not.toContain('A sensitive test on a rare condition')
+    expect(serialized).not.toContain('ninety-nine percent of people are unaffected')
+
+    // Writes referencing withdrawn Source A (including uppercase / :443 / query variant) fail closed with ZERO writes
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({
+        lectureId: 'lec-new-withdrawn',
+        sourceUrl: 'https://OPENSTAX.ORG:443/details/books/introductory-statistics-2e/?ref=ch3',
+      })),
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-a',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+  })
+
+  test('rejects Learn Standard #20 disclosures pre-DB across primary and companion fields (G-03)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Forbidden key inside payload
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ extra: { rubricSnapshot: 'secret rubric' } })),
+    })).rejects.toThrow(/Learn Standard #20/i)
+
+    // Forbidden disclosure prose inside companion explanation
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload()),
+      explanation: 'The correct answer is to multiply prior odds by the likelihood ratio.',
+    })).rejects.toThrow(/Learn Standard #20/i)
+
+    // Confirm zero rows written and marker unstamped
+    const after = await t.run(async ctx => ({
+      artifacts: (await ctx.db.query('learnM4MultimodalArtifacts').take(5)).length,
+      drills: (await ctx.db.query('learnM4MaintenanceDrillStates').take(5)).length,
+      marker: (await ctx.db.get(seeded.userDocId))?.hasLearnM4MultimodalRecords,
+    }))
+    expect(after).toEqual({ artifacts: 0, drills: 0, marker: undefined })
+  })
+
+  test('exports strictly redacted metadata with live withdrawal flags and drains all owner tables on account deletion even post-rollback (G-05)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seededA = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const seededB = await seedStudioOwner(t, USER_B, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededA.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ sourceUrl: SOURCE_A })),
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededA.learningVoidId,
+      objectiveId: seededA.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ sourceUrl: SOURCE_A })),
+      explanation: 'Private companion study note.',
+    })
+    await asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seededA.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({ sourceUrl: SOURCE_A })),
+    })
+    await asB.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededB.learningVoidId,
+      artifactKind: 'active_viewing_video',
+      payloadJson: JSON.stringify(buildActiveViewingPayload({ sourceUrl: SOURCE_B })),
+    })
+
+    // Withdraw Source A and roll capability flags back to OFF!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_A], reason: 'noarchive', now: BASE_TIME + 5_000 })
+    })
+    m4Flags.enabled = false
+
+    // Metadata export detects marker even post-rollback and exports strictly redacted metadata
+    const metaA = await asA.query(api.dataExport.getExportMetadata, {})
+    expect(metaA.m4MultimodalCollections).toEqual(expect.arrayContaining([
+      'learnM4MultimodalArtifacts',
+      'learnM4MaintenanceDrillStates',
+      'learnM4ConceptLabCache',
+    ]))
+
+    const authorizationId = await authorizeExport(asA)
+    for (const collection of LEARN_M4_MULTIMODAL_OWNER_COLLECTIONS) {
+      const page = await asA.query(api.dataExport.getUserDataPage, {
+        collection,
+        authorizationId,
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(page.page).toHaveLength(1)
+      const serialized = JSON.stringify(page.page[0])
+      expect(page.page[0]).toMatchObject({
+        awardsMastery: false,
+        availability: 'source_withdrawn_suppressed',
+      })
+      expect(serialized).not.toContain(SOURCE_A)
+      expect(serialized).not.toContain('payloadJson')
+      expect(serialized).not.toContain('A sensitive test on a rare condition')
+      expect(serialized).not.toContain('Private companion study note.')
+    }
+
+    // Account deletion drain deletes all 3 tables for User A even with flags OFF, leaving User B intact
+    await t.run(async (ctx) => {
+      while (await drainLearnM4MultimodalForAccountDeletion(ctx, USER_A.tokenIdentifier, 2) > 0) {
+        // continue draining bounded batches
+      }
+    })
+
+    const remaining = await t.run(async ctx => ({
+      aArtifacts: (await ctx.db.query('learnM4MultimodalArtifacts').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).take(5)).length,
+      aDrills: (await ctx.db.query('learnM4MaintenanceDrillStates').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).take(5)).length,
+      aCache: (await ctx.db.query('learnM4ConceptLabCache').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).take(5)).length,
+      bArtifacts: (await ctx.db.query('learnM4MultimodalArtifacts').withIndex('by_userId', q => q.eq('userId', USER_B.tokenIdentifier)).take(5)).length,
+    }))
+    expect(remaining).toEqual({ aArtifacts: 0, aDrills: 0, aCache: 0, bArtifacts: 1 })
+  }, 15_000)
+
+  test('enforces G-08 revision-scoped bounded reads, per-void caps, tombstoned/missing users, and revoked Studio billing', async () => {
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    m4Flags.enabled = true
+    const asA = t.withIdentity(USER_A)
+
+    // 1. Seed > maxArtifactsPerVoid historical rows on an OLD blueprint revision and verify active revision STILL reads cleanly (G-08).
+    await t.run(async (ctx) => {
+      const oldRevId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintId: seeded.blueprintId,
+        revision: 0,
+        recordRevision: 1,
+        status: 'superseded',
+        sourcePolicy: 'folder_plus_web',
+        createdAt: BASE_TIME - 10_000,
+        updatedAt: BASE_TIME - 10_000,
+      })
+      for (let i = 0; i < 26; i++) {
+        await ctx.db.insert('learnM4MultimodalArtifacts', {
+          userId: USER_A.tokenIdentifier,
+          learningVoidId: seeded.learningVoidId,
+          blueprintRevisionId: oldRevId,
+          storageVersion: 'learn-v2.m4-multimodal-storage.v1',
+          contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+          artifactKind: 'oral_teach_back_prompt',
+          artifactKey: `old-prompt-${i}`,
+          conceptIds: ['bayes-theorem'],
+          provenanceTier: 'T0',
+          rightsDependent: true,
+          sourceCanonicalUrls: [SOURCE_A],
+          payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: `old-prompt-${i}` })),
+          awardsMastery: false,
+          revision: 1,
+          createdAt: BASE_TIME - 10_000 + i,
+          updatedAt: BASE_TIME - 10_000 + i,
+        })
+      }
+    })
+
+    // Active revision query must NOT false-overflow from historical revision rows!
+    const activeState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(activeState).not.toBeNull()
+    expect(activeState?.oralTeachBackPrompts).toHaveLength(0)
+
+    // Void-wide cap MUST reject inserting new artifacts when void already holds >= maxArtifactsPerVoid rows.
+    const capBlocked = await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: 'new-over-cap' })),
+    })
+    expect(capBlocked).toEqual({ ok: false, enabled: true, reason: 'void_artifact_cap_exceeded' })
+
+    // 2. Revoking Studio billing entitlement immediately blocks new audio lecture creation on a clean void.
+    const cleanVoid = await seedStudioOwner(t, USER_B, { planTier: 'studio' })
+    const asB = t.withIdentity(USER_B)
+    await t.run(async (ctx) => {
+      const sub = await ctx.db.query('learnM3BillingSubscriptions').withIndex('by_user', q => q.eq('userId', cleanVoid.userDocId)).first()
+      if (sub) await ctx.db.patch(sub._id, { status: 'canceled_immediately', revokedAt: BASE_TIME + 100 })
+    })
+    const revokedAudio = await asB.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: cleanVoid.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'revoked-tier-lec', sourceUrl: SOURCE_B })),
+    })
+    expect(revokedAudio).toMatchObject({ ok: false, enabled: true, reason: 'studio_or_media_pack_required' })
+
+    // 3. Tombstoned user fails closed with LearnAccessError.
+    await t.run(async (ctx) => {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: USER_B.tokenIdentifier,
+        status: 'active',
+        phase: 'learnV2',
+        startedAt: BASE_TIME + 200,
+        updatedAt: BASE_TIME + 200,
+      })
+    })
+    await expect(asB.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: cleanVoid.learningVoidId,
+    })).rejects.toThrow(/Learn V2 access denied|account deletion/i)
+
+    // 4. Authenticated caller with missing `users` row fails closed.
+    const ghost = t.withIdentity({ subject: 'ghost-sub', tokenIdentifier: 'ghost-token', name: 'Ghost', email: 'ghost@example.com' })
+    await expect(ghost.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })).rejects.toThrow(/Learn V2 access denied|owner user record/i)
+  })
+})
