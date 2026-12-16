@@ -818,7 +818,11 @@ export const recordOralTeachBackFeedback = mutation({
     }
 
     const parentParsed = validateOralTeachBackPrompt(parsePayloadJsonPreDb(parentPrompt.payloadJson, 'Stored oral_teach_back_prompt'))
+    const parentProjected = projectPublicOralTeachBackPrompt(parentParsed)
     const storedGuards = await loadMultimodalStoredStandard20GuardsInTx(ctx, userId, scope.learningVoid._id, scope.blueprintRevision._id)
+    if (storedGuards.overflow || detectMultimodalStoredStandard20Echo([parentParsed, parentProjected], storedGuards).leaked) {
+      return failReason('standard20_isolation_suppressed')
+    }
     assertMultimodalPayloadCleanAgainstStoredAssessments([parentParsed, feedback], 'oral_teach_back_feedback', storedGuards)
     const feedbackUrls = normalizeUniqueUrls(feedback.sourceDependencies.map(dep => dep.canonicalUrl))
     const parentPromptUrls = normalizeUniqueUrls([

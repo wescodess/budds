@@ -19,6 +19,7 @@ import { privacyDigest } from './lib/learnPrivacyDigest'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { LEARN_M4_PHASE_F_OWNER_COLLECTIONS, type LearnM4PhaseFOwnerCollection } from './lib/learnV2PersonalExportCollections'
 import { resolveLearnTeachingDispatch } from './lib/learnV2TeachingDispatch'
 import { LEARN_TEACHING_CONTRACTS, learnTeachingCanonicalDigestSchema, learnTeachingExecutionRefSchema } from './lib/learnV2TeachingEpochContract'
@@ -373,6 +374,37 @@ function firstValidPublicSourceHttpsUrl(candidates: readonly (string | undefined
   return null
 }
 
+function stripQueryFromPublicHttpsUrl(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || !isValidPhaseFSourceHttpsUrl(trimmed)) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.search ? sanitizePublicSourceLocator(trimmed) : trimmed
+  }
+  catch {
+    return undefined
+  }
+}
+
+function resolveBootstrapPublicSourceUrl(
+  identity: Doc<'learnSourceIdentities'>,
+  snap: Doc<'learnSourceSnapshots'>,
+): string | null {
+  if (identity.origin === 'folder_document') return null
+  if (identity.origin === 'user_url') {
+    return firstValidPublicSourceHttpsUrl([
+      sanitizePublicSourceLocator(identity.publicLocator),
+      sanitizePublicSourceLocator(snap.publicLocator),
+    ])
+  }
+  return firstValidPublicSourceHttpsUrl([
+    stripQueryFromPublicHttpsUrl(identity.publicLocator),
+    stripQueryFromPublicHttpsUrl(snap.publicLocator),
+    stripQueryFromPublicHttpsUrl(identity.canonicalUrl),
+  ])
+}
+
 async function buildPhaseFBootstrapCandidatesInTx(
   ctx: ReadCtx,
   userId: string,
@@ -497,13 +529,7 @@ async function buildPhaseFBootstrapCandidatesInTx(
           seenSnapIds.add(snapKey)
           sourceSnapshotIds.push(snap._id)
         }
-        const publicUrl = firstValidPublicSourceHttpsUrl([
-          identity.canonicalUrl,
-          identity.publicLocator,
-          snap.publicLocator,
-          identity.privateLocator,
-          snap.privateLocator,
-        ])
+        const publicUrl = resolveBootstrapPublicSourceUrl(identity, snap)
         if (publicUrl !== null) {
           let liveAuth = liveAuthorityByUrl.get(publicUrl)
           if (!liveAuth) {

@@ -2108,6 +2108,873 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
 
       bridge.dispose()
     }, 30_000)
+
+    it('Fix Cycle 1 P1 regression: two Today sessions on the SAME objectiveId never reuse Session A submitted decision, withhold exposure until Session B decision pin is verified, and bind Session B exposure strictly to Session B decisionKey', async () => {
+      hoistedFlags.phaseFNextMove = true
+      hoistedFlags.phaseFSequencing = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      vi.doMock('~/lib/learn-m4-phase-f-planner-entry', () => ({
+        LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED: true,
+        loadLearnM4PhaseFPlanner: () => import('~/composables/useLearnM4PhaseFPlanner'),
+      }))
+
+      const { createLearnM4PhaseFTodayBridge } = await import('~/lib/learn-m4-phase-f-today-bridge')
+
+      const SHARED_OBJ = 'obj_two_sess_shared' as Id<'learnObjectives'>
+      const SHARED_MS = 'ms_two_sess_shared' as Id<'learnMilestones'>
+      const OPP_A = 'opp_two_sess_A'
+      const OPP_B = 'opp_two_sess_B'
+      const SUB_A = 'sub_two_sess_A'
+      const SUB_B = 'sub_two_sess_B'
+
+      const bootCandidate = buildValidPhaseFBootstrapCandidate({
+        blueprintRevisionId: REV_ID,
+        objectiveId: SHARED_OBJ,
+        milestoneId: SHARED_MS,
+        evidenceDigestHex: '9'.repeat(64),
+      })
+
+      type SimDecision = {
+        decisionId: string
+        decisionKey: string
+        idempotencyKey: string
+        objectiveId: Id<'learnObjectives'>
+        workState: 'unstarted' | 'admitted' | 'submitted'
+        originalActivityPinId: string | null
+        originalSubmissionPinId: string | null
+      }
+      const decisionsStore: SimDecision[] = []
+      const exposuresStore: Array<{ exposureKey: string, assignmentKey: string, decisionKey?: string, exposureStatus: string, deliveredMove: string | null }> = []
+      let hasAssignment = false
+      let freezeSeq = 0
+      let deferFreezeB = false
+      let releaseDeferredFreezeB: (() => void) | null = null
+      const plannerListeners: Array<(payload: unknown) => void> = []
+      const plannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+
+      const pushPlannerState = () => {
+        const snapshot = {
+          enabled: true,
+          capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+          policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+          analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          withdrawnSourceDetected: false,
+          awardsMastery: false,
+          evaluatedAtMs: BASE_NOW_MS,
+          decisions: [...decisionsStore].reverse().map((d, idx) => ({
+            decisionId: d.decisionId,
+            decisionKey: d.decisionKey,
+            objectiveId: d.objectiveId,
+            policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+            snapshotDigest: 'c'.repeat(64),
+            workState: d.workState,
+            plannedMove: 'held_out_transfer_check',
+            reasonCode: 'independent_ready',
+            availability: 'available',
+            decision: null,
+            pointOfUse: null,
+            replay: null,
+            originalActivityPinId: d.originalActivityPinId,
+            originalSubmissionPinId: d.originalSubmissionPinId,
+            awardsMastery: false,
+            revision: idx + 1,
+            createdAt: BASE_NOW_MS + idx * 1_000,
+            updatedAt: BASE_NOW_MS + idx * 1_000,
+          })),
+          milestoneAssignments: hasAssignment
+            ? [{
+                assignmentId: 'assign_two_sess_1',
+                assignmentKey: 'mseq_two_sess_1',
+                milestoneId: SHARED_MS,
+                milestoneRevisionId: bootCandidate.milestoneRevisionId,
+                measurementObjectiveId: SHARED_OBJ,
+                analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                arm: 'adaptive',
+                rootAssignmentKey: 'mseq_two_sess_1',
+                availability: 'available',
+                assignment: null,
+                awardsMastery: false,
+                revision: 1,
+                createdAt: BASE_NOW_MS,
+                updatedAt: BASE_NOW_MS,
+              }]
+            : [],
+          deliveredExposures: exposuresStore.map((e, idx) => ({
+            exposureId: `exp_doc_${idx}`,
+            exposureKey: e.exposureKey,
+            assignmentKey: e.assignmentKey,
+            milestoneRevisionId: bootCandidate.milestoneRevisionId,
+            ...(e.decisionKey ? { decisionKey: e.decisionKey } : {}),
+            exposureStatus: e.exposureStatus,
+            deliveredMove: e.deliveredMove,
+            availability: 'available',
+            exposure: null,
+            awardsMastery: false,
+            revision: 1,
+            createdAt: BASE_NOW_MS + idx * 1_000,
+            updatedAt: BASE_NOW_MS + idx * 1_000,
+          })),
+          bootstrapCandidates: [bootCandidate],
+        }
+        for (const listener of plannerListeners) listener(snapshot)
+      }
+
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          if (getFunctionName(refFn) === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            plannerListeners.push(onNext)
+            queueMicrotask(() => pushPlannerState())
+          }
+          return vi.fn()
+        }),
+        query: vi.fn(async (refFn: FunctionReference<'query'>, args: Record<string, unknown>) => {
+          if (getFunctionName(refFn) === 'learnV2Assessments:getAssessment') {
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: args.assessmentOpportunityId,
+              deliveryGrantId: GRANT_ID,
+              responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'ms' },
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name.startsWith('learnM4PhaseFPlanner:')) {
+            plannerMutations.push({ name, args })
+            if (name === 'learnM4PhaseFPlanner:assignMilestoneSequencing') {
+              hasAssignment = true
+              pushPlannerState()
+              return { ok: true, enabled: true, assignmentKey: 'mseq_two_sess_1', milestoneRevisionId: bootCandidate.milestoneRevisionId, arm: 'adaptive' }
+            }
+            if (name === 'learnM4PhaseFPlanner:freezeNextMoveDecision') {
+              if (deferFreezeB) {
+                deferFreezeB = false
+                await new Promise<void>((resolve) => { releaseDeferredFreezeB = resolve })
+              }
+              const idemKey = String(args.idempotencyKey)
+              const existing = decisionsStore.find(d => d.idempotencyKey === idemKey)
+              if (existing) {
+                return { ok: true, enabled: true, idempotentReplay: true, decisionKey: existing.decisionKey, workState: existing.workState }
+              }
+              freezeSeq += 1
+              const decisionKey = `pfd_two_sess_${freezeSeq}`
+              decisionsStore.push({
+                decisionId: `dec_two_sess_${freezeSeq}`,
+                decisionKey,
+                idempotencyKey: idemKey,
+                objectiveId: args.objectiveId as Id<'learnObjectives'>,
+                workState: 'unstarted',
+                originalActivityPinId: null,
+                originalSubmissionPinId: null,
+              })
+              pushPlannerState()
+              return { ok: true, enabled: true, idempotentReplay: false, decisionKey, workState: 'unstarted' }
+            }
+            if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
+              const row = decisionsStore.find(d => d.decisionKey === String(args.decisionKey))
+              if (!row) return { ok: false, enabled: true, reason: 'decision_not_found' }
+              if (row.workState === 'submitted') {
+                throw new Error('Cannot advance already-submitted decision')
+              }
+              if (row.workState !== 'unstarted' && args.originalActivityPinId && row.originalActivityPinId && row.originalActivityPinId !== args.originalActivityPinId) {
+                throw new Error('originalActivityPinId cannot be modified after admission')
+              }
+              if (args.targetWorkState === 'admitted') {
+                row.workState = 'admitted'
+                row.originalActivityPinId = String(args.originalActivityPinId)
+              }
+              if (args.targetWorkState === 'submitted') {
+                row.workState = 'submitted'
+                row.originalActivityPinId = row.originalActivityPinId ?? String(args.originalActivityPinId)
+                row.originalSubmissionPinId = String(args.originalSubmissionPinId)
+              }
+              pushPlannerState()
+              return {
+                ok: true,
+                enabled: true,
+                decisionKey: row.decisionKey,
+                workState: row.workState,
+                originalActivityPinId: row.originalActivityPinId,
+                originalSubmissionPinId: row.originalSubmissionPinId,
+              }
+            }
+            if (name === 'learnM4PhaseFPlanner:recordDeliveredExposure') {
+              exposuresStore.push({
+                exposureKey: String(args.exposureKey),
+                assignmentKey: String(args.assignmentKey),
+                ...(args.decisionKey ? { decisionKey: String(args.decisionKey) } : {}),
+                exposureStatus: String(args.exposureStatus),
+                deliveredMove: args.deliveredMove === null ? null : String(args.deliveredMove),
+              })
+              pushPlannerState()
+              return { ok: true, enabled: true, exposureKey: args.exposureKey, exposureStatus: args.exposureStatus }
+            }
+          }
+          if (name === 'learnV2Mastery:acceptMasterySubmission') {
+            const subObj = args.submission as { response?: { target?: { assessmentOpportunityId?: string } } } | undefined
+            const oppId = subObj?.response?.target?.assessmentOpportunityId
+            return {
+              kind: 'accepted',
+              version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+              submissionId: oppId === OPP_B ? SUB_B : SUB_A,
+            }
+          }
+          return { ok: true }
+        }),
+        action: vi.fn(async () => null),
+      }
+
+      const todayResult = ref<Record<string, unknown>>({
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_two_A',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 1, blueprintRecordRevision: 1 },
+        objective: { id: SHARED_OBJ, title: 'Shared Objective Session A' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_A, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      })
+      const todayCandidate = ref<Record<string, unknown>>({
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_two_A',
+        assessmentOpportunityId: OPP_A,
+        objectiveTitle: 'Shared Objective Session A',
+        reason: 'today',
+      })
+
+      const bridge = createLearnM4PhaseFTodayBridge({
+        result: todayResult as never,
+        candidate: todayCandidate as never,
+        allowed: true,
+        checkingAccess: false,
+        hasBlockingCanvasCheck: false,
+        convexClient: convexClient as never,
+      })
+
+      // 1. Session A freezes pfd_two_sess_1, admits OPP_A, records exposure against pfd_two_sess_1
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(decisionsStore).toHaveLength(1)
+        expect(decisionsStore[0]!.workState).toBe('admitted')
+        expect(decisionsStore[0]!.originalActivityPinId).toBe(OPP_A)
+        expect(exposuresStore).toHaveLength(1)
+        expect(exposuresStore[0]!.decisionKey).toBe('pfd_two_sess_1')
+        expect(exposuresStore[0]!.exposureStatus).toBe('delivered')
+      }, { timeout: 5_000, interval: 20 })
+
+      // Submit Session A -> pfd_two_sess_1 becomes submitted (originalActivityPinId: OPP_A, originalSubmissionPinId: SUB_A)
+      const bridgeClient = bridge.gradedActivity.value!.client as {
+        acceptResponse: (args: Record<string, unknown>) => Promise<unknown>
+      }
+      await bridgeClient.acceptResponse({
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'resp-two-sess-A',
+        response: {
+          target: { assessmentOpportunityId: OPP_A },
+          expectedRevision: 1,
+          payload: { kind: 'numeric', value: 12 },
+        },
+      })
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(decisionsStore[0]!.workState).toBe('submitted')
+        expect(decisionsStore[0]!.originalSubmissionPinId).toBe(SUB_A)
+      }, { timeout: 5_000, interval: 20 })
+
+      // 2. Switch to Session B on the EXACT SAME SHARED_OBJ with a NEW opportunity OPP_B (defer freeze to verify exposure withholding!)
+      deferFreezeB = true
+      todayResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_two_B',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 2, blueprintRecordRevision: 1 },
+        objective: { id: SHARED_OBJ, title: 'Shared Objective Session B' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_B, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      }
+      todayCandidate.value = {
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_two_B',
+        assessmentOpportunityId: OPP_B,
+        objectiveTitle: 'Shared Objective Session B',
+        reason: 'today',
+      }
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(releaseDeferredFreezeB).not.toBeNull()
+      }, { timeout: 5_000, interval: 20 })
+      await flushHostAsync(4)
+
+      // While Session B's freeze is still pending, exposure MUST BE WITHHELD (NEVER recorded against Session A's pfd_two_sess_1 or with undefined decisionKey!)
+      expect(exposuresStore).toHaveLength(1)
+      expect(
+        plannerMutations.filter(
+          call => call.name === 'learnM4PhaseFPlanner:recordDeliveredExposure'
+            && String(call.args.exposureKey).includes('sess_two_B'),
+        ),
+      ).toHaveLength(0)
+
+      // 3. Release Session B's freeze -> Session B gets distinct decision pfd_two_sess_2, admits OPP_B, and records exposure strictly against pfd_two_sess_2!
+      releaseDeferredFreezeB!()
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(decisionsStore).toHaveLength(2)
+        expect(decisionsStore[1]!.decisionKey).toBe('pfd_two_sess_2')
+        expect(decisionsStore[1]!.workState).toBe('admitted')
+        expect(decisionsStore[1]!.originalActivityPinId).toBe(OPP_B)
+        expect(exposuresStore).toHaveLength(2)
+      }, { timeout: 5_000, interval: 20 })
+
+      expect(decisionsStore[0]!.idempotencyKey).not.toBe(decisionsStore[1]!.idempotencyKey)
+      expect(exposuresStore[1]!.decisionKey).toBe('pfd_two_sess_2')
+      expect(exposuresStore[1]!.decisionKey).not.toBe('pfd_two_sess_1')
+      expect(exposuresStore[1]!.exposureStatus).toBe('delivered')
+
+      // 4. Submit Session B -> pfd_two_sess_2 advances cleanly to submitted with OPP_B / SUB_B while pfd_two_sess_1 remains untouched!
+      await bridgeClient.acceptResponse({
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'resp-two-sess-B',
+        response: {
+          target: { assessmentOpportunityId: OPP_B },
+          expectedRevision: 1,
+          payload: { kind: 'numeric', value: 24 },
+        },
+      })
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(decisionsStore[1]!.workState).toBe('submitted')
+        expect(decisionsStore[1]!.originalActivityPinId).toBe(OPP_B)
+        expect(decisionsStore[1]!.originalSubmissionPinId).toBe(SUB_B)
+      }, { timeout: 5_000, interval: 20 })
+      expect(decisionsStore[0]).toMatchObject({
+        decisionKey: 'pfd_two_sess_1',
+        workState: 'submitted',
+        originalActivityPinId: OPP_A,
+        originalSubmissionPinId: SUB_A,
+      })
+
+      bridge.dispose()
+    }, 30_000)
+
+    it('Fix Cycle 1 P2 #1 regression: scopes delivery suppression strictly to selected assignment/decision/objective so unrelated withdrawn Objective 2 never misclassifies clean Objective 1 as suppressed', async () => {
+      hoistedFlags.phaseFNextMove = true
+      hoistedFlags.phaseFSequencing = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      vi.doMock('~/lib/learn-m4-phase-f-planner-entry', () => ({
+        LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED: true,
+        loadLearnM4PhaseFPlanner: () => import('~/composables/useLearnM4PhaseFPlanner'),
+      }))
+
+      const { createLearnM4PhaseFTodayBridge } = await import('~/lib/learn-m4-phase-f-today-bridge')
+
+      const OBJ_CLEAN = 'obj_scope_clean_1' as Id<'learnObjectives'>
+      const OBJ_WITHDRAWN = 'obj_scope_withdrawn_2' as Id<'learnObjectives'>
+      const MS_CLEAN = 'ms_scope_clean_1' as Id<'learnMilestones'>
+      const MS_WITHDRAWN = 'ms_scope_withdrawn_2' as Id<'learnMilestones'>
+      const OPP_CLEAN = 'opp_scope_clean_1'
+      const OPP_WITHDRAWN = 'opp_scope_withdrawn_2'
+
+      const bootClean = buildValidPhaseFBootstrapCandidate({
+        blueprintRevisionId: REV_ID,
+        objectiveId: OBJ_CLEAN,
+        milestoneId: MS_CLEAN,
+        evidenceDigestHex: '3'.repeat(64),
+      })
+      const bootWithdrawn = {
+        objectiveId: OBJ_WITHDRAWN,
+        milestoneId: MS_WITHDRAWN,
+        milestoneRevisionId: `mrev:${REV_ID}:${MS_WITHDRAWN}`,
+        preregistrationId: `prereg:${REV_ID}`,
+        sourceCanonicalUrls: [] as string[],
+        sourceSnapshotIds: [] as Id<'learnSourceSnapshots'>[],
+        evidenceDigest: '4'.repeat(64),
+        availability: 'source_withdrawn_suppressed' as const,
+        snapshot: null,
+        snapshotJson: null,
+      }
+
+      let cleanWorkState: 'unstarted' | 'admitted' | 'submitted' = 'unstarted'
+      const exposuresRecorded: Array<{ exposureKey: string, assignmentKey: string, decisionKey?: string, exposureStatus: string, deliveredMove: string | null }> = []
+      const plannerListeners: Array<(payload: unknown) => void> = []
+
+      const pushPlannerState = () => {
+        const snapshot = {
+          enabled: true,
+          capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+          policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+          analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          // Void-wide flag is TRUE strictly because UNRELATED OBJ_WITHDRAWN has a withdrawn source!
+          withdrawnSourceDetected: true,
+          awardsMastery: false,
+          evaluatedAtMs: BASE_NOW_MS,
+          decisions: [
+            {
+              decisionId: 'dec_clean_1',
+              decisionKey: 'pfd_clean_1',
+              objectiveId: OBJ_CLEAN,
+              policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+              snapshotDigest: 'c'.repeat(64),
+              workState: cleanWorkState,
+              plannedMove: 'held_out_transfer_check',
+              reasonCode: 'independent_ready',
+              availability: 'available',
+              decision: null,
+              pointOfUse: null,
+              replay: null,
+              originalActivityPinId: cleanWorkState === 'unstarted' ? null : OPP_CLEAN,
+              originalSubmissionPinId: null,
+              awardsMastery: false,
+              revision: 1,
+              createdAt: BASE_NOW_MS,
+              updatedAt: BASE_NOW_MS,
+            },
+            {
+              decisionId: 'dec_withdrawn_2',
+              decisionKey: 'pfd_off_2',
+              objectiveId: OBJ_WITHDRAWN,
+              policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+              snapshotDigest: 'd'.repeat(64),
+              workState: 'unstarted',
+              plannedMove: null,
+              reasonCode: 'source_withdrawn_suppressed',
+              availability: 'source_withdrawn_suppressed',
+              decision: null,
+              pointOfUse: null,
+              replay: null,
+              originalActivityPinId: null,
+              originalSubmissionPinId: null,
+              awardsMastery: false,
+              revision: 1,
+              createdAt: BASE_NOW_MS,
+              updatedAt: BASE_NOW_MS,
+            },
+          ],
+          milestoneAssignments: [
+            {
+              assignmentId: 'assign_clean_1',
+              assignmentKey: 'mseq_clean_1',
+              milestoneId: MS_CLEAN,
+              milestoneRevisionId: bootClean.milestoneRevisionId,
+              measurementObjectiveId: OBJ_CLEAN,
+              analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+              arm: 'adaptive',
+              rootAssignmentKey: 'mseq_clean_1',
+              availability: 'available',
+              assignment: null,
+              awardsMastery: false,
+              revision: 1,
+              createdAt: BASE_NOW_MS,
+              updatedAt: BASE_NOW_MS,
+            },
+            {
+              assignmentId: 'assign_withdrawn_2',
+              assignmentKey: 'mseq_off_2',
+              milestoneId: MS_WITHDRAWN,
+              milestoneRevisionId: bootWithdrawn.milestoneRevisionId,
+              measurementObjectiveId: OBJ_WITHDRAWN,
+              analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+              arm: 'adaptive',
+              rootAssignmentKey: 'mseq_off_2',
+              availability: 'source_withdrawn_suppressed',
+              assignment: null,
+              awardsMastery: false,
+              revision: 1,
+              createdAt: BASE_NOW_MS,
+              updatedAt: BASE_NOW_MS,
+            },
+          ],
+          deliveredExposures: [],
+          bootstrapCandidates: [bootClean, bootWithdrawn],
+        }
+        for (const listener of plannerListeners) listener(snapshot)
+      }
+
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          if (getFunctionName(refFn) === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            plannerListeners.push(onNext)
+            queueMicrotask(() => pushPlannerState())
+          }
+          return vi.fn()
+        }),
+        query: vi.fn(async (refFn: FunctionReference<'query'>, args: Record<string, unknown>) => {
+          if (getFunctionName(refFn) === 'learnV2Assessments:getAssessment') {
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: args.assessmentOpportunityId,
+              deliveryGrantId: GRANT_ID,
+              responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'ms' },
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
+            cleanWorkState = 'admitted'
+            pushPlannerState()
+            return { ok: true, enabled: true, decisionKey: 'pfd_clean_1', workState: 'admitted', originalActivityPinId: OPP_CLEAN }
+          }
+          if (name === 'learnM4PhaseFPlanner:recordDeliveredExposure') {
+            exposuresRecorded.push({
+              exposureKey: String(args.exposureKey),
+              assignmentKey: String(args.assignmentKey),
+              ...(args.decisionKey ? { decisionKey: String(args.decisionKey) } : {}),
+              exposureStatus: String(args.exposureStatus),
+              deliveredMove: args.deliveredMove === null ? null : String(args.deliveredMove),
+            })
+            return { ok: true, enabled: true, exposureKey: args.exposureKey, exposureStatus: args.exposureStatus }
+          }
+          return { ok: true, enabled: true }
+        }),
+        action: vi.fn(async () => null),
+      }
+
+      const todayResult = ref<Record<string, unknown>>({
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_clean_1',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 1, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_CLEAN, title: 'Clean Objective 1' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_CLEAN, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      })
+      const todayCandidate = ref<Record<string, unknown>>({
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_clean_1',
+        assessmentOpportunityId: OPP_CLEAN,
+        objectiveTitle: 'Clean Objective 1',
+        reason: 'today',
+      })
+
+      const bridge = createLearnM4PhaseFTodayBridge({
+        result: todayResult as never,
+        candidate: todayCandidate as never,
+        allowed: true,
+        checkingAccess: false,
+        hasBlockingCanvasCheck: false,
+        convexClient: convexClient as never,
+      })
+
+      // 1. Clean Objective 1 MUST record 'delivered' (NOT 'withdrawn_suppressed') despite void-wide withdrawnSourceDetected === true!
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(exposuresRecorded).toHaveLength(1)
+      }, { timeout: 5_000, interval: 20 })
+      expect(exposuresRecorded[0]).toMatchObject({
+        assignmentKey: 'mseq_clean_1',
+        decisionKey: 'pfd_clean_1',
+        exposureStatus: 'delivered',
+        deliveredMove: 'held_out_transfer_check',
+      })
+
+      // 2. Withdrawn Objective 2 MUST still record 'withdrawn_suppressed' with deliveredMove: null!
+      todayResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_withdrawn_2',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 2, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_WITHDRAWN, title: 'Withdrawn Objective 2' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_WITHDRAWN, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      }
+      todayCandidate.value = {
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_withdrawn_2',
+        assessmentOpportunityId: OPP_WITHDRAWN,
+        objectiveTitle: 'Withdrawn Objective 2',
+        reason: 'today',
+      }
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(exposuresRecorded).toHaveLength(2)
+      }, { timeout: 5_000, interval: 20 })
+      expect(exposuresRecorded[1]).toMatchObject({
+        assignmentKey: 'mseq_off_2',
+        exposureStatus: 'withdrawn_suppressed',
+        deliveredMove: null,
+      })
+
+      bridge.dispose()
+    }, 30_000)
+
+    it('Fix Cycle 1 P2 #3 regression: second objective in an already-assigned milestone reuses the existing immutable milestone assignment by milestoneRevisionId without triggering conflicting reassignment', async () => {
+      hoistedFlags.phaseFNextMove = true
+      hoistedFlags.phaseFSequencing = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      vi.doMock('~/lib/learn-m4-phase-f-planner-entry', () => ({
+        LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED: true,
+        loadLearnM4PhaseFPlanner: () => import('~/composables/useLearnM4PhaseFPlanner'),
+      }))
+
+      const { createLearnM4PhaseFTodayBridge } = await import('~/lib/learn-m4-phase-f-today-bridge')
+
+      const SHARED_MS = 'ms_shared_two_obj' as Id<'learnMilestones'>
+      const OBJ_1 = 'obj_shared_ms_1' as Id<'learnObjectives'>
+      const OBJ_2 = 'obj_shared_ms_2' as Id<'learnObjectives'>
+      const OPP_1 = 'opp_shared_ms_1'
+      const OPP_2 = 'opp_shared_ms_2'
+
+      const boot1 = buildValidPhaseFBootstrapCandidate({
+        blueprintRevisionId: REV_ID,
+        objectiveId: OBJ_1,
+        milestoneId: SHARED_MS,
+        evidenceDigestHex: '5'.repeat(64),
+      })
+      const boot2 = buildValidPhaseFBootstrapCandidate({
+        blueprintRevisionId: REV_ID,
+        objectiveId: OBJ_2,
+        milestoneId: SHARED_MS,
+        evidenceDigestHex: '6'.repeat(64),
+      })
+      expect(boot1.milestoneRevisionId).toBe(boot2.milestoneRevisionId)
+
+      let storedAssignment: { assignmentKey: string, milestoneId: Id<'learnMilestones'>, milestoneRevisionId: string, measurementObjectiveId: Id<'learnObjectives'> } | null = null
+      const decisionsStore: Array<{ decisionKey: string, objectiveId: Id<'learnObjectives'>, workState: 'unstarted' | 'admitted' | 'submitted', originalActivityPinId: string | null }> = []
+      const exposuresRecorded: Array<{ assignmentKey: string, decisionKey?: string, exposureStatus: string }> = []
+      const assignCalls: Array<Record<string, unknown>> = []
+      const plannerListeners: Array<(payload: unknown) => void> = []
+
+      const pushPlannerState = () => {
+        const snapshot = {
+          enabled: true,
+          capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+          policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+          analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          withdrawnSourceDetected: false,
+          awardsMastery: false,
+          evaluatedAtMs: BASE_NOW_MS,
+          decisions: decisionsStore.map((d, idx) => ({
+            decisionId: `dec_ms_${idx}`,
+            decisionKey: d.decisionKey,
+            objectiveId: d.objectiveId,
+            policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+            snapshotDigest: 'c'.repeat(64),
+            workState: d.workState,
+            plannedMove: 'held_out_transfer_check',
+            reasonCode: 'independent_ready',
+            availability: 'available',
+            decision: null,
+            pointOfUse: null,
+            replay: null,
+            originalActivityPinId: d.originalActivityPinId,
+            originalSubmissionPinId: null,
+            awardsMastery: false,
+            revision: 1,
+            createdAt: BASE_NOW_MS + idx * 1_000,
+            updatedAt: BASE_NOW_MS + idx * 1_000,
+          })),
+          milestoneAssignments: storedAssignment
+            ? [{
+                assignmentId: 'assign_shared_ms_1',
+                assignmentKey: storedAssignment.assignmentKey,
+                milestoneId: storedAssignment.milestoneId,
+                milestoneRevisionId: storedAssignment.milestoneRevisionId,
+                measurementObjectiveId: storedAssignment.measurementObjectiveId,
+                analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                arm: 'adaptive',
+                rootAssignmentKey: storedAssignment.assignmentKey,
+                availability: 'available',
+                assignment: null,
+                awardsMastery: false,
+                revision: 1,
+                createdAt: BASE_NOW_MS,
+                updatedAt: BASE_NOW_MS,
+              }]
+            : [],
+          deliveredExposures: [],
+          bootstrapCandidates: [boot1, boot2],
+        }
+        for (const listener of plannerListeners) listener(snapshot)
+      }
+
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          if (getFunctionName(refFn) === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            plannerListeners.push(onNext)
+            queueMicrotask(() => pushPlannerState())
+          }
+          return vi.fn()
+        }),
+        query: vi.fn(async (refFn: FunctionReference<'query'>, args: Record<string, unknown>) => {
+          if (getFunctionName(refFn) === 'learnV2Assessments:getAssessment') {
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: args.assessmentOpportunityId,
+              deliveryGrantId: GRANT_ID,
+              responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'ms' },
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnM4PhaseFPlanner:assignMilestoneSequencing') {
+            assignCalls.push(args)
+            if (storedAssignment && storedAssignment.measurementObjectiveId !== args.measurementObjectiveId) {
+              throw new Error('Milestone sequencing assignment is immutable for this (blueprintRevisionId, milestoneId, analysisVersion)')
+            }
+            storedAssignment = {
+              assignmentKey: 'mseq_shared_ms_1',
+              milestoneId: args.milestoneId as Id<'learnMilestones'>,
+              milestoneRevisionId: String(args.milestoneRevisionId),
+              measurementObjectiveId: args.measurementObjectiveId as Id<'learnObjectives'>,
+            }
+            pushPlannerState()
+            return { ok: true, enabled: true, assignmentKey: 'mseq_shared_ms_1', milestoneRevisionId: storedAssignment.milestoneRevisionId, arm: 'adaptive' }
+          }
+          if (name === 'learnM4PhaseFPlanner:freezeNextMoveDecision') {
+            const decisionKey = `pfd_ms_${decisionsStore.length + 1}`
+            decisionsStore.push({
+              decisionKey,
+              objectiveId: args.objectiveId as Id<'learnObjectives'>,
+              workState: 'unstarted',
+              originalActivityPinId: null,
+            })
+            pushPlannerState()
+            return { ok: true, enabled: true, decisionKey, workState: 'unstarted' }
+          }
+          if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
+            const row = decisionsStore.find(d => d.decisionKey === String(args.decisionKey))!
+            row.workState = 'admitted'
+            row.originalActivityPinId = String(args.originalActivityPinId)
+            pushPlannerState()
+            return { ok: true, enabled: true, decisionKey: row.decisionKey, workState: 'admitted', originalActivityPinId: row.originalActivityPinId }
+          }
+          if (name === 'learnM4PhaseFPlanner:recordDeliveredExposure') {
+            exposuresRecorded.push({
+              assignmentKey: String(args.assignmentKey),
+              ...(args.decisionKey ? { decisionKey: String(args.decisionKey) } : {}),
+              exposureStatus: String(args.exposureStatus),
+            })
+            return { ok: true, enabled: true, exposureKey: args.exposureKey, exposureStatus: args.exposureStatus }
+          }
+          return { ok: true, enabled: true }
+        }),
+        action: vi.fn(async () => null),
+      }
+
+      const todayResult = ref<Record<string, unknown>>({
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_ms_obj_1',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 1, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_1, title: 'Milestone Objective 1' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_1, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      })
+      const todayCandidate = ref<Record<string, unknown>>({
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_ms_obj_1',
+        assessmentOpportunityId: OPP_1,
+        objectiveTitle: 'Milestone Objective 1',
+        reason: 'today',
+      })
+
+      const bridge = createLearnM4PhaseFTodayBridge({
+        result: todayResult as never,
+        candidate: todayCandidate as never,
+        allowed: true,
+        checkingAccess: false,
+        hasBlockingCanvasCheck: false,
+        convexClient: convexClient as never,
+      })
+
+      // 1. Objective 1 assigns SHARED_MS (nominating OBJ_1) and delivers cleanly
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(assignCalls).toHaveLength(1)
+        expect(exposuresRecorded).toHaveLength(1)
+      }, { timeout: 5_000, interval: 20 })
+      expect(storedAssignment?.measurementObjectiveId).toBe(OBJ_1)
+
+      // 2. Switch Today to Objective 2 in the EXACT SAME milestone (SHARED_MS)!
+      todayResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_ms_obj_2',
+        sessionRevision: 1,
+        plan: { blueprintRevisionId: REV_ID, recordRevision: 2, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_2, title: 'Milestone Objective 2' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_2, revision: 1, phase: 'test_open', submissionId: null },
+        },
+      }
+      todayCandidate.value = {
+        learningVoidId: VOID_ID,
+        studySessionId: 'sess_ms_obj_2',
+        assessmentOpportunityId: OPP_2,
+        objectiveTitle: 'Milestone Objective 2',
+        reason: 'today',
+      }
+
+      // Objective 2 MUST reuse existing milestone assignment (ZERO conflicting assignMilestoneSequencing calls!),
+      // preserve nominated measurementObjectiveId === OBJ_1, freeze pfd_ms_2, and record exposure against mseq_shared_ms_1!
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(decisionsStore).toHaveLength(2)
+        expect(exposuresRecorded).toHaveLength(2)
+      }, { timeout: 5_000, interval: 20 })
+
+      expect(assignCalls).toHaveLength(1)
+      expect(storedAssignment?.measurementObjectiveId).toBe(OBJ_1)
+      expect(exposuresRecorded[1]).toEqual({
+        assignmentKey: 'mseq_shared_ms_1',
+        decisionKey: 'pfd_ms_2',
+        exposureStatus: 'delivered',
+      })
+
+      bridge.dispose()
+    }, 30_000)
   })
 
   describe('Finding #6: [learningVoidId]/index.vue M4 Void production host journey', () => {

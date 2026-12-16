@@ -3336,4 +3336,89 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
     expect(afterWithdrawState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).not.toContain('card-cap-b')
     expect(afterWithdrawState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-c', 'card-cap-a'])
   })
+
+  test('Fix Cycle 1 P2-Low regression: recordOralTeachBackFeedback returns structured standard20_isolation_suppressed refusal when stored parent prompt fails stored #20 guard while still throwing on incoming caller #20 violations', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const postAdmitPromptText = 'Explain why singular value decomposition isolates orthogonal variance axes.'
+    const heldOutCallerEcho = 'Verify marginal likelihood convergence under shifting class priors.'
+
+    // 1. Admit two clean oral teach-back prompts before held-out items are added
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify({
+        ...buildOralPromptPayload({ promptId: 'speak-parent-suppressed', sourceUrl: SOURCE_B }),
+        prompt: postAdmitPromptText,
+      }),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: 'speak-parent-clean', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+
+    // 2. Post-admission: store held-out measurement item matching speak-parent-suppressed AND rubric matching heldOutCallerEcho
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const itemTpl = (await ctx.db.get(m.rows.learnMeasurementItems))!
+      const { _id: _iId, _creationTime: _iCt, ...itemRest } = itemTpl
+      await ctx.db.insert('learnMeasurementItems', {
+        ...itemRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        prompt: postAdmitPromptText,
+      })
+      await ctx.db.patch(seeded.objRetained, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: heldOutCallerEcho,
+          passingScorePercent: 80,
+          criteria: [{ key: 'conv_check', description: heldOutCallerEcho, weightPercent: 100 }],
+        },
+      })
+    })
+
+    // 3. Stored-parent suppression returns structured { ok: false, enabled: true, reason: 'standard20_isolation_suppressed' } (matching recordMaintenanceDrillRating)
+    const suppressedRes = await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildOralFeedbackPayload({
+        feedbackId: 'speak-fb-parent-suppressed',
+        promptId: 'speak-parent-suppressed',
+        sourceUrl: SOURCE_B,
+      })),
+    })
+    expect(suppressedRes).toEqual({
+      ok: false,
+      enabled: true,
+      reason: 'standard20_isolation_suppressed',
+    })
+
+    // 4. Clean parent prompt + incoming caller feedback echoing stored rubric STILL throws LearnInputValidationError
+    await expect(asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({
+          feedbackId: 'speak-fb-caller-echo',
+          promptId: 'speak-parent-clean',
+          sourceUrl: SOURCE_B,
+        }),
+        transcriptExcerpt: heldOutCallerEcho,
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 5. Confirm zero feedback rows were persisted
+    const persistedFeedback = await t.run(async ctx =>
+      (await ctx.db.query('learnM4MultimodalArtifacts').collect()).filter(r => r.artifactKind === 'oral_teach_back_feedback'),
+    )
+    expect(persistedFeedback).toHaveLength(0)
+  })
 })
