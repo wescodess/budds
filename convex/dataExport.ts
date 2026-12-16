@@ -269,7 +269,14 @@ export const getUserDataPage = pilotQuery({
         ...page,
         page: await Promise.all(page.page.map(async row => projectLearnM4MultimodalRowForOwnerExport(collection, row, {
           openAssessmentActive,
-          sourceWithdrawn: await isMultimodalRowSourceWithdrawnForExportInTx(ctx, userId, row.learningVoidId, row.sourceCanonicalUrls, row.rightsDependent),
+          sourceWithdrawn: await isMultimodalRowSourceWithdrawnForExportInTx(
+            ctx,
+            userId,
+            row.learningVoidId,
+            row.sourceCanonicalUrls,
+            row.rightsDependent,
+            row.sourceAuthorityPins,
+          ),
         }))),
       }
     }
