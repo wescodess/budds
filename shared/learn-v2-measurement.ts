@@ -164,6 +164,75 @@ export const learnScoringExecutionReceiptSchema = z.strictObject({
   }
 })
 
+export const LEARN_DELIVERED_OPTIONS_MIN = 2 as const
+export const LEARN_DELIVERED_OPTIONS_MAX = 12 as const
+export const SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX = 'srv_opt_' as const
+export const learnDeliveredOptionSchema = z.strictObject({
+  optionId: learnTextSchema(200).refine(value => value === value.trim(), 'Option ID must not have leading or trailing whitespace'),
+  text: learnTextSchema(1000),
+})
+export const learnDeliveredOptionsSchema = z.array(learnDeliveredOptionSchema)
+  .min(LEARN_DELIVERED_OPTIONS_MIN)
+  .max(LEARN_DELIVERED_OPTIONS_MAX)
+  .refine(values => new Set(values.map(value => value.optionId.trim())).size === values.length, 'Duplicate option IDs')
+export type LearnDeliveredOption = z.infer<typeof learnDeliveredOptionSchema>
+
+export function hasServerIssuedDeliveredOptionIds(options: readonly LearnDeliveredOption[]): boolean {
+  return options.length >= LEARN_DELIVERED_OPTIONS_MIN
+    && options.length <= LEARN_DELIVERED_OPTIONS_MAX
+    && options.every((option, index) => option.optionId === `${SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX}${index + 1}`)
+}
+
+export function issueServerDeliveredOptions(
+  deliveredOptions: readonly LearnDeliveredOption[],
+  privateScoring: Extract<z.infer<typeof learnPrivateScoringPayloadSchema>, { kind: 'keyed' }>,
+): {
+  deliveredOptions: LearnDeliveredOption[]
+  privateScoring: Extract<z.infer<typeof learnPrivateScoringPayloadSchema>, { kind: 'keyed' }>
+} | null {
+  const parsed = learnDeliveredOptionsSchema.safeParse(deliveredOptions)
+  if (!parsed.success) return null
+  const idMap = new Map<string, string>()
+  const issuedOptions = parsed.data.map((option, index) => {
+    const serverId = `${SERVER_ISSUED_DELIVERED_OPTION_ID_PREFIX}${index + 1}`
+    idMap.set(option.optionId, serverId)
+    return { optionId: serverId, text: option.text }
+  })
+  const remappedSets: string[][] = []
+  for (const acceptedSet of privateScoring.acceptedSets) {
+    const remapped: string[] = []
+    for (const key of acceptedSet) {
+      const mapped = idMap.get(key)
+      if (!mapped) return null
+      remapped.push(mapped)
+    }
+    remappedSets.push(remapped)
+  }
+  return {
+    deliveredOptions: issuedOptions,
+    privateScoring: {
+      ...privateScoring,
+      acceptedSets: remappedSets,
+    },
+  }
+}
+
+export function measurementPromptDigestPayload(input: {
+  prompt: string
+  declaredStimulus: string | null | undefined
+  responseSpec: z.infer<typeof learnMeasurementResponseSpecSchema>
+  deliveredOptions?: readonly LearnDeliveredOption[]
+}) {
+  return {
+    prompt: input.prompt,
+    declaredStimulus: input.declaredStimulus ?? null,
+    responseSpec: input.responseSpec,
+    ...(input.deliveredOptions === undefined
+      ? {}
+      : { deliveredOptions: input.deliveredOptions.map(({ optionId, text }) => ({ optionId, text })) }),
+  }
+}
+
 export const learnMeasurementResponseSpecSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('keyed'), version: learnVersionSchema, maxSelections: z.number().int().min(1).max(32) }),
   z.strictObject({ kind: z.literal('numeric'), version: learnVersionSchema, unit: learnTextSchema(100) }),
@@ -196,7 +265,8 @@ export const learnMeasurementSupportSchema = z.strictObject({
 export const learnMeasurementPublicationCandidateSchema = z.strictObject({
   version: z.literal(LEARN_V2_MEASUREMENT_VERSION), ...learnCapabilityFields,
   pins: learnMeasurementItemPinsSchema, prompt: learnTextSchema(), declaredStimulus: learnTextSchema().nullable(),
-  responseSpec: learnMeasurementResponseSpecSchema, privateScoring: learnPrivateScoringPayloadSchema,
+  responseSpec: learnMeasurementResponseSpecSchema, deliveredOptions: learnDeliveredOptionsSchema.optional(),
+  privateScoring: learnPrivateScoringPayloadSchema,
   referenceSolution: learnTextSchema(), derivation: learnTextSchema(), scoringBinding: learnScorerBindingSchema,
   claims: z.array(z.strictObject({ order: z.number().int().min(0).max(itemLimits.claims - 1), part: z.enum(['stimulus', 'key', 'rubric', 'solution']),
     claim: learnTextSchema(1000), claimDigest: learnDigestSchema, revision: learnRevisionSchema,
@@ -213,6 +283,20 @@ export const learnMeasurementPublicationCandidateSchema = z.strictObject({
     || (responseSpec.kind === 'keyed' && value.privateScoring.kind === 'keyed' && value.privateScoring.acceptedSets.some(set => set.length > responseSpec.maxSelections))
     || (value.responseSpec.kind === 'ordered' && value.privateScoring.kind === 'ordered' && value.privateScoring.expected.length > value.responseSpec.maxEntries)) {
     ctx.addIssue({ code: 'custom', message: 'Inconsistent item response, scoring or source bounds' })
+  }
+  if (value.deliveredOptions !== undefined) {
+    if (responseSpec.kind !== 'keyed' || value.privateScoring.kind !== 'keyed') {
+      ctx.addIssue({ code: 'custom', message: 'deliveredOptions is only allowed for keyed measurement items' })
+    }
+    else {
+      const optionIds = new Set(value.deliveredOptions.map(option => option.optionId))
+      if (
+        value.deliveredOptions.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, responseSpec.maxSelections)
+        || value.privateScoring.acceptedSets.some(set => set.some(key => !optionIds.has(key)))
+      ) {
+        ctx.addIssue({ code: 'custom', message: 'Inconsistent keyed deliveredOptions and acceptedSets' })
+      }
+    }
   }
 })
 

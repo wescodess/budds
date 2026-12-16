@@ -10,11 +10,12 @@ import {
 } from './learn-v2-responses'
 import {
   LEARN_V2_MEASUREMENT_VERSION, LEARN_V2_FORM_ORDERS, LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, learnMeasurementItemPinsSchema, learnMeasurementAllocationSchema,
-  learnScorerBindingSchema, learnObservedScorerIdentitySchema, learnScoringExecutionReceiptSchema, learnPrivateScoringPayloadSchema,
+  learnDeliveredOptionsSchema, learnScorerBindingSchema, learnObservedScorerIdentitySchema, learnScoringExecutionReceiptSchema, learnPrivateScoringPayloadSchema,
   learnMeasurementFamilyManifestSchema, learnMeasurementPublicationCandidateSchema, learnAssessmentExposureSchema,
   learnMeasurementHistorySchema, learnV2ScopeSchema, learnStandaloneScopeSchema,
   doesLearnExposureConsumeCase, evaluateLearnMeasurementAdmission, isLearnScoringReceiptCommittable, learnMeasurementCoverage,
 } from './learn-v2-measurement'
+import { detectMeasurementDeliveredOptionsLeak } from './learn-v2-rubric-echo-guard'
 import {
   LEARN_V2_DELAYED_CHECK_VERSION, learnAssessmentClockSchema, learnAssessmentLifecycleSchema, learnAssessmentPurposeSchema,
   canTransitionLearnAssessment, evaluateLearnAssessmentEligibility, resolveLearnAssessmentCapabilities,
@@ -222,6 +223,33 @@ describe('Measurement Item identity and scorer pins', () => {
       referenceSolution: 'private answer', derivation: 'private derivation', scoringBinding: deterministic,
       claims: [{ order: 0, part: 'key', claim: 'private supported claim', claimDigest: digest, revision: 1, supports: [support] }] }
     expect(parseLearnContract(learnMeasurementPublicationCandidateSchema, candidate).claims).toHaveLength(1)
+    expect(parseLearnContract(learnMeasurementPublicationCandidateSchema, {
+      ...candidate,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 2 },
+      deliveredOptions: [{ optionId: 'a', text: 'First choice' }, { optionId: 'b', text: 'Second choice' }],
+    }).deliveredOptions).toHaveLength(2)
+    // Rejects deliveredOptions on non-keyed items, <2 or >12 options, duplicate/untrimmed optionIds, extra keys, maxSelections > options, and unknown acceptedSets keys
+    expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, {
+      ...candidate,
+      responseSpec: { kind: 'numeric', version: 'num.v1', unit: 'm' },
+      privateScoring: { kind: 'numeric', expected: 4, unit: 'm', absoluteTolerance: 0, relativeTolerance: 0, normalizationVersion: 'num.v1' },
+      deliveredOptions: [{ optionId: 'a', text: 'First' }, { optionId: 'b', text: 'Second' }],
+    })).toThrow()
+    expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, {
+      ...candidate,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 3 },
+      deliveredOptions: [{ optionId: 'a', text: 'First' }, { optionId: 'b', text: 'Second' }],
+    })).toThrow()
+    expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, {
+      ...candidate,
+      deliveredOptions: [{ optionId: 'x', text: 'First' }, { optionId: 'y', text: 'Second' }],
+    })).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse([{ optionId: 'only', text: 'Only one' }])).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse(Array.from({ length: 13 }, (_, i) => ({ optionId: `o${i}`, text: `Choice ${i}` })))).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse([{ optionId: 'dup', text: 'A' }, { optionId: 'dup', text: 'B' }])).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse([{ optionId: ' untrimmed ', text: 'A' }, { optionId: 'b', text: 'B' }])).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse([{ optionId: 'a', text: '   ' }, { optionId: 'b', text: 'B' }])).toThrow()
+    expect(() => learnDeliveredOptionsSchema.parse([{ optionId: 'a', text: 'A', isCorrect: true }, { optionId: 'b', text: 'B' }])).toThrow()
     expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, { ...candidate, scoringBinding: model })).toThrow()
     expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, { ...candidate, claims: [{ ...candidate.claims[0], supports: [] }] })).toThrow()
     expect(() => parseLearnContract(learnMeasurementPublicationCandidateSchema, { ...candidate, claims: [{ ...candidate.claims[0], supports: [{ ...support, entailment: 'unknown' }] }] })).toThrow()
@@ -363,6 +391,123 @@ describe('purpose-specific public disclosure', () => {
     expect(projectDeliveredAssessment(privateInput, { ...disclosure, grant: null })).toMatchObject({ status: 'unavailable', reasonCode: 'not_delivered' })
     expect(projectDeliveredAssessment(privateInput, { ...disclosure, evidenceAvailable: false })).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
     expect(projectDeliveredAssessment({ ...delivered, identity: { ...identity, itemRevision: 2 } }, disclosure).status).toBe('unavailable')
+    // Keyed deliveredOptions projection: allowlisted pass-through for keyed, stripped on non-keyed, fail-closed if malformed
+    const keyedOptions = [{ optionId: 'opt_a', text: 'Alpha explanation' }, { optionId: 'opt_b', text: 'Beta explanation' }]
+    const keyedDelivered = projectDeliveredAssessment({
+      ...delivered,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 1 },
+      deliveredOptions: keyedOptions,
+    }, disclosure)
+    expect(keyedDelivered).toMatchObject({ status: 'delivered', deliveredOptions: keyedOptions })
+    expect(projectDeliveredAssessment({
+      ...delivered,
+      responseSpec: { kind: 'numeric', version: 'numeric.v1', unit: 'm' },
+      deliveredOptions: keyedOptions,
+    }, disclosure)).not.toHaveProperty('deliveredOptions')
+    expect(projectDeliveredAssessment({
+      ...delivered,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 1 },
+      deliveredOptions: [{ optionId: 'opt_a', text: 'Alpha', isCorrect: true }, { optionId: 'opt_b', text: 'Beta' }],
+    }, disclosure)).toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
+    expect(projectDeliveredAssessment({
+      ...delivered,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 1 },
+      deliveredOptions: [{ optionId: 'only_one', text: 'Solo' }],
+    }, disclosure)).toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
+    expect(projectDeliveredAssessment({
+      ...delivered,
+      responseSpec: { kind: 'keyed', version: 'keyed.v1', maxSelections: 3 },
+      deliveredOptions: keyedOptions,
+    }, disclosure)).toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which mechanism explains the rate change?',
+      declaredStimulus: 'Assay at 40 C and 80 C.',
+      deliveredOptions: keyedOptions,
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['opt_a']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'PRIVATE-SOLUTION-CANARY: Enzyme B denatures above 37 C.',
+      derivation: 'Stepwise derivation from biology notes section 4.',
+    }).leaked).toBe(false)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which mechanism explains the rate change?',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'opt_a', text: 'PRIVATE-SOLUTION-CANARY: Enzyme B denatures above 37 C.' }, { optionId: 'opt_b', text: 'Other' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['opt_a']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'PRIVATE-SOLUTION-CANARY: Enzyme B denatures above 37 C.',
+      derivation: 'Stepwise derivation from biology notes section 4.',
+    }).leaked).toBe(true)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which mechanism uses Stepwise derivation',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'opt_a', text: 'from biology notes section 4.' }, { optionId: 'opt_b', text: 'Other' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['opt_a']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'Private answer.',
+      derivation: 'Stepwise derivation from biology notes section 4.',
+    }).leaked).toBe(true)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Choose one.',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'opt_a', text: '包含完整推导过程细则' }, { optionId: 'opt_b', text: '其他选项' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['opt_a']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: '参考答案完整推导过程细则',
+      derivation: '推导说明',
+    }).leaked).toBe(true)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Choose one.',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'opt_a', text: 'Result ⊗⊕≡→⇒' }, { optionId: 'opt_b', text: 'Other' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['opt_a']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: '⊗⊕≡→⇒',
+      derivation: 'symbol derivation',
+    }).leaked).toBe(true)
+    for (const leakingOptionId of ['opt_a_is_correct', 'opt_isCorrect', 'opt_correct_answer']) {
+      expect(detectMeasurementDeliveredOptionsLeak({
+        prompt: 'Which mechanism explains the rate change?',
+        declaredStimulus: null,
+        deliveredOptions: [{ optionId: leakingOptionId, text: 'Alpha' }, { optionId: 'opt_b', text: 'Beta' }],
+        rubrics: [],
+        privateScoring: { kind: 'keyed', acceptedSets: [[leakingOptionId]], normalizationVersion: 'normalize.v1' },
+        referenceSolution: 'Private answer.',
+        derivation: 'Private derivation.',
+      }).leaked).toBe(true)
+    }
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which mechanism explains the rate change?',
+      declaredStimulus: null,
+      deliveredOptions: [{ optionId: 'enzyme_b_denatures_above_37_c', text: 'Alpha' }, { optionId: 'opt_b', text: 'Beta' }],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['enzyme_b_denatures_above_37_c']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'Enzyme B denatures above 37 C.',
+      derivation: 'Stepwise derivation.',
+    }).leaked).toBe(true)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Which statement is correct about a catalyst?',
+      declaredStimulus: null,
+      deliveredOptions: [
+        { optionId: 'a', text: 'A catalyst lowers activation energy.' },
+        { optionId: 'b', text: 'It raises activation energy.' },
+      ],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['a']], normalizationVersion: 'keyed.v1' },
+      referenceSolution: 'Catalysts provide an alternate pathway with lower activation energy.',
+      derivation: 'Standard kinetics derivation.',
+    }).leaked).toBe(false)
+    expect(detectMeasurementDeliveredOptionsLeak({
+      prompt: 'Select the right choice (correct answer: a).',
+      declaredStimulus: null,
+      deliveredOptions: [
+        { optionId: 'a', text: 'A catalyst lowers activation energy.' },
+        { optionId: 'b', text: 'It raises activation energy.' },
+      ],
+      rubrics: [],
+      privateScoring: { kind: 'keyed', acceptedSets: [['a']], normalizationVersion: 'keyed.v1' },
+      referenceSolution: 'Catalysts lower activation energy.',
+      derivation: 'Standard kinetics derivation.',
+    }).leaked).toBe(true)
   })
   it('constructs objective summaries without forwarding raw assessment contracts', () => {
     const result = projectObjectiveSummary({ objectiveId: 'objective1', title: 'Capability', capability: 'Apply a rule', depth: 'working', revision: 1, assessmentContract: 'RUBRIC_CANARY' })

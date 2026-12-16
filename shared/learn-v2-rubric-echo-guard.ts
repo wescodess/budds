@@ -11,6 +11,10 @@ export type LearnRubricEchoKind =
   | 'rubric_criterion_description_echo'
   | 'rubric_criterion_key_echo'
   | 'rubric_criterion_key_list_echo'
+  | 'private_scoring_metadata'
+  | 'private_solution_echo'
+  | 'private_derivation_echo'
+  | 'private_accepted_key_echo'
 
 export type LearnRubricEchoMatch = {
   label: string
@@ -731,6 +735,259 @@ export function detectPrivateRubricEcho(input: {
     for (const compiled of compiledRubrics) {
       const match = checkTextAgainstCompiledRubric(entry.label, entry.text, compiled)
       if (match) return { leaked: true, match }
+    }
+  }
+
+  return { leaked: false }
+}
+
+const PRIVATE_SCORING_METADATA_PATTERNS: ReadonlyArray<{ label: string, pattern: RegExp }> = [
+  { label: 'acceptedSets', pattern: /(?<![\p{L}\p{N}])accepted[_.:-]?sets(?![\p{L}\p{N}])/iu },
+  { label: 'privateScoring', pattern: /(?<![\p{L}\p{N}])private[_.:-]?scoring(?![\p{L}\p{N}])/iu },
+  { label: 'referenceSolution', pattern: /(?<![\p{L}\p{N}])reference[_.:-]?solution(?![\p{L}\p{N}])/iu },
+  { label: 'normalizationVersion', pattern: /(?<![\p{L}\p{N}])normalization[_.:-]?version(?![\p{L}\p{N}])/iu },
+  { label: 'isCorrect', pattern: /(?<![\p{L}\p{N}])is[_.:-]?correct(?![\p{L}\p{N}])/iu },
+  { label: 'correctOptionId', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?option(?:[_.:-]?id)?(?![\p{L}\p{N}])/iu },
+  { label: 'correctKey', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?key(?![\p{L}\p{N}])/iu },
+  { label: 'correctAnswer', pattern: /(?<![\p{L}\p{N}])correct[_.:-]?answer(?![\p{L}\p{N}])/iu },
+  { label: 'rubricSnapshot', pattern: /(?<![\p{L}\p{N}])rubric[_.:-]?snapshot(?![\p{L}\p{N}])/iu },
+  { label: 'scorePercent', pattern: /(?<![\p{L}\p{N}])score[_.:-]?percent(?![\p{L}\p{N}])/iu },
+  { label: 'thresholdPercent', pattern: /(?<![\p{L}\p{N}])threshold[_.:-]?percent(?![\p{L}\p{N}])/iu },
+]
+
+const ACCEPTED_KEY_CORRECTNESS_MARKER_RE = /(?:(?<![\p{L}\p{N}])(?:correct(?:\s+(?:option|choice|key|answer))?|accepted(?:\s+(?:set|key|option|answer))?|right\s+(?:option|choice|answer)|answer\s*[:=]|key\s*[:=]|solution\s*[:=]|select\s+this\s+(?:option|answer))(?![\p{L}\p{N}])|(?:正确答案|参考答案|评分标准|评分细则|采分点))/giu
+
+type CompiledPrivateSecretMatcher = {
+  kind: 'private_solution_echo' | 'private_derivation_echo'
+  fullPhrase: string | null
+  fullCompact: string | null
+  shortPhrase: string | null
+  shortCompact: string | null
+  windowPhrases: string[]
+  compactWindows: string[]
+  symbolSecret: string | null
+}
+
+function compilePrivateSecretMatcher(
+  kind: 'private_solution_echo' | 'private_derivation_echo',
+  rawSecret: string | null | undefined,
+): CompiledPrivateSecretMatcher | null {
+  if (!rawSecret) return null
+  const cleaned = stripInvisible(rawSecret).trim()
+  if (!cleaned) return null
+  const tokens = tokenizeNormalized(cleaned)
+  const joined = tokens.join(' ')
+  const compact = tokens.join('')
+  const hasNonSpacedScript = NON_SPACED_SCRIPT_RE.test(compact)
+  const strippedSymbols = cleaned.replace(/\s+/gu, '')
+  const symbolSecret = tokens.length === 0 && Array.from(strippedSymbols).length >= 4
+    ? strippedSymbols
+    : null
+
+  const fullPhrase = !hasNonSpacedScript && tokens.length >= 3 && joined.length >= 12
+    ? joined
+    : null
+  const fullCompact = hasNonSpacedScript
+    ? (Array.from(compact).length >= 6 ? compact : null)
+    : (tokens.length >= 3 && compact.length >= 14 ? compact : null)
+  const shortPhrase = !fullPhrase && !hasNonSpacedScript && tokens.length >= 2 && joined.length >= 8
+    ? joined
+    : null
+  const shortCompact = !fullCompact && hasNonSpacedScript && Array.from(compact).length >= 4
+    ? compact
+    : null
+  const windowPhrases = !hasNonSpacedScript && tokens.length >= 7
+    ? buildWindowPhrases(tokens, 6, 4, 30)
+    : []
+  const compactWindows = hasNonSpacedScript && Array.from(compact).length >= 12
+    ? buildCompactCharWindows(compact, 8)
+    : []
+
+  if (!fullPhrase && !fullCompact && !shortPhrase && !shortCompact && windowPhrases.length === 0 && compactWindows.length === 0 && !symbolSecret) {
+    return null
+  }
+  return {
+    kind,
+    fullPhrase,
+    fullCompact,
+    shortPhrase,
+    shortCompact,
+    windowPhrases,
+    compactWindows,
+    symbolSecret,
+  }
+}
+
+function findAcceptedKeyMarkerSpans(rawText: string): Array<{ start: number, end: number }> {
+  const spans = findGradingMarkerSpans(rawText)
+  ACCEPTED_KEY_CORRECTNESS_MARKER_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = ACCEPTED_KEY_CORRECTNESS_MARKER_RE.exec(rawText)) !== null) {
+    spans.push({ start: match.index, end: match.index + match[0].length })
+    if (match[0].length === 0) ACCEPTED_KEY_CORRECTNESS_MARKER_RE.lastIndex += 1
+  }
+  return spans
+}
+
+function checkTextAgainstPrivateSecret(
+  label: string,
+  rawInput: string,
+  matcher: CompiledPrivateSecretMatcher,
+): LearnRubricEchoMatch | null {
+  const cleaned = stripInvisible(rawInput)
+  if (!cleaned.trim()) return null
+
+  if (matcher.symbolSecret && cleaned.replace(/\s+/gu, '').includes(matcher.symbolSecret)) {
+    return { label, kind: matcher.kind, matchedValue: matcher.symbolSecret }
+  }
+
+  const tokens = tokenizeNormalized(cleaned)
+  const paddedNormalized = tokens.length > 0 ? ` ${tokens.join(' ')} ` : ''
+  const compactNormalized = tokens.join('')
+
+  if (matcher.fullPhrase && paddedNormalized.includes(` ${matcher.fullPhrase} `)) {
+    return { label, kind: matcher.kind, matchedValue: matcher.fullPhrase }
+  }
+  if (matcher.fullCompact && compactNormalized.includes(matcher.fullCompact)) {
+    return { label, kind: matcher.kind, matchedValue: matcher.fullCompact }
+  }
+  for (const phrase of matcher.windowPhrases) {
+    if (paddedNormalized.includes(` ${phrase} `)) {
+      return { label, kind: matcher.kind, matchedValue: phrase }
+    }
+  }
+  for (const phrase of matcher.compactWindows) {
+    if (compactNormalized.includes(phrase)) {
+      return { label, kind: matcher.kind, matchedValue: phrase }
+    }
+  }
+
+  const markerSpans = findAcceptedKeyMarkerSpans(cleaned)
+  const hasMarker = markerSpans.length > 0
+  if (matcher.shortPhrase) {
+    if (hasMarker && paddedNormalized.includes(` ${matcher.shortPhrase} `)) {
+      return { label, kind: matcher.kind, matchedValue: matcher.shortPhrase }
+    }
+    const shortBacktickRe = new RegExp('`\\s*' + matcher.shortPhrase.split(' ').map(escapeRegex).join('[\\s\\-_.:/]+') + '[.!?]?\\s*`', 'iu')
+    if (shortBacktickRe.test(cleaned)) {
+      return { label, kind: matcher.kind, matchedValue: matcher.shortPhrase }
+    }
+  }
+  if (matcher.shortCompact && hasMarker && compactNormalized.includes(matcher.shortCompact)) {
+    return { label, kind: matcher.kind, matchedValue: matcher.shortCompact }
+  }
+  return null
+}
+
+/**
+ * Standard #20 isolation check for keyed measurement items with frozen `deliveredOptions`.
+ * Scans prompt, declaredStimulus, every optionId/text individually, and concatenated
+ * payloads against structured rubrics, private scoring metadata, acceptedSets keys,
+ * referenceSolution, and derivation.
+ */
+export function detectMeasurementDeliveredOptionsLeak(input: {
+  prompt: string
+  declaredStimulus: string | null
+  deliveredOptions: ReadonlyArray<{ optionId: string, text: string }>
+  rubrics: ReadonlyArray<unknown>
+  privateScoring?: { kind: 'keyed', acceptedSets: ReadonlyArray<ReadonlyArray<string>>, normalizationVersion: string } | null
+  referenceSolution?: string | null
+  derivation?: string | null
+}): LearnRubricEchoCheckResult {
+  const proseTexts: LearnRubricEchoTextEntry[] = [
+    { label: 'measurement:prompt', text: input.prompt },
+    ...(input.declaredStimulus ? [{ label: 'measurement:declaredStimulus', text: input.declaredStimulus }] : []),
+    ...input.deliveredOptions.map((option, index) => ({
+      label: `measurement:deliveredOption:${index}`,
+      text: option.text,
+    })),
+  ]
+  const combinedOptionsText = input.deliveredOptions.map(option => option.text).join(' ')
+  const combinedAllText = [
+    input.prompt,
+    ...(input.declaredStimulus ? [input.declaredStimulus] : []),
+    ...input.deliveredOptions.map(option => option.text),
+  ].join('\n')
+  const combinedTexts: LearnRubricEchoTextEntry[] = [
+    ...proseTexts,
+    ...(combinedOptionsText.trim() ? [{ label: 'measurement:combined_options', text: combinedOptionsText }] : []),
+    ...(combinedAllText.trim() ? [{ label: 'measurement:combined_prompt_and_options', text: combinedAllText }] : []),
+  ]
+  const optionIdTexts: LearnRubricEchoTextEntry[] = input.deliveredOptions.map((option, index) => ({
+    label: `measurement:deliveredOptionId:${index}`,
+    text: option.optionId,
+  }))
+  const allTexts: LearnRubricEchoTextEntry[] = [...combinedTexts, ...optionIdTexts]
+
+  const rubricEcho = detectPrivateRubricEcho({ rubrics: input.rubrics, texts: allTexts })
+  if (rubricEcho.leaked) return rubricEcho
+
+  for (const entry of allTexts) {
+    const cleaned = stripInvisible(entry.text)
+    if (!cleaned.trim()) continue
+    for (const pattern of PRIVATE_SCORING_METADATA_PATTERNS) {
+      if (pattern.pattern.test(cleaned)) {
+        return { leaked: true, match: { label: entry.label, kind: 'private_scoring_metadata', matchedValue: pattern.label } }
+      }
+    }
+  }
+
+  const secretMatchers = [
+    compilePrivateSecretMatcher('private_solution_echo', input.referenceSolution),
+    compilePrivateSecretMatcher('private_derivation_echo', input.derivation),
+  ].filter((matcher): matcher is CompiledPrivateSecretMatcher => matcher !== null)
+
+  for (const entry of allTexts) {
+    for (const matcher of secretMatchers) {
+      const match = checkTextAgainstPrivateSecret(entry.label, entry.text, matcher)
+      if (match) return { leaked: true, match }
+    }
+  }
+
+  if (input.privateScoring?.kind === 'keyed') {
+    const normVersion = stripInvisible(input.privateScoring.normalizationVersion).trim()
+    const normRe = normVersion.length >= 4
+      ? new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(normVersion)}(?![\\p{L}\\p{N}])`, 'iu')
+      : null
+    const uniqueAcceptedKeys = [...new Set(input.privateScoring.acceptedSets.flat())]
+      .map(key => stripInvisible(key).trim())
+      .filter(key => key.length > 0)
+    const acceptedKeyRes = uniqueAcceptedKeys.map((key) => {
+      const isSingleChar = Array.from(key).length === 1
+      return {
+        key,
+        isSingleChar,
+        pattern: isSingleChar
+          ? new RegExp(`(?:(?<![\\p{L}\\p{N}])(?:(?:correct|accepted|right)\\s+(?:option|choice|key|answer)\\s*(?:is|[:=])|(?:answer|key|solution)\\s*[:=])|(?:正确答案|参考答案)\\s*(?:是|[:：=])?)\\s*["'\`(\\[{]*${escapeRegex(key)}(?![\\p{L}\\p{N}_-])`, 'giu')
+          : new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(key)}(?![\\p{L}\\p{N}_-])`, 'giu'),
+      }
+    })
+
+    for (const entry of combinedTexts) {
+      const cleaned = stripInvisible(entry.text)
+      if (!cleaned.trim()) continue
+      const markerSpans = findAcceptedKeyMarkerSpans(cleaned)
+      if (markerSpans.length === 0) continue
+
+      if (normRe?.test(cleaned)) {
+        return { leaked: true, match: { label: entry.label, kind: 'private_scoring_metadata', matchedValue: normVersion } }
+      }
+      for (const { key, isSingleChar, pattern } of acceptedKeyRes) {
+        pattern.lastIndex = 0
+        if (isSingleChar) {
+          if (pattern.test(cleaned)) {
+            return { leaked: true, match: { label: entry.label, kind: 'private_accepted_key_echo', matchedValue: key } }
+          }
+          continue
+        }
+        let match: RegExpExecArray | null
+        while ((match = pattern.exec(cleaned)) !== null) {
+          if (hasGradingMarkerNear(markerSpans, match.index, match.index + match[0].length)) {
+            return { leaked: true, match: { label: entry.label, kind: 'private_accepted_key_echo', matchedValue: key } }
+          }
+          if (match[0].length === 0) pattern.lastIndex += 1
+        }
+      }
     }
   }
 

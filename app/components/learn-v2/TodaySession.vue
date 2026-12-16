@@ -650,14 +650,16 @@ const showPhaseFGradedActivity: ComputedRef<boolean> | null = LEARN_PHASE_F_GRAD
       if (!oppId) return false
       if (phaseFCompletedOpportunityId?.value === oppId) return false
       if (phaseFGradedActivity.format === 'single_choice') {
-        const opts = phaseFGradedActivity.deliveredOptions
-        if (!Array.isArray(opts) || opts.length < 2) return false
-        const seen = new Set<string>()
-        for (const opt of opts) {
-          const id = typeof opt?.optionId === 'string' ? opt.optionId.trim() : ''
-          const text = typeof opt?.text === 'string' ? opt.text.trim() : ''
-          if (!id || !text || seen.has(id)) return false
-          seen.add(id)
+        if (phaseFGradedActivity.deliveredOptions !== undefined) {
+          const opts = phaseFGradedActivity.deliveredOptions
+          if (!Array.isArray(opts) || opts.length < 2 || opts.length > 12) return false
+          const seen = new Set<string>()
+          for (const opt of opts) {
+            const id = typeof opt?.optionId === 'string' ? opt.optionId.trim() : ''
+            const text = typeof opt?.text === 'string' ? opt.text.trim() : ''
+            if (!id || id !== opt?.optionId || id.length > 200 || !text || opt.text.length > 1000 || seen.has(id)) return false
+            seen.add(id)
+          }
         }
       }
       else if (phaseFGradedActivity.format !== 'numeric') {

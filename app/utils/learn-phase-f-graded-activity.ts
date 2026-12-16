@@ -11,7 +11,12 @@ import {
   LEARN_V2_ASSESSMENT_PHASES,
   type LearnAssessmentPhase,
 } from '#shared/learn-v2-delayed-check'
-import { learnMeasurementResponseSpecSchema } from '#shared/learn-v2-measurement'
+import {
+  LEARN_DELIVERED_OPTIONS_MAX,
+  LEARN_DELIVERED_OPTIONS_MIN,
+  learnDeliveredOptionSchema,
+  learnMeasurementResponseSpecSchema,
+} from '#shared/learn-v2-measurement'
 import {
   LEARN_V2_RESPONSE_CONTRACT_VERSION,
   type LEARN_V2_RESPONSE_REJECTION_CODES,
@@ -304,8 +309,8 @@ const CITATION_ORIGINS = new Set(['folder_document', 'user_url', 'open_database'
 
 const SAFE_ID_SCHEMA = learnIdSchema<'learnAssessmentOpportunities'>()
 const SAFE_SUBMISSION_ID_SCHEMA = learnIdSchema<'learnResponses'>()
-const SAFE_OPTION_ID_SCHEMA = learnTextSchema(200)
-const SAFE_OPTION_TEXT_SCHEMA = learnTextSchema(2000)
+const SAFE_OPTION_ID_SCHEMA = learnDeliveredOptionSchema.shape.optionId
+const SAFE_OPTION_TEXT_SCHEMA = learnDeliveredOptionSchema.shape.text
 const SAFE_SOURCE_REF_SCHEMA = learnTextSchema(200)
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -738,7 +743,7 @@ export function projectDeliveredKeyedOptions(
   rawOptions: unknown,
 ): readonly PhaseFDeliveredOptionDto[] | null {
   if (!Array.isArray(rawOptions)) return null
-  if (rawOptions.length < 2 || rawOptions.length > 32) return null
+  if (rawOptions.length < LEARN_DELIVERED_OPTIONS_MIN || rawOptions.length > LEARN_DELIVERED_OPTIONS_MAX) return null
 
   const seenIds = new Set<string>()
   const projected: PhaseFDeliveredOptionDto[] = []
@@ -755,7 +760,12 @@ export function projectDeliveredKeyedOptions(
     const optionId = parsedId.data
     const text = parsedText.data.trim()
     if (seenIds.has(optionId)) return null
-    if (containsLearnStandard20Leak(text, { allowPercentages: true })) return null
+    if (
+      containsLearnStandard20Leak(optionId, { allowPercentages: true })
+      || containsLearnStandard20Leak(text, { allowPercentages: true })
+    ) {
+      return null
+    }
 
     seenIds.add(optionId)
     projected.push(Object.freeze({
@@ -936,23 +946,31 @@ export function projectAssessmentStateDto(raw: unknown): PhaseFAssessmentStateDt
 }
 
 /**
- * Projects a server `getAssessment` payload into the strict Phase F allowlisted DTO.
+ * Projects a server `getAssessment` (or `getAssessmentDelivery` envelope) payload into
+ * the strict Phase F allowlisted DTO.
  *
  * Fail-closed admission rules:
  * - Rejects `responseSpec.kind === 'bounded_rubric'` (and any non-`keyed`/non-`numeric`
  *   spec) with `status: 'unavailable'` so ordinary bounded-rubric applications and
  *   formative slots stay on the existing TodaySession path.
  * - For `responseSpec.kind === 'keyed'`, requires `maxSelections === 1` and frozen
- *   server-delivered options (`deliveredOptions`, >= 2 unique valid entries); fails
- *   closed with `status: 'unavailable'` when options are absent or malformed.
- *   Note: Backend `deliveredOptions` projection for `keyed` single-choice lands in
- *   follow-up backend PR `M4-06B` once the shared-resource schema lock clears.
+ *   server-delivered options (`deliveredOptions`, 2..12 unique valid entries); consumes
+ *   server-returned `deliveredOptions` authoritatively when present and fails closed
+ *   with `status: 'unavailable'` when options are absent or malformed.
  */
 export function projectDeliveredAssessmentDto(
-  raw: unknown,
+  rawInput: unknown,
   explicitDeliveredOptions?: readonly PhaseFServerOptionInput[] | null,
   stimulusDefaultTitle = 'Assay observation',
 ): PhaseFDeliveryProjectionResult {
+  let raw: unknown = rawInput
+  if (isPlainRecord(raw) && isPlainRecord(raw.admission) && 'value' in raw) {
+    if (raw.admission.status !== 'ordinary' || raw.value === null) {
+      const admissionReason = readSafeString(raw.admission.reasonCode, 96)
+      return { status: 'unavailable', reasonCode: admissionReason ?? 'unavailable' }
+    }
+    raw = raw.value
+  }
   if (!isPlainRecord(raw)) {
     return { status: 'unavailable', reasonCode: 'unavailable' }
   }
@@ -1022,10 +1040,18 @@ export function projectDeliveredAssessmentDto(
     if (!parsedSpec.success || parsedSpec.data.kind !== 'keyed' || parsedSpec.data.maxSelections !== 1) {
       return { status: 'unavailable', reasonCode: 'unavailable' }
     }
-    const rawOptionsSource = explicitDeliveredOptions ?? raw.options ?? rawSpec.options
+    // Prefer authoritative server-projected `deliveredOptions` whenever present so a
+    // stale client prop can never override or mask malformed server options (G-06).
+    const rawOptionsSource = raw.deliveredOptions !== undefined
+      ? raw.deliveredOptions
+      : (explicitDeliveredOptions ?? raw.options ?? rawSpec.options)
     const options = projectDeliveredKeyedOptions(rawOptionsSource)
     if (!options) {
       return { status: 'unavailable', reasonCode: 'unavailable' }
+    }
+    const combinedText = [prompt, rawStimulus ?? '', ...options.map(option => option.text)].filter(Boolean).join('\n')
+    if (containsLearnStandard20Leak(combinedText, { allowPercentages: true })) {
+      return { status: 'unavailable', reasonCode: 'disclosure_unknown' }
     }
     const stimulus = parseDeclaredStimulus(rawStimulus, stimulusDefaultTitle)
     return {

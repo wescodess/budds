@@ -7,7 +7,10 @@ import {
   learnScoreSchema, learnReasonCodesSchema, parseLearnContract,
   learnPostSealPracticeBindingSchema, learnPracticeAssistanceTargetSchema, learnResponseIdempotencyKeySchema,
 } from './learn-v2-responses'
-import { learnMeasurementResponseSpecSchema } from './learn-v2-measurement'
+import {
+  LEARN_DELIVERED_OPTIONS_MIN, learnDeliveredOptionsSchema, learnMeasurementResponseSpecSchema,
+  type LearnDeliveredOption,
+} from './learn-v2-measurement'
 import { learnAssessmentLifecycleSchema, learnAssessmentCapabilitiesSchema } from './learn-v2-delayed-check'
 
 export const LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION = 'learn-v2.assessment-disclosure.v1' as const
@@ -38,10 +41,18 @@ export const learnDeliveredAssessmentSchema = z.discriminatedUnion('status', [
     assessmentOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>(), deliveryGrantId: learnIdSchema<'learnAssessmentExposures'>(),
     identity: learnPublicAssessmentIdentitySchema, phase: learnAssessmentLifecycleSchema.shape.phase,
     prompt: learnTextSchema(), declaredStimulus: learnTextSchema().nullable(), instructions: learnTextSchema(1000),
-    responseSpec: learnMeasurementResponseSpecSchema }),
+    responseSpec: learnMeasurementResponseSpecSchema,
+    deliveredOptions: learnDeliveredOptionsSchema.optional() }),
   z.strictObject({ status: z.literal('unavailable'), version: z.literal(LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION),
     reasonCode: z.enum(['not_delivered', 'disclosure_unknown', 'evidence_unavailable', 'unavailable']) }),
-])
+]).superRefine((value, ctx) => {
+  if (value.status === 'delivered' && value.deliveredOptions !== undefined) {
+    if (value.responseSpec.kind !== 'keyed'
+      || value.deliveredOptions.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, value.responseSpec.maxSelections)) {
+      ctx.addIssue({ code: 'custom', message: 'deliveredOptions requires a compatible keyed responseSpec' })
+    }
+  }
+})
 export const learnSafeAssessmentResultSchema = z.strictObject({
   attemptId: learnIdSchema<'masteryAttempts'>(), scorePercent: learnScoreSchema, thresholdPercent: z.literal(80),
   scoreCommittedAt: learnTimestampSchema, feedbackCodes: z.array(z.enum(LEARN_V2_PUBLIC_FEEDBACK_CODES)).min(1).max(4)
@@ -82,11 +93,23 @@ export function projectDeliveredAssessment(input: Record<string, unknown>, conte
     || grant.deliveryGrantId !== value.lifecycle.deliveryGrantId || input.projectionDigest !== grant.projectionDigest
     || JSON.stringify(identity.data) !== JSON.stringify(grant.identity)
     || ['preparing', 'ready'].includes(value.lifecycle.phase)) return unavailable('disclosure_unknown')
+  const parsedSpec = learnMeasurementResponseSpecSchema.safeParse(input.responseSpec)
+  if (!parsedSpec.success) return unavailable('disclosure_unknown')
+  let deliveredOptions: LearnDeliveredOption[] | undefined
+  if (parsedSpec.data.kind === 'keyed' && input.deliveredOptions !== undefined) {
+    const parsedOptions = learnDeliveredOptionsSchema.safeParse(input.deliveredOptions)
+    if (!parsedOptions.success
+      || parsedOptions.data.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, parsedSpec.data.maxSelections)) {
+      return unavailable('disclosure_unknown')
+    }
+    deliveredOptions = parsedOptions.data.map(({ optionId, text }) => ({ optionId, text }))
+  }
   return parseLearnContract(learnDeliveredAssessmentSchema, {
     version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, status: 'delivered',
     assessmentOpportunityId: value.lifecycle.assessmentOpportunityId, deliveryGrantId: grant.deliveryGrantId,
     identity: identity.data, phase: value.lifecycle.phase, prompt: input.prompt,
-    declaredStimulus: input.declaredStimulus, instructions: input.instructions, responseSpec: input.responseSpec,
+    declaredStimulus: input.declaredStimulus, instructions: input.instructions, responseSpec: parsedSpec.data,
+    ...(deliveredOptions ? { deliveredOptions } : {}),
   })
 }
 

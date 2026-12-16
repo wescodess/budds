@@ -145,6 +145,7 @@ export const measurementItemFields = {
   ...base, ...capability, ...evidenceState, familyId: v.id('learnMeasurementFamilies'), familyRevision: v.number(),
   itemKey: v.string(), revision: v.number(), caseId: v.id('learnAssessmentCases'), formLabel: v.string(), reserve: v.boolean(),
   prompt: v.optional(v.string()), declaredStimulus: v.optional(v.string()), promptDigest: v.string(), responseSpec,
+  deliveredOptions: v.optional(v.array(v.object({ optionId: v.string(), text: v.string() }))),
   scoringSpecId: v.optional(v.id('learnMeasurementScoringSpecs')), scoringSpecRevision: v.number(), scoringSpecDigest: v.string(),
   generatorVersion: v.string(), generationJobId: v.id('learnJobs'), inputDigest: v.string(),
   catalogRevision: v.number(), supportManifestDigest: v.string(), publicationValidationId: v.optional(v.id('learnMeasurementValidations')),

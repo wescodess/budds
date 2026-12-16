@@ -669,6 +669,10 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
       : spec.kind === 'numeric' ? payload.kind !== 'numeric' || payload.unit !== spec.unit
         : spec.kind === 'keyed' ? payload.kind !== 'keyed' || payload.keys.length > spec.maxSelections
           : payload.kind !== 'ordered' || payload.entries.length > spec.maxEntries) reject('invalid_payload')
+    if (spec.kind === 'keyed' && payload.kind === 'keyed' && item.deliveredOptions !== undefined) {
+      const allowedOptionIds = new Set(item.deliveredOptions.map(option => option.optionId))
+      if (payload.keys.some(key => !allowedOptionIds.has(key))) reject('invalid_payload')
+    }
   } else if ('assessmentPins' in row && !['text', 'source_comparison'].includes(entry.payload.kind)) reject('invalid_payload')
   if (entry.payload.kind === 'source_comparison') {
     if (row.scopeKind !== 'v2' || row.contextPins.kind !== 'session' || !row.contextPins.canvas) reject('invalid_payload')

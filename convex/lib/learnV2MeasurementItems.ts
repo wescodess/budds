@@ -19,11 +19,15 @@ import { advancePublicationCatalog, createArtifactLineageReadContext, normalized
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import {
-  LEARN_V2_MEASUREMENT_VERSION, learnMeasurementEquivalenceSchema, learnMeasurementResponseSpecSchema,
+  LEARN_DELIVERED_OPTIONS_MIN, LEARN_V2_MEASUREMENT_VERSION, hasServerIssuedDeliveredOptionIds,
+  issueServerDeliveredOptions, learnDeliveredOptionsSchema,
+  learnMeasurementEquivalenceSchema, learnMeasurementResponseSpecSchema,
   learnPrivateScoringPayloadSchema, learnScorerBindingSchema, learnMeasurementSupportSchema,
   learnMeasurementFamilyManifestSchema, learnMeasurementPublicationCandidateSchema,
+  measurementPromptDigestPayload,
   type LearnMeasurementItemPins,
 } from '../../shared/learn-v2-measurement'
+import { detectMeasurementDeliveredOptionsLeak } from '../../shared/learn-v2-rubric-echo-guard'
 import { learnTextSchema, learnVersionSchema, parseLearnContract, learnSerializedBytes } from '../../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
@@ -53,8 +57,24 @@ const claimSchema = z.strictObject({ order: z.number().int().min(0).max(itemLimi
   claim: learnTextSchema(1000), revision: z.number().int().min(1), supports: z.array(learnMeasurementSupportSchema).min(1).max(itemLimits.supportsPerClaim) })
 const memberSchema = z.strictObject({ formLabel: z.enum(['A', 'B', 'C', 'D', 'E', 'F']), reserve: z.boolean(),
   prompt: learnTextSchema(), declaredStimulus: learnTextSchema().nullable(), responseSpec: learnMeasurementResponseSpecSchema,
+  deliveredOptions: learnDeliveredOptionsSchema.optional(),
   privateScoring: learnPrivateScoringPayloadSchema, referenceSolution: learnTextSchema(), derivation: learnTextSchema(),
   scoringBinding: learnScorerBindingSchema, claims: z.array(claimSchema).min(1).max(itemLimits.claims) })
+  .superRefine((value, ctx) => {
+    if (value.deliveredOptions !== undefined) {
+      if (value.responseSpec.kind !== 'keyed' || value.privateScoring.kind !== 'keyed') {
+        ctx.addIssue({ code: 'custom', message: 'deliveredOptions is only allowed for keyed items' })
+        return
+      }
+      const optionIds = new Set(value.deliveredOptions.map(option => option.optionId))
+      if (
+        value.deliveredOptions.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, value.responseSpec.maxSelections)
+        || value.privateScoring.acceptedSets.some(set => set.some(key => !optionIds.has(key)))
+      ) {
+        ctx.addIssue({ code: 'custom', message: 'Inconsistent keyed deliveredOptions and acceptedSets' })
+      }
+    }
+  })
 const generationSchema = z.strictObject({ generatorVersion: learnVersionSchema, members: z.array(memberSchema).min(2).max(itemLimits.forms) })
 type Member = z.infer<typeof memberSchema>
 type Decision = SeparationDecision
@@ -312,16 +332,29 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
   const pendingId = 'x'.repeat(64)
   const inventory = await Promise.all(generated.members.map(async member => {
     const claimManifest = await Promise.all(member.claims.map(async claim => ({ ...claim, claimDigest: await measurementDigest(claim.claim) })))
-    const promptDigest = await measurementDigest({ prompt: member.prompt, declaredStimulus: member.declaredStimulus, responseSpec: member.responseSpec })
-    const scoringSpecDigest = await measurementDigest({ payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
+    const issued = member.deliveredOptions !== undefined
+      && member.responseSpec.kind === 'keyed'
+      && member.privateScoring.kind === 'keyed'
+      ? issueServerDeliveredOptions(member.deliveredOptions, member.privateScoring)
+      : null
+    const deliveredOptions = issued ? issued.deliveredOptions : member.deliveredOptions
+    const privateScoring = issued ? issued.privateScoring : member.privateScoring
+    const promptDigest = await measurementDigest(measurementPromptDigestPayload({
+      prompt: member.prompt,
+      declaredStimulus: member.declaredStimulus,
+      responseSpec: member.responseSpec,
+      ...(deliveredOptions === undefined ? {} : { deliveredOptions }),
+    }))
+    const scoringSpecDigest = await measurementDigest({ payload: privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
     const supportManifestDigest = await measurementDigest(claimManifest)
     const item = { ...base(job.userId, family), familyId: family._id, familyRevision: family.revision,
       itemKey: `${family.familyKey}:${member.formLabel}`, revision: family.revision, formLabel: member.formLabel, reserve: member.reserve,
       prompt: member.prompt, ...(member.declaredStimulus === null ? {} : { declaredStimulus: member.declaredStimulus }), promptDigest, responseSpec: member.responseSpec,
+      ...(deliveredOptions === undefined ? {} : { deliveredOptions }),
       scoringSpecRevision: family.revision, scoringSpecDigest, generatorVersion: generated.generatorVersion, generationJobId: job._id,
       inputDigest, catalogRevision: 0, supportManifestDigest, status: 'candidate' as const }
     const spec = { ...base(job.userId, family), revision: family.revision,
-      digest: scoringSpecDigest, payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding }
+      digest: scoringSpecDigest, payload: privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding }
     if (getDocumentSize({ ...item, caseId: pendingId, scoringSpecId: pendingId, publicationValidationId: pendingId, status: 'quarantined' }, { customIdLength: 64 }) > STAGED_ITEM_BYTES
       || getDocumentSize({ ...spec, itemId: pendingId }, { customIdLength: 64 }) > STAGED_SCORING_SPEC_BYTES) throw new MeasurementItemBoundsError('item_payload_limit')
     return { item, spec, claimManifest }
@@ -421,14 +454,19 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
     assertMeasurementEvidenceRows(claimManifest)
     if (await measurementDigest(claimManifest) !== item.supportManifestDigest || await measurementDigest({ payload: spec.payload,
       referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: spec.scoringBinding }) !== item.scoringSpecDigest
-      || spec.digest !== item.scoringSpecDigest || await measurementDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec: item.responseSpec }) !== item.promptDigest) fail('item_pins_mismatch')
+      || spec.digest !== item.scoringSpecDigest || await measurementDigest(measurementPromptDigestPayload({
+        prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec: item.responseSpec,
+        ...(item.deliveredOptions === undefined ? {} : { deliveredOptions: item.deliveredOptions }),
+      })) !== item.promptDigest) fail('item_pins_mismatch')
     const member = memberSchema.parse({ formLabel: item.formLabel, reserve: item.reserve, prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null,
-      responseSpec: item.responseSpec, privateScoring: spec.payload, referenceSolution: spec.referenceSolution, derivation: spec.derivation,
+      responseSpec: item.responseSpec, ...(item.deliveredOptions === undefined ? {} : { deliveredOptions: item.deliveredOptions }),
+      privateScoring: spec.payload, referenceSolution: spec.referenceSolution, derivation: spec.derivation,
       scoringBinding: spec.scoringBinding, claims: claimManifest.map(({ claimDigest: _digest, ...claim }) => claim) })
     // The frozen shared validator also enforces modality, deterministic scoring and source bounds.
     const publicationValidationId = item.publicationValidationId ?? family.validationId ?? 'pending-validation'
     const publication = { version: LEARN_V2_MEASUREMENT_VERSION, ...capability(family),
       pins: itemPins(item, family, publicationValidationId), prompt: member.prompt, declaredStimulus: member.declaredStimulus, responseSpec: member.responseSpec,
+      ...(member.deliveredOptions === undefined ? {} : { deliveredOptions: member.deliveredOptions }),
       privateScoring: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation,
       scoringBinding: member.scoringBinding, claims: claimManifest }
     try { learnSerializedBytes(publication, itemLimits.publicationBytes) }
@@ -437,6 +475,18 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       throw new MeasurementItemBoundsError('item_payload_limit')
     }
     parseLearnContract(learnMeasurementPublicationCandidateSchema, publication, itemLimits.publicationBytes)
+    if (member.deliveredOptions !== undefined && (!hasServerIssuedDeliveredOptionIds(member.deliveredOptions)
+      || detectMeasurementDeliveredOptionsLeak({
+        prompt: member.prompt,
+        declaredStimulus: member.declaredStimulus,
+        deliveredOptions: member.deliveredOptions,
+        rubrics: [objective.assessmentContract],
+        privateScoring: member.privateScoring.kind === 'keyed' ? member.privateScoring : null,
+        referenceSolution: member.referenceSolution,
+        derivation: member.derivation,
+      }).leaked)) {
+      fail('item_pins_mismatch')
+    }
     const contract = objective.assessmentContract
     let itemRubric: { version: string, criteria: typeof contract.criteria, essentialCriterionKeys?: string[] }
     if (member.privateScoring.kind === 'bounded_rubric') {
@@ -545,6 +595,7 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
     || family.equivalenceDescriptor.criteriaDigest !== await measurementDigest(criteria(first))
     || family.equivalenceDescriptor.thresholdVersion !== first.scoringBinding.thresholdVersion
     || loaded.members.some(({ member }) => measurementCanonical(member.responseSpec) !== measurementCanonical(first.responseSpec)
+      || (member.deliveredOptions !== undefined) !== (first.deliveredOptions !== undefined)
       || measurementCanonical(member.scoringBinding) !== measurementCanonical(first.scoringBinding)
       || measurementCanonical(criteria(member)) !== measurementCanonical(criteria(first)))) fail('form_comparability_unknown')
   if (!passed(await measurementItemAdapters.equivalence({ family, members: loaded.members.map(row => row.member) }))) fail('form_comparability_unknown')

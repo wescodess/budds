@@ -731,6 +731,124 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
       wrapper.unmount()
     })
 
+    it('consumes server-delivered deliveredOptions directly from getAssessment and getAssessmentDelivery without static prop override, and fails closed when absent or malformed (M4-06B)', async () => {
+      // 1. Direct projection tests for server-projected deliveredOptions & getAssessmentDelivery envelope
+      const directServerProj = projectDeliveredAssessmentDto(makeDeliveredKeyed({
+        deliveredOptions: SERVER_KEYED_OPTIONS,
+      }))
+      expect(directServerProj.status).toBe('delivered')
+      if (directServerProj.status === 'delivered' && directServerProj.activity.format === 'keyed') {
+        expect(directServerProj.activity.options.map(o => o.optionId)).toEqual(SERVER_KEYED_OPTIONS.map(o => o.optionId))
+      }
+
+      // Server deliveredOptions takes precedence over stale explicit prop; malformed server deliveredOptions MUST fail closed even if a valid prop is passed
+      const malformedServerOverProp = projectDeliveredAssessmentDto(
+        makeDeliveredKeyed({ deliveredOptions: [{ optionId: 'only_one', text: 'Too few' }] }),
+        SERVER_KEYED_OPTIONS,
+      )
+      expect(malformedServerOverProp.status).toBe('unavailable')
+
+      // Rejects > 12 options, untrimmed optionId, and getAssessmentDelivery denied envelope
+      expect(projectDeliveredAssessmentDto(makeDeliveredKeyed({
+        deliveredOptions: Array.from({ length: 13 }, (_, i) => ({ optionId: `opt_${i}`, text: `Choice ${i}` })),
+      })).status).toBe('unavailable')
+      expect(projectDeliveredAssessmentDto(makeDeliveredKeyed({
+        deliveredOptions: [
+          { optionId: ' opt_untrimmed ', text: 'Choice A' },
+          { optionId: 'opt_b', text: 'Choice B' },
+        ],
+      })).status).toBe('unavailable')
+      expect(projectDeliveredAssessmentDto({
+        admission: { version: 'learn-v2.help-admission.v1', status: 'denied', reasonCode: 'unavailable' },
+        value: null,
+      }).status).toBe('unavailable')
+
+      const envelopeProj = projectDeliveredAssessmentDto({
+        admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' },
+        value: makeDeliveredKeyed({ deliveredOptions: SERVER_KEYED_OPTIONS }),
+      })
+      expect(envelopeProj.status).toBe('delivered')
+
+      // 2. Composable + Entry mount with ZERO static deliveredOptions prop: consumes getAssessment().deliveredOptions directly
+      const serverDeliveredClient = createMockClient({
+        getAssessment: vi.fn(async () => makeDeliveredKeyed({ deliveredOptions: SERVER_KEYED_OPTIONS })),
+      })
+      const wrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          subjectTitle: 'Biology 201',
+          sessionTitle: 'Explain enzyme kinetics',
+          activityTitle: 'Server-delivered single-choice check',
+          client: serverDeliveredClient,
+        },
+      })
+      await flushAsync()
+
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('entry_fresh')
+      expect(wrapper.get('[data-testid="phase-f-choice-option-A"]').text()).toContain('loses its folded active site')
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      await flushAsync(2)
+      await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+      await flushAsync()
+      expect(serverDeliveredClient.acceptResponse).toHaveBeenCalledWith(expect.objectContaining({
+        response: expect.objectContaining({
+          payload: { kind: 'keyed', keys: ['opt_srv_alpha_01'] },
+        }),
+      }))
+      expect(wrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('scored_result')
+      wrapper.unmount()
+
+      // 3. Composable + Entry consumes getAssessmentDelivery envelope directly when provided
+      const baseClient = createMockClient()
+      const deliveryMutationClient: Partial<LearnPhaseFGradedActivityClient> = {
+        grantAssessmentDelivery: baseClient.grantAssessmentDelivery,
+        getAssessmentState: baseClient.getAssessmentState,
+        getAssessmentDelivery: vi.fn(async () => ({
+          admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' },
+          value: makeDeliveredKeyed({ deliveredOptions: SERVER_KEYED_OPTIONS }),
+        })),
+        acceptResponse: baseClient.acceptResponse,
+        scoreSubmission: baseClient.scoreSubmission,
+        getResponseState: baseClient.getResponseState,
+        getPostSealTeaching: baseClient.getPostSealTeaching,
+        getPostSealCitationSource: baseClient.getPostSealCitationSource,
+      }
+      const deliveryWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          client: deliveryMutationClient,
+        },
+      })
+      await flushAsync()
+      expect(deliveryMutationClient.getAssessmentDelivery).toHaveBeenCalledTimes(1)
+      expect(deliveryWrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('entry_fresh')
+      expect(deliveryWrapper.get('[data-testid="phase-f-choice-option-B"]').text()).toContain('consumes all available substrate')
+      deliveryWrapper.unmount()
+
+      // 4. Fails closed to unavailable when server getAssessment omits deliveredOptions and no static prop is provided
+      const missingOptionsClient = createMockClient({
+        getAssessment: vi.fn(async () => makeDeliveredKeyed()),
+      })
+      const missingWrapper = mount(PhaseFGradedActivityEntry, {
+        props: {
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          enabled: true,
+          checkingAccess: false,
+          client: missingOptionsClient,
+        },
+      })
+      await flushAsync()
+      expect(missingWrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('unavailable')
+      missingWrapper.unmount()
+    })
+
     it('handles numeric format with structured table, live commitment echo, inline validation, needs_review, and withdrawn citation (G-01)', async () => {
       let citeCalls = 0
       const client = createMockClient({
@@ -2279,6 +2397,30 @@ describe('M4-06 Phase F First Graded Activities UI (Two-Column Study Bench)', ()
         expect(admittedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
         expect(admittedWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
         admittedWrapper.unmount()
+
+        // 2d-server. single_choice with deliveredOptions omitted (undefined) admits Phase F so server getAssessment supplies deliveredOptions
+        const serverSuppliedClient = createMockClient({
+          getAssessment: vi.fn(async () => makeDeliveredKeyed({ deliveredOptions: SERVER_KEYED_OPTIONS })),
+        })
+        const serverAdmittedWrapper = mount(EnabledTodaySession, {
+          props: {
+            candidate,
+            phaseFGradedActivity: {
+              enabled: true,
+              format: 'single_choice',
+              assessmentOpportunityId: OPP_ID,
+              opportunityMode: 'standard',
+              client: serverSuppliedClient as unknown as Record<string, unknown>,
+              component: markRaw(PhaseFGradedActivityEntry),
+            },
+          },
+          global: { provide: { [CONVEX_INJECTION_KEY as symbol]: stubConvex }, stubs },
+        })
+        await flushAsync()
+        expect(serverAdmittedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
+        expect(serverAdmittedWrapper.get('[data-testid="phase-f-study-bench"]').attributes('data-state')).toBe('entry_fresh')
+        expect(serverAdmittedWrapper.get('[data-testid="phase-f-choice-option-A"]').text()).toContain('loses its folded active site')
+        serverAdmittedWrapper.unmount()
 
         // 2e. Open guided review inside TodaySession opens lesson in place and NEVER fires no-op completed or continueNext!
         const reviewClient = createMockClient({

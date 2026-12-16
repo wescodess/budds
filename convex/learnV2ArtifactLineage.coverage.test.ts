@@ -221,7 +221,7 @@ const coverage = {
     },
   },
   learnMeasurementItems: {
-    projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyId', 'familyRevision', 'itemKey', 'revision', 'caseId', 'formLabel', 'reserve', 'prompt', 'declaredStimulus', 'promptDigest', 'responseSpec', 'scoringSpecId', 'scoringSpecRevision', 'scoringSpecDigest', 'generatorVersion', 'generationJobId', 'inputDigest', 'supportManifestDigest', 'publicationValidationId'],
+    projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyId', 'familyRevision', 'itemKey', 'revision', 'caseId', 'formLabel', 'reserve', 'prompt', 'declaredStimulus', 'promptDigest', 'responseSpec', 'deliveredOptions', 'scoringSpecId', 'scoringSpecRevision', 'scoringSpecDigest', 'generatorVersion', 'generationJobId', 'inputDigest', 'supportManifestDigest', 'publicationValidationId'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       pilotScoped: 'Assessment admission verifies the item scope against the live Void.',
