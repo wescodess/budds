@@ -864,8 +864,10 @@ export function createLearnM4PhaseFTodayBridge(
           expectedRevision: args.expectedRevision,
           idempotencyKey: args.idempotencyKey,
         })
-        if (isGrantedDeliveryResponse(raw) && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
+        if (isGrantedDeliveryResponse(raw)) {
           await notifyActivityAdmitted(origin.scope, origin.generation)
+          if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
         }
         return raw
       },
@@ -878,12 +880,8 @@ export function createLearnM4PhaseFTodayBridge(
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
         })
-        if (
-          raw
-          && typeof raw === 'object'
-          && (raw as { status?: unknown }).status === 'delivered'
-          && isExecutionScopeCurrent(origin.scope, origin.generation)
-        ) {
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
+        if (raw && typeof raw === 'object' && (raw as { status?: unknown }).status === 'delivered') {
           void notifyActivityAdmitted(origin.scope, origin.generation)
         }
         return raw
@@ -898,8 +896,9 @@ export function createLearnM4PhaseFTodayBridge(
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
           idempotencyKey: args.idempotencyKey,
         })
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
         const delivered = raw && typeof raw === 'object' ? (raw as { value?: { status?: unknown } | null }).value : null
-        if (delivered && delivered.status === 'delivered' && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+        if (delivered && delivered.status === 'delivered') {
           void notifyActivityAdmitted(origin.scope, origin.generation)
         }
         return raw
@@ -934,9 +933,11 @@ export function createLearnM4PhaseFTodayBridge(
           : await convexClient.mutation(api.learnV2Mastery.acceptMasterySubmission, {
               submission: args,
             } as never)
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return rejectedUnavailable()
         const submissionId = extractAcceptedSubmissionId(rawReceipt)
-        if (submissionId && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+        if (submissionId) {
           await notifyResponseSubmitted(origin.scope, origin.generation, submissionId)
+          if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return rejectedUnavailable()
         }
         return rawReceipt
       },

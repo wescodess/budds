@@ -1647,11 +1647,16 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
 
       wrapper.unmount()
 
-      // 5. Direct bridge test: in-flight async probe + grantAssessmentDelivery/acceptResponse callbacks from Session A
-      //    MUST be discarded when live result switches to Session B before they settle!
+      // 5. Direct bridge test: in-flight async probe + bridgeClient RPCs from Session A
+      //    MUST be discarded and return unavailable/rejected (never raw Session A payloads)
+      //    when live result switches to Session B before RPC or awaited planner notification settles!
       const { createLearnM4PhaseFTodayBridge } = await import('~/lib/learn-m4-phase-f-today-bridge')
-      let resolveProbeA!: (val: unknown) => void
+      let resolveGetAssessmentA!: (val: unknown) => void
       let resolveGrantA!: (val: unknown) => void
+      let resolveGetDeliveryA!: (val: unknown) => void
+      let resolveAcceptResponseA!: (val: unknown) => void
+      let deferNextPlannerMutation = false
+      let resolveDeferredPlannerMutation: ((val: unknown) => void) | null = null
       const directPlannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
       const directResult = ref<Record<string, unknown> | null>({
         status: 'ready',
@@ -1729,7 +1734,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         }),
         query: vi.fn((refFn: FunctionReference<'query'>) => {
           if (getFunctionName(refFn) === 'learnV2Assessments:getAssessment') {
-            return new Promise((resolve) => { resolveProbeA = resolve })
+            return new Promise((resolve) => { resolveGetAssessmentA = resolve })
           }
           return Promise.resolve(null)
         }),
@@ -1737,10 +1742,20 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           const name = getFunctionName(refFn)
           if (name.startsWith('learnM4PhaseFPlanner:')) {
             directPlannerMutations.push({ name, args })
+            if (deferNextPlannerMutation) {
+              deferNextPlannerMutation = false
+              return new Promise((resolve) => { resolveDeferredPlannerMutation = resolve })
+            }
             return Promise.resolve({ ok: true, enabled: true })
           }
           if (name === 'learnV2Assessments:grantAssessmentDelivery') {
             return new Promise((resolve) => { resolveGrantA = resolve })
+          }
+          if (name === 'learnV2Assessments:getAssessmentDelivery') {
+            return new Promise((resolve) => { resolveGetDeliveryA = resolve })
+          }
+          if (name === 'learnV2Mastery:acceptMasterySubmission' || name === 'learnV2Responses:acceptResponse') {
+            return new Promise((resolve) => { resolveAcceptResponseA = resolve })
           }
           return Promise.resolve({ ok: true })
         }),
@@ -1772,7 +1787,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       await flushHostAsync(2)
 
       // Settle Session A's stale probe AFTER live result switched to Session B -> MUST be discarded!
-      resolveProbeA({
+      resolveGetAssessmentA({
         status: 'delivered',
         version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
         assessmentOpportunityId: OPP_A,
@@ -1783,24 +1798,57 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       expect(bridge.gradedActivity.value).toBeNull()
       expect(directPlannerMutations).toEqual([])
 
-      // Restore matched inline Session A, kick off an in-flight grantAssessmentDelivery, then switch live result to Session B before it settles!
-      directResult.value = {
-        status: 'ready',
-        learningVoidId: VOID_A,
-        sessionId: 'sess_inflight_A',
-        plan: { blueprintRevisionId: REV_A, recordRevision: 1, blueprintRecordRevision: 1 },
-        objective: { id: OBJ_A, title: 'In-flight Session A' },
-        phaseFGradedActivity: {
-          enabled: true,
-          format: 'numeric',
-          assessmentOpportunityId: OPP_A,
-          opportunityMode: 'standard',
-        },
+      const expectedUnavailable = {
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        status: 'unavailable',
+        reasonCodes: ['client_unavailable'],
       }
-      await flushHostAsync(4)
-      expect(bridge.gradedActivity.value?.assessmentOpportunityId).toBe(OPP_A)
+      const expectedRejectedUnavailable = {
+        kind: 'rejected',
+        version: 'learn-v2.responses.v1',
+        reasonCode: 'unavailable',
+      }
+      const setInlineSessionA = async () => {
+        directResult.value = {
+          status: 'ready',
+          learningVoidId: VOID_A,
+          sessionId: 'sess_inflight_A',
+          plan: { blueprintRevisionId: REV_A, recordRevision: 1, blueprintRecordRevision: 1 },
+          objective: { id: OBJ_A, title: 'In-flight Session A' },
+          phaseFGradedActivity: {
+            enabled: true,
+            format: 'numeric',
+            assessmentOpportunityId: OPP_A,
+            opportunityMode: 'standard',
+          },
+        }
+        await flushHostAsync(4)
+        expect(bridge.gradedActivity.value?.assessmentOpportunityId).toBe(OPP_A)
+      }
+      const switchLiveToSessionB = async () => {
+        directResult.value = {
+          status: 'ready',
+          learningVoidId: VOID_B,
+          sessionId: 'sess_inflight_B',
+          plan: { blueprintRevisionId: REV_B, recordRevision: 2, blueprintRecordRevision: 1 },
+          objective: { id: OBJ_B, title: 'In-flight Session B' },
+          phaseFGradedActivity: {
+            enabled: true,
+            format: 'numeric',
+            assessmentOpportunityId: OPP_B,
+            opportunityMode: 'standard',
+          },
+        }
+        await flushHostAsync(2)
+      }
+
+      // 5a. Delayed grantAssessmentDelivery -> switches to Session B before RPC settles -> MUST return unavailable!
+      await setInlineSessionA()
       const bridgeClient = bridge.gradedActivity.value!.client as {
         grantAssessmentDelivery: (args: Record<string, unknown>) => Promise<unknown>
+        getAssessment: (args: Record<string, unknown>) => Promise<unknown>
+        getAssessmentDelivery: (args: Record<string, unknown>) => Promise<unknown>
+        acceptResponse: (args: Record<string, unknown>) => Promise<unknown>
       }
       const grantPromise = bridgeClient.grantAssessmentDelivery({
         version: LEARN_PHASE_F_PUBLIC_API_VERSION,
@@ -1809,34 +1857,143 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         idempotencyKey: 'grant-key-a',
       })
       await flushHostAsync(2)
-
-      // Switch live result to Session B while candidate stays Session A BEFORE grant settles!
-      directResult.value = {
-        status: 'ready',
-        learningVoidId: VOID_B,
-        sessionId: 'sess_inflight_B',
-        plan: { blueprintRevisionId: REV_B, recordRevision: 2, blueprintRecordRevision: 1 },
-        objective: { id: OBJ_B, title: 'In-flight Session B' },
-        phaseFGradedActivity: {
-          enabled: true,
-          format: 'numeric',
-          assessmentOpportunityId: OPP_B,
-          opportunityMode: 'standard',
-        },
-      }
-      await flushHostAsync(2)
-
+      await switchLiveToSessionB()
       resolveGrantA({
         version: LEARN_PHASE_F_PUBLIC_API_VERSION,
         status: 'granted',
         assessmentOpportunityId: OPP_A,
         deliveryGrantId: GRANT_ID,
       })
-      await grantPromise
+      const staleGrantResult = await grantPromise
       await flushHostAsync(3)
 
+      expect(staleGrantResult).toEqual(expectedUnavailable)
       expect(bridge.gradedActivity.value).toBeNull()
       expect(directPlannerMutations).toEqual([])
+
+      // 5b. Delayed getAssessment -> switches to Session B before RPC settles -> MUST return unavailable!
+      await setInlineSessionA()
+      const getAssessmentPromise = bridgeClient.getAssessment({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        assessmentOpportunityId: OPP_A,
+      })
+      await flushHostAsync(2)
+      await switchLiveToSessionB()
+      resolveGetAssessmentA({
+        status: 'delivered',
+        version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        assessmentOpportunityId: OPP_A,
+        deliveryGrantId: GRANT_ID,
+      })
+      const staleGetAssessmentResult = await getAssessmentPromise
+      await flushHostAsync(3)
+
+      expect(staleGetAssessmentResult).toEqual(expectedUnavailable)
+      expect(directPlannerMutations).toEqual([])
+
+      // 5c. Delayed getAssessmentDelivery -> switches to Session B before RPC settles -> MUST return unavailable!
+      await setInlineSessionA()
+      const getDeliveryPromise = bridgeClient.getAssessmentDelivery({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        assessmentOpportunityId: OPP_A,
+        idempotencyKey: 'delivery-key-a',
+      })
+      await flushHostAsync(2)
+      await switchLiveToSessionB()
+      resolveGetDeliveryA({
+        value: {
+          status: 'delivered',
+          assessmentOpportunityId: OPP_A,
+          deliveryGrantId: GRANT_ID,
+        },
+      })
+      const staleGetDeliveryResult = await getDeliveryPromise
+      await flushHostAsync(3)
+
+      expect(staleGetDeliveryResult).toEqual(expectedUnavailable)
+      expect(directPlannerMutations).toEqual([])
+
+      // 5d. Delayed acceptResponse -> switches to Session B before RPC settles -> MUST return rejected unavailable!
+      await setInlineSessionA()
+      const acceptPromise = bridgeClient.acceptResponse({
+        version: 'learn-v2.responses.v1',
+        idempotencyKey: 'resp-key-a',
+        response: {
+          target: { assessmentOpportunityId: OPP_A },
+          expectedRevision: 1,
+          payload: { kind: 'numeric', value: 42 },
+        },
+      })
+      await flushHostAsync(2)
+      await switchLiveToSessionB()
+      resolveAcceptResponseA({
+        kind: 'accepted',
+        version: 'learn-v2.responses.v1',
+        submissionId: 'sub_stale_rpc_a',
+      })
+      const staleAcceptResult = await acceptPromise
+      await flushHostAsync(3)
+
+      expect(staleAcceptResult).toEqual(expectedRejectedUnavailable)
+      expect(directPlannerMutations).toEqual([])
+
+      // 5e. grantAssessmentDelivery staleness occurring DURING awaited notifyActivityAdmitted -> MUST return unavailable!
+      await setInlineSessionA()
+      deferNextPlannerMutation = true
+      const grantMidNotifyPromise = bridgeClient.grantAssessmentDelivery({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        assessmentOpportunityId: OPP_A,
+        expectedRevision: 1,
+        idempotencyKey: 'grant-mid-notify-a',
+      })
+      await flushHostAsync(2)
+      resolveGrantA({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        status: 'granted',
+        assessmentOpportunityId: OPP_A,
+        deliveryGrantId: GRANT_ID,
+      })
+      await flushHostAsync(3)
+      expect(directPlannerMutations).toHaveLength(1)
+      expect(resolveDeferredPlannerMutation).not.toBeNull()
+      await switchLiveToSessionB()
+      resolveDeferredPlannerMutation!({ ok: true, enabled: true })
+      resolveDeferredPlannerMutation = null
+      const midNotifyGrantResult = await grantMidNotifyPromise
+      await flushHostAsync(3)
+
+      expect(midNotifyGrantResult).toEqual(expectedUnavailable)
+      expect(directPlannerMutations).toHaveLength(1)
+
+      // 5f. acceptResponse staleness occurring DURING awaited notifyResponseSubmitted -> MUST return rejected unavailable!
+      await setInlineSessionA()
+      deferNextPlannerMutation = true
+      const acceptMidNotifyPromise = bridgeClient.acceptResponse({
+        version: 'learn-v2.responses.v1',
+        idempotencyKey: 'resp-mid-notify-a',
+        response: {
+          target: { assessmentOpportunityId: OPP_A },
+          expectedRevision: 1,
+          payload: { kind: 'numeric', value: 42 },
+        },
+      })
+      await flushHostAsync(2)
+      resolveAcceptResponseA({
+        kind: 'accepted',
+        version: 'learn-v2.responses.v1',
+        submissionId: 'sub_mid_notify_a',
+      })
+      await flushHostAsync(3)
+      expect(directPlannerMutations).toHaveLength(2)
+      expect(resolveDeferredPlannerMutation).not.toBeNull()
+      await switchLiveToSessionB()
+      resolveDeferredPlannerMutation!({ ok: true, enabled: true })
+      const midNotifyAcceptResult = await acceptMidNotifyPromise
+      await flushHostAsync(3)
+
+      expect(midNotifyAcceptResult).toEqual(expectedRejectedUnavailable)
+      expect(directPlannerMutations).toHaveLength(2)
+
       bridge.dispose()
     }, 30_000)
   })
