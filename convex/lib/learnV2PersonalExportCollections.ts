@@ -115,6 +115,24 @@ export const M5_CAPSTONE_EXPORT_FLAGS = {
 } as const satisfies Record<LearnM5CapstoneOwnerCollection, keyof Doc<'users'>>
 export const isLearnM5CapstoneCollection = (table: string): table is LearnM5CapstoneOwnerCollection => Object.hasOwn(M5_CAPSTONE_EXPORT_FLAGS, table)
 
+export const LEARN_M5_CREATOR_TRACK_STORAGE_VERSION = 'learn-v2.m5-creator-tracks-storage.v1' as const
+export const LEARN_M5_CREATOR_TRACK_OWNER_COLLECTIONS = Object.freeze([
+  'learnM5CreatorTrackDrafts',
+  'learnM5CreatorTrackEnrollments',
+  'learnM5CreatorTrackProducts',
+  'learnM5CreatorTrackEntitlements',
+  'learnM5CreatorTrackSettlements',
+] as const)
+export type LearnM5CreatorTrackOwnerCollection = typeof LEARN_M5_CREATOR_TRACK_OWNER_COLLECTIONS[number]
+export const M5_CREATOR_TRACK_EXPORT_FLAGS = {
+  learnM5CreatorTrackDrafts: 'hasM5CreatorTrackRecords',
+  learnM5CreatorTrackEnrollments: 'hasM5CreatorTrackRecords',
+  learnM5CreatorTrackProducts: 'hasM5CreatorTrackRecords',
+  learnM5CreatorTrackEntitlements: 'hasM5CreatorTrackRecords',
+  learnM5CreatorTrackSettlements: 'hasM5CreatorTrackRecords',
+} as const satisfies Record<LearnM5CreatorTrackOwnerCollection, keyof Doc<'users'>>
+export const isLearnM5CreatorTrackCollection = (table: string): table is LearnM5CreatorTrackOwnerCollection => Object.hasOwn(M5_CREATOR_TRACK_EXPORT_FLAGS, table)
+
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   const field = PILOT_EXPORT_FLAGS[collection]
@@ -308,6 +326,11 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnM5CapstoneLocalReceipts: 'metadata',
   learnM5CapstoneAwards: 'metadata',
   learnM5CompetenceLinks: 'metadata',
+  learnM5CreatorTrackDrafts: 'metadata',
+  learnM5CreatorTrackEnrollments: 'metadata',
+  learnM5CreatorTrackProducts: 'metadata',
+  learnM5CreatorTrackEntitlements: 'metadata',
+  learnM5CreatorTrackSettlements: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY
