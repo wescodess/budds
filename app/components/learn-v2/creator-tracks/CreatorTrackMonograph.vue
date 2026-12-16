@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, Compass, GitFork, LoaderCircle, Pencil, Pl
 import type { CanonicalWithdrawalAuthority, CreatorTrackPurchaseEntitlement } from '#shared/learn-m5-creator-tracks'
 import {
   useLearnM5CreatorTracks, type CreatorTrackEnrollEvent, type CreatorTrackForkEvent,
-  type CreatorTrackIdentity, type CreatorTrackMode, type CreatorTrackPublishEvent,
+  type CreatorTrackIdentity, type CreatorTrackLiveSyncState, type CreatorTrackMode, type CreatorTrackPublishEvent,
 } from '~/composables/useLearnM5CreatorTracks'
 import CreatorTrackDirectoryPane from './CreatorTrackDirectoryPane.vue'
 import CreatorTrackDraftPublishPane from './CreatorTrackDraftPublishPane.vue'
@@ -15,7 +15,7 @@ const props = defineProps<{
   publishedRevisions?: readonly unknown[] | null; draft?: unknown
   withdrawalAuthority?: CanonicalWithdrawalAuthority | null; withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string> | null
   enrolledTrackIds?: readonly string[] | null; purchaseEntitlements?: Readonly<Record<string, CreatorTrackPurchaseEntitlement | null | undefined>> | null
-  creatorIdentity?: CreatorTrackIdentity | null; initialMode?: CreatorTrackMode; nowMs?: number
+  creatorIdentity?: CreatorTrackIdentity | null; initialMode?: CreatorTrackMode; nowMs?: number; liveSync?: CreatorTrackLiveSyncState | null
 }>()
 
 const emit = defineEmits<{
@@ -34,7 +34,7 @@ const controller = useLearnM5CreatorTracks({
   publishedRevisions: () => props.publishedRevisions, draft: () => props.draft,
   withdrawalAuthority: () => props.withdrawalAuthority, withdrawnCanonicalUrls: () => props.withdrawnCanonicalUrls,
   enrolledTrackIds: () => props.enrolledTrackIds, purchaseEntitlements: () => props.purchaseEntitlements,
-  creatorIdentity: () => props.creatorIdentity, initialMode: props.initialMode, nowMs: () => props.nowMs,
+  creatorIdentity: () => props.creatorIdentity, initialMode: props.initialMode, nowMs: () => props.nowMs, liveSync: () => props.liveSync,
   onModeChange: mode => emit('mode-change', mode), onEnroll: payload => emit('enroll', payload),
   onFork: payload => emit('fork', payload), onPublish: payload => emit('publish', payload), onReplaceWithdrawn: payload => emit('replace-withdrawn', payload),
 })

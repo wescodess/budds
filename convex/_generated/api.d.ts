@@ -66,6 +66,7 @@ import type * as learnM3StarterTracks from "../learnM3StarterTracks.js";
 import type * as learnM4MultimodalStudio from "../learnM4MultimodalStudio.js";
 import type * as learnM4PhaseFPlanner from "../learnM4PhaseFPlanner.js";
 import type * as learnM5Capstones from "../learnM5Capstones.js";
+import type * as learnM5CreatorTracks from "../learnM5CreatorTracks.js";
 import type * as learnPhaseGDiscoveryAction from "../learnPhaseGDiscoveryAction.js";
 import type * as learnPhaseGEmptyKb from "../learnPhaseGEmptyKb.js";
 import type * as learnPhaseGSearch from "../learnPhaseGSearch.js";
@@ -201,6 +202,7 @@ declare const fullApi: ApiFromModules<{
   learnM4MultimodalStudio: typeof learnM4MultimodalStudio;
   learnM4PhaseFPlanner: typeof learnM4PhaseFPlanner;
   learnM5Capstones: typeof learnM5Capstones;
+  learnM5CreatorTracks: typeof learnM5CreatorTracks;
   learnPhaseGDiscoveryAction: typeof learnPhaseGDiscoveryAction;
   learnPhaseGEmptyKb: typeof learnPhaseGEmptyKb;
   learnPhaseGSearch: typeof learnPhaseGSearch;

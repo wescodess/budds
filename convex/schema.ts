@@ -136,6 +136,7 @@ export default defineSchema({
     hasLearnM4MultimodalRecords: v.optional(v.boolean()),
     hasLearnM4PhaseFRecords: v.optional(v.boolean()),
     hasM5CapstoneRecords: v.optional(v.boolean()),
+    hasM5CreatorTrackRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3830,4 +3831,212 @@ export default defineSchema({
     .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId'])
     .index('by_userId_and_credentialRef', ['userId', 'credentialRef'])
     .index('by_credentialRef', ['credentialRef']),
+
+  // Milestone M5-02B Creator & Community Track Publishing (`budds.track.v1`, strictly additive).
+  // Physically isolated from private folders, personal documents, and Learn Standard #20 assessment tables.
+  learnM5CreatorTrackDrafts: defineTable({
+    userId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    draftId: v.string(),
+    trackId: v.string(),
+    ownerWorkspaceRef: v.string(),
+    privateAuthorNotes: v.union(v.string(), v.null()),
+    basePublishedRevisionNumber: v.union(v.number(), v.null()),
+    manifestJson: v.string(),
+    forkLineageJson: v.union(v.string(), v.null()),
+    parentRevisionDocId: v.optional(v.id('learnM5CreatorTrackRevisions')),
+    directSourceCanonicalUrls: v.array(v.string()),
+    inheritedSourceCanonicalUrls: v.array(v.string()),
+    ancestorTrackIds: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({
+      canonicalUrl: v.string(),
+      pathRightsRevision: v.union(v.number(), v.null()),
+      representationRightsRevision: v.union(v.number(), v.null()),
+    }))),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_draftId', ['userId', 'draftId'])
+    .index('by_userId_and_trackId', ['userId', 'trackId']),
+
+  // Immutable published `budds.track.v1` public revisions. Preserved across account deletion so
+  // other learners' enrollments and descendant forks remain auditable; `authorUserId` is server-only.
+  learnM5CreatorTrackRevisions: defineTable({
+    authorUserId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    schemaVersion: v.literal('budds.track.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    revisionId: v.string(),
+    trackId: v.string(),
+    slug: v.string(),
+    revisionNumber: v.number(),
+    isLatest: v.boolean(),
+    discipline: v.union(
+      v.literal('computer_science'),
+      v.literal('software_engineering'),
+      v.literal('data_and_math'),
+      v.literal('economics'),
+      v.literal('communication_and_reasoning'),
+      v.literal('natural_sciences'),
+      v.literal('humanities_and_design'),
+    ),
+    pricingModel: v.union(v.literal('free'), v.literal('paid')),
+    status: v.union(v.literal('published'), v.literal('suppressed')),
+    suppressedReason: v.union(
+      v.literal('source_withdrawn'),
+      v.literal('rights_hold'),
+      v.literal('moderation_hold'),
+      v.null(),
+    ),
+    canonicalDigest: v.string(),
+    revisionJson: v.string(),
+    parentTrackId: v.union(v.string(), v.null()),
+    parentRevisionId: v.union(v.string(), v.null()),
+    rootTrackId: v.string(),
+    ancestorTrackIds: v.array(v.string()),
+    forkDepth: v.number(),
+    dependencyCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.array(v.object({
+      canonicalUrl: v.string(),
+      pathRightsRevision: v.union(v.number(), v.null()),
+      representationRightsRevision: v.union(v.number(), v.null()),
+    })),
+    publishedAtMs: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_revisionId', ['revisionId'])
+    .index('by_trackId_and_revisionNumber', ['trackId', 'revisionNumber'])
+    .index('by_isLatest_and_publishedAtMs', ['isLatest', 'publishedAtMs'])
+    .index('by_isLatest_and_discipline_and_publishedAtMs', ['isLatest', 'discipline', 'publishedAtMs'])
+    .index('by_rootTrackId', ['rootTrackId'])
+    .index('by_parentTrackId', ['parentTrackId'])
+    .index('by_authorUserId', ['authorUserId']),
+
+  // Independently authorized Learn Standard #20 assessment packages (strictly owner/authorized-only,
+  // physically excluded from public `budds.track.v1` JSON, learner forks, and personal data exports).
+  learnM5CreatorTrackAssessments: defineTable({
+    userId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    assessmentPackageId: v.string(),
+    trackId: v.string(),
+    revisionNumber: v.number(),
+    status: v.union(v.literal('draft'), v.literal('authorized'), v.literal('revoked')),
+    heldOutItemCount: v.number(),
+    heldOutPromptsJson: v.string(),
+    rubricCommitHash: v.string(),
+    authorizedAtMs: v.union(v.number(), v.null()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_trackId', ['userId', 'trackId'])
+    .index('by_userId_and_assessmentPackageId', ['userId', 'assessmentPackageId'])
+    .index('by_trackId', ['trackId']),
+
+  // Owner-scoped learner track enrollments pinned to an immutable published revision.
+  learnM5CreatorTrackEnrollments: defineTable({
+    userId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    enrollmentId: v.string(),
+    trackId: v.string(),
+    revisionId: v.string(),
+    revisionDocId: v.id('learnM5CreatorTrackRevisions'),
+    revisionNumber: v.number(),
+    pricingModel: v.union(v.literal('free'), v.literal('paid')),
+    entitlementId: v.union(v.string(), v.null()),
+    status: v.union(v.literal('active'), v.literal('paused_withdrawn'), v.literal('unenrolled')),
+    enrolledAtMs: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_trackId', ['userId', 'trackId'])
+    .index('by_userId_and_status', ['userId', 'status']),
+
+  // Separate creator commerce product records (never required for free public tracks).
+  learnM5CreatorTrackProducts: defineTable({
+    userId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    productId: v.string(),
+    trackId: v.string(),
+    currency: v.literal('USD'),
+    priceCents: v.number(),
+    status: v.union(v.literal('active'), v.literal('paused'), v.literal('archived')),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_trackId', ['trackId'])
+    .index('by_productId', ['productId']),
+
+  // Separate buyer purchase entitlement records with deterministic idempotency keys & strict transitions.
+  learnM5CreatorTrackEntitlements: defineTable({
+    userId: v.string(),
+    creatorUserId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    entitlementId: v.string(),
+    productId: v.string(),
+    trackId: v.string(),
+    idempotencyKey: v.string(),
+    serverConfirmed: v.boolean(),
+    status: v.union(
+      v.literal('active'),
+      v.literal('pending'),
+      v.literal('refunded'),
+      v.literal('revoked'),
+      v.literal('disputed'),
+      v.literal('cancelled'),
+    ),
+    priceCents: v.number(),
+    currency: v.literal('USD'),
+    confirmedAtMs: v.number(),
+    refundedAtMs: v.union(v.number(), v.null()),
+    expiresAtMs: v.union(v.number(), v.null()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_trackId', ['userId', 'trackId'])
+    .index('by_userId_and_entitlementId', ['userId', 'entitlementId'])
+    .index('by_idempotencyKey', ['idempotencyKey'])
+    .index('by_entitlementId', ['entitlementId']),
+
+  // Separate creator settlement ledger entries tied deterministically to entitlement events.
+  learnM5CreatorTrackSettlements: defineTable({
+    userId: v.string(),
+    storageVersion: v.literal('learn-v2.m5-creator-tracks-storage.v1'),
+    policyVersion: v.literal('learn-v2.m5-creator-tracks.v1'),
+    settlementId: v.string(),
+    entitlementId: v.string(),
+    productId: v.string(),
+    trackId: v.string(),
+    idempotencyKey: v.string(),
+    entryKind: v.union(
+      v.literal('sale_credit'),
+      v.literal('refund_debit'),
+      v.literal('revocation_debit'),
+      v.literal('payout_hold'),
+    ),
+    grossCents: v.number(),
+    platformFeeCents: v.number(),
+    creatorNetCents: v.number(),
+    currency: v.literal('USD'),
+    status: v.union(v.literal('pending'), v.literal('settled'), v.literal('reversed')),
+    recordedAtMs: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_trackId', ['userId', 'trackId'])
+    .index('by_entitlementId', ['entitlementId'])
+    .index('by_idempotencyKey', ['idempotencyKey']),
 })

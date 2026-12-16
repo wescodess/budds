@@ -445,6 +445,22 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM5CreatorTracks.getCreatorTrackStudioState",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM5CreatorTracks.getOwnerTrackAssessmentPackage",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM5CreatorTracks.getPublishedCreatorTrack",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM5CreatorTracks.listPublishedCreatorTracks",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnPhaseGEmptyKb.getFolderlessVoidWorkspace",
     "handling": "summary_or_own_work"
   },
