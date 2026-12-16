@@ -1398,6 +1398,38 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       seatId: 'seat-replacement-02',
       seatReassignedFrom: 'seat-fixture-01',
     })
+
+    // update_role attaching a first seat to a seatless active membership enforces seat limit and is NOT an idempotent no-op
+    expect(evaluateScimProvision({
+      ...baseProv,
+      idempotencyKey: 'op-05b',
+      transitionType: 'update_role',
+      existingMembership: makeMembership({ seatId: null }),
+      allocatedSeat: makeSeat({ seatId: 'seat-first-01', status: 'unassigned', assignedTokenIdentifier: null, expiresAtMs: null }),
+      existingSsoBindings: [makeSsoBinding()],
+      activeOrgSeatCount: 25,
+      orgSeatLimit: 25,
+    })).toEqual({ ok: false, reasonCode: 'seat_limit_exceeded' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      idempotencyKey: 'op-05c',
+      transitionType: 'update_role',
+      existingMembership: makeMembership({ seatId: null }),
+      allocatedSeat: makeSeat({ seatId: 'seat-first-01', status: 'unassigned', assignedTokenIdentifier: null, expiresAtMs: null }),
+      existingSsoBindings: [makeSsoBinding()],
+      activeOrgSeatCount: 10,
+      orgSeatLimit: 25,
+    })).toEqual({
+      ok: true,
+      idempotencyKey: 'op-05c',
+      orgId: 'org-fixture-01',
+      idempotentNoOp: false,
+      nextMembershipStatus: 'active',
+      nextRole: 'org_learner',
+      seatId: 'seat-first-01',
+      seatReassignedFrom: null,
+    })
     if (!reassignedProv.ok) throw new Error('expected ok')
     expect(evaluateOrgTenantAccess({
       authenticatedTokenIdentifier: 'issuer.example|learner-01',

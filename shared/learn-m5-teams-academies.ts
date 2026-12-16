@@ -837,8 +837,9 @@ export function evaluateScimProvision(rawInput: unknown): ScimProvisionDecision 
   if (transitionType === 'update_role') {
     if (existingMembership === null || existingMembership.status !== 'active') return fail('membership_missing_for_update')
     const resolvedSeatId = allocatedSeat?.seatId ?? existingMembership.seatId
+    if (existingMembership.seatId === null && resolvedSeatId !== null && activeOrgSeatCount >= orgSeatLimit) return fail('seat_limit_exceeded')
     const reassignedFrom = existingMembership.seatId !== null && resolvedSeatId !== null && resolvedSeatId !== existingMembership.seatId ? existingMembership.seatId : null
-    return succeed(existingMembership.role === targetRole && reassignedFrom === null, 'active', targetRole, resolvedSeatId, reassignedFrom)
+    return succeed(existingMembership.role === targetRole && resolvedSeatId === existingMembership.seatId, 'active', targetRole, resolvedSeatId, reassignedFrom)
   }
   const activeExistingSeatId = existingMembership !== null && existingMembership.status === 'active' ? existingMembership.seatId : null
   const resolvedSeatId = allocatedSeat?.seatId ?? activeExistingSeatId
