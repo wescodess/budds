@@ -14,7 +14,12 @@ import { adaptiveDraftSummary, adaptiveIntent, adaptiveThreadSummary, blueprintS
 import { adaptiveOverrideOptionValidator } from '../shared/learn-adaptive-controls'
 import { needFirstDraftArgsValidator, type NeedFirstDraftInput } from '../shared/learn-adaptive-draft'
 import { createBlueprintDraftInTx, createLearningVoidInTx, forkBlueprintDraftInTx, transitionBlueprintRevisionInTx, transitionLearningVoidInTx, updateLearningVoidDraftInTx } from './learnV2Lifecycle'
-import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator } from './lib/learnV2JourneyValidators'
+import {
+  journeyCalibrationStateValidator,
+  journeyHubValidator,
+  journeySessionCandidateValidator,
+  journeyValidator,
+} from './lib/learnV2JourneyValidators'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { upgradeLegacyCourseInTx } from './learnV2Upgrade'
 import { createThreadDraftInTx, projectAdaptiveThreadDraft } from './learnAdaptiveDrafts'
@@ -2821,6 +2826,33 @@ export const getMission = query({
       return value
     }, null)
     return mission ? { status: 'available' as const, contract, mission } : unavailableResult
+  },
+})
+
+export const getCalibrationState = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    learningVoidId: v.union(v.id('learningVoids'), v.string(), v.null()),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, calibrationState: journeyCalibrationStateValidator }),
+  ),
+  handler: async (ctx, { contract, learningVoidId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await learnV2Root(ctx)
+    if (!access) return unavailableResult
+    const [{ readJourneyCalibrationState, treatmentJourneyCohort }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnV2Journey'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const calibrationState = await readJourneyCalibrationState(
+      ctx,
+      learningVoidId,
+      treatmentJourneyCohort(createVersionedTeachingTxGuard(contract)),
+      { admissionEndpointName: 'learnV2Teaching.getCalibrationState', denyAsNull: true },
+    )
+    return calibrationState ? { status: 'available' as const, contract, calibrationState } : unavailableResult
   },
 })
 

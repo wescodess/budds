@@ -31,6 +31,72 @@ export const journeyValidator = v.object({
 export const journeyHubValidator = v.object({ status: v.optional(v.literal('unavailable')), items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
     revision: v.number(), folderId: v.id('folders'), blueprintRevisionId: v.union(v.id('learnBlueprintRevisions'), v.null()), nextAction: nextActionValidator, nextScheduledAt: v.union(v.number(), v.null()) })) })
 
+export const journeyCalibrationObjectiveValidator = v.object({
+  _id: v.id('learnObjectives'),
+  order: v.number(),
+  title: v.string(),
+  capability: v.string(),
+  coverage: v.optional(disclosureLiterals(['strong', 'partial', 'gap'])),
+  calibratable: v.boolean(),
+})
+
+export const journeyCalibrationAttemptValidator = v.object({
+  _id: attemptSummary.fields._id,
+  objectiveId: attemptSummary.fields.objectiveId,
+  kind: attemptSummary.fields.kind,
+  attemptedAt: attemptSummary.fields.attemptedAt,
+  serverScorePercent: attemptSummary.fields.serverScorePercent,
+  confidence: attemptSummary.fields.confidence,
+  bodyAvailability: attemptSummary.fields.bodyAvailability,
+  bodyUnavailableReason: attemptSummary.fields.bodyUnavailableReason,
+  masteryStateBefore: attemptSummary.fields.masteryStateBefore,
+  masteryStateAfter: attemptSummary.fields.masteryStateAfter,
+})
+
+export const journeyCalibrationPlanPreviewValidator = v.object({
+  _id: v.id('studyPlanRevisions'),
+  status: v.literal('draft'),
+  revision: v.number(),
+  recordRevision: v.number(),
+  feasibility: v.optional(v.union(v.literal('pending'), v.literal('feasible'), v.literal('infeasible'))),
+  reasonCodes: v.array(v.string()),
+  scheduleInput: v.optional(v.object({
+    version: v.literal('learn-v2.schedule-input.v1'),
+    timezone: v.string(),
+    startLocalDate: v.string(),
+    targetLocalDate: v.union(v.string(), v.null()),
+    sessionMinutes: v.number(),
+    availability: v.array(v.object({
+      weekday: v.number(),
+      start: v.string(),
+      end: v.string(),
+    })),
+    blackoutDates: v.array(v.string()),
+    reviewIntervalsDays: v.array(v.number()),
+    minRestMinutes: v.number(),
+  })),
+})
+
+export const journeyCalibrationStateValidator = v.object({
+  learningVoid: v.object({
+    _id: v.id('learningVoids'),
+    status: voidSummary.fields.status,
+    revision: v.number(),
+  }),
+  currentBlueprint: v.object({
+    _id: v.id('learnBlueprintRevisions'),
+    status: blueprintSummary.fields.status,
+    revision: v.number(),
+    recordRevision: v.number(),
+  }),
+  objectives: v.array(journeyCalibrationObjectiveValidator),
+  calibration: v.object({
+    attempts: v.array(journeyCalibrationAttemptValidator),
+    completed: v.boolean(),
+  }),
+  planPreview: v.optional(v.union(journeyCalibrationPlanPreviewValidator, v.null())),
+})
+
 export const journeySessionCandidateValidator = v.object({ status: sessionSummary.fields.status, studySessionId: v.id('studySessions'), sessionRevision: v.number(),
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
     assessmentPurpose: v.optional(v.union(

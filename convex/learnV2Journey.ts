@@ -7,16 +7,18 @@ import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { isStoredDedicatedLearnCheck, readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { mutation, pilotInternalMutation, query } from './lib/pilotSpaceFunctions'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
-import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { hasOpenLearnHelp, inspectLearnHelpForOwner } from './lib/learnV2HelpAdmission'
+import { resolveOpenCheckDestinationForOwner } from './lib/learnV2OpenCheckDestination'
 import type { Doc, Id } from './_generated/dataModel'
 import { observedTodayAdmission, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
-import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
+import { privacyDigest, retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import {
   hasStoredPublicSourceProvenance,
@@ -55,7 +57,14 @@ import { isPhaseEDelayedTestOnlySession } from './lib/learnV2PhaseEDelayedCheck'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
-import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator, type nextActionValidator } from './lib/learnV2JourneyValidators'
+import {
+  journeyCalibrationAttemptValidator,
+  journeyCalibrationStateValidator,
+  journeyHubValidator,
+  journeySessionCandidateValidator,
+  journeyValidator,
+  type nextActionValidator,
+} from './lib/learnV2JourneyValidators'
 
 const MAX_VOIDS = 32
 const MAX_SOURCES = 64
@@ -453,6 +462,373 @@ export const getCurrentMission = query({ ...getCurrentMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getCurrentMissionTeaching.query.handler(ctx, args), null) })
 export const deliverCurrentMissionWithinBudget = pilotInternalMutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.internal })
 export const getCurrentMissionDelivery = mutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.public })
+
+async function sourceCanCalibrate(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  learningVoid: VoidRow,
+  blueprint: BlueprintRow,
+  sourceSnapshotId: Id<'learnSourceSnapshots'>,
+  cohort: JourneyTeachingCohort,
+  cache: Map<string, boolean>,
+): Promise<boolean> {
+  const key = String(sourceSnapshotId)
+  const cached = cache.get(key)
+  if (cached !== undefined) return cached
+
+  const compute = async (): Promise<boolean> => {
+    const source = await ctx.db.get(sourceSnapshotId)
+    if (
+      !source
+      || source.userId !== userId
+      || source.learningVoidId !== learningVoid._id
+      || source.blueprintRevisionId !== blueprint._id
+      || (cohort.teachingGuard && hasStoredPilotScope(source))
+      || (source.effectiveStatus ?? source.status) !== 'user_accepted'
+      || source.status !== 'user_accepted'
+      || source.evidencePurgedAt !== undefined
+      || source.rightsStatus === 'prohibited'
+      || source.publicRightsKey === 'denied'
+      || source.conflictStatus !== 'clear'
+    ) {
+      return false
+    }
+    const identity = await ctx.db.get(source.sourceIdentityId)
+    if (
+      !identity
+      || identity.userId !== userId
+      || identity.learningVoidId !== learningVoid._id
+      || identity.tombstonedAt !== undefined
+    ) {
+      return false
+    }
+    if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid })) {
+      return false
+    }
+    if (!await sourceBodyAvailable(ctx, userId, source._id)) {
+      return false
+    }
+    const excerpt = await ctx.db.query('learnSourceExcerpts')
+      .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+        q.eq('userId', userId).eq('sourceSnapshotId', source._id).eq('evidencePurgedAt', undefined))
+      .first()
+    if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined || excerpt.rightsStatus === 'prohibited') {
+      return false
+    }
+    if (source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())) {
+      return true
+    }
+    return identity.origin === 'folder_document'
+      && Boolean(identity.folderDocumentId)
+      && typeof source.contentHash === 'string'
+      && typeof source.sourceRevision === 'string'
+  }
+
+  const result = await compute()
+  cache.set(key, result)
+  return result
+}
+
+async function objectiveCanCalibrate(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  learningVoid: VoidRow,
+  blueprint: BlueprintRow,
+  objective: Doc<'learnObjectives'>,
+  cohort: JourneyTeachingCohort,
+  cache: Map<string, boolean>,
+): Promise<boolean> {
+  if (objective.coverage === 'gap') return false
+  const links = await ctx.db.query('learnObjectiveSources')
+    .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id))
+    .take(MAX_SOURCES + 1)
+  if (links.length > MAX_SOURCES) throw new Error('Learn V2 objective evidence exceeds its bounded contract')
+  if (links.length > 8) return false
+  for (const link of links) {
+    if (link.coverage === 'gap') continue
+    if (await sourceCanCalibrate(ctx, userId, learningVoid, blueprint, link.sourceSnapshotId, cohort, cache)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Authorized, content-redacted calibration projection. Exposes ONLY safe
+ * revision pins, objective calibration readiness booleans, and attempt
+ * summaries (zero source excerpts, titles, locators, domains, withdrawn source
+ * metadata, rubrics, or answer keys) so calibration can continue on surviving
+ * supported objectives after a partial source withdrawal denies `getMission`.
+ */
+function projectSafeCalibrationScheduleInput(raw: string | undefined) {
+  if (!raw) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  }
+  catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  if (
+    typeof record.timezone !== 'string' || !record.timezone.trim()
+    || typeof record.startLocalDate !== 'string' || !record.startLocalDate.trim()
+    || (record.targetLocalDate !== null && record.targetLocalDate !== undefined && typeof record.targetLocalDate !== 'string')
+    || typeof record.sessionMinutes !== 'number' || !Number.isFinite(record.sessionMinutes)
+    || !Array.isArray(record.availability)
+  ) {
+    return undefined
+  }
+  const availability = record.availability.flatMap((slot) => {
+    if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return []
+    const row = slot as Record<string, unknown>
+    if (
+      typeof row.weekday !== 'number' || !Number.isInteger(row.weekday)
+      || typeof row.start !== 'string' || typeof row.end !== 'string'
+    ) {
+      return []
+    }
+    return [{ weekday: row.weekday, start: row.start, end: row.end }]
+  })
+  const blackoutDates = Array.isArray(record.blackoutDates)
+    ? record.blackoutDates.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  const reviewIntervalsDays = Array.isArray(record.reviewIntervalsDays)
+    ? record.reviewIntervalsDays.filter((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
+    : [1, 3]
+  const minRestMinutes = typeof record.minRestMinutes === 'number' && Number.isFinite(record.minRestMinutes)
+    ? record.minRestMinutes
+    : 720
+  return {
+    version: 'learn-v2.schedule-input.v1' as const,
+    timezone: record.timezone,
+    startLocalDate: record.startLocalDate,
+    targetLocalDate: typeof record.targetLocalDate === 'string' ? record.targetLocalDate : null,
+    sessionMinutes: record.sessionMinutes,
+    availability,
+    blackoutDates,
+    reviewIntervalsDays,
+    minRestMinutes,
+  }
+}
+
+function projectSafeCalibrationPlanReasonCodes(raw: string | undefined): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as { reasonCodes?: unknown }
+    return Array.isArray(parsed?.reasonCodes)
+      ? parsed.reasonCodes.filter((code): code is string => typeof code === 'string')
+      : []
+  }
+  catch {
+    return []
+  }
+}
+
+async function readCalibrationPlanPreview(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  voidRow: VoidRow,
+  blueprint: BlueprintRow,
+  cohort: JourneyTeachingCohort,
+) {
+  if (voidRow.status !== 'plan_review') return null
+  const roots = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', voidRow._id))
+    .take(2)
+  if (roots.length !== 1) return null
+  const root = roots[0]!
+  if (!cohort.allows([voidRow.teachingExecutionRef, root.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(root))) {
+    return null
+  }
+  const latest = await ctx.db.query('studyPlanRevisions')
+    .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', root._id))
+    .order('desc')
+    .first()
+  if (
+    !latest
+    || latest.userId !== userId
+    || latest.learningVoidId !== voidRow._id
+    || latest.status !== 'draft'
+    || typeof latest.recordRevision !== 'number'
+    || latest.blueprintRevisionId !== blueprint._id
+    || latest.blueprintRecordRevision !== blueprint.recordRevision
+    || !cohort.allows([voidRow.teachingExecutionRef, latest.teachingExecutionRef])
+    || (cohort.teachingGuard && hasStoredPilotScope(latest))
+  ) {
+    return null
+  }
+  const scheduleInput = projectSafeCalibrationScheduleInput(latest.inputSnapshot)
+  return {
+    _id: latest._id,
+    status: 'draft' as const,
+    revision: latest.revision,
+    recordRevision: latest.recordRevision,
+    ...(latest.feasibility ? { feasibility: latest.feasibility } : {}),
+    reasonCodes: projectSafeCalibrationPlanReasonCodes(latest.resultSnapshot),
+    ...(scheduleInput ? { scheduleInput } : {}),
+  }
+}
+
+export async function readJourneyCalibrationState(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  id: Id<'learningVoids'> | string | null,
+  cohort: JourneyTeachingCohort,
+  options?: {
+    admissionEndpointName?: string
+    denyAsNull?: boolean
+  },
+): Promise<Infer<typeof journeyCalibrationStateValidator> | null> {
+  return await withLearnReadBudget(ctx, async scoped => {
+    const userId = await requireLearnV2QueryAccess(scoped)
+    const target = typeof id === 'string' ? scoped.db.normalizeId('learningVoids', id) : null
+    if (!target) return null
+    if (isPhaseDTeachingRuntimeActive()) {
+      const owner = await scoped.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+    }
+    const privacyCtx = responsePrivacyReadContext(scoped, userId)
+    try {
+      let owned: Awaited<ReturnType<typeof ownedVoid>>
+      try {
+        owned = await ownedVoid(privacyCtx, userId, target, LEARN_MEASUREMENT_CAPABILITIES.responses, cohort)
+      }
+      catch (error) {
+        if (error instanceof LearnTeachingScopeError) return null
+        throw error
+      }
+      if (!owned || owned.row.status === 'archived') return null
+
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && await hasOpenLearnHelp(privacyCtx, userId)) {
+        const endpointName = options?.admissionEndpointName ?? 'learnV2Journey.getCalibrationState'
+        const admission = await inspectLearnHelpForOwner(
+          privacyCtx,
+          userId,
+          {
+            version: LEARN_HELP_ADMISSION_VERSION,
+            kind: 'replay',
+            scope: {
+              references: [
+                { kind: 'learning_void', id: owned.row._id },
+                { kind: 'folder', id: owned.folder._id },
+              ],
+            },
+            ordinaryOnly: true,
+            idempotencyKey: await helpAdmissionKey(
+              `${endpointName}:${await privacyDigest({ learningVoidId: owned.row._id })}`,
+              'query_read_admission',
+            ),
+          },
+          null,
+          cohort.teachingGuard,
+        )
+        if (admission.status !== 'ordinary') {
+          if (options?.denyAsNull) return null
+          const denied = admission.status === 'denied'
+            ? admission
+            : { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }
+          const checkDestination = denied.reasonCode === 'test_open'
+            ? await resolveOpenCheckDestinationForOwner(privacyCtx, userId)
+            : null
+          throw new ConvexError({
+            admission: denied,
+            ...(checkDestination ? { checkDestination } : {}),
+          })
+        }
+      }
+
+      let blueprint: BlueprintRow | null
+      try {
+        blueprint = await currentBlueprint(privacyCtx, userId, owned.row)
+      }
+      catch (error) {
+        if (error instanceof LearnBlueprintAuthorityError || error instanceof LearnTeachingScopeError) return null
+        if (error instanceof Error && error.message === 'Active Blueprint pointer is unavailable') return null
+        throw error
+      }
+      if (
+        !blueprint
+        || !cohort.allows([owned.row.teachingExecutionRef, blueprint.teachingExecutionRef])
+        || (cohort.teachingGuard && hasStoredPilotScope(blueprint))
+      ) {
+        return null
+      }
+
+      const objectives = await privacyCtx.db.query('learnObjectives')
+        .withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id))
+        .take(MAX_OBJECTIVES + 1)
+      if (objectives.length > MAX_OBJECTIVES) throw new Error('Learn V2 map exceeds its bounded contract')
+
+      const sourceSupportCache = new Map<string, boolean>()
+      const projectedObjectives: Infer<typeof journeyCalibrationStateValidator>['objectives'] = []
+      for (const objective of objectives) {
+        const projected = projectObjective(objective, blueprint.recordRevision)
+        const calibratable = await objectiveCanCalibrate(privacyCtx, userId, owned.row, blueprint, objective, cohort, sourceSupportCache)
+        projectedObjectives.push({
+          _id: projected._id,
+          order: projected.order,
+          title: projected.title,
+          capability: projected.capability,
+          ...(projected.coverage !== undefined ? { coverage: projected.coverage } : {}),
+          calibratable,
+        })
+      }
+
+      const rawAttempts = await privacyCtx.db.query('masteryAttempts')
+        .withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
+          q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration'))
+        .take(MAX_ATTEMPTS_PER_OBJECTIVE + 1)
+      if (rawAttempts.length > MAX_ATTEMPTS_PER_OBJECTIVE) throw new Error('Learn V2 calibration attempts exceed their bounded contract')
+      const calibrationAttempts = rawAttempts.filter(row =>
+        cohort.allows([owned.row.teachingExecutionRef, row.teachingExecutionRef])
+        && (!cohort.teachingGuard || !hasStoredPilotScope(row)),
+      )
+      const readAttempt = async (row: Doc<'masteryAttempts'>) => {
+        const safe = await privacyRead(
+          privacyCtx,
+          userId,
+          ['journey-calibration-attempt', row._id],
+          projectUnavailableAttempt(row),
+          attemptCtx => projectAttempt(attemptCtx, row, true, cohort.teachingGuard),
+        )
+        return projectFields(journeyCalibrationAttemptValidator.fields, safe)
+      }
+      const projectedAttempts = await Promise.all(calibrationAttempts.map(readAttempt))
+      const planPreview = await readCalibrationPlanPreview(privacyCtx, userId, owned.row, blueprint, cohort)
+
+      return {
+        learningVoid: {
+          _id: owned.row._id,
+          status: owned.row.status,
+          revision: owned.row.revision,
+        },
+        currentBlueprint: {
+          _id: blueprint._id,
+          status: blueprint.status,
+          revision: blueprint.revision,
+          recordRevision: blueprint.recordRevision,
+        },
+        objectives: projectedObjectives,
+        calibration: {
+          attempts: projectedAttempts,
+          completed: owned.row.status !== 'calibration' && calibrationAttempts.length >= 3,
+        },
+        ...(planPreview ? { planPreview } : {}),
+      }
+    }
+    catch (error) {
+      if (isLearnReadIncomplete(error)) return null
+      throw error
+    }
+  }, null)
+}
+
+export const getCalibrationState = query({
+  args: { learningVoidId: v.union(v.id('learningVoids'), v.string(), v.null()) },
+  returns: v.union(journeyCalibrationStateValidator, v.null()),
+  handler: async (ctx, args) => await readJourneyCalibrationState(ctx, args.learningVoidId, LEGACY_JOURNEY_COHORT),
+})
 
 /** A bounded, owner-scoped session handoff. Routes use this instead of
  * reconstructing authoritative revisions from content fragments. */

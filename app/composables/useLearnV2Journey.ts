@@ -90,7 +90,10 @@ function missionSnapshot(row: any): LearnMissionSnapshot {
   return { id: String(row.learningVoid?._id ?? row._id), title: row.learningVoid?.title ?? row.title ?? 'Learning plan', folderName: row.folder?.name ?? 'Folder', lifecycle: mapStatus(row.learningVoid?.status ?? row.status ?? 'draft'), nextAction: nextAction(row), mastery: { retained: states.filter((state: string) => state === 'retained').length, independent: states.filter((state: string) => state === 'independent').length, learning: states.filter((state: string) => ['learning', 'guided', 'provisionally_known'].includes(state)).length, needsReview: states.filter((state: string) => state === 'needs_review').length, total: Math.max(states.length, row.map?.objectives?.length ?? 0) }, upcomingLabel: row.plan?.sessions?.[0] ? `Next: ${dateTime(row.plan.sessions[0].scheduledStartAt)}` : undefined }
 }
 
-export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | undefined>) {
+export function useLearnV2Journey(
+  learningVoidId?: MaybeRef<string | null | undefined>,
+  options?: { calibrationProjection?: boolean },
+) {
   const { allowed, checkingAccess, treatmentContract } = useLearnV2Access()
   // Treatment accounts route to versioned `learnV2Teaching.*` registrations; ordinary
   // accounts (no contract) keep the exact ordinary queries and commands below.
@@ -126,6 +129,44 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
     }),
     failure: computed(() => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).failure.value),
     refresh: () => (treatment.value ? treatmentMissionQuery : ordinaryMissionQuery).refresh(),
+  }
+  const ordinaryCalibrationEnabled = computed(() =>
+    Boolean(options?.calibrationProjection)
+    && ordinaryAllowed.value
+    && !isInvalidLearnDeepLinkParam(id.value)
+    && ordinaryMissionQuery.failure.value?.reason === 'unavailable',
+  )
+  const ordinaryCalibrationQuery = import.meta.client
+    ? useTeachingQuery(api.learnV2Journey.getCalibrationState, missionArgs as never, { enabled: ordinaryCalibrationEnabled, deepLinkRecovery: true })
+    : { data: ref<any>(null), pending: ref(false), error: ref<Error | null>(null), failure: computed(() => null), refresh: async () => {} }
+  const treatmentCalibrationEnabled = computed(() =>
+    Boolean(options?.calibrationProjection)
+    && treatmentAllowed.value
+    && !isInvalidLearnDeepLinkParam(id.value)
+    && (
+      treatmentMissionQuery.failure.value?.reason === 'unavailable'
+      || (treatmentMissionQuery.data.value as { status?: unknown } | null | undefined)?.status === 'unavailable'
+    ),
+  )
+  const treatmentCalibrationQuery = import.meta.client
+    ? useTeachingQuery(api.learnV2Teaching.getCalibrationState, treatmentMissionArgs as never, { enabled: treatmentCalibrationEnabled, deepLinkRecovery: true })
+    : { data: ref<any>(null), pending: ref(false), error: ref<Error | null>(null), failure: computed(() => null), refresh: async () => {} }
+  const calibrationFallbackActive = computed(() => Boolean(treatment.value ? treatmentCalibrationEnabled.value : ordinaryCalibrationEnabled.value))
+  const calibrationQuery = {
+    data: computed(() => {
+      if (!allowed.value || !calibrationFallbackActive.value) return null
+      return treatment.value
+        ? teachingQueryPayload<any>(treatmentCalibrationQuery.data.value, 'calibrationState')
+        : ordinaryCalibrationQuery.data.value
+    }),
+    pending: computed(() => calibrationFallbackActive.value && Boolean((treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery).pending.value)),
+    error: computed<Error | null>(() => {
+      if (!calibrationFallbackActive.value) return null
+      const source = treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery
+      return ('error' in source ? source.error.value : null) ?? null
+    }),
+    failure: computed(() => calibrationFallbackActive.value ? (treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery).failure.value : null),
+    refresh: () => (treatment.value ? treatmentCalibrationQuery : ordinaryCalibrationQuery).refresh(),
   }
   const sourceReviewArgs = ref<{ blueprintRevisionId: string | null; paginationOpts: { cursor: null; numItems: number } }>({ blueprintRevisionId: null, paginationOpts: { cursor: null, numItems: 64 } })
   function teachingCommand(ordinary: { mutate: (args: any) => Promise<any> }, versioned: { mutate: (args: any) => Promise<any> }, payloadKey: string) {
@@ -178,11 +219,18 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
   const missionPending = computed(() => Boolean(missionQuery.pending.value))
   const missionError = computed<Error | null>(() => ('error' in missionQuery ? missionQuery.error.value : null) ?? null)
   const missionIdValidationError = computed(() => isConvexIdValidationError(missionError.value))
+  const calibrationState = computed(() => calibrationQuery.data.value ?? null)
+  const calibrationStatePending = computed(() => calibrationQuery.pending.value)
+  const calibrationStateError = computed(() => calibrationQuery.error.value)
+  const calibrationStateFailure = computed(() => calibrationQuery.failure.value)
   watch(mission, value => { sourceReviewArgs.value = { blueprintRevisionId: value?.currentBlueprint?._id ?? null, paginationOpts: { cursor: null, numItems: 64 } } }, { flush: 'sync' })
   const sourceReviewQuery = import.meta.client ? useTeachingQuery(api.learnV2Sources.listSourceReview, sourceReviewArgs as never, { enabled: computed(() => allowed.value && !!sourceReviewArgs.value.blueprintRevisionId) }) : { data: ref<any>(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
   const readFailure = computed(() => (missionIdValidationError.value ? null : missionQuery.failure.value) ?? sourceReviewQuery.failure.value ?? null)
   async function retryRead() {
     const refreshes: Promise<unknown>[] = []
+    if (calibrationFallbackActive.value && (calibrationQuery.failure.value || calibrationQuery.error.value)) {
+      refreshes.push(Promise.resolve(calibrationQuery.refresh()))
+    }
     if (missionQuery.failure.value || (missionError.value && !missionIdValidationError.value)) {
       refreshes.push(Promise.resolve(missionQuery.refresh()))
     }
@@ -282,30 +330,46 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
   async function addUrlSource(url: string, title?: string) { const row = mission.value; if (!row?.currentBlueprint || !url.trim()) return; return await run(async () => { const registered: any = await registerCandidate.mutate({ learningVoidId: row.learningVoid._id, blueprintRevisionId: row.currentBlueprint._id, url: url.trim(), title: title?.trim() || undefined, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, idempotencyKey: key('add-url-source') }); const result: any = await fetchAndPrepare.mutate({ sourceSnapshotId: registered.sourceSnapshotId, expectedRevision: registered.recordRevision, idempotencyKey: key('fetch-url-source') }); if (result?.ok === false) throw new Error(retryableSourceMessage(result.reason)); return result }) }
   async function researchPublicSources(query: string) { const row = mission.value; if (!row?.currentBlueprint || !query.trim()) return; if (!canResearch.value) throw new Error('Web research is disabled by this source policy'); researching.value = true; try { return await run(async () => { const result: any = await searchPublicWeb.mutate({ learningVoidId: row.learningVoid._id, blueprintRevisionId: row.currentBlueprint._id, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, query: query.trim(), idempotencyKey: key('research') }); researchResults.value = (result?.ok === true && Array.isArray(result.results) ? result.results : []).flatMap((item: any) => { try { const url = new URL(item?.url); if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return []; url.hash = ''; return [{ title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 280) : url.hostname, url: url.toString(), snippet: typeof item.snippet === 'string' ? item.snippet.slice(0, 600) : undefined }] } catch { return [] } }); return result }) } finally { researching.value = false } }
   async function acceptLearningMap() { const row = mission.value; if (!row?.currentBlueprint) return; return await run(() => acceptMap.mutate({ blueprintRevisionId: row.currentBlueprint._id, expectedRecordRevision: row.currentBlueprint.recordRevision, expectedVoidRevision: row.learningVoid.revision, idempotencyKey: key('accept-map') })) }
-  async function submitCalibrationAttempt(objectiveId: string, response: string, confidence: number) { const row = mission.value; if (!row?.currentBlueprint) return; return await run(() => submitCalibration.mutate({ blueprintRevisionId: row.currentBlueprint._id, objectiveId: objectiveId as never, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, expectedVoidRevision: row.learningVoid.revision, response, confidence, idempotencyKey: key('calibration') })) }
-  async function completeCalibration() { const row = mission.value; if (!row?.currentBlueprint) return; return await run(() => completeCalibrationMutation.mutate({ blueprintRevisionId: row.currentBlueprint._id, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, expectedVoidRevision: row.learningVoid.revision, idempotencyKey: key('complete-calibration') })) }
+  function calibrationTarget() { return mission.value ?? calibrationState.value }
+  async function submitCalibrationAttempt(objectiveId: string, response: string, confidence: number) { const row = calibrationTarget(); if (!row?.currentBlueprint) return; return await run(() => submitCalibration.mutate({ blueprintRevisionId: row.currentBlueprint._id, objectiveId: objectiveId as never, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, expectedVoidRevision: row.learningVoid.revision, response, confidence, idempotencyKey: key('calibration') })) }
+  async function completeCalibration() { const row = calibrationTarget(); if (!row?.currentBlueprint) return; return await run(() => completeCalibrationMutation.mutate({ blueprintRevisionId: row.currentBlueprint._id, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, expectedVoidRevision: row.learningVoid.revision, idempotencyKey: key('complete-calibration') })) }
   function defaultSchedule(): LearnScheduleInput { const now = new Date(); const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; return { version: 'learn-v2.schedule-input.v1', timezone, startLocalDate: now.toLocaleDateString('en-CA'), targetLocalDate: mission.value?.currentBlueprint?.targetLocalDate ?? null, sessionMinutes: mission.value?.currentBlueprint?.sessionMinutes ?? 25, availability: [{ weekday: 1, start: '18:00', end: '20:00' }, { weekday: 3, start: '18:00', end: '20:00' }, { weekday: 6, start: '10:00', end: '12:00' }], blackoutDates: [], reviewIntervalsDays: [1, 3], minRestMinutes: 720 } }
   function planInput(): LearnScheduleInput {
     const fallback = defaultSchedule()
     const raw = mission.value?.plan?.preview?.inputSnapshot
-    if (!raw) return fallback
-    try {
-      const stored = JSON.parse(raw) as Partial<LearnScheduleInput>
-      return {
-        version: 'learn-v2.schedule-input.v1',
-        timezone: stored.timezone ?? fallback.timezone,
-        startLocalDate: stored.startLocalDate ?? fallback.startLocalDate,
-        targetLocalDate: stored.targetLocalDate ?? null,
-        sessionMinutes: stored.sessionMinutes ?? fallback.sessionMinutes,
-        availability: Array.isArray(stored.availability) ? stored.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
-        blackoutDates: Array.isArray(stored.blackoutDates) ? [...stored.blackoutDates] : [],
-        reviewIntervalsDays: Array.isArray(stored.reviewIntervalsDays) ? [...stored.reviewIntervalsDays] : fallback.reviewIntervalsDays,
-        minRestMinutes: stored.minRestMinutes ?? fallback.minRestMinutes,
-      }
-    } catch { return fallback }
+    if (raw) {
+      try {
+        const stored = JSON.parse(raw) as Partial<LearnScheduleInput>
+        return {
+          version: 'learn-v2.schedule-input.v1',
+          timezone: stored.timezone ?? fallback.timezone,
+          startLocalDate: stored.startLocalDate ?? fallback.startLocalDate,
+          targetLocalDate: stored.targetLocalDate ?? null,
+          sessionMinutes: stored.sessionMinutes ?? fallback.sessionMinutes,
+          availability: Array.isArray(stored.availability) ? stored.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
+          blackoutDates: Array.isArray(stored.blackoutDates) ? [...stored.blackoutDates] : [],
+          reviewIntervalsDays: Array.isArray(stored.reviewIntervalsDays) ? [...stored.reviewIntervalsDays] : fallback.reviewIntervalsDays,
+          minRestMinutes: stored.minRestMinutes ?? fallback.minRestMinutes,
+        }
+      } catch { return fallback }
+    }
+    const hydrated = calibrationState.value?.planPreview?.scheduleInput as Partial<LearnScheduleInput> | undefined
+    if (!hydrated) return fallback
+    return {
+      version: 'learn-v2.schedule-input.v1',
+      timezone: hydrated.timezone ?? fallback.timezone,
+      startLocalDate: hydrated.startLocalDate ?? fallback.startLocalDate,
+      targetLocalDate: hydrated.targetLocalDate ?? null,
+      sessionMinutes: hydrated.sessionMinutes ?? fallback.sessionMinutes,
+      availability: Array.isArray(hydrated.availability) ? hydrated.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
+      blackoutDates: Array.isArray(hydrated.blackoutDates) ? [...hydrated.blackoutDates] : [],
+      reviewIntervalsDays: Array.isArray(hydrated.reviewIntervalsDays) ? [...hydrated.reviewIntervalsDays] : fallback.reviewIntervalsDays,
+      minRestMinutes: hydrated.minRestMinutes ?? fallback.minRestMinutes,
+    }
   }
-  async function createPlanPreview(schedulingInput: LearnScheduleInput) { const row = mission.value; if (!row?.currentBlueprint) return; return await run(() => createPreviewMutation.mutate({ learningVoidId: row.learningVoid._id, blueprintRevisionId: row.currentBlueprint._id, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, idempotencyKey: key('plan-preview'), schedulingInput })) }
+  async function createPlanPreview(schedulingInput: LearnScheduleInput) { const row = calibrationTarget(); if (!row?.currentBlueprint) return; return await run(() => createPreviewMutation.mutate({ learningVoidId: row.learningVoid._id, blueprintRevisionId: row.currentBlueprint._id, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, idempotencyKey: key('plan-preview'), schedulingInput })) }
   async function editPlanPreview(schedulingInput: LearnScheduleInput, changeReason: 'availability_changed' | 'deadline_changed' | 'session_length_changed') { const row = mission.value; const preview = row?.plan?.preview; if (!row?.currentBlueprint || !preview) return; return await run(() => editPreviewMutation.mutate({ studyPlanRevisionId: preview._id, expectedPlanRecordRevision: preview.recordRevision, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, changeReason, idempotencyKey: key('edit-plan-preview'), schedulingInput })) }
+  async function editPlanPreviewReceipt(preview: { _id: unknown, recordRevision: number }, schedulingInput: LearnScheduleInput, changeReason: 'availability_changed' | 'deadline_changed' | 'session_length_changed') { const row = calibrationTarget(); if (!row?.currentBlueprint) return; return await run(() => editPreviewMutation.mutate({ studyPlanRevisionId: preview._id as never, expectedPlanRecordRevision: preview.recordRevision, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, changeReason, idempotencyKey: key('edit-plan-preview'), schedulingInput })) }
   async function editLearningMap(edit: LearnMapEdit): Promise<LearnMapSaveResult> { const original = mission.value; if (!original?.currentBlueprint || !original.map) return { ok: false, reason: 'changed' }; busy.value = true; try {
     const fork: any = await forkBlueprint.mutate({ blueprintRevisionId: original.currentBlueprint._id, expectedRecordRevision: original.currentBlueprint.recordRevision, expectedVoidRevision: original.learningVoid.revision, idempotencyKey: key('fork-map') })
     // The fork copies sources and the authoritative map. Wait for the subscription so
@@ -327,5 +391,6 @@ export function useLearnV2Journey(learningVoidId?: MaybeRef<string | null | unde
     return { ok: true }
   } catch (cause) { return { ok: false, reason: isLearnMapChangedError(cause) ? 'changed' : 'failed' } } finally { busy.value = false } }
   async function acceptPlan() { const row = mission.value; const preview = row?.plan?.preview; if (!row || !preview) return; return await run(() => acceptPreviewMutation.mutate({ studyPlanRevisionId: preview._id, expectedVoidRevision: row.learningVoid.revision, expectedPlanRecordRevision: preview.recordRevision, idempotencyKey: key('accept-plan') })) }
-  return { allowed, checkingAccess, treatmentContract, hub, mission, missionPending, missionError, readFailure, retryRead, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults, defaultSchedule, planInput, saveOutcomeDraft, createMission, startMapGeneration, editLearningMap, acceptSource, prepareSource, rejectSource, addUrlSource, researchPublicSources, acceptLearningMap, submitCalibrationAttempt, completeCalibration, createPlanPreview, editPlanPreview, acceptPlan }
+  async function acceptPlanPreviewReceipt(preview: { _id: unknown, recordRevision: number }) { const row = calibrationTarget(); if (!row) return; return await run(() => acceptPreviewMutation.mutate({ studyPlanRevisionId: preview._id as never, expectedVoidRevision: row.learningVoid.revision, expectedPlanRecordRevision: preview.recordRevision, idempotencyKey: key('accept-plan') })) }
+  return { allowed, checkingAccess, treatmentContract, hub, mission, missionPending, missionError, calibrationState, calibrationFallbackActive, calibrationStatePending, calibrationStateError, calibrationStateFailure, readFailure, retryRead, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults, defaultSchedule, planInput, saveOutcomeDraft, createMission, startMapGeneration, editLearningMap, acceptSource, prepareSource, rejectSource, addUrlSource, researchPublicSources, acceptLearningMap, submitCalibrationAttempt, completeCalibration, createPlanPreview, editPlanPreview, editPlanPreviewReceipt, acceptPlan, acceptPlanPreviewReceipt }
 }

@@ -487,6 +487,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2Teaching:getBlueprintGenerationJob': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getBlueprintMap': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getBlueprintRevision': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:getCalibrationState': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getCanvas': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getDiagnosticCanvas': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getFormativeFeedback': { status: 'ok', value: { status: 'unavailable' } },
@@ -577,6 +578,38 @@ const addedReadOnlyPublicCatalogOutcomes: Readonly<Record<string, Sample['outcom
     value: {
       tracks: buildServerProspectusTrackCatalog(),
       checkedAt: 1_800_000_000_001,
+    },
+  },
+}
+
+const addedReadOnlyCalibrationOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'learnV2Journey:getCalibrationState': {
+    status: 'ok',
+    value: {
+      learningVoid: {
+        _id: expect.any(String),
+        status: 'active',
+        revision: 1,
+      },
+      currentBlueprint: {
+        _id: expect.any(String),
+        status: 'accepted',
+        revision: 1,
+        recordRevision: 3,
+      },
+      objectives: [
+        {
+          _id: expect.any(String),
+          order: 0,
+          title: 'Explain gravity',
+          capability: 'Explain gravity',
+          calibratable: true,
+        },
+      ],
+      calibration: {
+        attempts: [],
+        completed: false,
+      },
     },
   },
 }
@@ -795,6 +828,7 @@ test('every affected registration replays pinned capability-off evidence', { tim
     ...Object.keys(pilotOnlyDisabledOutcomes),
     ...Object.keys(addedReadOnlyExportOutcomes),
     ...Object.keys(addedReadOnlyPublicCatalogOutcomes),
+    ...Object.keys(addedReadOnlyCalibrationOutcomes),
   ])
   for (const registration of registrations) {
     const { name } = registration
@@ -804,7 +838,8 @@ test('every affected registration replays pinned capability-off evidence', { tim
     const pilotOnlyOutcome = !hasDevPeer && !expected ? pilotOnlyDisabledOutcomes[name] : undefined
     const readOnlyExportOutcome = !hasDevPeer && !expected ? addedReadOnlyExportOutcomes[name] : undefined
     const readOnlyPublicCatalogOutcome = !hasDevPeer && !expected ? addedReadOnlyPublicCatalogOutcomes[name] : undefined
-    if (!expected && !pilotOnlyOutcome && !readOnlyExportOutcome && !readOnlyPublicCatalogOutcome) continue
+    const readOnlyCalibrationOutcome = !hasDevPeer && !expected ? addedReadOnlyCalibrationOutcomes[name] : undefined
+    if (!expected && !pilotOnlyOutcome && !readOnlyExportOutcome && !readOnlyPublicCatalogOutcome && !readOnlyCalibrationOutcome) continue
     const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
     assertExpectedPath(name, sample)
     if (pilotOnlyOutcome) {
@@ -834,6 +869,15 @@ test('every affected registration replays pinned capability-off evidence', { tim
       expect(sample.cost.documents, name).toBe(0)
       expect(sample.cost.ranges, name).toBeLessThanOrEqual(45)
       expect(sample.cost.bytes, name).toBe(0)
+    } else if (readOnlyCalibrationOutcome) {
+      expect(sample.outcome, name).toStrictEqual(readOnlyCalibrationOutcome)
+      expect(sample.documents, name).toEqual([])
+      expect(sample.jobs, name).toEqual([])
+      expect(sample.cost.writes, name).toBe(0)
+      expect(sample.cost.scheduled, name).toBe(0)
+      expect(sample.cost.documents, name).toBeLessThanOrEqual(24)
+      expect(sample.cost.ranges, name).toBeLessThanOrEqual(24)
+      expect(sample.cost.bytes, name).toBeLessThanOrEqual(16_384)
     } else {
       if (!hasDevPeer) assertDisabled(name, sample)
       const expectedSample = hasDevPeer

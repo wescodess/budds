@@ -692,6 +692,7 @@ learnV2HowYoureLearning
 learnV2Journey
   deliverCurrentMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
   deliverMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids, orchestrationToken -> identifier or key
+  getCalibrationState [shared guard]: learningVoidId -> learningVoids
   getCurrentMission [shared guard]
   getCurrentMissionDelivery [shared guard]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
   getMission [shared guard]: learningVoidId -> learningVoids
@@ -1000,6 +1001,7 @@ learnV2Teaching
   getBlueprintGenerationJob [shared guard]: jobId -> learnJobs
   getBlueprintMap [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
   getBlueprintRevision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions
+  getCalibrationState [shared guard]: learningVoidId -> learningVoids
   getCanvas [shared guard]: threadId -> learningThreads
   getDiagnosticCanvas [shared guard]: threadId -> learningThreads
   getFormativeFeedback [shared guard]: responseSlotId -> learnResponseSlots
