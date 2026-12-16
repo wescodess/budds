@@ -180,7 +180,7 @@ const onNum = (field: 'estimatedWeeks' | 'weeklyMinutes' | 'minimumDayMinutes', 
       <section v-if="mode === 'publish_review'" aria-labelledby="pub-json-heading" class="flex flex-col gap-2.5 border-t border-border pt-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 id="pub-json-heading" class="font-dm-sans text-lg font-semibold text-foreground">Allowlisted budds.track.v1 payload</h2>
-          <button type="button" data-testid="creator-track-toggle-json" :aria-expanded="showJsonPreview" :disabled="standard20Violations.length > 0" :aria-disabled="standard20Violations.length > 0 ? 'true' : undefined" :class="`inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-input bg-background px-3 py-1.5 font-inter text-xs font-medium text-foreground hover:border-primary hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 ${ring}`" @click="emit('toggle-json')">
+          <button type="button" data-testid="creator-track-toggle-json" :aria-expanded="showJsonPreview" :disabled="standard20Violations.length > 0 || !allowlistedPayloadJson" :aria-disabled="(standard20Violations.length > 0 || !allowlistedPayloadJson) ? 'true' : undefined" :class="`inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-input bg-background px-3 py-1.5 font-inter text-xs font-medium text-foreground hover:border-primary hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 ${ring}`" @click="emit('toggle-json')">
             <FileCode class="size-4 shrink-0" aria-hidden="true" /><span>{{ showJsonPreview ? 'Hide JSON manifest' : 'Inspect exact JSON manifest' }}</span>
           </button>
         </div>

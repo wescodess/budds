@@ -1,16 +1,12 @@
 import { computed, readonly, ref, shallowRef, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import {
-  BUDDS_CREATOR_TRACK_SCHEMA_VERSION, CREATOR_TRACK_DISCIPLINES, CREATOR_TRACK_LIMITS,
-  CREATOR_TRACK_WITHDRAWAL_AUTHORITY_UNAVAILABLE_NOTICE, CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE,
-  CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE, HAS_M5_CREATOR_TRACK_CAPABILITIES, LEARN_M5_CREATOR_TRACK_CAPABILITIES,
-  buildWithdrawnCanonicalUrlIndex, canonicalizeCreatorTrackJson, creatorTrackDraftSchema, creatorTrackManifestSchema,
-  deriveForkedTrackDraft, detectCreatorTrackStandard20Violation, evaluateCreatorTrackEnrollment,
-  evaluateForkTreeWithdrawalCascade, isCanonicalSourceUrlWithdrawn, normalizeCanonicalSourceUrl,
-  projectPublicCreatorTrack, publishCreatorTrackDraft, sha256CreatorTrackHex,
-  validatePublishedCreatorTrackRevision, verifyCreatorTrackSourceRights,
-  type CanonicalWithdrawalAuthority, type CreatorTrackDiscipline, type CreatorTrackDraft,
-  type CreatorTrackEnrollmentResult, type CreatorTrackManifest, type CreatorTrackPurchaseEntitlement,
-  type CreatorTrackRightsVerificationResult, type CreatorTrackStandard20Violation,
+  BUDDS_CREATOR_TRACK_SCHEMA_VERSION, CREATOR_TRACK_DISCIPLINES, CREATOR_TRACK_LIMITS, CREATOR_TRACK_WITHDRAWAL_AUTHORITY_UNAVAILABLE_NOTICE,
+  CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE, CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE, HAS_M5_CREATOR_TRACK_CAPABILITIES, LEARN_M5_CREATOR_TRACK_CAPABILITIES,
+  buildWithdrawnCanonicalUrlIndex, canonicalizeCreatorTrackJson, creatorTrackDraftSchema, creatorTrackManifestSchema, deriveForkedTrackDraft,
+  detectCreatorTrackStandard20Violation, evaluateCreatorTrackEnrollment, evaluateForkTreeWithdrawalCascade, isCanonicalSourceUrlWithdrawn,
+  normalizeCanonicalSourceUrl, projectPublicCreatorTrack, publishCreatorTrackDraft, sha256CreatorTrackHex, validatePublishedCreatorTrackRevision,
+  verifyCreatorTrackSourceRights, type CanonicalWithdrawalAuthority, type CreatorTrackDiscipline, type CreatorTrackDraft, type CreatorTrackEnrollmentResult,
+  type CreatorTrackManifest, type CreatorTrackPurchaseEntitlement, type CreatorTrackRightsVerificationResult, type CreatorTrackStandard20Violation,
   type NormalizedWithdrawnUrlIndex, type PublicCreatorTrackProjection, type PublishedCreatorTrackRevision,
 } from '#shared/learn-m5-creator-tracks'
 
@@ -57,52 +53,57 @@ export const CREATOR_TRACK_BOUNDARY_EXCLUDED = Object.freeze([
   'Unverified candidate web sources held out of T0 mastery authority',
 ] as const)
 
-const DEFAULT_NOW_MS = 1_795_000_000_000; const DIG_A = 'a'.repeat(64); const DIG_B = 'b'.repeat(64); const HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>)\]]+/giu
+const DIG_A = 'a'.repeat(64); const DIG_B = 'b'.repeat(64); const HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>)\]]+/giu
 const DEFAULT_IDENTITY: CreatorTrackIdentity = Object.freeze({ displayName: 'Open Track Creator', handle: 'open-track-creator', workspaceRef: 'ws-private-creator-01' })
 const isValidMode = (v: unknown): v is CreatorTrackMode => typeof v === 'string' && (CREATOR_TRACK_MODES as readonly string[]).includes(v)
 const isValidDiscipline = (v: unknown): v is CreatorTrackDiscipline => typeof v === 'string' && (CREATOR_TRACK_DISCIPLINES as readonly string[]).includes(v)
 export const computeCreatorTrackFingerprint = (value: unknown): string => {
-  try { return `ctfp_${sha256CreatorTrackHex(canonicalizeCreatorTrackJson(value)).slice(0, 32)}` }
-  catch { return `ctfp_${sha256CreatorTrackHex(String(value)).slice(0, 32)}` }
+  try { return `ctfp_${sha256CreatorTrackHex(canonicalizeCreatorTrackJson(value)).slice(0, 32)}` } catch { return `ctfp_${sha256CreatorTrackHex(String(value)).slice(0, 32)}` }
 }
 const resolveCapabilities = (raw: Partial<CreatorTrackCapabilityFlags> | null | undefined): CreatorTrackCapabilityFlags => Object.freeze({
   openTrackSchema: Boolean(raw?.openTrackSchema ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.openTrackSchema)),
   trackForkAndPublish: Boolean(raw?.trackForkAndPublish ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.trackForkAndPublish)),
   paidCreatorCommerce: Boolean(raw?.paidCreatorCommerce ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.paidCreatorCommerce)),
 })
-const collectRawUrlList = (input: ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex | null | undefined): string[] => (
-  !input ? [] : 'exactMatches' in input ? [...new Set([...input.exactMatches, ...input.querylessPathMatches])].sort() : [...new Set([...input].filter((u): u is string => typeof u === 'string' && u.trim().length > 0).map(normalizeCanonicalSourceUrl))].sort()
+const isValidUrlSet = (v: unknown): v is ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex => (
+  v instanceof Set || Array.isArray(v)
+    ? [...v].every(x => typeof x === 'string')
+    : v !== null && typeof v === 'object' && 'exactMatches' in v && 'querylessPathMatches' in v && v.exactMatches instanceof Set && v.querylessPathMatches instanceof Set && [...v.exactMatches, ...v.querylessPathMatches].every(x => typeof x === 'string')
 )
-const resolveAuthority = (auth: CanonicalWithdrawalAuthority | null | undefined, urls: ReadonlySet<string> | ReadonlyArray<string> | null | undefined): CanonicalWithdrawalAuthority => (
-  auth && auth.status !== 'complete' ? auth : { status: 'complete', withdrawnCanonicalUrls: [...new Set([...collectRawUrlList(auth?.status === 'complete' ? auth.withdrawnCanonicalUrls : null), ...collectRawUrlList(urls)])].sort() }
+const collectRawUrlList = (input: ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex): string[] => (
+  'exactMatches' in input ? [...new Set([...input.exactMatches, ...input.querylessPathMatches])].sort() : [...new Set([...input].filter(u => u.trim().length > 0).map(normalizeCanonicalSourceUrl))].sort()
 )
+const resolveAuthority = (auth: CanonicalWithdrawalAuthority | null | undefined, urls: ReadonlySet<string> | ReadonlyArray<string> | null | undefined): CanonicalWithdrawalAuthority => {
+  if (!auth || typeof auth !== 'object') return { status: 'unavailable', reason: 'missing_withdrawal_authority' }
+  if (auth.status !== 'complete') return auth.status === 'unavailable' || auth.status === 'incomplete_overflow' ? auth : { status: 'unavailable', reason: 'invalid_status' }
+  if (!isValidUrlSet(auth.withdrawnCanonicalUrls) || (urls != null && !isValidUrlSet(urls))) return { status: 'unavailable', reason: 'invalid_withdrawn_urls' }
+  return { status: 'complete', withdrawnCanonicalUrls: [...new Set([...collectRawUrlList(auth.withdrawnCanonicalUrls), ...(urls != null ? collectRawUrlList(urls) : [])])].sort() }
+}
 
 function evaluateDraftWithdrawal(draft: CreatorTrackDraft, index: NormalizedWithdrawnUrlIndex, suppressedIds: ReadonlySet<string>) {
   const direct = new Set<string>(); const inherited = new Set<string>()
   const checkUrl = (url: string | null | undefined, isInh: boolean) => {
     if (!url) return
-    const cands = /^http:\/\//iu.test(url) ? [url, `https://${url.slice(7)}`] : [url]
-    const hit = cands.find(c => isCanonicalSourceUrlWithdrawn(c, index))
+    const hit = (/^http:\/\//iu.test(url) ? [url, `https://${url.slice(7)}`] : [url]).find(c => isCanonicalSourceUrlWithdrawn(c, index))
     if (hit) (isInh ? inherited : direct).add(normalizeCanonicalSourceUrl(hit).toLowerCase())
   }
   const checkText = (text: string | null | undefined, isInh: boolean) => {
-    if (!text) return
-    for (const m of text.normalize('NFKC').replace(/\p{Cf}/gu, '').matchAll(HTTP_URL_RE)) checkUrl(m[0].replace(/[.,;:!?]+$/u, ''), isInh)
+    if (text) for (const m of text.normalize('NFKC').replace(/\p{Cf}/gu, '').matchAll(HTTP_URL_RE)) checkUrl(m[0].replace(/[.,;:!?]+$/u, ''), isInh)
   }
   const m = draft.manifest
   for (const t of [m.title, m.subtitle, m.summary, m.creatorDisplayName, ...m.learningOutcomes]) checkText(t, false)
   for (const ms of m.milestones) { checkText(ms.title, false); checkText(ms.description, false) }
   for (const o of m.objectives) { checkText(o.title, false); checkText(o.capability, false) }
   for (const mat of m.instructionalMaterials) { checkText(mat.title, false); checkText(mat.summary, false); checkText(mat.mediaDescription, false) }
-  for (const s of m.sources) { checkUrl(s.canonicalUrl, false); checkText(s.title, false); checkText(s.attribution, false) }
-  for (const a of m.attributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, a.inherited); checkText(a.attributionText, a.inherited) }
+  for (const s of m.sources) { checkUrl(s.canonicalUrl, false); checkText(s.title, false); checkText(s.creator, false); checkText(s.attribution, false); checkText(s.origin === 'oer_t0' ? s.publisher : s.originalWorkAuthorization.authorAttestation, false) }
+  for (const a of m.attributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, a.inherited); checkText(a.creatorDisplayName, a.inherited); checkText(a.attributionText, a.inherited) }
   const lin = draft.forkLineage
   let ancestorSuppressed = false
   if (lin) {
     ancestorSuppressed = suppressedIds.has(lin.parentTrackId) || lin.ancestorTrackIds.some(id => suppressedIds.has(id))
     for (const d of lin.inheritedSourceDependencies) { checkUrl(d.canonicalUrl, true); checkText(d.attribution, true) }
     for (const u of lin.inheritedTextReferenceUrls) checkUrl(u, true)
-    for (const a of lin.inheritedAttributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, true); checkText(a.attributionText, true) }
+    for (const a of lin.inheritedAttributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, true); checkText(a.creatorDisplayName, true); checkText(a.attributionText, true) }
   }
   const total = new Set([...direct, ...inherited]).size + (ancestorSuppressed && inherited.size === 0 ? 1 : 0)
   return { withdrawn: total > 0, totalCount: total, inheritedTriggered: inherited.size > 0 || ancestorSuppressed }
@@ -163,12 +164,13 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   let localEnrolledIds = new Set<string>(); let localDraftOverride: CreatorTrackDraft | null = null
   let replacementDraftActive = false; let lastExternalDraftFp = ''; let draftCounter = 0
 
-  const resolveNowMs = (): number => { const r = options.nowMs ? toValue(options.nowMs) : undefined; return typeof r === 'number' && Number.isSafeInteger(r) && r >= 0 ? r : DEFAULT_NOW_MS }
+  const readRawNowMs = (): unknown => (options.nowMs ? toValue(options.nowMs) : undefined)
+  const resolveAuthoritativeNowMs = (): number | null => { const r = readRawNowMs(); return typeof r === 'number' && Number.isSafeInteger(r) && r >= 0 ? r : null }
+  const resolveDraftNowMs = (): number | null => { const a = resolveAuthoritativeNowMs(); return a !== null ? a : readRawNowMs() === undefined ? Date.now() : null }
   const resolveIdentity = (): CreatorTrackIdentity => options.creatorIdentity ? (toValue(options.creatorIdentity) ?? DEFAULT_IDENTITY) : DEFAULT_IDENTITY
   const currentAuthority = (): CanonicalWithdrawalAuthority => resolveAuthority(options.withdrawalAuthority ? toValue(options.withdrawalAuthority) : undefined, options.withdrawnCanonicalUrls ? toValue(options.withdrawnCanonicalUrls) : undefined)
-
   function clearContentRefs(wipeCatalog: boolean): void {
-    if (wipeCatalog) { projectedCatalog.value = []; enrolledTrackIds.value = []; validatedRevisionsById = new Map(); localPublishedRevisions = []; localEnrolledIds = new Set(); replacementDraftActive = false }
+    if (wipeCatalog) { projectedCatalog.value = []; enrolledTrackIds.value = []; selectedTrackId.value = null; validatedRevisionsById = new Map(); localPublishedRevisions = []; localEnrolledIds = new Set(); replacementDraftActive = false }
     activeTrack.value = null; activeEnrollment.value = null; workingDraft.value = null; draftRights.value = null
     draftStandard20Violations.value = []; draftSchemaIssues.value = []; allowlistedPayloadJson.value = ''
     showJsonPreview.value = false; publishedSuccessRevision.value = null; statusMessage.value = ''; actionError.value = null; liveAnnouncement.value = ''; localDraftOverride = null
@@ -206,79 +208,81 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const rawExternalDraft = options.draft ? toValue(options.draft) : undefined
     const extDraftFp = rawExternalDraft == null ? '__none__' : computeCreatorTrackFingerprint(rawExternalDraft)
     if (extDraftFp !== lastExternalDraftFp) { lastExternalDraftFp = extDraftFp; localDraftOverride = null; replacementDraftActive = false }
-
+    const failInvalid = (msg = 'Published track payload could not be validated against budds.track.v1 and has been withheld.') => failClosedUnavailable('invalid_envelope', msg, checkingAccess, caps)
     const rawRevisions = options.publishedRevisions ? toValue(options.publishedRevisions) : undefined
-    const mergedRawRevisions: unknown[] = [...(Array.isArray(rawRevisions) ? rawRevisions : [])]
+    if (rawRevisions != null && !Array.isArray(rawRevisions)) { failInvalid(); return }
+    const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])]
     for (const loc of localPublishedRevisions) {
       const idx = mergedRawRevisions.findIndex(r => r !== null && typeof r === 'object' && (r as { trackId?: unknown }).trackId === loc.trackId)
       if (idx >= 0) mergedRawRevisions[idx] = loc; else mergedRawRevisions.push(loc)
     }
-
+    if (mergedRawRevisions.length > CREATOR_TRACK_LIMITS.maxForkTreeNodes) { failInvalid(); return }
     const validatedList: PublishedCreatorTrackRevision[] = []
     for (const rawRev of mergedRawRevisions) {
       if (detectCreatorTrackStandard20Violation(rawRev).length > 0) { failClosedUnavailable('disclosure_rejected', 'Published track payload failed Learn Standard #20 isolation checks and has been withheld.', checkingAccess, caps); return }
       try { validatedList.push(validatePublishedCreatorTrackRevision(rawRev)) }
-      catch { failClosedUnavailable('invalid_envelope', 'Published track payload could not be validated against budds.track.v1 and has been withheld.', checkingAccess, caps); return }
+      catch { failInvalid(); return }
     }
-
-    const cascadeMap = evaluateForkTreeWithdrawalCascade(validatedList, authority)
     const suppressedIds = new Set<string>(); const nextRevMap = new Map<string, PublishedCreatorTrackRevision>(); const cleanProjections: PublicCreatorTrackProjection[] = []
     const primaryTrackId = validatedList[0]?.trackId ?? null
     let firstSuppressedHit: { count: number; inherited: boolean } | null = null; let targetSuppressedHit: { count: number; inherited: boolean } | null = null
-    for (const rev of validatedList) {
-      nextRevMap.set(rev.trackId, rev)
-      const evalRes = cascadeMap.get(rev.trackId)!
-      if (evalRes.availability === 'source_withdrawn_suppressed') {
-        suppressedIds.add(rev.trackId)
-        const hit = { count: Math.max(1, evalRes.totalWithdrawnCount), inherited: evalRes.inheritedWithdrawalTriggered }
-        if (!firstSuppressedHit) firstSuppressedHit = hit
-        if (selectedTrackId.value === rev.trackId || (selectedTrackId.value === null && rev.trackId === primaryTrackId)) targetSuppressedHit = hit
-        continue
+    try {
+      const cascadeMap = evaluateForkTreeWithdrawalCascade(validatedList, authority)
+      for (const rev of validatedList) {
+        nextRevMap.set(rev.trackId, rev)
+        const evalRes = cascadeMap.get(rev.trackId)!
+        if (evalRes.availability === 'source_withdrawn_suppressed') {
+          suppressedIds.add(rev.trackId); const hit = { count: Math.max(1, evalRes.totalWithdrawnCount), inherited: evalRes.inheritedWithdrawalTriggered }
+          if (!firstSuppressedHit) firstSuppressedHit = hit
+          if (selectedTrackId.value === rev.trackId || (selectedTrackId.value === null && rev.trackId === primaryTrackId)) targetSuppressedHit = hit
+          continue
+        }
+        const proj = projectPublicCreatorTrack(rev, { withdrawalAuthority: authority })
+        if (proj.availability === 'available') cleanProjections.push(proj)
       }
-      const proj = projectPublicCreatorTrack(rev, { withdrawalAuthority: authority })
-      if (proj.availability === 'available') cleanProjections.push(proj)
     }
+    catch { failInvalid(); return }
     const suppressedCatalogHit = targetSuppressedHit ?? (cleanProjections.length === 0 ? firstSuppressedHit : null)
     validatedRevisionsById = nextRevMap
-
     const extEnrolled = options.enrolledTrackIds ? toValue(options.enrolledTrackIds) : undefined
     enrolledTrackIds.value = [...new Set([...(Array.isArray(extEnrolled) ? extEnrolled : []), ...localEnrolledIds])]
-
     let resolvedDraft: CreatorTrackDraft | null = localDraftOverride
     if (!resolvedDraft && rawExternalDraft != null) {
       const parsedDraft = creatorTrackDraftSchema.safeParse(rawExternalDraft)
-      if (!parsedDraft.success) { failClosedUnavailable('invalid_envelope', 'Private track draft failed budds.track.v1 validation and has been withheld.', checkingAccess, caps); return }
+      if (!parsedDraft.success) { failInvalid('Private track draft failed budds.track.v1 validation and has been withheld.'); return }
       resolvedDraft = parsedDraft.data
     }
-
     let nextViolations: readonly CreatorTrackStandard20Violation[] = []
     if (resolvedDraft) {
       nextViolations = [...detectCreatorTrackStandard20Violation(resolvedDraft.manifest), ...(resolvedDraft.forkLineage ? detectCreatorTrackStandard20Violation(resolvedDraft.forkLineage) : [])]
       if (!localDraftOverride && nextViolations.length > 0) { failClosedUnavailable('disclosure_rejected', 'Private track draft manifest failed Learn Standard #20 isolation checks and has been withheld.', checkingAccess, caps); return }
     }
-
     const draftWithdrawal = resolvedDraft ? evaluateDraftWithdrawal(resolvedDraft, withdrawnIndex, suppressedIds) : null
     if (activeMode.value !== 'catalog' && draftWithdrawal?.withdrawn) { failClosedWithdrawn(draftWithdrawal.totalCount, draftWithdrawal.inheritedTriggered, checkingAccess, caps, cleanProjections); return }
     if (activeMode.value === 'catalog' && suppressedCatalogHit && (!selectedTrackId.value || suppressedIds.has(selectedTrackId.value))) { failClosedWithdrawn(suppressedCatalogHit.count, suppressedCatalogHit.inherited, checkingAccess, caps, cleanProjections); return }
-
     clearAlertRefs(); projectedCatalog.value = cleanProjections
     if (cleanProjections.length === 0) { selectedTrackId.value = null; activeTrack.value = null; activeEnrollment.value = null }
     else {
       const current = cleanProjections.find(t => t.trackId === selectedTrackId.value) ?? cleanProjections[0]!
       selectedTrackId.value = current.trackId; activeTrack.value = current
-      const rev = validatedRevisionsById.get(current.trackId)
-      const entitlements = options.purchaseEntitlements ? toValue(options.purchaseEntitlements) : undefined
-      activeEnrollment.value = rev ? evaluateCreatorTrackEnrollment({ revision: rev, nowMs: resolveNowMs(), withdrawalAuthority: authority, openTrackSchemaEnabled: caps.openTrackSchema, paidCreatorCommerceEnabled: caps.paidCreatorCommerce, billingServiceAvailable: options.billingServiceAvailable ? Boolean(toValue(options.billingServiceAvailable)) : false, purchaseEntitlement: entitlements?.[current.trackId] }) : null
+      const rev = validatedRevisionsById.get(current.trackId); const entitlements = options.purchaseEntitlements ? toValue(options.purchaseEntitlements) : undefined
+      const rawNow = readRawNowMs(); const authNow = resolveAuthoritativeNowMs()
+      if (!rev) activeEnrollment.value = null
+      else if (authNow === null && (rev.manifest.pricing.model === 'paid' || rawNow !== undefined)) activeEnrollment.value = Object.freeze({ eligible: false, reason: 'billing_unavailable', pricingModel: rev.manifest.pricing.model, availability: 'available', billingRequired: rev.manifest.pricing.model === 'paid', entitlementId: null })
+      else {
+        try { activeEnrollment.value = evaluateCreatorTrackEnrollment({ revision: rev, nowMs: authNow ?? Date.now(), withdrawalAuthority: authority, openTrackSchemaEnabled: caps.openTrackSchema, paidCreatorCommerceEnabled: caps.paidCreatorCommerce, billingServiceAvailable: options.billingServiceAvailable ? Boolean(toValue(options.billingServiceAvailable)) : false, purchaseEntitlement: entitlements?.[current.trackId] }) }
+        catch { failInvalid('Published track enrollment could not be validated and has been withheld.'); return }
+      }
     }
-
     workingDraft.value = resolvedDraft
     if (resolvedDraft) {
       draftRights.value = verifyCreatorTrackSourceRights(resolvedDraft.manifest); draftStandard20Violations.value = nextViolations
       const schemaRes = creatorTrackManifestSchema.safeParse(resolvedDraft.manifest)
       draftSchemaIssues.value = schemaRes.success ? [] : schemaRes.error.issues.map(i => `${i.path.join('.') || 'manifest'}: ${i.message}`)
-      allowlistedPayloadJson.value = nextViolations.length === 0 ? buildAllowlistedTrackJson(resolvedDraft, (resolvedDraft.basePublishedRevisionNumber ?? 0) + 1) : ''
+      if (nextViolations.length === 0) allowlistedPayloadJson.value = buildAllowlistedTrackJson(resolvedDraft, (resolvedDraft.basePublishedRevisionNumber ?? 0) + 1)
+      else { allowlistedPayloadJson.value = ''; showJsonPreview.value = false }
     }
-    else { draftRights.value = null; draftStandard20Violations.value = []; draftSchemaIssues.value = []; allowlistedPayloadJson.value = '' }
+    else { draftRights.value = null; draftStandard20Violations.value = []; draftSchemaIssues.value = []; allowlistedPayloadJson.value = ''; showJsonPreview.value = false }
 
     const isEmpty = activeMode.value === 'catalog' ? cleanProjections.length === 0 : resolvedDraft === null
     if (isEmpty) { lifecycle.value = 'empty'; commitEpoch(computeCreatorTrackFingerprint({ state: 'empty', mode: activeMode.value, checkingAccess, caps })); return }
@@ -293,8 +297,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
 
   const fpOrTag = (getter: (() => unknown) | undefined): string => {
     if (!toValue(options.enabled)) return '__disabled__'
-    const raw = getter ? getter() : undefined
-    return raw == null || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeCreatorTrackFingerprint(raw)
+    const raw = getter?.(); return raw == null || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeCreatorTrackFingerprint(raw)
   }
 
   watch([
@@ -305,7 +308,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     () => (toValue(options.enabled) ? computeCreatorTrackFingerprint(currentAuthority()) : '__disabled__'),
     () => fpOrTag(options.enrolledTrackIds ? () => toValue(options.enrolledTrackIds) : undefined),
     () => fpOrTag(options.purchaseEntitlements ? () => toValue(options.purchaseEntitlements) : undefined),
-    () => (toValue(options.enabled) ? `${Boolean(options.billingServiceAvailable ? toValue(options.billingServiceAvailable) : false)}:${resolveNowMs()}` : '__disabled__'),
+    () => (toValue(options.enabled) ? `${Boolean(options.billingServiceAvailable ? toValue(options.billingServiceAvailable) : false)}:${(() => { const r = readRawNowMs(); const a = resolveAuthoritativeNowMs(); return a !== null ? `ok:${a}` : r === undefined ? 'omitted' : `bad:${String(r)}` })()}` : '__disabled__'),
   ], () => syncControllerState(), { immediate: true, flush: 'sync' })
 
   const isEnabled = computed(() => lifecycle.value !== 'disabled'); const isCheckingAccess = computed(() => Boolean(toValue(options.checkingAccess)))
@@ -314,7 +317,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   const enrollDisabled = computed(() => gatedActionsDisabled.value || lifecycle.value !== 'ready' || !activeTrack.value || !activeEnrollment.value?.eligible)
   const forkDisabled = computed(() => gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !activeTrack.value?.forkable)
   const replaceDisabled = computed(() => gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'withdrawn_suppressed')
-  const publishDisabled = computed(() => gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value || !draftRights.value?.t0Eligible || draftStandard20Violations.value.length > 0 || draftSchemaIssues.value.length > 0)
+  const publishDisabled = computed(() => gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value || !draftRights.value?.t0Eligible || draftStandard20Violations.value.length > 0 || draftSchemaIssues.value.length > 0 || resolveAuthoritativeNowMs() === null)
   const availableDisciplines = computed<readonly CreatorTrackDiscipline[]>(() => [...new Set(projectedCatalog.value.map(t => t.discipline))])
   const filteredCatalog = computed<readonly PublicCreatorTrackProjection[]>(() => (disciplineFilter.value === 'all' ? projectedCatalog.value : projectedCatalog.value.filter(t => t.discipline === disciplineFilter.value)))
   const isSelectedTrackEnrolled = computed(() => Boolean(activeTrack.value && enrolledTrackIds.value.includes(activeTrack.value.trackId)))
@@ -349,11 +352,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   }
   function forkSelectedTrack(): CreatorTrackDraft | null {
     if (forkDisabled.value || !activeTrack.value) return null
-    const parent = validatedRevisionsById.get(activeTrack.value.trackId)
-    if (!parent) return null
+    const parent = validatedRevisionsById.get(activeTrack.value.trackId); const nowMs = resolveDraftNowMs()
+    if (!parent || nowMs === null) { if (nowMs === null) actionError.value = 'Authoritative timestamp (nowMs) is invalid.'; return null }
     const id = resolveIdentity(); draftCounter += 1
     try {
-      const forked = deriveForkedTrackDraft(parent, { newDraftId: `draft-fork-${draftCounter}`, newTrackId: `trk-fork-${draftCounter}`, newSlug: `${parent.manifest.slug}-fork-${draftCounter}`.slice(0, 64).replace(/-+$/u, ''), newCreatorDisplayName: id.displayName, newCreatorHandle: id.handle, ownerWorkspaceRef: id.workspaceRef, updatedAtMs: resolveNowMs(), withdrawalAuthority: currentAuthority() })
+      const forked = deriveForkedTrackDraft(parent, { newDraftId: `draft-fork-${draftCounter}`, newTrackId: `trk-fork-${draftCounter}`, newSlug: `${parent.manifest.slug}-fork-${draftCounter}`.slice(0, 64).replace(/-+$/u, ''), newCreatorDisplayName: id.displayName, newCreatorHandle: id.handle, ownerWorkspaceRef: id.workspaceRef, updatedAtMs: nowMs, withdrawalAuthority: currentAuthority() })
       localDraftOverride = forked; publishedSuccessRevision.value = null; activeMode.value = 'authoring'; syncControllerState()
       if (lifecycle.value === 'ready') { statusMessage.value = 'Forked to private draft with inherited upstream OER attribution preserved.'; liveAnnouncement.value = statusMessage.value; options.onFork?.({ parentTrackId: parent.trackId, parentRevisionId: parent.revisionId, draft: forked, epoch: controllerEpoch.value }) }
       return forked
@@ -361,21 +364,21 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     catch (err) { actionError.value = err instanceof Error ? err.message : 'Unable to fork track.'; return null }
   }
   function startBlankDraft(): CreatorTrackDraft | null {
-    if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value === 'withdrawn_suppressed') return null
-    draftCounter += 1; const starter = buildStarterDraft(`blank-${draftCounter}`, resolveIdentity(), resolveNowMs(), false)
+    const nowMs = resolveDraftNowMs(); if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value === 'withdrawn_suppressed' || nowMs === null) return null
+    draftCounter += 1; const starter = buildStarterDraft(`blank-${draftCounter}`, resolveIdentity(), nowMs, false)
     localDraftOverride = starter; publishedSuccessRevision.value = null; activeMode.value = 'authoring'; syncControllerState()
     if (lifecycle.value === 'ready') { statusMessage.value = 'Started a new private draft. Nothing is public until you pass the Publish Check.'; liveAnnouncement.value = statusMessage.value; options.onDraftChange?.(starter) }
     return starter
   }
   function openReplacementDraft(): CreatorTrackDraft | null {
-    if (replaceDisabled.value) return null
-    draftCounter += 1; const replacement = buildStarterDraft(`replace-${draftCounter}`, resolveIdentity(), resolveNowMs(), true)
+    const nowMs = resolveDraftNowMs(); if (replaceDisabled.value || nowMs === null) return null
+    draftCounter += 1; const replacement = buildStarterDraft(`replace-${draftCounter}`, resolveIdentity(), nowMs, true)
     localDraftOverride = replacement; replacementDraftActive = true; publishedSuccessRevision.value = null; activeMode.value = 'authoring'; syncControllerState()
     if (lifecycle.value === 'ready') { statusMessage.value = 'Opened a clean private draft. Attach a verified CC-BY-4.0, CC0-1.0, or Public-Domain source before publishing.'; liveAnnouncement.value = statusMessage.value; options.onReplaceWithdrawn?.({ epoch: controllerEpoch.value }) }
     return replacement
   }
   function updateDraftField(patch: CreatorTrackDraftPatch): void {
-    if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value) return
+    const nowMs = resolveDraftNowMs(); if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value || nowMs === null) return
     const prev = workingDraft.value; const L = CREATOR_TRACK_LIMITS
     const clamp = (v: number | undefined, cur: number, lo: number, hi: number) => (v !== undefined && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : cur)
     const nextSources = patch.sourceUrl !== undefined && prev.manifest.sources.length > 0
@@ -386,35 +389,37 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
       cadence: { estimatedWeeks: clamp(patch.estimatedWeeks, prev.manifest.cadence.estimatedWeeks, L.minEstimatedWeeks, L.maxEstimatedWeeks), weeklyMinutes: clamp(patch.weeklyMinutes, prev.manifest.cadence.weeklyMinutes, L.minWeeklyMinutes, L.maxWeeklyMinutes), minimumDayMinutes: clamp(patch.minimumDayMinutes, prev.manifest.cadence.minimumDayMinutes, L.minDayMinutesFloor, L.minDayMinutesCeiling) },
       sources: nextSources,
     }
-    const nextDraft: CreatorTrackDraft = { ...prev, manifest: nextManifest, updatedAtMs: resolveNowMs() }
+    const nextDraft: CreatorTrackDraft = { ...prev, manifest: nextManifest, updatedAtMs: nowMs }
     localDraftOverride = nextDraft; publishedSuccessRevision.value = null; actionError.value = null; syncControllerState()
     if (lifecycle.value === 'ready') options.onDraftChange?.(nextDraft)
   }
   function removeHeldOutSources(): void {
-    if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value) return
+    const nowMs = resolveDraftNowMs(); if (gatedActionsDisabled.value || !canForkAndPublish.value || lifecycle.value !== 'ready' || !workingDraft.value || nowMs === null) return
     const prev = workingDraft.value; const kept = prev.manifest.sources.filter(s => s.rightsVerificationStatus !== 'unverified_hold')
     if (kept.length === 0 || kept.length === prev.manifest.sources.length) return
     const fallbackAlias = kept[0]!.sourceAlias; const keptAliases = new Set(kept.map(s => s.sourceAlias))
     const nextDraft: CreatorTrackDraft = {
-      ...prev, updatedAtMs: resolveNowMs(),
+      ...prev, updatedAtMs: nowMs,
       manifest: { ...prev.manifest, sources: kept, objectives: prev.manifest.objectives.map(o => ({ ...o, sourceAliases: o.sourceAliases.some(a => keptAliases.has(a)) ? o.sourceAliases.filter(a => keptAliases.has(a)) : [fallbackAlias] })), instructionalMaterials: prev.manifest.instructionalMaterials.map(m => ({ ...m, sourceAlias: keptAliases.has(m.sourceAlias) ? m.sourceAlias : fallbackAlias })) },
     }
     localDraftOverride = nextDraft; publishedSuccessRevision.value = null; syncControllerState()
     if (lifecycle.value === 'ready') { statusMessage.value = 'Unverified candidate removed. Remaining track sources are T0 verified.'; liveAnnouncement.value = statusMessage.value; options.onDraftChange?.(nextDraft) }
   }
   function toggleJsonPreview(): void {
-    if (!isEnabled.value || lifecycle.value === 'withdrawn_suppressed' || lifecycle.value === 'unavailable') return
+    if (!isEnabled.value || lifecycle.value === 'withdrawn_suppressed' || lifecycle.value === 'unavailable' || draftStandard20Violations.value.length > 0 || !allowlistedPayloadJson.value) return
     showJsonPreview.value = !showJsonPreview.value
   }
   function publishWorkingDraft(): PublishedCreatorTrackRevision | null {
+    const nowMs = resolveAuthoritativeNowMs()
+    if (nowMs === null) { if (!gatedActionsDisabled.value && canForkAndPublish.value && lifecycle.value === 'ready') actionError.value = 'Authoritative timestamp (nowMs) is required to publish an immutable revision.'; return null }
     if (publishDisabled.value || !workingDraft.value) return null
     const draft = workingDraft.value; const revNum = nextRevisionNumber.value; const authority = currentAuthority()
     const parentRevision = draft.forkLineage ? validatedRevisionsById.get(draft.forkLineage.parentTrackId) : undefined
     try {
-      const published = publishCreatorTrackDraft(draft, { revisionId: `rev-${draft.trackId}-v${revNum}`, revisionNumber: revNum, publishedAtMs: resolveNowMs(), withdrawalAuthority: authority, ...(parentRevision ? { parentPublishedRevision: parentRevision } : {}) })
+      const published = publishCreatorTrackDraft(draft, { revisionId: `rev-${draft.trackId}-v${revNum}`, revisionNumber: revNum, publishedAtMs: nowMs, withdrawalAuthority: authority, ...(parentRevision ? { parentPublishedRevision: parentRevision } : {}) })
       const projection = projectPublicCreatorTrack(published, { withdrawalAuthority: authority })
       localPublishedRevisions = [...localPublishedRevisions.filter(r => r.trackId !== published.trackId), published]
-      localDraftOverride = { ...draft, basePublishedRevisionNumber: revNum, updatedAtMs: resolveNowMs() }
+      localDraftOverride = { ...draft, basePublishedRevisionNumber: revNum, updatedAtMs: nowMs }
       publishedSuccessRevision.value = revNum; actionError.value = null; syncControllerState()
       statusMessage.value = `Published immutable revision v${revNum} under ${BUDDS_CREATOR_TRACK_SCHEMA_VERSION}. Private folders and Standard #20 rubrics were physically excluded.`
       liveAnnouncement.value = statusMessage.value; options.onPublish?.({ revision: published, projection, epoch: controllerEpoch.value })

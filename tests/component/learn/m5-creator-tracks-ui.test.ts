@@ -10,11 +10,13 @@ import {
   CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE,
   CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
   LEARN_M5_CREATOR_TRACK_CAPABILITIES,
+  computeCreatorTrackCanonicalDigest,
   deriveForkedTrackDraft,
   publishCreatorTrackDraft,
   type CanonicalWithdrawalAuthority,
   type CreatorTrackDraft,
   type CreatorTrackManifest,
+  type CreatorTrackPurchaseEntitlement,
   type PublishedCreatorTrackRevision,
 } from '~~/shared/learn-m5-creator-tracks'
 import CreatorTrackMonograph from '~/components/learn-v2/creator-tracks/CreatorTrackMonograph.vue'
@@ -214,6 +216,7 @@ describe('M5-02B-UI purity, budget, G-08 required booleans, and design-token gua
     const compSrc = readFileSync(compPath, 'utf8')
     expect(compSrc).not.toMatch(/#convex\/api|from\s+['"]convex\/|from\s+['"]nitropack|from\s+['"]node:|#imports/)
     expect(compSrc).not.toMatch(/\b(?:Math\.random|eval|Function)\s*\(/)
+    expect(compSrc).not.toContain('DEFAULT_NOW_MS')
 
     const dir = resolve(REPO_ROOT, 'app/components/learn-v2/creator-tracks')
     const vueFiles = readdirSync(dir).filter(f => f.endsWith('.vue'))
@@ -245,6 +248,7 @@ describe('M5-02B-UI default-off capability gate & synchronous wipe', () => {
       publishedRevisions: [buildPublished()],
       draft: buildDraft(),
       withdrawalAuthority: EMPTY_AUTH,
+      nowMs: NOW_MS,
       onEnroll,
       onFork,
       onPublish,
@@ -284,6 +288,7 @@ describe('M5-02B-UI default-off capability gate & synchronous wipe', () => {
       publishedRevisions: [buildPublished()],
       draft: buildDraft(),
       withdrawalAuthority: EMPTY_AUTH,
+      nowMs: NOW_MS,
     })
 
     expect(ctrl.lifecycle.value).toBe('ready')
@@ -535,5 +540,290 @@ describe('M5-02B-UI withdrawn_suppressed (direct + inherited fork cascade), empt
     expect(document.activeElement?.getAttribute('data-testid')).toBe('creator-track-suppression-title')
 
     wrapper.unmount()
+  })
+})
+
+function buildCyclePair(): [PublishedCreatorTrackRevision, PublishedCreatorTrackRevision] {
+  const makeNode = (trackId: string, parentTrackId: string): PublishedCreatorTrackRevision => {
+    const inheritedAttr = {
+      entryId: `attr-${parentTrackId}-r1`, trackId: parentTrackId, revisionNumber: 1, creatorDisplayName: 'Dr. Amara Osei',
+      licenseId: 'CC-BY-4.0' as const, licenseVersion: '4.0', attributionText: 'Upstream attribution under CC-BY-4.0.',
+      sourceCanonicalUrls: [OER_URL_1], inherited: true,
+    }
+    const selfAttr = {
+      entryId: `attr-${trackId}-r1`, trackId, revisionNumber: 1, creatorDisplayName: 'Dr. Amara Osei',
+      licenseId: 'CC-BY-4.0' as const, licenseVersion: '4.0', attributionText: 'Self attribution under CC-BY-4.0.',
+      sourceCanonicalUrls: [OER_URL_1], inherited: false,
+    }
+    const manifest = buildManifest({ trackId, slug: `slug-${trackId.replace(/_/g, '-')}`, attributionChain: [inheritedAttr, selfAttr] })
+    const dep = { canonicalUrl: OER_URL_1, origin: 'oer_t0' as const, licenseId: 'CC-BY-4.0' as const, licenseVersion: '4.0', attribution: manifest.sources[0]!.attribution, inheritedFromTrackId: parentTrackId }
+    const forkLineage = {
+      rootTrackId: parentTrackId, rootRevisionId: `rev_${parentTrackId}_v1`, rootRevisionNumber: 1,
+      parentTrackId, parentRevisionId: `rev_${parentTrackId}_v1`, parentRevisionNumber: 1,
+      ancestorTrackIds: [parentTrackId], depth: 1, licenseId: 'CC-BY-4.0' as const, licenseVersion: '4.0',
+      inheritedAttributionChain: [inheritedAttr], inheritedSourceDependencies: [dep], inheritedTextReferenceUrls: [],
+    }
+    const base = { schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION, trackId, revisionNumber: 1, manifest, forkLineage, sourceDependencies: [dep] }
+    return {
+      ...base, revisionId: `rev_${trackId}_v1`, status: 'published', publishedAtMs: NOW_MS,
+      canonicalDigest: computeCreatorTrackCanonicalDigest(base), suppressedReason: null,
+    }
+  }
+  return [makeNode('trk_cycle_a', 'trk_cycle_b'), makeNode('trk_cycle_b', 'trk_cycle_a')]
+}
+
+describe('M5-02B-UI Stage 0 fail-closed regressions (authority, cascade/validator, clock, draft withdrawal & JSON preview)', () => {
+  it('P1 #1: fails closed on null/undefined/malformed withdrawalAuthority and withdrawn -> null transition without restoring content', async () => {
+    // Initial omitted (undefined) and null withdrawalAuthority
+    for (const badAuth of [undefined, null] as const) {
+      const ctrl = useLearnM5CreatorTracks({
+        enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+        publishedRevisions: [buildPublished()], draft: buildDraft(), withdrawalAuthority: badAuth, nowMs: NOW_MS,
+      })
+      expect(ctrl.lifecycle.value).toBe('unavailable')
+      expect(ctrl.unavailableReason.value).toBe('withdrawal_authority_unavailable')
+      expect(ctrl.projectedCatalog.value).toEqual([])
+      expect(ctrl.activeTrack.value).toBeNull()
+      expect(ctrl.workingDraft.value).toBeNull()
+    }
+
+    // Malformed withdrawnCanonicalUrls (primitive string, non-string array, broken index) NEVER throw TypeError
+    const malformedAuthorities: unknown[] = [
+      { status: 'complete', withdrawnCanonicalUrls: OER_URL_1 },
+      { status: 'complete', withdrawnCanonicalUrls: [123] },
+      { status: 'complete', withdrawnCanonicalUrls: null },
+      { status: 'complete', withdrawnCanonicalUrls: { exactMatches: [], querylessPathMatches: new Set() } },
+      { status: 'bogus_status', withdrawnCanonicalUrls: [] },
+    ]
+    for (const malformed of malformedAuthorities) {
+      expect(() => {
+        const ctrl = useLearnM5CreatorTracks({
+          enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+          publishedRevisions: [buildPublished()], draft: buildDraft(),
+          withdrawalAuthority: malformed as CanonicalWithdrawalAuthority, nowMs: NOW_MS,
+        })
+        expect(ctrl.lifecycle.value).toBe('unavailable')
+        expect(ctrl.unavailableReason.value).toBe('withdrawal_authority_unavailable')
+        expect(ctrl.projectedCatalog.value).toEqual([])
+        expect(ctrl.activeTrack.value).toBeNull()
+      }).not.toThrow()
+    }
+
+    // withdrawn -> null transition fails closed to unavailable with ZERO restored content
+    const wrapper = mountMonograph({
+      publishedRevisions: [buildPublished()],
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [OER_URL_1] },
+    })
+    expect(wrapper.get('[data-testid="creator-track-monograph"]').attributes('data-lifecycle')).toBe('withdrawn_suppressed')
+
+    await wrapper.setProps({ withdrawalAuthority: null })
+    expect(wrapper.get('[data-testid="creator-track-monograph"]').attributes('data-lifecycle')).toBe('unavailable')
+    expect(wrapper.get('[data-testid="creator-track-unavailable-panel"]').attributes('data-reason')).toBe('withdrawal_authority_unavailable')
+    expect(wrapper.html()).not.toContain('Applied Bayesian Statistics')
+    expect(wrapper.html()).not.toContain(OER_URL_1)
+  })
+
+  it('P1 #2: catches non-array publishedRevisions, duplicate trackId, fork cycle, and > 256 overflow transitioning from ready to unavailable', async () => {
+    const root = buildPublished()
+    const revisionsRef = ref<unknown>([root])
+    const ctrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: () => revisionsRef.value as readonly unknown[],
+      draft: buildDraft(), withdrawalAuthority: EMPTY_AUTH, nowMs: NOW_MS,
+    })
+    const assertWipedUnavailable = () => {
+      expect(ctrl.lifecycle.value).toBe('unavailable')
+      expect(ctrl.unavailableReason.value).toBe('invalid_envelope')
+      expect(ctrl.projectedCatalog.value).toEqual([])
+      expect(ctrl.activeTrack.value).toBeNull()
+      expect(ctrl.workingDraft.value).toBeNull()
+    }
+
+    // 1. Non-null / non-array publishedRevisions
+    expect(ctrl.lifecycle.value).toBe('ready')
+    expect(() => { revisionsRef.value = { bad: true } }).not.toThrow()
+    assertWipedUnavailable()
+
+    // Recover -> 2. Duplicate trackId
+    revisionsRef.value = [root]
+    expect(ctrl.lifecycle.value).toBe('ready')
+    expect(() => { revisionsRef.value = [root, root] }).not.toThrow()
+    assertWipedUnavailable()
+
+    // Recover -> 3. Fork cycle between two individually valid revisions
+    revisionsRef.value = [root]
+    expect(ctrl.lifecycle.value).toBe('ready')
+    const [cycleA, cycleB] = buildCyclePair()
+    expect(() => { revisionsRef.value = [cycleA, cycleB] }).not.toThrow()
+    assertWipedUnavailable()
+
+    // Recover -> 4. > 256 overflow nodes
+    revisionsRef.value = [root]
+    expect(ctrl.lifecycle.value).toBe('ready')
+    const overflowList = Array.from({ length: 257 }, (_, i) => {
+      const trackId = `trk_ovf_${i}`
+      const manifest = {
+        ...root.manifest,
+        trackId,
+        slug: `ovf-track-${i}`,
+        attributionChain: [{ ...root.manifest.attributionChain[0]!, entryId: `attr-${trackId}-r1`, trackId }],
+      }
+      const base = { schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION, trackId, revisionNumber: 1, manifest, forkLineage: null, sourceDependencies: root.sourceDependencies }
+      return { ...root, ...base, revisionId: `rev_${trackId}_v1`, canonicalDigest: computeCreatorTrackCanonicalDigest(base) }
+    })
+    expect(() => { revisionsRef.value = overflowList }).not.toThrow()
+    assertWipedUnavailable()
+  }, 15_000)
+
+  it('P1 #3: fails closed on omitted/non-finite nowMs for paid entitlement expiry, invalid free clock, and publishWorkingDraft', () => {
+    const paidTrack = buildPublished({
+      trackId: 'trk_paid_demo_1',
+      slug: 'paid-bayesian-studio',
+      pricing: { model: 'paid', currency: 'USD', priceCents: 2900 },
+      attributionChain: [{
+        entryId: 'attr-trk_paid_demo_1-r1', trackId: 'trk_paid_demo_1', revisionNumber: 1,
+        creatorDisplayName: 'Dr. Amara Osei', licenseId: 'CC-BY-4.0', licenseVersion: '4.0',
+        attributionText: 'Curated under CC-BY-4.0.', sourceCanonicalUrls: [OER_URL_1], inherited: false,
+      }],
+    })
+    const entitlement: CreatorTrackPurchaseEntitlement = {
+      entitlementId: 'ent_paid_demo_1', trackId: 'trk_paid_demo_1', serverConfirmed: true,
+      status: 'active', confirmedAtMs: NOW_MS - 10_000, refundedAtMs: null, expiresAtMs: NOW_MS + 5_000,
+    }
+    const nowRef = ref<number | undefined>(undefined)
+    const onPublish = vi.fn()
+    const paidCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: true },
+      publishedRevisions: [paidTrack], draft: buildDraft(), withdrawalAuthority: EMPTY_AUTH,
+      billingServiceAvailable: true, purchaseEntitlements: { trk_paid_demo_1: entitlement },
+      nowMs: nowRef, onPublish,
+    })
+
+    // Omitted nowMs fails closed for paid track enrollment AND publishWorkingDraft
+    expect(paidCtrl.activeEnrollment.value?.eligible).toBe(false)
+    expect(paidCtrl.activeEnrollment.value?.reason).toBe('billing_unavailable')
+    expect(paidCtrl.enrollDisabled.value).toBe(true)
+    expect(paidCtrl.publishDisabled.value).toBe(true)
+    expect(paidCtrl.publishWorkingDraft()).toBeNull()
+    expect(onPublish).not.toHaveBeenCalled()
+
+    // Non-finite / negative nowMs fails closed
+    for (const invalidNow of [Number.NaN, -1, Number.POSITIVE_INFINITY, 1.5]) {
+      nowRef.value = invalidNow
+      expect(paidCtrl.activeEnrollment.value?.eligible).toBe(false)
+      expect(paidCtrl.activeEnrollment.value?.reason).toBe('billing_unavailable')
+      expect(paidCtrl.publishDisabled.value).toBe(true)
+      expect(paidCtrl.publishWorkingDraft()).toBeNull()
+    }
+
+    // Authoritative expired clock -> purchase_expired
+    nowRef.value = NOW_MS + 10_000
+    expect(paidCtrl.activeEnrollment.value?.eligible).toBe(false)
+    expect(paidCtrl.activeEnrollment.value?.reason).toBe('purchase_expired')
+
+    // Authoritative unexpired clock -> eligible + publish succeeds with exact nowMs
+    nowRef.value = NOW_MS + 1_000
+    expect(paidCtrl.activeEnrollment.value?.eligible).toBe(true)
+    expect(paidCtrl.activeEnrollment.value?.reason).toBe('eligible_paid_entitlement_confirmed')
+    expect(paidCtrl.publishDisabled.value).toBe(false)
+    const published = paidCtrl.publishWorkingDraft()
+    expect(published?.publishedAtMs).toBe(NOW_MS + 1_000)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+
+    // Free public track allows omitted nowMs (uses Date.now()), but fails closed on explicit non-finite nowMs
+    const freeNow = ref<number | undefined>(undefined)
+    const freeCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [buildPublished()], withdrawalAuthority: EMPTY_AUTH, nowMs: freeNow,
+    })
+    expect(freeCtrl.activeEnrollment.value?.eligible).toBe(true)
+    expect(freeCtrl.activeEnrollment.value?.reason).toBe('eligible_free_public_track')
+    freeNow.value = Number.NaN
+    expect(freeCtrl.activeEnrollment.value?.eligible).toBe(false)
+    expect(freeCtrl.activeEnrollment.value?.reason).toBe('billing_unavailable')
+  })
+
+  it('P2 #4: detects withdrawn URLs in source creator/publisher/authorAttestation & attribution creatorDisplayName, and closes/blocks JSON preview on interactive #20 leak', async () => {
+    const badUrl = 'https://withdrawn.example.org/takedown/ref'
+    const badAuth: CanonicalWithdrawalAuthority = { status: 'complete', withdrawnCanonicalUrls: [badUrl] }
+
+    const draftsWithWithdrawnFields: Array<{ label: string; draft: CreatorTrackDraft; expectInherited: boolean }> = [
+      {
+        label: 'source.creator',
+        expectInherited: false,
+        draft: buildDraft({ manifest: buildManifest({ sources: [{ ...buildManifest().sources[0]!, creator: `Collective ${badUrl}` }] }) }),
+      },
+      {
+        label: 'source.publisher',
+        expectInherited: false,
+        draft: buildDraft({ manifest: buildManifest({ sources: [{ ...buildManifest().sources[0]!, publisher: `Press ${badUrl}` }] }) }),
+      },
+      {
+        label: 'original_work.authorAttestation',
+        expectInherited: false,
+        draft: buildDraft({
+          manifest: buildManifest({
+            sources: [{
+              sourceAlias: 'src-oer-bayes', origin: 'original_work', title: 'Original Track Notes', creator: 'Dr. Amara Osei',
+              canonicalUrl: null, licenseId: 'Budds-Creator-Original-1.0', licenseVersion: '1.0',
+              attribution: 'Original authored notes by Dr. Amara Osei.', rightsStatus: 'permitted',
+              rightsVerificationStatus: 'verified_original', provenanceTier: 'T0', rightsDependent: false,
+              originalWorkAuthorization: { declaration: 'expressly_authorized_original', authorAttestation: `Original work referencing ${badUrl}`, authorizedAtMs: NOW_MS },
+            }],
+          }),
+        }),
+      },
+      {
+        label: 'direct attribution.creatorDisplayName',
+        expectInherited: false,
+        draft: buildDraft({ manifest: buildManifest({ attributionChain: [{ ...buildManifest().attributionChain[0]!, creatorDisplayName: `Author ${badUrl}` }] }) }),
+      },
+      {
+        label: 'inherited attribution.creatorDisplayName',
+        expectInherited: true,
+        draft: (() => {
+          const forked = deriveForkedTrackDraft(buildPublished(), {
+            newDraftId: 'draft_inh_1', newTrackId: 'trk_inh_1', newSlug: 'inh-check',
+            newCreatorDisplayName: 'Maren Lindholm', newCreatorHandle: 'maren-lindholm',
+            ownerWorkspaceRef: 'ws_private_demo_2', updatedAtMs: NOW_MS, withdrawalAuthority: EMPTY_AUTH,
+          })
+          const taintedInh = { ...forked.forkLineage!.inheritedAttributionChain[0]!, creatorDisplayName: `Upstream ${badUrl}` }
+          return {
+            ...forked,
+            forkLineage: { ...forked.forkLineage!, inheritedAttributionChain: [taintedInh] },
+            manifest: { ...forked.manifest, attributionChain: [taintedInh, forked.manifest.attributionChain[1]!] },
+          }
+        })(),
+      },
+    ]
+
+    for (const tc of draftsWithWithdrawnFields) {
+      const ctrl = useLearnM5CreatorTracks({
+        enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+        draft: tc.draft, withdrawalAuthority: badAuth, initialMode: 'authoring', nowMs: NOW_MS,
+      })
+      expect(ctrl.lifecycle.value, tc.label).toBe('withdrawn_suppressed')
+      expect(ctrl.inheritedWithdrawalTriggered.value, tc.label).toBe(tc.expectInherited)
+      expect(ctrl.workingDraft.value, tc.label).toBeNull()
+    }
+
+    // showJsonPreview auto-closes and blocks toggleJsonPreview when an interactive edit introduces a #20 leak
+    const wrapper = mountMonograph({ initialMode: 'publish_review' })
+    await wrapper.get('[data-testid="creator-track-toggle-json"]').trigger('click')
+    expect(wrapper.get('[data-testid="creator-track-json-preview"]').exists()).toBe(true)
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(true)
+
+    await wrapper.get('[data-testid="creator-track-mode-authoring"]').trigger('click')
+    await wrapper.get('[data-testid="creator-track-draft-summary"]').setValue('Leaks grading rubric and held-out answer key into public summary.')
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(false)
+    expect(wrapper.vm.controller.allowlistedPayloadJson.value).toBe('')
+
+    await wrapper.get('[data-testid="creator-track-mode-publish_review"]').trigger('click')
+    expect(wrapper.find('[data-testid="creator-track-json-preview"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="creator-track-toggle-json"]').attributes('disabled')).toBeDefined()
+    // Direct programmatic toggle while #20 violation is active MUST stay false
+    wrapper.vm.controller.toggleJsonPreview()
+    expect(wrapper.vm.controller.showJsonPreview.value).toBe(false)
   })
 })

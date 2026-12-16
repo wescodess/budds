@@ -92,9 +92,9 @@ window.__m5CreatorTracksTest = {
       paidCreatorCommerceEnabled: options.paidCreatorCommerceEnabled ?? false,
       publishedRevisions: options.publishedRevisions ?? null,
       draft: options.draft ?? null,
-      withdrawalAuthority: options.withdrawalAuthority ?? { status: 'complete', withdrawnCanonicalUrls: [] },
+      withdrawalAuthority: 'withdrawalAuthority' in options ? options.withdrawalAuthority : undefined,
       initialMode: options.initialMode ?? 'catalog',
-      nowMs: options.nowMs ?? 1795000000000,
+      nowMs: 'nowMs' in options ? options.nowMs : undefined,
     })
     activeApp = createApp({
       render: () => h(CreatorTrackMonograph, {
@@ -121,7 +121,8 @@ window.__m5CreatorTracksTest = {
     if (patch.paidCreatorCommerceEnabled !== undefined) activeState.paidCreatorCommerceEnabled = patch.paidCreatorCommerceEnabled
     if (patch.publishedRevisions !== undefined) activeState.publishedRevisions = patch.publishedRevisions
     if (patch.draft !== undefined) activeState.draft = patch.draft
-    if (patch.withdrawalAuthority !== undefined) activeState.withdrawalAuthority = patch.withdrawalAuthority
+    if ('withdrawalAuthority' in patch) activeState.withdrawalAuthority = patch.withdrawalAuthority
+    if ('nowMs' in patch) activeState.nowMs = patch.nowMs
   },
 }
 \`
@@ -645,5 +646,14 @@ describe('M5-02B-UI Editorial Track Monograph real Chromium + WCAG 2.1 AA verifi
     const focusAfterWithdrawal = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
     expect(focusAfterWithdrawal).toBe('creator-track-suppression-title')
     expect(await page.evaluate(() => document.body.innerHTML)).not.toContain('Bayesian Modeling Field Edition')
+
+    // Transitioning withdrawalAuthority from withdrawn -> null fails closed to unavailable with ZERO restored content
+    await page.evaluate(() => window.__m5CreatorTracksTest.updateProps({ withdrawalAuthority: null }))
+    await page.getByTestId('creator-track-unavailable-panel').waitFor({ state: 'visible', timeout: 15_000 })
+    expect(await page.getByTestId('creator-track-unavailable-panel').getAttribute('data-reason')).toBe('withdrawal_authority_unavailable')
+    expect(await page.evaluate(() => document.body.innerHTML)).not.toContain('Bayesian Modeling Field Edition')
+    expect(await page.evaluate(() => document.body.innerHTML)).not.toContain('Applied Bayesian Statistics')
+    expect(consoleErrors).toEqual([])
+    expect(pageErrors).toEqual([])
   }, 60_000)
 })
