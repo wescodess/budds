@@ -1999,4 +1999,363 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       recordedAtMs: BASE_TIME + 5_000, outcomeWindowClosedAtMs: null,
     })).rejects.toThrow(/originalActivityPinId/i)
   })
+
+  test('Stage 0 Tier 1 #2 regression: invalidated+withdrawn learnAssessmentOpportunities and learnResponses pins fail closed across state, freeze replay, exposure, and off-mode rollback export while non-withdrawn invalidated incoming pins still throw LearnAccessError', async () => {
+    phaseFFlags.nextMovePlanner = true
+    phaseFFlags.milestoneSequencingExperiment = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedPhaseFOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    const oppSourceUrl = 'https://openstax.org/books/s0-tier1-2-opp-source'
+    const respSourceUrl = 'https://openstax.org/books/s0-tier1-2-resp-source'
+    const cleanSourceUrl = 'https://openstax.org/books/s0-tier1-2-clean-source'
+
+    // Grant canonical public-source authority at rev 0 for the three pin URLs
+    const contentHashByUrl = new Map<string, string>([
+      [oppSourceUrl, 'phase-f-pin-hash-1'],
+      [respSourceUrl, 'phase-f-pin-hash-2'],
+      [cleanSourceUrl, 'phase-f-pin-hash-3'],
+    ])
+    phaseGFlags.enabled = true
+    try {
+      for (const [idx, canonicalUrl] of [oppSourceUrl, respSourceUrl, cleanSourceUrl].entries()) {
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl,
+          publicLocator: canonicalUrl,
+          title: `Phase F Pin Source ${idx + 1}`,
+          attribution: 'OpenStax',
+          license: 'CC-BY-4.0',
+          licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+          rightsProvenance: 'html_license',
+          contentHash: contentHashByUrl.get(canonicalUrl)!,
+          contentType: 'text/html',
+          verifiedExcerpt: 'Grounded source excerpt for Phase F pin verification.',
+          expectedRightsRevision: 0,
+        })
+      }
+    }
+    finally {
+      phaseGFlags.enabled = false
+    }
+
+    // Seed two real measurement opportunity + learnResponses pin pairs on seeded.objectiveId:
+    // Pair 1 (withdrawnPair): will be BOTH withdrawn AND stamped evidenceStatus:'evidence_unavailable' / invalidatedAt
+    // Pair 2 (nonWithdrawnPair): will be invalidated WITHOUT any underlying withdrawal
+    const seededPins = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const itemTpl = (await ctx.db.get(m.rows.learnMeasurementItems))!
+      const supportTpl = (await ctx.db.get(m.rows.learnMeasurementSupports))!
+      const oppTpl = (await ctx.db.get(m.rows.learnAssessmentOpportunities))!
+      const respTpl = (await ctx.db.get(m.rows.learnResponses))!
+      const linkTpl = (await ctx.db.get(m.rows.learnResponseEvidenceLinks))!
+      if (oppTpl.assessmentPins.kind !== 'measurement' || respTpl.scopeKind !== 'v2' || !('assessmentPins' in respTpl) || respTpl.assessmentPins.kind !== 'measurement') {
+        throw new Error('expected measurement opportunity and response fixtures')
+      }
+      const baseItemPins = oppTpl.assessmentPins.itemPins
+
+      const makePair = async (suffix: string, itemUrl: string, linkUrl: string) => {
+        const itemSrcId = await ctx.db.insert('learnSourceIdentities', {
+          userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+          externalKey: `ext-item-${suffix}`, canonicalUrl: itemUrl, publicLocator: itemUrl,
+        })
+        const itemSnapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: itemSrcId,
+          revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+          contentHash: contentHashByUrl.get(itemUrl)!,
+          publicLocator: itemUrl, privateLocator: itemUrl, createdAt: BASE_TIME,
+        })
+        const itemExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+          userId: USER_A.tokenIdentifier, sourceSnapshotId: itemSnapId, locator: `loc-item-${suffix}`, rightsStatus: 'permitted',
+        })
+        const { _id: _iId, _creationTime: _iCt, ...itemRest } = itemTpl
+        const itemId = await ctx.db.insert('learnMeasurementItems', {
+          ...itemRest,
+          learningVoidId: seeded.learningVoidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.objectiveId,
+          itemKey: `s0-item-${suffix}`,
+        })
+        const { _id: _supId, _creationTime: _supCt, ...supRest } = supportTpl
+        await ctx.db.insert('learnMeasurementSupports', {
+          ...supRest,
+          learningVoidId: seeded.learningVoidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.objectiveId,
+          itemId,
+          sourceSnapshotId: itemSnapId,
+          sourceExcerptId: itemExcerptId,
+        })
+        const scopedItemPins = { ...baseItemPins, itemId }
+        const { _id: _oId, _creationTime: _oCt, submissionId: _origSub, ...oppRest } = oppTpl
+        const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+          ...oppRest,
+          learningVoidId: seeded.learningVoidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.objectiveId,
+          delayedCheckId: `s0-opp-${suffix}`,
+          assessmentPins: { kind: 'measurement', itemPins: scopedItemPins },
+        })
+        const { _id: _rId, _creationTime: _rCt, ...respRest } = respTpl
+        const respId = await ctx.db.insert('learnResponses', {
+          ...respRest,
+          learningVoidId: seeded.learningVoidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.objectiveId,
+          assessmentOpportunityId: oppId,
+          assessmentPins: { kind: 'measurement', itemPins: scopedItemPins },
+        })
+        await ctx.db.patch(oppId, { submissionId: respId })
+
+        const linkSrcId = await ctx.db.insert('learnSourceIdentities', {
+          userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+          externalKey: `ext-link-${suffix}`, canonicalUrl: linkUrl, publicLocator: linkUrl,
+        })
+        const linkSnapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: linkSrcId,
+          revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+          contentHash: contentHashByUrl.get(linkUrl)!,
+          publicLocator: linkUrl, privateLocator: linkUrl, createdAt: BASE_TIME,
+        })
+        const { _id: _lId, _creationTime: _lCt, ...linkRest } = linkTpl
+        const linkId = await ctx.db.insert('learnResponseEvidenceLinks', {
+          ...linkRest,
+          learningVoidId: seeded.learningVoidId,
+          submissionId: respId,
+          aggregate: { learningVoidId: seeded.learningVoidId },
+          dependency: {
+            kind: 'snapshot',
+            sourceSnapshotId: linkSnapId,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            supportManifestDigest: `manifest-${suffix}`,
+          },
+        })
+        return { itemId, oppId, respId, linkId }
+      }
+
+      const withdrawnPair = await makePair('withdrawn', oppSourceUrl, respSourceUrl)
+      const nonWithdrawnPair = await makePair('nonwithdrawn', cleanSourceUrl, cleanSourceUrl)
+      const incomingInvalidPair = await makePair('incoming-invalid', cleanSourceUrl, cleanSourceUrl)
+      return { withdrawnPair, nonWithdrawnPair, incomingInvalidPair }
+    })
+
+    // Assign milestone 1 and freeze 3 decisions (ZERO direct sourceDependencies so suppression comes strictly from pinned opp/resp!)
+    const assignM1 = await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId,
+      measurementObjectiveId: seeded.objectiveId, preregistrationId: 'prereg-s0-t1-2',
+    })
+    if (!assignM1.ok) throw new Error('expected assignM1 ok')
+
+    const snapWithdrawnJson = JSON.stringify(buildSnapshot({ opportunityId: 'opp-s0-t1-2-w', sourceDependencies: [] }))
+    const decW = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 's0-t1-2-dec-w', snapshotJson: snapWithdrawnJson,
+    })
+    const snapNonWJson = JSON.stringify(buildSnapshot({ opportunityId: 'opp-s0-t1-2-nw', sourceDependencies: [] }))
+    const decNW = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 's0-t1-2-dec-nw', snapshotJson: snapNonWJson,
+    })
+    const decIncoming = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 's0-t1-2-dec-inc',
+      snapshotJson: JSON.stringify(buildSnapshot({ opportunityId: 'opp-s0-t1-2-inc', sourceDependencies: [] })),
+    })
+    if (!decW.ok || !decNW.ok || !decIncoming.ok) throw new Error('expected decisions frozen')
+
+    // Admit & submit decW with withdrawnPair, decNW with nonWithdrawnPair
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: decW.decisionKey, targetWorkState: 'admitted',
+      originalActivityPinId: String(seededPins.withdrawnPair.oppId),
+    })).toMatchObject({ ok: true, workState: 'admitted' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: decW.decisionKey, targetWorkState: 'submitted',
+      originalSubmissionPinId: String(seededPins.withdrawnPair.respId),
+    })).toMatchObject({ ok: true, workState: 'submitted' })
+
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: decNW.decisionKey, targetWorkState: 'admitted',
+      originalActivityPinId: String(seededPins.nonWithdrawnPair.oppId),
+    })).toMatchObject({ ok: true, workState: 'admitted' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: decNW.decisionKey, targetWorkState: 'submitted',
+      originalSubmissionPinId: String(seededPins.nonWithdrawnPair.respId),
+    })).toMatchObject({ ok: true, workState: 'submitted' })
+
+    // Record initial delivered exposures for both
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assignM1.assignmentKey, decisionKey: decW.decisionKey,
+      exposureKey: 'exp-s0-t1-2-w', exposureStatus: 'delivered', deliveredMove: decW.decision.move,
+      recordedAtMs: BASE_TIME + 1_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: true, exposureStatus: 'delivered' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assignM1.assignmentKey, decisionKey: decNW.decisionKey,
+      exposureKey: 'exp-s0-t1-2-nw', exposureStatus: 'delivered', deliveredMove: decNW.decision.move,
+      recordedAtMs: BASE_TIME + 1_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: true, exposureStatus: 'delivered' })
+
+    // Non-withdrawn invalidated incoming pin MUST STILL throw LearnAccessError on write path!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seededPins.incomingInvalidPair.oppId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: BASE_TIME + 1_500 })
+      await ctx.db.patch(seededPins.incomingInvalidPair.respId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: BASE_TIME + 1_500 })
+    })
+    await expect(asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: decIncoming.decisionKey, targetWorkState: 'admitted',
+      originalActivityPinId: String(seededPins.incomingInvalidPair.oppId),
+    })).rejects.toThrow(/originalActivityPinId/i)
+
+    // Now:
+    // (1) For withdrawnPair: BOTH withdraw the underlying sources AND stamp evidenceStatus:'evidence_unavailable' + invalidatedAt on opp AND resp!
+    // (2) For nonWithdrawnPair: stamp evidenceStatus:'evidence_unavailable' + invalidatedAt on resp WITHOUT withdrawing underlying sources!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [oppSourceUrl, respSourceUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+      await ctx.db.patch(seededPins.withdrawnPair.oppId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: BASE_TIME + 2_000 })
+      await ctx.db.patch(seededPins.withdrawnPair.respId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: BASE_TIME + 2_000 })
+      await ctx.db.patch(seededPins.nonWithdrawnPair.respId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: BASE_TIME + 2_000 })
+    })
+
+    // 1. getPhaseFPlannerState MUST suppress withdrawnPair as source_withdrawn_suppressed AND withhold nonWithdrawnPair (never available!)
+    const state = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, { learningVoidId: seeded.learningVoidId })
+    expect(state?.withdrawnSourceDetected).toBe(true)
+    expect(state?.decisions.find(d => d.decisionKey === decW.decisionKey)).toMatchObject({
+      availability: 'source_withdrawn_suppressed', plannedMove: null, decision: null,
+      originalActivityPinId: null, originalSubmissionPinId: null,
+    })
+    expect(state?.deliveredExposures.find(e => e.exposureKey === 'exp-s0-t1-2-w')).toMatchObject({
+      availability: 'source_withdrawn_suppressed', exposureStatus: 'withdrawn_suppressed', deliveredMove: null,
+    })
+    expect(state?.decisions.find(d => d.decisionKey === decNW.decisionKey)).toMatchObject({
+      availability: 'evidence_unavailable', plannedMove: null, decision: null,
+      originalActivityPinId: null, originalSubmissionPinId: null,
+    })
+    expect(state?.deliveredExposures.find(e => e.exposureKey === 'exp-s0-t1-2-nw')).toMatchObject({
+      availability: 'source_withdrawn_suppressed', exposureStatus: 'withdrawn_suppressed', deliveredMove: null,
+    })
+
+    // 2. freezeNextMoveDecision replay MUST fail closed for BOTH withdrawn+invalidated AND non-withdrawn invalidated!
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 's0-t1-2-dec-w', snapshotJson: snapWithdrawnJson,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 's0-t1-2-dec-nw', snapshotJson: snapNonWJson,
+    })).toMatchObject({ ok: false, reason: 'evidence_unavailable' })
+
+    // 3. recordDeliveredExposure MUST suppress withdrawn+invalidated pin (new exposure AND replay) while throwing on non-withdrawn invalidated pin!
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assignM1.assignmentKey, decisionKey: decW.decisionKey,
+      exposureKey: 'exp-s0-t1-2-w-after', exposureStatus: 'delivered', deliveredMove: decW.decision.move,
+      recordedAtMs: BASE_TIME + 3_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: true, exposureStatus: 'withdrawn_suppressed', sourceWithdrawnSuppressed: true })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assignM1.assignmentKey, decisionKey: decW.decisionKey,
+      exposureKey: 'exp-s0-t1-2-w', exposureStatus: 'delivered', deliveredMove: decW.decision.move,
+      recordedAtMs: BASE_TIME + 1_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    await expect(asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assignM1.assignmentKey, decisionKey: decNW.decisionKey,
+      exposureKey: 'exp-s0-t1-2-nw-after', exposureStatus: 'delivered', deliveredMove: decNW.decision.move,
+      recordedAtMs: BASE_TIME + 3_000, outcomeWindowClosedAtMs: null,
+    })).rejects.toThrow(/originalSubmissionPinId/i)
+
+    // 4. Off-mode rollback dataExport MUST suppress BOTH withdrawn+invalidated AND non-withdrawn invalidated decisions + exposures!
+    phaseFFlags.nextMovePlanner = false
+    phaseFFlags.milestoneSequencingExperiment = false
+    const authId = await authorizeExport(asA)
+    const expDecisions = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4PhaseFNextMoveDecisions', authorizationId: authId, paginationOpts: { cursor: null, numItems: 16 },
+    })
+    const decAvail = new Map((expDecisions.page as Array<Record<string, unknown>>).map(r => [String(r.decisionKey), r.availability]))
+    expect(decAvail.get(decW.decisionKey)).toBe('source_withdrawn_suppressed')
+    expect(decAvail.get(decNW.decisionKey)).toBe('source_withdrawn_suppressed')
+    const expExposures = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4PhaseFDeliveredExposures', authorizationId: authId, paginationOpts: { cursor: null, numItems: 16 },
+    })
+    for (const row of expExposures.page as Array<Record<string, unknown>>) {
+      expect(row.availability).toBe('source_withdrawn_suppressed')
+    }
+  })
+
+  test('Stage 0 Tier 1 #3 regression: assignMilestoneSequencing fails closed on objective-ladder withdrawal and overflow across replay, root, and successor assignments', async () => {
+    phaseFFlags.milestoneSequencingExperiment = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedPhaseFOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    // Create root assignment on milestone 1 (objectiveId) while clean
+    const rootAssign = await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId,
+      measurementObjectiveId: seeded.objectiveId, preregistrationId: 'prereg-s0-t1-3',
+    })
+    if (!rootAssign.ok) throw new Error('expected rootAssign ok')
+
+    // Withdraw a source referenced ONLY via objectiveId's mastery ladder
+    const ladderUrl = 'https://openstax.org/books/s0-t1-3-assign-ladder'
+    await t.run(async (ctx) => {
+      const id = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-s0-t1-3-ladder', canonicalUrl: ladderUrl, publicLocator: ladderUrl,
+      })
+      const snap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: id,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        publicLocator: ladderUrl, privateLocator: ladderUrl, createdAt: BASE_TIME,
+      })
+      const excerpt = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier, sourceSnapshotId: snap, locator: 's0:ch-1', rightsStatus: 'permitted',
+      })
+      const ladderId = await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: USER_A.tokenIdentifier, scopeKey: `scope:${seeded.objectiveId}`,
+        learningVoidId: seeded.learningVoidId, blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.objectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION, thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION, rung: 'independent', liveReadiness: true,
+        evidenceAvailability: 'available', proofSequenceEpoch: 1, recordRevision: 1, lastDecisionSequence: 1,
+        independentBasis: [], retainedBasis: [], createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier, ladderRecordId: ladderId, learningVoidId: seeded.learningVoidId,
+        dependencyKind: 'source_excerpt', sourceExcerptId: excerpt, pinnedRevision: 1, createdAt: BASE_TIME,
+      })
+      await withdrawObservedPublicAccess(ctx, { urls: [ladderUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+    })
+
+    // 1. Idempotent replay of root assignment MUST fail closed with source_withdrawn_suppressed!
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId,
+      measurementObjectiveId: seeded.objectiveId, preregistrationId: 'prereg-s0-t1-3',
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 2. Graph successor assignment linked to withdrawn ancestor objective MUST fail closed!
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.otherMilestoneId,
+      measurementObjectiveId: seeded.otherObjectiveId, preregistrationId: 'prereg-s0-t1-3',
+      parentMilestoneRevisionId: rootAssign.milestoneRevisionId,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 3. New root assignment on a second objective whose ladder overflows (> 32 dependencies) MUST fail closed!
+    await t.run(async (ctx) => {
+      const cleanId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'folder_document', externalKey: 's0-t1-3-ov',
+      })
+      const cleanSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: cleanId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: BASE_TIME,
+      })
+      const otherLadderId = await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: USER_A.tokenIdentifier, scopeKey: `scope:${seeded.otherObjectiveId}`,
+        learningVoidId: seeded.learningVoidId, blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.otherObjectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION, thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION, rung: 'independent', liveReadiness: true,
+        evidenceAvailability: 'available', proofSequenceEpoch: 1, recordRevision: 1, lastDecisionSequence: 1,
+        independentBasis: [], retainedBasis: [], createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      for (let i = 0; i < 33; i++) {
+        await ctx.db.insert('learnMasteryLadderDependencies', {
+          userId: USER_A.tokenIdentifier, ladderRecordId: otherLadderId, learningVoidId: seeded.learningVoidId,
+          dependencyKind: 'source_snapshot', sourceSnapshotId: cleanSnap, pinnedRevision: 1, createdAt: BASE_TIME + i,
+        })
+      }
+    })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.otherMilestoneId,
+      measurementObjectiveId: seeded.otherObjectiveId, preregistrationId: 'prereg-s0-t1-3-root-ov',
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+  })
 })

@@ -71,8 +71,6 @@ const SKIP_METADATA_KEYS = new Set<string>([
   'videoUrl',
   'canonicalUrl',
   'citedSourceUrls',
-  'license',
-  'attribution',
 ])
 
 const INVISIBLE_FORMAT_RE = /\p{Cf}/gu
@@ -375,6 +373,11 @@ export async function loadMultimodalStoredStandard20GuardsInTx(
     else if (spec.payload?.kind === 'keyed') {
       for (const acceptedSet of spec.payload.acceptedSets) {
         for (const key of acceptedSet) addHeldOut(key)
+      }
+    }
+    else if (spec.payload?.kind === 'ordered') {
+      for (const entry of spec.payload.expected) {
+        addHeldOut(entry)
       }
     }
   }

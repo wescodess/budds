@@ -501,8 +501,15 @@ export async function runKeyedMeasurementHarness(input: {
     acceptedSets: member.privateScoring.acceptedSets.map(set => [...set]),
     normalizationVersion: member.privateScoring.normalizationVersion,
   }
+  const firstAccepted = scoringSpec.acceptedSets[0]
+  if (!firstAccepted || firstAccepted.length === 0) return null
   const acceptedSerialized = new Set(scoringSpec.acceptedSets.map(set => canonicalJson([...set].sort())))
-  const distractorOption = member.deliveredOptions.find(opt => !acceptedSerialized.has(canonicalJson([opt.optionId])))
+  const distractorOption = member.deliveredOptions.find(
+    opt =>
+      !firstAccepted.includes(opt.optionId)
+      && !acceptedSerialized.has(canonicalJson([opt.optionId]))
+      && !acceptedSerialized.has(canonicalJson([...firstAccepted, opt.optionId].sort())),
+  )
   if (!distractorOption) return null
 
   let scorerOk = true
@@ -525,7 +532,6 @@ export async function runKeyedMeasurementHarness(input: {
   })
   const wrongOk = wrongVerdict.scorePercent === 0 && wrongVerdict.criterionResults[0]?.awarded === false
 
-  const firstAccepted = scoringSpec.acceptedSets[0]!
   let partialOk = true
   if (firstAccepted.length > 1) {
     const subsetVerdict = await deterministicLearnScoringVerdict({

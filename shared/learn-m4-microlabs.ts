@@ -246,7 +246,7 @@ export function normalizeMicroLabCanonicalUrl(rawUrl: string): string {
     return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}${parsed.search}`
   }
   catch {
-    return trimmed.toLowerCase()
+    return trimmed
   }
 }
 
@@ -273,8 +273,7 @@ function normalizeMicroLabCanonicalUrlForMatching(rawUrl: string): {
     }
   }
   catch {
-    const lower = trimmed.toLowerCase()
-    return { normalizedWithSortedQuery: lower, querylessPathUrl: null, hasQuery: false }
+    return { normalizedWithSortedQuery: trimmed, querylessPathUrl: null, hasQuery: false }
   }
 }
 

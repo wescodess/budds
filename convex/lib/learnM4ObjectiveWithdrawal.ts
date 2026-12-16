@@ -395,8 +395,10 @@ export async function verifySubmissionEvidenceLiveInTx(
   learningVoid: VoidAuditRef,
   submissionId: Id<'learnResponses'>,
   cache: LiveWithdrawalCheckCache = createLiveWithdrawalCheckCache(),
+  options?: { readonly ignoreSelfInvalidation?: boolean },
 ): Promise<LiveVerificationStatus> {
-  const key = String(submissionId)
+  const ignoreSelfInvalidation = options?.ignoreSelfInvalidation === true
+  const key = `${String(submissionId)}:${ignoreSelfInvalidation ? 'deps' : 'full'}`
   const cached = cache.submissions.get(key)
   if (cached !== undefined) return cached
 
@@ -405,8 +407,7 @@ export async function verifySubmissionEvidenceLiveInTx(
     if (
       response.userId !== userId
       || hasStoredPilotScope(response)
-      || response.evidenceStatus !== 'available'
-      || response.invalidatedAt !== undefined
+      || (!ignoreSelfInvalidation && (response.evidenceStatus !== 'available' || response.invalidatedAt !== undefined))
       || ('learningVoidId' in response && response.learningVoidId !== learningVoid._id)
     ) {
       cache.submissions.set(key, WITHDRAWN)

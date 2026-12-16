@@ -242,7 +242,7 @@ export function normalizeStarterTrackCanonicalUrl(rawUrl: string): string {
     return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}${parsed.search}`
   }
   catch {
-    return trimmed.toLowerCase()
+    return trimmed
   }
 }
 
@@ -1258,7 +1258,7 @@ export function projectPublicStarterTrackPreview(
       const trimmed = rawUrl.trim()
       if (!trimmed) continue
       normalizedWithdrawn.add(normalizeStarterTrackCanonicalUrl(trimmed))
-      normalizedWithdrawn.add(trimmed.toLowerCase())
+      normalizedWithdrawn.add(trimmed)
     }
   }
 
@@ -1269,7 +1269,7 @@ export function projectPublicStarterTrackPreview(
   for (const source of track.sources) {
     const normalized = normalizeStarterTrackCanonicalUrl(source.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
-      || normalizedWithdrawn.has(source.canonicalUrl.trim().toLowerCase())
+      || normalizedWithdrawn.has(source.canonicalUrl.trim())
     if (isWithdrawn) {
       withdrawnAliases.add(source.sourceAlias)
       continue

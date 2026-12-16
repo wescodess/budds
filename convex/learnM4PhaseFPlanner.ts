@@ -322,6 +322,9 @@ const INVALID_OPPORTUNITY_PHASES = new Set<string>(['invalid', 'cancelled', 'aba
 const INVALID_STUDY_SESSION_STATUSES = new Set<string>(['missed', 'cancelled', 'blocked', 'generation_failed', 'needs_reschedule'])
 const INVALID_THREAD_ACTIVITY_STATUSES = new Set<string>(['blocked', 'replaced', 'reconciling'])
 
+const pinStatusFromLive = (status: { readonly ok: boolean, readonly overflow: boolean }): { readonly status: 'withdrawn' | 'overflow' } =>
+  status.overflow ? { status: 'overflow' } : { status: 'withdrawn' }
+
 async function verifyPhaseFDecisionPinsInTx(
   ctx: ReadCtx,
   userId: string,
@@ -335,7 +338,7 @@ async function verifyPhaseFDecisionPinsInTx(
     readonly submissionPinId?: string
   },
   checkCache: LiveWithdrawalCheckCache = createLiveWithdrawalCheckCache(),
-): Promise<{ readonly status: 'ok' } | { readonly status: 'invalid', readonly reason: string } | { readonly status: 'withdrawn' }> {
+): Promise<{ readonly status: 'ok' } | { readonly status: 'invalid', readonly reason: string } | { readonly status: 'withdrawn' } | { readonly status: 'overflow' }> {
   if (pins.activityPinId === undefined && pins.submissionPinId === undefined) {
     return { status: 'ok' }
   }
@@ -346,6 +349,7 @@ async function verifyPhaseFDecisionPinsInTx(
     | { readonly kind: 'thread_activity', readonly act: Doc<'learningThreadActivities'> }
 
   let matchedActivity: MatchedActivity | null = null
+  let deferredActivityInvalidReason: string | null = null
 
   if (pins.activityPinId !== undefined) {
     const oppId = ctx.db.normalizeId('learnAssessmentOpportunities', pins.activityPinId)
@@ -358,9 +362,6 @@ async function verifyPhaseFDecisionPinsInTx(
         || opp.learningVoidId !== scope.learningVoid._id
         || opp.blueprintRevisionId !== scope.blueprintRevisionId
         || opp.objectiveId !== scope.objectiveId
-        || opp.evidenceStatus !== 'available'
-        || opp.invalidatedAt !== undefined
-        || INVALID_OPPORTUNITY_PHASES.has(opp.phase)
       ) {
         return { status: 'invalid', reason: 'originalActivityPinId does not reference a valid owned assessment opportunity in this objective scope' }
       }
@@ -373,15 +374,30 @@ async function verifyPhaseFDecisionPinsInTx(
           checkCache,
           { requireMatchingVoid: true },
         )
-        if (!itemStatus.ok) return { status: 'withdrawn' }
+        if (!itemStatus.ok) return pinStatusFromLive(itemStatus)
       }
       if (opp.contextPins.kind === 'session') {
         const contentStatus = await verifySessionContentLiveInTx(ctx, userId, scope.learningVoid, opp.contextPins.sessionContentId, checkCache)
-        if (!contentStatus.ok) return { status: 'withdrawn' }
+        if (!contentStatus.ok) return pinStatusFromLive(contentStatus)
       }
       if (opp.submissionId !== undefined) {
-        const subStatus = await verifySubmissionEvidenceLiveInTx(ctx, userId, scope.learningVoid, opp.submissionId, checkCache)
-        if (!subStatus.ok) return { status: 'withdrawn' }
+        const subStatus = await verifySubmissionEvidenceLiveInTx(ctx, userId, scope.learningVoid, opp.submissionId, checkCache, { ignoreSelfInvalidation: true })
+        if (!subStatus.ok) return pinStatusFromLive(subStatus)
+        const linkedResp = await ctx.db.get(opp.submissionId)
+        if (linkedResp && (linkedResp.evidenceStatus !== 'available' || linkedResp.invalidatedAt !== undefined)) {
+          deferredActivityInvalidReason ??= 'originalActivityPinId does not reference a valid owned assessment opportunity in this objective scope'
+        }
+      }
+      if (opp.authoritativeAttemptId !== undefined) {
+        const attStatus = await verifyLegacyAttemptLiveInTx(ctx, userId, scope.learningVoid, opp.authoritativeAttemptId, checkCache)
+        if (!attStatus.ok) return pinStatusFromLive(attStatus)
+      }
+      if (
+        opp.evidenceStatus !== 'available'
+        || opp.invalidatedAt !== undefined
+        || INVALID_OPPORTUNITY_PHASES.has(opp.phase)
+      ) {
+        deferredActivityInvalidReason ??= 'originalActivityPinId does not reference a valid owned assessment opportunity in this objective scope'
       }
       matchedActivity = { kind: 'opportunity', opp }
     }
@@ -406,7 +422,7 @@ async function verifyPhaseFDecisionPinsInTx(
         }
         if (session.startedSessionContentId !== undefined) {
           const contentStatus = await verifySessionContentLiveInTx(ctx, userId, scope.learningVoid, session.startedSessionContentId, checkCache)
-          if (!contentStatus.ok) return { status: 'withdrawn' }
+          if (!contentStatus.ok) return pinStatusFromLive(contentStatus)
         }
         if (session.assessmentOpportunityId !== undefined) {
           const linkedOpp = await ctx.db.get(session.assessmentOpportunityId)
@@ -417,9 +433,6 @@ async function verifyPhaseFDecisionPinsInTx(
             || linkedOpp.learningVoidId !== scope.learningVoid._id
             || linkedOpp.blueprintRevisionId !== scope.blueprintRevisionId
             || linkedOpp.objectiveId !== scope.objectiveId
-            || linkedOpp.evidenceStatus !== 'available'
-            || linkedOpp.invalidatedAt !== undefined
-            || INVALID_OPPORTUNITY_PHASES.has(linkedOpp.phase)
           ) {
             return { status: 'invalid', reason: 'Study session assessment opportunity binding is invalid' }
           }
@@ -432,7 +445,30 @@ async function verifyPhaseFDecisionPinsInTx(
               checkCache,
               { requireMatchingVoid: true },
             )
-            if (!itemStatus.ok) return { status: 'withdrawn' }
+            if (!itemStatus.ok) return pinStatusFromLive(itemStatus)
+          }
+          if (linkedOpp.contextPins.kind === 'session') {
+            const contentStatus = await verifySessionContentLiveInTx(ctx, userId, scope.learningVoid, linkedOpp.contextPins.sessionContentId, checkCache)
+            if (!contentStatus.ok) return pinStatusFromLive(contentStatus)
+          }
+          if (linkedOpp.submissionId !== undefined) {
+            const subStatus = await verifySubmissionEvidenceLiveInTx(ctx, userId, scope.learningVoid, linkedOpp.submissionId, checkCache, { ignoreSelfInvalidation: true })
+            if (!subStatus.ok) return pinStatusFromLive(subStatus)
+            const linkedResp = await ctx.db.get(linkedOpp.submissionId)
+            if (linkedResp && (linkedResp.evidenceStatus !== 'available' || linkedResp.invalidatedAt !== undefined)) {
+              deferredActivityInvalidReason ??= 'Study session assessment opportunity binding is invalid'
+            }
+          }
+          if (linkedOpp.authoritativeAttemptId !== undefined) {
+            const attStatus = await verifyLegacyAttemptLiveInTx(ctx, userId, scope.learningVoid, linkedOpp.authoritativeAttemptId, checkCache)
+            if (!attStatus.ok) return pinStatusFromLive(attStatus)
+          }
+          if (
+            linkedOpp.evidenceStatus !== 'available'
+            || linkedOpp.invalidatedAt !== undefined
+            || INVALID_OPPORTUNITY_PHASES.has(linkedOpp.phase)
+          ) {
+            deferredActivityInvalidReason ??= 'Study session assessment opportunity binding is invalid'
           }
         }
         matchedActivity = { kind: 'session', session }
@@ -456,7 +492,7 @@ async function verifyPhaseFDecisionPinsInTx(
         }
         if (act.sessionContentId !== null) {
           const contentStatus = await verifySessionContentLiveInTx(ctx, userId, scope.learningVoid, act.sessionContentId, checkCache)
-          if (!contentStatus.ok) return { status: 'withdrawn' }
+          if (!contentStatus.ok) return pinStatusFromLive(contentStatus)
         }
         matchedActivity = { kind: 'thread_activity', act }
       }
@@ -475,8 +511,6 @@ async function verifyPhaseFDecisionPinsInTx(
         || resp.learningVoidId !== scope.learningVoid._id
         || resp.blueprintRevisionId !== scope.blueprintRevisionId
         || resp.objectiveId !== scope.objectiveId
-        || resp.evidenceStatus !== 'available'
-        || resp.invalidatedAt !== undefined
       ) {
         return { status: 'invalid', reason: 'originalSubmissionPinId does not reference a valid owned submission in this objective scope' }
       }
@@ -511,10 +545,13 @@ async function verifyPhaseFDecisionPinsInTx(
           checkCache,
           { requireMatchingVoid: true },
         )
-        if (!itemStatus.ok) return { status: 'withdrawn' }
+        if (!itemStatus.ok) return pinStatusFromLive(itemStatus)
       }
-      const subStatus = await verifySubmissionEvidenceLiveInTx(ctx, userId, scope.learningVoid, resp._id, checkCache)
-      if (!subStatus.ok) return { status: 'withdrawn' }
+      const subStatus = await verifySubmissionEvidenceLiveInTx(ctx, userId, scope.learningVoid, resp._id, checkCache, { ignoreSelfInvalidation: true })
+      if (!subStatus.ok) return pinStatusFromLive(subStatus)
+      if (resp.evidenceStatus !== 'available' || resp.invalidatedAt !== undefined) {
+        return { status: 'invalid', reason: 'originalSubmissionPinId does not reference a valid owned submission in this objective scope' }
+      }
     }
     else {
       const attId = ctx.db.normalizeId('masteryAttempts', pins.submissionPinId)
@@ -551,8 +588,12 @@ async function verifyPhaseFDecisionPinsInTx(
         }
       }
       const attStatus = await verifyLegacyAttemptLiveInTx(ctx, userId, scope.learningVoid, att._id, checkCache)
-      if (!attStatus.ok) return { status: 'withdrawn' }
+      if (!attStatus.ok) return pinStatusFromLive(attStatus)
     }
+  }
+
+  if (deferredActivityInvalidReason !== null) {
+    return { status: 'invalid', reason: deferredActivityInvalidReason }
   }
 
   return { status: 'ok' }
@@ -606,6 +647,30 @@ async function evaluateObjectiveLadderAvailabilityInTx(
   }
   return { availability: 'available', suppressed: false }
 }
+async function isAnyObjectiveLadderSuppressedInTx(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoid: VoidAuditRef,
+  targets: readonly { readonly blueprintRevisionId: Id<'learnBlueprintRevisions'>, readonly objectiveId: Id<'learnObjectives'> }[],
+  checkCache: LiveWithdrawalCheckCache = createLiveWithdrawalCheckCache(),
+): Promise<boolean> {
+  for (const target of targets) {
+    const ladderEval = await evaluateObjectiveLadderAvailabilityInTx(
+      ctx,
+      userId,
+      learningVoid,
+      target.blueprintRevisionId,
+      target.objectiveId,
+      undefined,
+      undefined,
+      undefined,
+      checkCache,
+    )
+    if (ladderEval.suppressed) return true
+  }
+  return false
+}
+
 function safeParseStoredDecisionRow(row: Doc<'learnM4PhaseFNextMoveDecisions'>) {
   const snapshotRaw = parseJsonPreDb(row.snapshotJson, 'Stored Phase F snapshot'); const decisionRaw = parseJsonPreDb(row.decisionJson, 'Stored Phase F decision')
   const snapParsed = phaseFPlannerSnapshotSchema.safeParse(snapshotRaw); const decParsed = phaseFPlannedMoveDecisionSchema.safeParse(decisionRaw)
@@ -650,12 +715,13 @@ async function evaluateStoredDecisionLiveInTx(
     checkCache,
   )
   const pinsWithdrawn = pinCheck.status === 'withdrawn'
+  const pinsOverflow = pinCheck.status === 'overflow'
   const pinsInvalid = pinCheck.status === 'invalid'
-  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || ladderSuppressed || pinsWithdrawn || (row.rightsDependent && rowUrls.length === 0)
+  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || ladderSuppressed || pinsWithdrawn || pinsOverflow || (row.rightsDependent && rowUrls.length === 0)
   const effectiveWithdrawn = isSuppressed ? new Set([...rowWithdrawn, ...rowUrls]) : rowWithdrawn
   let replay: PhaseFReplayResult | null = null
   if (!isSuppressed) { try { replay = replayPhaseFNextMoveDecision(parsed.snapshotRaw, parsed.decisionRaw, { withdrawnCanonicalUrls: effectiveWithdrawn }) } catch { replay = null } }
-  return { isSuppressed, pinsInvalid, effectiveWithdrawn, replay }
+  return { isSuppressed, pinsWithdrawn, pinsOverflow, pinsInvalid, effectiveWithdrawn, replay }
 }
 async function resolveLiveDecisionAuthorityAndEvidenceInTx(
   ctx: ReadCtx, userId: string, scope: { learningVoid: Doc<'learningVoids'>, blueprintRevision: Doc<'learnBlueprintRevisions'> },
@@ -725,24 +791,24 @@ export const getPhaseFPlannerState = query({
       const checkCache = createLiveWithdrawalCheckCache()
       let withdrawnSourceDetected = voidWithdrawnUrls.size > 0; const decisionSuppressedByKey = new Map<string, boolean>()
       const decisions = await Promise.all(parsedDecisions.map(async ({ row, parsed, rowUrls }) => {
-        const { isSuppressed, pinsInvalid, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls, ladderCache, checkCache)
+        const { isSuppressed, pinsOverflow, pinsInvalid, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls, ladderCache, checkCache)
         const isSuperseded = row.supersededByDecisionKey !== undefined
         const liveEval = parsed.snapshot ? await resolveLiveDecisionAuthorityAndEvidenceInTx(budgetCtx, userId, scope, row, parsed.snapshot, isSuppressed, teachingAuth, { objCache, ladderCache, checkCache, pinsInvalid }) : null
-        const effectiveSuppressed = isSuppressed || Boolean(liveEval?.ladderSuppressed)
-        decisionSuppressedByKey.set(row.decisionKey, effectiveSuppressed || !parsed.snapshot)
+        const effectiveSuppressed = isSuppressed || pinsOverflow || Boolean(liveEval?.ladderSuppressed)
+        decisionSuppressedByKey.set(row.decisionKey, effectiveSuppressed || pinsInvalid || !parsed.snapshot)
         if (effectiveSuppressed) withdrawnSourceDetected = true
         let pointOfUse: PhaseFPointOfUseResult | null = null
         if (!isSuperseded && parsed.decision && parsed.snapshot && liveEval) {
           try {
             pointOfUse = evaluatePhaseFDecisionAtPointOfUse({
-              decision: parsed.decision, frozenSnapshot: parsed.snapshot, workState: row.workState, liveAuthorityValid: !effectiveSuppressed && replay?.status === 'verified' && liveEval.liveAuthorityValid,
+              decision: parsed.decision, frozenSnapshot: parsed.snapshot, workState: row.workState, liveAuthorityValid: !effectiveSuppressed && !pinsInvalid && replay?.status === 'verified' && liveEval.liveAuthorityValid,
               liveEvidenceAvailability: liveEval.liveEvidenceAvailability, liveEvidenceDigest: parsed.snapshot.evidenceDigest, liveSnapshotDigest: row.snapshotDigest, liveTeachingEpochId: liveEval.liveTeachingEpochId,
               sourceDependencies: parsed.snapshot.sourceDependencies, originalActivityPinId: row.originalActivityPinId ?? null, originalSubmissionPinId: row.originalSubmissionPinId ?? null,
             }, { withdrawnCanonicalUrls: effectiveWithdrawn })
           } catch { pointOfUse = null }
         }
-        const isStale = !effectiveSuppressed && !isSuperseded && pointOfUse?.action === 'invalidate_and_replan'
-        const withheld = effectiveSuppressed || isSuperseded || isStale || replay?.status !== 'verified' || !pointOfUse || pointOfUse.action === 'withhold_unavailable'
+        const isStale = !effectiveSuppressed && !pinsInvalid && !isSuperseded && pointOfUse?.action === 'invalidate_and_replan'
+        const withheld = effectiveSuppressed || pinsInvalid || isSuperseded || isStale || replay?.status !== 'verified' || !pointOfUse || pointOfUse.action === 'withhold_unavailable'
         const availability = effectiveSuppressed || pointOfUse?.reasonCode === 'source_withdrawn_suppressed' ? ('source_withdrawn_suppressed' as const) : isSuperseded ? ('superseded' as const) : isStale ? ('stale' as const) : (withheld ? ('evidence_unavailable' as const) : ('available' as const))
         const replayFailReason = replay?.status === 'unavailable' ? replay.reasonCode : undefined
         return {
@@ -778,7 +844,7 @@ export const getPhaseFPlannerState = query({
         if (row.decisionKey !== undefined) {
           if (!linkedDecRow || !linkedDecParsed?.snapshot) linkedDecSuppressed = true
           else if (decisionSuppressedByKey.has(row.decisionKey)) linkedDecSuppressed = decisionSuppressedByKey.get(row.decisionKey)!
-          else { const evalRes = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, linkedDecRow, linkedDecParsed, normalizeUniqueUrls([...linkedDecRow.sourceCanonicalUrls, ...linkedDecParsed.declaredUrls]), liveAuthorityByUrl, voidWithdrawnUrls, ladderCache, checkCache); linkedDecSuppressed = evalRes.isSuppressed; decisionSuppressedByKey.set(row.decisionKey, linkedDecSuppressed) }
+          else { const evalRes = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, linkedDecRow, linkedDecParsed, normalizeUniqueUrls([...linkedDecRow.sourceCanonicalUrls, ...linkedDecParsed.declaredUrls]), liveAuthorityByUrl, voidWithdrawnUrls, ladderCache, checkCache); linkedDecSuppressed = evalRes.isSuppressed || evalRes.pinsInvalid || evalRes.pinsOverflow; decisionSuppressedByKey.set(row.decisionKey, linkedDecSuppressed) }
         }
         const liveWithdrawn = selfWithdrawn || parentAssignSuppressed || linkedDecSuppressed; const isSuppressed = liveWithdrawn || row.exposureStatus === 'withdrawn_suppressed'
         if (liveWithdrawn) withdrawnSourceDetected = true
@@ -836,7 +902,8 @@ export const freezeNextMoveDecision = mutation({
       const existingParsed = safeParseStoredDecisionRow(existing); const existingUrls = normalizeUniqueUrls([...existing.sourceCanonicalUrls, ...existingParsed.declaredUrls])
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, rowPinUrls(existing, existingParsed.declaredUrls))
       const liveEval = await evaluateStoredDecisionLiveInTx(ctx, userId, scope.learningVoid, existing, existingParsed, existingUrls, liveAuthorityByUrl, voidWithdrawnUrls)
-      if (liveEval.isSuppressed || liveEval.replay?.status !== 'verified' || !existingParsed.decision) return failReason('source_withdrawn_suppressed')
+      if (liveEval.isSuppressed || liveEval.pinsOverflow || liveEval.replay?.status !== 'verified' || !existingParsed.decision) return failReason('source_withdrawn_suppressed')
+      if (liveEval.pinsInvalid) return failReason('evidence_unavailable')
       return { ok: true as const, enabled: true as const, idempotentReplay: true as const, decisionId: existing._id, decisionKey: existing.decisionKey, snapshotDigest: existing.snapshotDigest, workState: existing.workState, revision: existing.revision, awardsMastery: false as const, decision: existingParsed.decision }
     }
     let priorDecision: Doc<'learnM4PhaseFNextMoveDecisions'> | null = null
@@ -930,7 +997,7 @@ export const evaluateOrAdvanceNextMoveDecision = mutation({
       { activityPinId: nextActivityPinId ?? undefined, submissionPinId: nextSubmissionPinId ?? undefined },
       checkCache,
     )
-    if (nextPinCheck.status === 'withdrawn') {
+    if (nextPinCheck.status === 'withdrawn' || nextPinCheck.status === 'overflow') {
       return { ok: false as const, enabled: true as const, reason: 'source_withdrawn_suppressed' as const, workState: row.workState, replay: null, pointOfUse: null, awardsMastery: false as const }
     }
     if (nextPinCheck.status === 'invalid') {
@@ -982,6 +1049,7 @@ export const assignMilestoneSequencing = mutation({
       const chain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, existing); if (!chain.complete) return failReason('source_withdrawn_suppressed')
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, chain.rows.flatMap(r => rowPinUrls(r)))
       if (chain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, chain.rows.map(r => ({ blueprintRevisionId: r.blueprintRevisionId, objectiveId: r.measurementObjectiveId })))) return failReason('source_withdrawn_suppressed')
       return { ok: true as const, enabled: true as const, idempotentReplay: true as const, assignmentId: existing._id, assignmentKey: existing.assignmentKey, milestoneRevisionId: existing.milestoneRevisionId, arm: existing.arm, rootAssignmentKey: existing.rootAssignmentKey, revision: existing.revision, awardsMastery: false as const, assignment: storedParsed.data }
     }
 
@@ -996,11 +1064,13 @@ export const assignMilestoneSequencing = mutation({
       combinedUrls = normalizeUniqueUrls([...sourceUrls, ...parentChain.rows.flatMap(r => r.sourceCanonicalUrls)])
       const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.flatMap(r => rowPinUrls(r)), ...sourceUrls])
       if (authorityCtx.voidWithdrawnUrls.size > 0 || parentChain.rows.some(r => isRowSuppressed(r, authorityCtx.liveAuthorityByUrl, authorityCtx.voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.map(r => ({ blueprintRevisionId: r.blueprintRevisionId, objectiveId: r.measurementObjectiveId })), { blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id }])) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       assignment = linkGraphSuccessorAssignment(parentAssignment, { learnerKey, successorMilestoneRevisionId: milestoneRevisionId, successorBlueprintRevisionId: contractBlueprintRevId, measurementObjectiveId: contractObjectiveId, linkedAtMs: Math.max(nowMs, parentAssignment.assignedAtMs) })
       rootAssignmentKey = parentRow.rootAssignmentKey
     } else {
       const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls); if (authorityCtx.voidWithdrawnUrls.size > 0) return failReason('source_withdrawn_suppressed')
+      if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, [{ blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id }])) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       const serverRandomizationSalt = `srv_salt_${(await privacyDigest(['phase-f-server-randomization-salt:v1', analysisVersion, preregistrationId, String(scope.learningVoid._id), String(scope.blueprintRevision._id), String(milestone._id), teachingAuth.ref?.digest ?? 'baseline'])).slice(7, 55)}`
       const assigned = assignMilestoneSequencingArm({ learnerKey, milestoneRevisionId, blueprintRevisionId: contractBlueprintRevId, measurementObjectiveId: contractObjectiveId, preregistrationId, assignedAtMs: nowMs, randomizationSalt: serverRandomizationSalt, analysisVersion }, { enabled: true })
@@ -1086,7 +1156,7 @@ export const recordDeliveredExposure = mutation({
         checkCache,
       )
       if (pinCheck.status === 'invalid') throw new LearnAccessError(pinCheck.reason)
-      if (pinCheck.status === 'withdrawn') decisionPinsWithdrawn = true
+      if (pinCheck.status === 'withdrawn' || pinCheck.status === 'overflow') decisionPinsWithdrawn = true
     }
 
     const requestedExposure = validatePhaseFDeliveredExposure({ exposureId: exposureKey, assignmentId: parsedAssignment.assignmentId, assignmentDigest: parsedAssignment.assignmentDigest, learnerKey: parsedAssignment.learnerKey, milestoneRevisionId: parsedAssignment.milestoneRevisionId, analysisVersion: parsedAssignment.analysisVersion, exposureStatus: args.exposureStatus, deliveredMove: args.deliveredMove, recordedAtMs: args.recordedAtMs, outcomeWindowClosedAtMs: args.outcomeWindowClosedAtMs })
@@ -1161,7 +1231,7 @@ export async function isPhaseFRowSourceWithdrawnForExportInTx(ctx: QueryCtx, use
       { activityPinId: dec.originalActivityPinId, submissionPinId: dec.originalSubmissionPinId },
       checkCache,
     )
-    return pinCheck.status === 'withdrawn'
+    return pinCheck.status !== 'ok'
   }
   if (collection === 'learnM4PhaseFMilestoneAssignments') {
     const chain = await loadAssignmentChainInTx(ctx, userId, row.learningVoidId, row as Doc<'learnM4PhaseFMilestoneAssignments'>); if (!chain.complete) return true

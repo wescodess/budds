@@ -2663,4 +2663,239 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
       quality: 4,
     })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
   })
+
+  test('Stage 0 Tier 1 #1 & Tier 2 #3 regression: catches stored #20 rubric/prompt/ordered-spec echoes in sourceDependencies attribution and license at admission and read projection', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const heldOutAttributionEcho = 'Verify marginal likelihood convergence under non-stationary prior shifts'
+    const heldOutOrderedStep = 'Sort spectral eigenvalues before computing truncated pseudoinverse'
+    const postAdmitAttributionText = 'OpenStax Editorial Team — Bayesian Calibration Monograph'
+    const postAdmitLicenseText = 'Custom Academic Attribution License Revision Seven'
+
+    // Seed stored objective rubric + ordered scoring spec expected sequence
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objIndependent, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: heldOutAttributionEcho,
+          passingScorePercent: 80,
+          criteria: [{ key: 'conv', description: heldOutAttributionEcho, weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['Normalize baseline vector', heldOutOrderedStep],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Ordered solution reference.',
+      })
+    })
+
+    // 1. Admission MUST reject stored #20 rubric echo in sourceDependencies[].attribution
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-attr-echo', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: 'CC-BY-4.0',
+          attribution: heldOutAttributionEcho,
+        }],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2. Admission MUST reject stored ordered scoring spec expected string in sourceDependencies[].license
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-lic-ordered-echo', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: heldOutOrderedStep,
+          attribution: 'Clean Attribution Name',
+        }],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 3. Admit clean lectures first, then add stored #20 rubric & ordered spec matching their attribution/license post-admission
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-post-attr', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: 'CC-BY-4.0',
+          attribution: postAdmitAttributionText,
+        }],
+      }),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-post-lic', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: postAdmitLicenseText,
+          attribution: 'OpenStax Clean Author',
+        }],
+      }),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-post-clean', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+
+    // Post-admission: store held-out rubric matching postAdmitAttributionText AND ordered spec matching postAdmitLicenseText
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objRetained, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: postAdmitAttributionText,
+          passingScorePercent: 80,
+          criteria: [{ key: 'attr_match', description: postAdmitAttributionText, weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: [postAdmitLicenseText],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Post-admission ordered solution.',
+      })
+    })
+
+    // Read projection MUST suppress BOTH echoing lectures while keeping the clean lecture available!
+    const projected = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(projected!.audioLectures.map(l => l.lectureId)).toEqual(['lec-post-clean'])
+    const serialized = JSON.stringify(projected)
+    expect(serialized).not.toContain(postAdmitAttributionText)
+    expect(serialized).not.toContain(postAdmitLicenseText)
+  })
+
+  test('Stage 0 Tier 1 #3 regression: recordOralTeachBackFeedback fails closed on parent prompt objective-ladder withdrawal and dependency overflow', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Persist a T2 (zero direct sourceDependencies) oral prompt bound to seeded.objIndependent
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify({
+        ...buildOralPromptPayload({ promptId: 'speak-ladder-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: true })
+
+    // Attach a source excerpt dependency ONLY on objIndependent's mastery ladder and withdraw its URL
+    const ladderOnlyUrl = 'https://oer.example.org/oral-ladder/excerpt-only'
+    await t.run(async (ctx) => {
+      const id = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-oral-ladder-only', canonicalUrl: ladderOnlyUrl, publicLocator: ladderOnlyUrl,
+      })
+      const snap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: id,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        publicLocator: ladderOnlyUrl, privateLocator: ladderOnlyUrl, createdAt: BASE_TIME,
+      })
+      const excerpt = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier, sourceSnapshotId: snap, locator: 'oral:sec-1', rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier, ladderRecordId: seeded.ladderIndependentId, learningVoidId: seeded.learningVoidId,
+        dependencyKind: 'source_excerpt', sourceExcerptId: excerpt, pinnedRevision: 1, createdAt: BASE_TIME,
+      })
+      await withdrawObservedPublicAccess(ctx, { urls: [ladderOnlyUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+    })
+
+    // Recording oral feedback MUST fail closed with source_withdrawn_suppressed and persist zero feedback rows!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-ladder-blocked', promptId: 'speak-ladder-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+
+    // Also test > 32 learnMasteryLadderDependencies overflow on a separate objective prompt
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify({
+        ...buildOralPromptPayload({ promptId: 'speak-overflow-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: true })
+    await t.run(async (ctx) => {
+      const cleanId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'folder_document', externalKey: 'oral-ov-doc',
+      })
+      const cleanSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: cleanId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: BASE_TIME,
+      })
+      for (let i = 0; i < 33; i++) {
+        await ctx.db.insert('learnMasteryLadderDependencies', {
+          userId: USER_A.tokenIdentifier, ladderRecordId: seeded.ladderRetainedId, learningVoidId: seeded.learningVoidId,
+          dependencyKind: 'source_snapshot', sourceSnapshotId: cleanSnap, pinnedRevision: 1, createdAt: BASE_TIME + i,
+        })
+      }
+    })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-overflow-blocked', promptId: 'speak-overflow-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+
+    const feedbackRows = await t.run(async ctx =>
+      (await ctx.db.query('learnM4MultimodalArtifacts').collect()).filter(r => r.artifactKind === 'oral_teach_back_feedback'),
+    )
+    expect(feedbackRows).toHaveLength(0)
+  })
 })

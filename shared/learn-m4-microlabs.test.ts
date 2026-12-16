@@ -150,6 +150,7 @@ describe('M4-02 declarative micro-labs catalogue, registry & purity', () => {
     for (const sample of samples) {
       expect(normalizeMicroLabCanonicalUrl(sample)).toBe(normalizeStarterTrackCanonicalUrl(sample))
     }
+    expect(normalizeMicroLabCanonicalUrl('not-a-valid-url/Path')).toBe('not-a-valid-url/Path')
   })
 })
 

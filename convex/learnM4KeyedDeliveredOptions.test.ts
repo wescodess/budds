@@ -10,6 +10,7 @@ import {
   measurementDigest,
   measurementItemAdapters,
 } from './lib/learnV2MeasurementItems'
+import { runKeyedMeasurementHarness } from './lib/learnV2KeyedMeasurementAdapter'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { measurementPromptMatches } from './lib/learnV2MeasurementChecks'
@@ -1265,5 +1266,84 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       tokenIdentifier: userId, jobId: begunWithdrawn.jobId, leaseToken: begunWithdrawn.leaseToken, expectedRevision: begunWithdrawn.revision,
     })
     expect(rejectedStage).toMatchObject({ status: 'quarantined', reasonCode: 'validation_unavailable' })
+  })
+
+  test('Stage 0 Tier 2 #2 regression: runKeyedMeasurementHarness selects a true distractor for multi-select keyed items (maxSelections > 1) without collapsing overSelectedKeys', async () => {
+    const multiSelectMember = {
+      formLabel: 'A' as const,
+      reserve: false,
+      prompt: 'Select BOTH thermal regimes observed in the enzyme stability assay.',
+      declaredStimulus: 'Warming raises collision rate below 40 C and unfolds non-covalent bonds above 60 C.',
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 2 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency increases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1', 'srv_opt_2']],
+        normalizationVersion: 'normalize.v1',
+      },
+      referenceSolution: 'Select both srv_opt_1 and srv_opt_2.',
+      derivation: 'Derived directly from the thermal assay excerpt.',
+      scoringBinding: DETERMINISTIC_BINDING,
+      claims: (['stimulus', 'key', 'solution'] as const).map((part, order) => ({
+        order,
+        part,
+        claim: `${part} grounded in thermal enzyme assay.`,
+        revision: 1,
+        supports: [{
+          sourceSnapshotId: 'snap_1' as Id<'learnSourceSnapshots'>,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          sourceContentHash: 'hash_1',
+          sourceRevision: 'source.v1',
+          sourceExcerptId: 'ex_1' as Id<'learnSourceExcerpts'>,
+          excerptDigest: 'ex_digest_1',
+          locatorDigest: 'loc_digest_1',
+          supportRevision: 1,
+          supportDigest: 'sup_digest_1',
+          rightsStatus: 'permitted' as const,
+          accessStatus: 'available' as const,
+          conflictStatus: 'none' as const,
+          entailment: 'entailed' as const,
+          verifierVersion: 'verifier.v1',
+          verifierModel: 'deterministic',
+        }],
+      })),
+    }
+
+    const itemDigest = await measurementDigest(measurementPromptDigestPayload({
+      prompt: multiSelectMember.prompt,
+      declaredStimulus: multiSelectMember.declaredStimulus,
+      responseSpec: multiSelectMember.responseSpec,
+      deliveredOptions: multiSelectMember.deliveredOptions,
+    }))
+    const scoringDigest = await measurementDigest({
+      payload: multiSelectMember.privateScoring,
+      referenceSolution: multiSelectMember.referenceSolution,
+      derivation: multiSelectMember.derivation,
+      scoringBinding: multiSelectMember.scoringBinding,
+    })
+    const sourceKeyDigest = await measurementDigest({
+      itemDigest,
+      scoringDigest,
+      coveredParts: ['stimulus', 'key', 'solution'],
+    })
+    const harness = await runKeyedMeasurementHarness({
+      member: multiSelectMember,
+      itemDigest,
+      scoringDigest,
+      sourceKeyDigest,
+    })
+    expect(harness).not.toBeNull()
+    expect(harness?.checks).toEqual({
+      sourceKeyProof: true,
+      wrong: true,
+      partial: true,
+      injection: true,
+      scorer: true,
+    })
   })
 })

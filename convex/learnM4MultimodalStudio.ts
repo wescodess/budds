@@ -793,6 +793,23 @@ export const recordOralTeachBackFeedback = mutation({
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls)
     const parentWithdrawn = evaluateRowWithdrawnUrls(parentPromptUrls, parentPrompt.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls)
     if (voidWithdrawnUrls.size > 0 || parentWithdrawn.size > 0) return failReason('source_withdrawn_suppressed')
+    if (parentPrompt.objectiveId !== undefined) {
+      const parentLadder = await inspectObjectiveLadderWithdrawalInTx(
+        ctx,
+        userId,
+        scope.learningVoid,
+        parentPrompt.blueprintRevisionId,
+        parentPrompt.objectiveId,
+      )
+      if (
+        parentLadder.withdrawn
+        || parentLadder.overflow
+        || parentLadder.duplicateLadder
+        || parentLadder.scopeMismatch
+      ) {
+        return failReason('source_withdrawn_suppressed')
+      }
+    }
     const sourceAuthorityPins = buildSourceAuthorityPinsFromLive(combinedUrls, liveAuthorityByUrl)
 
     const existing = await findArtifactByKeyInTx(ctx, userId, scope.learningVoid._id, 'oral_teach_back_feedback', feedback.feedbackId)
