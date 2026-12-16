@@ -16,6 +16,7 @@ import {
   type PublishedCreatorTrackRevision,
 } from '~~/shared/learn-m5-creator-tracks'
 import CreatorTrackMonograph from '~/components/learn-v2/creator-tracks/CreatorTrackMonograph.vue'
+import { useLearnM5CreatorTracks } from '~/composables/useLearnM5CreatorTracks'
 import {
   useLearnM5CreatorTracksLive,
   type CreatorTrackStudioLiveStateDto,
@@ -1088,5 +1089,31 @@ describe('useLearnM5CreatorTracksLive', () => {
     expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).toEqual(['creator_track_unrelated_1'])
 
     wrapper.unmount()
+
+    // Direct standalone controller check (no live wrapper prefiltering): in catalog mode, when parent is in
+    // liveSync.suppressedTrackIds, suppressed descendant drafts MUST clear workingDraft.value === null while
+    // keeping unrelated clean catalog entries visible!
+    const standalone = useLearnM5CreatorTracks({
+      enabled: true,
+      checkingAccess: false,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
+      publishedRevisions: [parentRev, forkRev, unrelatedRev],
+      draft: childDraft,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      enrolledTrackIds: [parentRev.trackId, forkRev.trackId, unrelatedRev.trackId],
+      creatorIdentity: { displayName: 'Ada Reviewer', handle: 'ada-reviewer', workspaceRef: 'ws-ct-0001' },
+      initialMode: 'catalog',
+      nowMs: BASE_NOW_MS,
+      liveSync: {
+        authoritative: true,
+        generation: 1,
+        suppressedTrackIds: ['creator_track_parent_1'],
+      },
+    })
+    expect(standalone.projectedCatalog.value.map(t => t.trackId)).toEqual(['creator_track_unrelated_1'])
+    expect(standalone.isSelectedTrackEnrolled.value).toBe(true)
+    expect(standalone.workingDraft.value).toBeNull()
+    expect(standalone.draftRights.value).toBeNull()
+    expect(standalone.allowlistedPayloadJson.value).toBe('')
   })
 })

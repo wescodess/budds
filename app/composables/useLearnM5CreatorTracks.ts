@@ -100,9 +100,9 @@ function evaluateDraftWithdrawal(draft: CreatorTrackDraft, index: NormalizedWith
   for (const mat of m.instructionalMaterials) { checkText(mat.title, false); checkText(mat.summary, false); checkText(mat.mediaDescription, false) }
   for (const s of m.sources) { checkUrl(s.canonicalUrl, false); checkText(s.title, false); checkText(s.creator, false); checkText(s.attribution, false); checkText(s.origin === 'oer_t0' ? s.publisher : s.originalWorkAuthorization.authorAttestation, false) }
   for (const a of m.attributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, a.inherited); checkText(a.creatorDisplayName, a.inherited); checkText(a.attributionText, a.inherited) }
-  const lin = draft.forkLineage; let ancestorSuppressed = false
+  const lin = draft.forkLineage; let ancestorSuppressed = suppressedIds.has(draft.trackId)
   if (lin) {
-    ancestorSuppressed = suppressedIds.has(lin.parentTrackId) || lin.ancestorTrackIds.some(id => suppressedIds.has(id))
+    ancestorSuppressed = ancestorSuppressed || suppressedIds.has(lin.parentTrackId) || suppressedIds.has(lin.rootTrackId) || lin.ancestorTrackIds.some(id => suppressedIds.has(id))
     for (const d of lin.inheritedSourceDependencies) { checkUrl(d.canonicalUrl, true); checkText(d.attribution, true) }
     for (const u of lin.inheritedTextReferenceUrls) checkUrl(u, true)
     for (const a of lin.inheritedAttributionChain) { for (const u of a.sourceCanonicalUrls) checkUrl(u, true); checkText(a.creatorDisplayName, true); checkText(a.attributionText, true) }
@@ -254,6 +254,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const draftWithdrawal = resolvedDraft ? evaluateDraftWithdrawal(resolvedDraft, withdrawnIndex, suppressedIds) : null; const srvSupp = liveSync?.suppressedState ?? null
     if (activeMode.value !== 'catalog' && (draftWithdrawal?.withdrawn || (srvSupp?.source === 'active_draft' && !replacementDraftActive))) { failClosedWithdrawn(draftWithdrawal?.withdrawn ? draftWithdrawal.totalCount : srvSupp!.withdrawnSourceCount, draftWithdrawal?.withdrawn ? draftWithdrawal.inheritedTriggered : srvSupp!.inheritedWithdrawalTriggered, checkingAccess, caps, cleanProjections, parsedId.key); return }
     if (activeMode.value === 'catalog' && ((suppressedCatalogHit && (!selectedTrackId.value || suppressedIds.has(selectedTrackId.value))) || (srvSupp?.source === 'selected_track' && (!selectedTrackId.value || selectedTrackId.value === srvSupp.trackId || cleanProjections.length === 0)))) { const hit = suppressedCatalogHit ?? { count: srvSupp!.withdrawnSourceCount, inherited: srvSupp!.inheritedWithdrawalTriggered }; failClosedWithdrawn(hit.count, hit.inherited, checkingAccess, caps, cleanProjections, parsedId.key); return }
+    if (draftWithdrawal?.withdrawn || (srvSupp?.source === 'active_draft' && !replacementDraftActive)) resolvedDraft = null
     clearAlertRefs(); projectedCatalog.value = cleanProjections
     if (liveSync?.mutationRefusal) { actionError.value = liveSync.mutationRefusal.detail || liveSync.mutationRefusal.reason; liveAnnouncement.value = actionError.value }
     else if (liveSync?.authoritative) actionError.value = null
