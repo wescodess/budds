@@ -130,8 +130,11 @@ function buildDrillDeckStructuralFingerprintInput(deck: PublicMultimodalDrillDec
     // Ordered stable card identity, substantive content, and withdrawal/availability state only.
     // Excludes SM-2 schedule/progress fields (`dueAtMs`, `isOverdue`, `stabilityDays`,
     // `easeFactor`, `repetitions`, `intervalDays`) and `deck.evaluatedAtMs` so schedule-only
-    // live Convex subscription refreshes preserve confirmed `cardIndex`, `drillComplete`, and
-    // `ratedCards`, while withdrawal, removal, replacement, reordering, or content edits reset.
+    // live Convex subscription refreshes (combined with `activeDrillCardOrder` preserving the
+    // active session's card order across same-card-set SM-2 re-sorts) preserve confirmed
+    // `cardIndex`, `drillComplete`, and `ratedCards`, while withdrawal, addition, removal,
+    // replacement, substantive content edits, or explicit `restartDrill()` reset and adopt
+    // the fresh `selectMaintenanceDrillQueue` order.
     cards: deck.cards.map(item => ({
       conceptLabel: item.conceptLabel,
       explanation: item.explanation,
@@ -153,6 +156,38 @@ function buildDrillDeckStructuralFingerprintInput(deck: PublicMultimodalDrillDec
         sourceDependencies: item.card.sourceDependencies,
       },
     })),
+  }
+}
+
+function applyActiveDrillCardOrder(
+  freshDeck: PublicMultimodalDrillDeck,
+  activeOrder: readonly string[] | null,
+): { readonly deck: PublicMultimodalDrillDeck, readonly preserved: boolean } {
+  if (!activeOrder || activeOrder.length === 0 || freshDeck.cards.length !== activeOrder.length) {
+    return { deck: freshDeck, preserved: false }
+  }
+  const byCardId = new Map<string, MultimodalDrillDeckItem>()
+  for (const item of freshDeck.cards) {
+    if (byCardId.has(item.card.cardId)) {
+      return { deck: freshDeck, preserved: false }
+    }
+    byCardId.set(item.card.cardId, item)
+  }
+  const orderedCards: MultimodalDrillDeckItem[] = []
+  for (const cardId of activeOrder) {
+    const match = byCardId.get(cardId)
+    if (!match) {
+      return { deck: freshDeck, preserved: false }
+    }
+    byCardId.delete(cardId)
+    orderedCards.push(match)
+  }
+  return {
+    deck: {
+      ...freshDeck,
+      cards: orderedCards,
+    },
+    preserved: true,
   }
 }
 
@@ -223,6 +258,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   let lastLifecycle: MultimodalStudioLifecycle = 'disabled'
   let lastRatedCardId: string | null = null
   let lastKnownDrillCardIds = new Set<string>()
+  let activeDrillCardOrder: string[] | null = null
 
   function getActiveMediaAdapter(): MultimodalAudioMediaAdapter | null {
     return options.mediaAdapter ?? boundElementAdapter
@@ -372,6 +408,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     drillRatingRetryable.value = false
     lastRatedCardId = null
     lastKnownDrillCardIds = new Set()
+    activeDrillCardOrder = null
   }
 
   function wipeAllClientState(): void {
@@ -615,7 +652,14 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       : []
     projectedActiveViewing.value = activeViewingResult.status === 'ready' ? activeViewingResult.data : null
     projectedSlideGuide.value = effectiveSlideGuideResult.status === 'ready' ? effectiveSlideGuideResult.data : null
-    projectedDrillDeck.value = drillResult.status === 'ready' ? drillResult.data : null
+    const freshDrillDeck = drillResult.status === 'ready' ? drillResult.data : null
+    const drillOrderResolution = freshDrillDeck
+      ? applyActiveDrillCardOrder(freshDrillDeck, activeDrillCardOrder)
+      : null
+    if (freshDrillDeck && drillOrderResolution && !drillOrderResolution.preserved) {
+      activeDrillCardOrder = freshDrillDeck.cards.map(item => item.card.cardId)
+    }
+    projectedDrillDeck.value = drillOrderResolution ? drillOrderResolution.deck : null
     projectedOralPrompt.value = oralPromptResult.status === 'ready' ? oralPromptResult.data : null
     projectedOralFeedback.value = oralFeedbackResult.status === 'ready' ? oralFeedbackResult.data : null
     oralTeachBackSuppressed.value = oralPromptResult.status === 'suppressed' || oralFeedbackResult.status === 'suppressed'
@@ -766,7 +810,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     }
 
     // 7. Compute fixed 128-bit opaque fingerprint over SAFE projected active artifact only
-    const nextActiveFingerprint = activeMode.value === 'audio'
+    let nextActiveFingerprint = activeMode.value === 'audio'
       ? computeMultimodalStudioFingerprint({
           mode: 'audio',
           lecture: projectedLecture.value,
@@ -798,8 +842,16 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       }
       else {
         resetDrillInteractiveState()
-        if (projectedDrillDeck.value) {
-          lastKnownDrillCardIds = new Set(projectedDrillDeck.value.cards.map(item => item.card.cardId))
+        if (freshDrillDeck) {
+          projectedDrillDeck.value = freshDrillDeck
+          activeDrillCardOrder = freshDrillDeck.cards.map(item => item.card.cardId)
+          lastKnownDrillCardIds = new Set(activeDrillCardOrder)
+          if (drillOrderResolution?.preserved) {
+            nextActiveFingerprint = computeMultimodalStudioFingerprint({
+              mode: 'drill',
+              deck: buildDrillDeckStructuralFingerprintInput(freshDrillDeck),
+            })
+          }
         }
       }
       lastAppliedModeFingerprints[activeMode.value] = nextActiveFingerprint
@@ -1282,16 +1334,12 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
   function restartDrill(): void {
     if (controlsDisabled.value || drillSubmitting.value || activeMode.value !== 'drill' || !projectedDrillDeck.value) return
-    drillRatingGeneration += 1
-    cardIndex.value = 0
-    cardRevealed.value = false
-    ratedCards.value = {}
-    lastRatingNote.value = ''
-    drillRatingError.value = null
-    drillRatingRetryable.value = false
-    pendingDrillRating.value = null
-    lastRatedCardId = null
-    liveAnnouncement.value = 'Maintenance drill restarted at card 1.'
+    activeDrillCardOrder = null
+    lastAppliedModeFingerprints.drill = ''
+    syncControllerState()
+    if (lifecycle.value === 'ready' && activeMode.value === 'drill' && projectedDrillDeck.value) {
+      liveAnnouncement.value = 'Maintenance drill restarted at card 1.'
+    }
   }
 
   return {
