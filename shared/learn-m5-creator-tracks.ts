@@ -800,7 +800,7 @@ function forEachManifestText(m: CreatorTrackManifest, fn: (text: string | null |
 }
 function collectInheritedTextReferenceUrls(parent: PublishedCreatorTrackRevision): string[] {
   const byUrl = new Map<string, string>()
-  const addUrl = (raw: string): void => { const norm = normalizeCanonicalSourceUrl(/^http:\/\//iu.test(raw) ? `https://${raw.slice(7)}` : raw); if (isValidCreatorTrackHttpsUrl(norm) && !byUrl.has(norm.toLowerCase())) byUrl.set(norm.toLowerCase(), norm) }
+  const addUrl = (raw: string): void => { const norm = normalizeCanonicalSourceUrl(/^http:\/\//iu.test(raw) ? `https://${raw.slice(7)}` : raw); if (!isValidCreatorTrackHttpsUrl(norm)) throw new LearnInputValidationError(`Extracted instructional text URL cannot be represented in fork lineage: "${raw.slice(0, 96)}"`); if (!byUrl.has(norm.toLowerCase())) byUrl.set(norm.toLowerCase(), norm) }
   for (const u of parent.forkLineage?.inheritedTextReferenceUrls ?? []) addUrl(u)
   forEachManifestText(parent.manifest, (text) => { if (text) for (const u of extractHttpUrlsFromText(text)) addUrl(u) })
   const collected = [...byUrl.values()].sort(cmpBin)

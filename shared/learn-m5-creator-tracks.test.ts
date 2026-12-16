@@ -1069,6 +1069,81 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       publishedAtMs: NOW_MS + 1_000,
       withdrawalAuthority: readingWithdrawnAuth,
     })).toThrow(/canonically withdrawn/)
+
+    // Overlength (> 512-char) URL in a 600-char summary still triggers withdrawal on parent and fails closed on fork derivation & fork publication (cannot be silently omitted from lineage)
+    const overlengthReadingUrl = `https://reading.example.org/linear/withdrawn-chapter?note=${'a'.repeat(500)}`
+    expect(overlengthReadingUrl.length).toBeGreaterThan(512)
+    const overlengthSummary = `Read ${overlengthReadingUrl}`
+    expect(overlengthSummary.length).toBeLessThanOrEqual(600)
+    const overlengthParentDraft = buildValidDraft({
+      trackId: 'track-text-url-overlength',
+      manifest: buildValidManifest({
+        trackId: 'track-text-url-overlength',
+        summary: overlengthSummary,
+      }),
+    })
+    const overlengthParentRev = publishCreatorTrackDraft(overlengthParentDraft, {
+      revisionId: 'rev-text-url-overlength-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_100,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    expect(evaluateTrackAndForkRights(overlengthParentRev, readingWithdrawnAuth).availability).toBe('source_withdrawn_suppressed')
+    expect(() => deriveForkedTrackDraft(overlengthParentRev, {
+      newDraftId: 'draft-text-url-overlength-child',
+      newTrackId: 'track-text-url-overlength-child',
+      newSlug: 'text-url-overlength-child',
+      newCreatorDisplayName: 'Creator Fixture Nine',
+      newCreatorHandle: 'creator-fixture-09',
+      ownerWorkspaceRef: 'ws-private-fixture-09',
+      updatedAtMs: NOW_MS + 1_200,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })).toThrow(/cannot be represented in fork lineage/)
+    const forgedOverlengthChildDraft = {
+      ...mediaLinkChildDraft,
+      draftId: 'draft-text-url-overlength-forged',
+      trackId: 'track-text-url-overlength-child',
+      manifest: {
+        ...mediaLinkChildDraft.manifest,
+        trackId: 'track-text-url-overlength-child',
+        summary: 'Clean replacement summary without external links.',
+        instructionalMaterials: [{ ...baseMaterial, mediaDescription: 'Clean adapted diagram with no external URL.' }],
+        attributionChain: [
+          ...overlengthParentRev.manifest.attributionChain.map(e => ({ ...e, inherited: true })),
+          {
+            entryId: 'attr-track-text-url-overlength-child-r1',
+            trackId: 'track-text-url-overlength-child',
+            revisionNumber: 1,
+            creatorDisplayName: 'Creator Fixture Nine',
+            licenseId: 'CC-BY-4.0' as const,
+            licenseVersion: '4.0',
+            attributionText: 'Forked by Creator Fixture Nine from overlength parent fixture.',
+            sourceCanonicalUrls: overlengthParentRev.manifest.sources.flatMap(s => (s.canonicalUrl ? [s.canonicalUrl] : [])),
+            inherited: false,
+          },
+        ],
+      },
+      forkLineage: {
+        ...mediaLinkChildDraft.forkLineage!,
+        rootTrackId: overlengthParentRev.trackId,
+        rootRevisionId: overlengthParentRev.revisionId,
+        rootRevisionNumber: overlengthParentRev.revisionNumber,
+        parentTrackId: overlengthParentRev.trackId,
+        parentRevisionId: overlengthParentRev.revisionId,
+        parentRevisionNumber: overlengthParentRev.revisionNumber,
+        ancestorTrackIds: [overlengthParentRev.trackId],
+        inheritedAttributionChain: overlengthParentRev.manifest.attributionChain.map(e => ({ ...e, inherited: true })),
+        inheritedSourceDependencies: overlengthParentRev.sourceDependencies.map(dep => ({ ...dep, inheritedFromTrackId: overlengthParentRev.trackId })),
+        inheritedTextReferenceUrls: [],
+      },
+    }
+    expect(() => publishCreatorTrackDraft(forgedOverlengthChildDraft, {
+      revisionId: 'rev-text-url-overlength-child-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_300,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: overlengthParentRev,
+    })).toThrow(/cannot be represented in fork lineage/)
   })
 
   test('P1-1: unavailable, incomplete_overflow, and missing withdrawalAuthority fail closed across EVERY entrypoint', () => {
