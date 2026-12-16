@@ -814,7 +814,7 @@ export async function readJourneyCalibrationState(
           attempts: projectedAttempts,
           completed: owned.row.status !== 'calibration' && calibrationAttempts.length >= 3,
         },
-        planPreview,
+        ...(planPreview ? { planPreview } : {}),
       }
     }
     catch (error) {

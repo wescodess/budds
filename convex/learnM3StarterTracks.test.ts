@@ -1813,7 +1813,7 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     expect(afterPlanAccept).not.toBeNull()
     expect(afterPlanAccept!.learningVoid.status).toBe('scheduled')
     expect(afterPlanAccept!.calibration.completed).toBe(true)
-    expect(afterPlanAccept!.planPreview).toBeNull()
+    expect(afterPlanAccept!.planPreview).toBeUndefined()
     await expect(asLearner.query(api.learnV2Journey.getMission, {
       learningVoidId: enrolled.learningVoidId,
     })).rejects.toThrow(/unavailable/)
