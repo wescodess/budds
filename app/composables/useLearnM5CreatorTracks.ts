@@ -22,13 +22,14 @@ export interface CreatorTrackEnrollEvent { readonly trackId: string; readonly re
 export interface CreatorTrackForkEvent { readonly parentTrackId: string; readonly parentRevisionId: string; readonly draft: CreatorTrackDraft; readonly epoch: number }
 export interface CreatorTrackPublishEvent { readonly revision: PublishedCreatorTrackRevision; readonly projection: PublicCreatorTrackProjection; readonly epoch: number }
 
+export interface CreatorTrackLiveSyncState { readonly authoritative: true; readonly generation: number; readonly suppressedState?: { readonly suppressed: true; readonly trackId?: string | null; readonly source: 'selected_track' | 'active_draft'; readonly withdrawnSourceCount: number; readonly inheritedWithdrawalTriggered: boolean; readonly suppressionTitle: typeof CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE; readonly suppressionNotice: string } | null; readonly suppressedTrackIds?: readonly string[]; readonly mutationRefusal?: { readonly reason: string; readonly detail: string | null } | null }
 export interface UseLearnM5CreatorTracksOptions {
   readonly enabled: MaybeRefOrGetter<boolean>; readonly checkingAccess: MaybeRefOrGetter<boolean>
   readonly capabilities?: MaybeRefOrGetter<Partial<CreatorTrackCapabilityFlags> | null | undefined>; readonly publishedRevisions?: MaybeRefOrGetter<readonly unknown[] | null | undefined>
   readonly draft?: MaybeRefOrGetter<unknown>; readonly withdrawalAuthority?: MaybeRefOrGetter<CanonicalWithdrawalAuthority | null | undefined>
   readonly withdrawnCanonicalUrls?: MaybeRefOrGetter<ReadonlySet<string> | ReadonlyArray<string> | null | undefined>; readonly enrolledTrackIds?: MaybeRefOrGetter<readonly string[] | null | undefined>
   readonly purchaseEntitlements?: MaybeRefOrGetter<Readonly<Record<string, CreatorTrackPurchaseEntitlement | null | undefined>> | null | undefined>; readonly billingServiceAvailable?: MaybeRefOrGetter<boolean | undefined>
-  readonly creatorIdentity?: MaybeRefOrGetter<CreatorTrackIdentity | null | undefined>; readonly initialMode?: CreatorTrackMode; readonly nowMs?: MaybeRefOrGetter<number | undefined>
+  readonly creatorIdentity?: MaybeRefOrGetter<CreatorTrackIdentity | null | undefined>; readonly initialMode?: CreatorTrackMode; readonly nowMs?: MaybeRefOrGetter<number | undefined>; readonly liveSync?: MaybeRefOrGetter<CreatorTrackLiveSyncState | null | undefined>
   readonly onModeChange?: (mode: CreatorTrackMode) => void; readonly onEnroll?: (payload: CreatorTrackEnrollEvent) => void; readonly onFork?: (payload: CreatorTrackForkEvent) => void
   readonly onPublish?: (payload: CreatorTrackPublishEvent) => void; readonly onReplaceWithdrawn?: (payload: { readonly epoch: number }) => void; readonly onDraftChange?: (draft: CreatorTrackDraft) => void
 }
@@ -52,7 +53,7 @@ const HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>)\]]+/giu
 const DEFAULT_IDENTITY: CreatorTrackIdentity = Object.freeze({ displayName: 'Open Track Creator', handle: 'open-track-creator', workspaceRef: 'ws-private-creator-01' })
 const isValidMode = (v: unknown): v is CreatorTrackMode => typeof v === 'string' && (CREATOR_TRACK_MODES as readonly string[]).includes(v)
 const isValidDiscipline = (v: unknown): v is CreatorTrackDiscipline => typeof v === 'string' && (CREATOR_TRACK_DISCIPLINES as readonly string[]).includes(v)
-const safeNormUrl = (u: string): string => { try { return normalizeCanonicalSourceUrl(u).toLowerCase() } catch { return u.trim().toLowerCase() } }
+const safeNormUrl = (u: string): string => { try { return normalizeCanonicalSourceUrl(u) } catch { return u.trim() } }
 export const computeCreatorTrackFingerprint = (value: unknown): string => { try { return `ctfp_${sha256CreatorTrackHex(canonicalizeCreatorTrackJson(value)).slice(0, 32)}` } catch { return `ctfp_${sha256CreatorTrackHex(String(value)).slice(0, 32)}` } }
 type ParsedIdentity = { readonly ok: true; readonly identity: CreatorTrackIdentity | null; readonly explicit: boolean; readonly key: string } | { readonly ok: false; readonly key: '__invalid__' }
 const parseIdentity = (raw: unknown, treatUndefinedAsSignedOut = false): ParsedIdentity => {
@@ -64,11 +65,7 @@ const parseIdentity = (raw: unknown, treatUndefinedAsSignedOut = false): ParsedI
   const identity: CreatorTrackIdentity = { displayName: r.displayName.trim(), handle: r.handle.trim(), workspaceRef: r.workspaceRef.trim() }
   return identity.workspaceRef && identity.displayName && identity.handle ? { ok: true, identity, explicit: true, key: computeCreatorTrackFingerprint(identity) } : { ok: false, key: '__invalid__' }
 }
-const resolveCapabilities = (raw: Partial<CreatorTrackCapabilityFlags> | null | undefined): CreatorTrackCapabilityFlags => Object.freeze({
-  openTrackSchema: Boolean(raw?.openTrackSchema ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.openTrackSchema)),
-  trackForkAndPublish: Boolean(raw?.trackForkAndPublish ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.trackForkAndPublish)),
-  paidCreatorCommerce: Boolean(raw?.paidCreatorCommerce ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.paidCreatorCommerce)),
-})
+const resolveCapabilities = (raw: Partial<CreatorTrackCapabilityFlags> | null | undefined): CreatorTrackCapabilityFlags => Object.freeze({ openTrackSchema: Boolean(raw?.openTrackSchema ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.openTrackSchema)), trackForkAndPublish: Boolean(raw?.trackForkAndPublish ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.trackForkAndPublish)), paidCreatorCommerce: Boolean(raw?.paidCreatorCommerce ?? (HAS_M5_CREATOR_TRACK_CAPABILITIES && LEARN_M5_CREATOR_TRACK_CAPABILITIES.paidCreatorCommerce)) })
 const isValidUrlSet = (v: unknown): v is ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex =>
   v instanceof Set || Array.isArray(v) ? [...v].every(x => typeof x === 'string') : v !== null && typeof v === 'object' && 'exactMatches' in v && 'querylessPathMatches' in v && v.exactMatches instanceof Set && v.querylessPathMatches instanceof Set && [...v.exactMatches, ...v.querylessPathMatches].every(x => typeof x === 'string')
 const collectRawUrlList = (input: ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex): string[] =>
@@ -82,7 +79,7 @@ const resolveAuthority = (auth: CanonicalWithdrawalAuthority | null | undefined,
 
 function evaluateDraftWithdrawal(draft: CreatorTrackDraft, index: NormalizedWithdrawnUrlIndex, suppressedIds: ReadonlySet<string>) {
   const direct = new Set<string>(); const inherited = new Set<string>()
-  const checkUrl = (url: string | null | undefined, isInh: boolean) => { if (!url) return; const hit = (/^http:\/\//iu.test(url) ? [url, `https://${url.slice(7)}`] : [url]).find(c => isCanonicalSourceUrlWithdrawn(c, index)); if (hit) (isInh ? inherited : direct).add(normalizeCanonicalSourceUrl(hit).toLowerCase()) }
+  const checkUrl = (url: string | null | undefined, isInh: boolean) => { if (!url) return; const hit = (/^http:\/\//iu.test(url) ? [url, `https://${url.slice(7)}`] : [url]).find(c => isCanonicalSourceUrlWithdrawn(c, index)); if (hit) (isInh ? inherited : direct).add(normalizeCanonicalSourceUrl(hit)) }
   const checkText = (text: string | null | undefined, isInh: boolean) => { if (text) for (const m of text.normalize('NFKC').replace(/\p{Cf}/gu, '').matchAll(HTTP_URL_RE)) checkUrl(m[0].replace(/[.,;:!?]+$/u, ''), isInh) }
   const m = draft.manifest
   for (const t of [m.title, m.subtitle, m.summary, m.creatorDisplayName, ...m.learningOutcomes]) checkText(t, false)
@@ -140,7 +137,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
 
   let validatedRevisionsById = new Map<string, PublishedCreatorTrackRevision>(); let localPublishedRevisions: PublishedCreatorTrackRevision[] = []
   let localEnrolledIds = new Set<string>(); let localDraftOverride: CreatorTrackDraft | null = null
-  let replacementDraftActive = false; let lastExternalDraftFp = ''; let lastIdentityKey = ''; let draftCounter = 0
+  let replacementDraftActive = false; let lastExternalDraftFp = ''; let lastIdentityKey = ''; let lastLiveSyncGen = -1; let draftCounter = 0
   const hadExplicitIdentity = ref(false)
 
   const readRawNowMs = (): unknown => toValue(options.nowMs)
@@ -172,10 +169,10 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const caps = resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)
     capabilities.value = caps
     if (readRawIdentity() !== undefined) hadExplicitIdentity.value = true
-    if (!enabled || !caps.openTrackSchema) {
-      clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; lifecycle.value = 'disabled'
-      commitEpoch(computeCreatorTrackFingerprint({ state: 'disabled', enabled, checkingAccess, mode: activeMode.value, caps })); return
-    }
+    if (!enabled || !caps.openTrackSchema) { clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; lastLiveSyncGen = -1; lifecycle.value = 'disabled'; commitEpoch(computeCreatorTrackFingerprint({ state: 'disabled', enabled, checkingAccess, mode: activeMode.value, caps })); return }
+    const liveSync = options.liveSync ? toValue(options.liveSync) : null
+    if (liveSync?.authoritative && liveSync.generation !== lastLiveSyncGen) { lastLiveSyncGen = liveSync.generation; localPublishedRevisions = []; localEnrolledIds = new Set(); localDraftOverride = null; replacementDraftActive = false; publishedSuccessRevision.value = null; statusMessage.value = '' }
+    const serverSuppressedIds = new Set<string>(liveSync?.suppressedTrackIds ?? []); if (liveSync?.suppressedState?.trackId) serverSuppressedIds.add(liveSync.suppressedState.trackId)
     const parsedId = readParsedIdentity()
     if (!parsedId.ok || parsedId.explicit) hadExplicitIdentity.value = true
     if (lastIdentityKey !== '' && parsedId.key !== lastIdentityKey) { clearContentRefs(true); disciplineFilter.value = 'all'; lastExternalDraftFp = '' }
@@ -191,8 +188,9 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const failInvalid = (msg = 'Published track payload could not be validated against budds.track.v1 and has been withheld.') => failClosedUnavailable('invalid_envelope', msg, checkingAccess, caps, parsedId.key)
     const rawRevisions = toValue(options.publishedRevisions)
     if (rawRevisions != null && !Array.isArray(rawRevisions)) { failInvalid(); return }
-    const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])]
+    const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])].filter(r => r === null || typeof r !== 'object' || !serverSuppressedIds.has(String((r as { trackId?: unknown }).trackId ?? '')))
     for (const loc of localPublishedRevisions) {
+      if (serverSuppressedIds.has(loc.trackId)) continue
       const idx = mergedRawRevisions.findIndex(r => r !== null && typeof r === 'object' && (r as { trackId?: unknown }).trackId === loc.trackId)
       if (idx >= 0) mergedRawRevisions[idx] = loc; else mergedRawRevisions.push(loc)
     }
@@ -222,10 +220,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
       }
     }
     catch { failInvalid(); return }
+    for (const sid of serverSuppressedIds) suppressedIds.add(sid)
     const suppressedCatalogHit = targetSuppressedHit ?? (cleanProjections.length === 0 ? firstSuppressedHit : null)
     validatedRevisionsById = nextRevMap
     const extEnrolled = options.enrolledTrackIds ? toValue(options.enrolledTrackIds) : undefined
-    enrolledTrackIds.value = [...new Set([...(Array.isArray(extEnrolled) ? extEnrolled : []), ...localEnrolledIds])]
+    enrolledTrackIds.value = [...new Set([...(Array.isArray(extEnrolled) ? extEnrolled : []), ...localEnrolledIds])].filter(id => !serverSuppressedIds.has(id))
     let resolvedDraft: CreatorTrackDraft | null = localDraftOverride
     if (!resolvedDraft && rawExternalDraft != null) {
       const parsedDraft = creatorTrackDraftSchema.safeParse(rawExternalDraft)
@@ -240,10 +239,12 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
       nextViolations = [...detectCreatorTrackStandard20Violation(resolvedDraft.manifest), ...(resolvedDraft.forkLineage ? detectCreatorTrackStandard20Violation(resolvedDraft.forkLineage) : [])]
       if (!localDraftOverride && nextViolations.length > 0) { failClosedUnavailable('disclosure_rejected', 'Private track draft manifest failed Learn Standard #20 isolation checks and has been withheld.', checkingAccess, caps, parsedId.key); return }
     }
-    const draftWithdrawal = resolvedDraft ? evaluateDraftWithdrawal(resolvedDraft, withdrawnIndex, suppressedIds) : null
-    if (activeMode.value !== 'catalog' && draftWithdrawal?.withdrawn) { failClosedWithdrawn(draftWithdrawal.totalCount, draftWithdrawal.inheritedTriggered, checkingAccess, caps, cleanProjections, parsedId.key); return }
-    if (activeMode.value === 'catalog' && suppressedCatalogHit && (!selectedTrackId.value || suppressedIds.has(selectedTrackId.value))) { failClosedWithdrawn(suppressedCatalogHit.count, suppressedCatalogHit.inherited, checkingAccess, caps, cleanProjections, parsedId.key); return }
+    const draftWithdrawal = resolvedDraft ? evaluateDraftWithdrawal(resolvedDraft, withdrawnIndex, suppressedIds) : null; const srvSupp = liveSync?.suppressedState ?? null
+    if (activeMode.value !== 'catalog' && (draftWithdrawal?.withdrawn || (srvSupp?.source === 'active_draft' && !replacementDraftActive))) { failClosedWithdrawn(draftWithdrawal?.withdrawn ? draftWithdrawal.totalCount : srvSupp!.withdrawnSourceCount, draftWithdrawal?.withdrawn ? draftWithdrawal.inheritedTriggered : srvSupp!.inheritedWithdrawalTriggered, checkingAccess, caps, cleanProjections, parsedId.key); return }
+    if (activeMode.value === 'catalog' && ((suppressedCatalogHit && (!selectedTrackId.value || suppressedIds.has(selectedTrackId.value))) || (srvSupp?.source === 'selected_track' && (!selectedTrackId.value || selectedTrackId.value === srvSupp.trackId || cleanProjections.length === 0)))) { const hit = suppressedCatalogHit ?? { count: srvSupp!.withdrawnSourceCount, inherited: srvSupp!.inheritedWithdrawalTriggered }; failClosedWithdrawn(hit.count, hit.inherited, checkingAccess, caps, cleanProjections, parsedId.key); return }
     clearAlertRefs(); projectedCatalog.value = cleanProjections
+    if (liveSync?.mutationRefusal) { actionError.value = liveSync.mutationRefusal.detail || liveSync.mutationRefusal.reason; liveAnnouncement.value = actionError.value }
+    else if (liveSync?.authoritative) actionError.value = null
     if (cleanProjections.length === 0) { selectedTrackId.value = null; activeTrack.value = null; activeEnrollment.value = null }
     else {
       const current = cleanProjections.find(t => t.trackId === selectedTrackId.value) ?? cleanProjections[0]!
@@ -279,27 +280,16 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
 
     const isEmpty = activeMode.value === 'catalog' ? cleanProjections.length === 0 : resolvedDraft === null
     if (isEmpty) { lifecycle.value = 'empty'; commitEpoch(computeCreatorTrackFingerprint({ state: 'empty', mode: activeMode.value, checkingAccess, caps, identityKey: parsedId.key })); return }
-
     lifecycle.value = checkingAccess ? 'pending_access' : 'ready'
-    commitEpoch(computeCreatorTrackFingerprint({
-      state: lifecycle.value, mode: activeMode.value, checkingAccess, caps, identityKey: parsedId.key, selectedTrackId: selectedTrackId.value,
-      catalogDigests: cleanProjections.map(t => `${t.trackId}:${t.canonicalDigest}`),
-      draftDigest: resolvedDraft ? computeCreatorTrackFingerprint(resolvedDraft.manifest) : null, replacementDraftActive,
-    }))
+    commitEpoch(computeCreatorTrackFingerprint({ state: lifecycle.value, mode: activeMode.value, checkingAccess, caps, identityKey: parsedId.key, selectedTrackId: selectedTrackId.value, catalogDigests: cleanProjections.map(t => `${t.trackId}:${t.canonicalDigest}`), draftDigest: resolvedDraft ? computeCreatorTrackFingerprint(resolvedDraft.manifest) : null, replacementDraftActive }))
   }
-
-  const fpOrTag = (getter: (() => unknown) | undefined): string => {
-    if (!toValue(options.enabled)) return '__disabled__'
-    const raw = getter?.(); return raw == null || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeCreatorTrackFingerprint(raw)
-  }
+  const fpOrTag = (getter: (() => unknown) | undefined): string => { if (!toValue(options.enabled)) return '__disabled__'; const raw = getter?.(); return raw == null || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeCreatorTrackFingerprint(raw) }
   watch([
     () => Boolean(toValue(options.enabled)), () => Boolean(toValue(options.checkingAccess)), () => activeMode.value,
     () => computeCreatorTrackFingerprint(resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)),
-    () => (toValue(options.enabled) ? readParsedIdentity().key : '__disabled__'),
-    () => fpOrTag(() => toValue(options.publishedRevisions)), () => fpOrTag(() => toValue(options.draft)),
-    () => (toValue(options.enabled) ? computeCreatorTrackFingerprint(currentAuthority()) : '__disabled__'),
-    () => fpOrTag(options.enrolledTrackIds ? () => toValue(options.enrolledTrackIds) : undefined),
-    () => fpOrTag(options.purchaseEntitlements ? () => toValue(options.purchaseEntitlements) : undefined),
+    () => (toValue(options.enabled) ? readParsedIdentity().key : '__disabled__'), () => fpOrTag(() => toValue(options.publishedRevisions)), () => fpOrTag(() => toValue(options.draft)),
+    () => (toValue(options.enabled) ? computeCreatorTrackFingerprint(currentAuthority()) : '__disabled__'), () => fpOrTag(options.enrolledTrackIds ? () => toValue(options.enrolledTrackIds) : undefined),
+    () => fpOrTag(options.purchaseEntitlements ? () => toValue(options.purchaseEntitlements) : undefined), () => fpOrTag(options.liveSync ? () => toValue(options.liveSync) : undefined),
     () => (toValue(options.enabled) ? `${Boolean(options.billingServiceAvailable ? toValue(options.billingServiceAvailable) : false)}:${(() => { const r = readRawNowMs(); const a = resolveAuthoritativeNowMs(); return a !== null ? `ok:${a}` : r === undefined ? 'omitted' : `bad:${String(r)}` })()}` : '__disabled__'),
   ], () => syncControllerState(), { immediate: true, flush: 'sync' })
 
@@ -422,6 +412,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     catch (err) { actionError.value = err instanceof Error ? err.message : 'Unable to publish draft revision.'; return null }
   }
 
+  function reconcileAuthoritativeLiveState(opts?: { readonly clearOptimisticDraft?: boolean; readonly refusalReason?: string | null; readonly refusalDetail?: string | null }): void {
+    localPublishedRevisions = []; localEnrolledIds = new Set(); publishedSuccessRevision.value = null; statusMessage.value = ''
+    if (opts?.clearOptimisticDraft) { localDraftOverride = null; replacementDraftActive = false }
+    syncControllerState(); if (opts?.refusalReason) { actionError.value = opts.refusalDetail || opts.refusalReason; liveAnnouncement.value = actionError.value }
+  }
   return {
     controllerEpoch: readonly(controllerEpoch), templateFingerprint: readonly(templateFingerprint), lifecycle: readonly(lifecycle), activeMode: readonly(activeMode), capabilities: readonly(capabilities),
     isEnabled, isCheckingAccess, canForkAndPublish, gatedActionsDisabled, enrollDisabled, forkDisabled, replaceDisabled, publishDisabled,
@@ -434,6 +429,6 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     jsonPreviewUnavailableReason: readonly(jsonPreviewUnavailableReason), showJsonPreview: readonly(showJsonPreview), nextRevisionNumber,
     publishedSuccessRevision: readonly(publishedSuccessRevision), statusMessage: readonly(statusMessage), actionError: readonly(actionError), liveAnnouncement: readonly(liveAnnouncement),
     setMode, setDisciplineFilter, selectTrack, browseVerifiedTracks, enrollSelectedTrack, forkSelectedTrack,
-    startBlankDraft, openReplacementDraft, updateDraftField, removeHeldOutSources, toggleJsonPreview, publishWorkingDraft,
+    startBlankDraft, openReplacementDraft, updateDraftField, removeHeldOutSources, toggleJsonPreview, publishWorkingDraft, reconcileAuthoritativeLiveState,
   }
 }

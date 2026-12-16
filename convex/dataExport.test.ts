@@ -49,9 +49,12 @@ test('every projected archive page applies scope to its stored rows', async () =
   const owner = t.withIdentity(USER_A)
   const userId = USER_A.tokenIdentifier
   const raw = await t.run(async ctx => {
-    if (HAS_PHASE_G_CAPABILITIES) {
-      await ctx.db.insert('users', { tokenIdentifier: userId, name: USER_A.name, hasPhaseGSearchRecords: true })
-    }
+    await ctx.db.insert('users', {
+      tokenIdentifier: userId,
+      name: USER_A.name,
+      hasM5CreatorTrackRecords: true,
+      ...(HAS_PHASE_G_CAPABILITIES ? { hasPhaseGSearchRecords: true } : {}),
+    })
     const result: Record<string, { _id: string }> = {}
     for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
       if (collection === 'documents' || withholdsMeasurementExport(collection) || (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection))) continue

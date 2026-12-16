@@ -324,6 +324,13 @@ export const getUserDataPage = pilotQuery({
       || args.collection === 'learnM5CreatorTrackSettlements'
     ) {
       const collection = args.collection
+      const userRow = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique()
+      if (userRow?.hasM5CreatorTrackRecords !== true) {
+        return { page: [], isDone: true, continueCursor: '' }
+      }
       const page = await ordinaryPage(collection)
       if (page.page.length === 0) return { ...page, page: [] }
       const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())

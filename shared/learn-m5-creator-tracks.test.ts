@@ -1648,4 +1648,148 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
       availability: 'source_withdrawn_suppressed',
     })
   })
+
+  test('[Fix Cycle 1 / P2-low #7] preserves exact pathname and query case in URL deduplication while normalizing scheme and hostname per RFC 3986', () => {
+    const UPPER_PATH_URL = 'https://oer.example.org/math/Guide?Ref=Alpha'
+    const LOWER_PATH_URL = 'https://oer.example.org/math/guide?Ref=Alpha'
+    const LOWER_QUERY_URL = 'https://oer.example.org/math/Guide?Ref=alpha'
+    const HOST_CASE_DUP_URL = 'HTTPS://OER.EXAMPLE.ORG/math/Guide?Ref=Alpha'
+
+    // 1. Distinct path/query case URLs in the SAME manifest are accepted as distinct sources & preserved in sourceDependencies!
+    const caseDistinctManifest = buildValidManifest({
+      trackId: 'track-case-distinct-01',
+      sources: [
+        buildOerSource({ sourceAlias: 'src-guide-upper', canonicalUrl: UPPER_PATH_URL }),
+        buildOerSource({ sourceAlias: 'src-guide-lower', canonicalUrl: LOWER_PATH_URL, licenseEvidenceDigest: DIGEST_C, snapshotContentDigest: DIGEST_D }),
+        buildOerSource({ sourceAlias: 'src-query-lower', canonicalUrl: LOWER_QUERY_URL, licenseEvidenceDigest: DIGEST_B, snapshotContentDigest: DIGEST_C }),
+      ],
+      objectives: [
+        {
+          key: 'obj-vectors',
+          milestoneKey: 'ms-vectors',
+          order: 0,
+          title: 'Linear Combinations',
+          capability: 'Express points in a plane as linear combinations of basis vectors.',
+          estimatedMinutes: 45,
+          depth: 'foundational',
+          sourceAliases: ['src-guide-upper', 'src-guide-lower', 'src-query-lower'],
+        },
+      ],
+      prerequisiteEdges: [],
+      instructionalMaterials: [
+        {
+          materialId: 'mat-case-01',
+          objectiveKey: 'obj-vectors',
+          kind: 'reading_pointer',
+          title: 'Case-Sensitive Reference Guide',
+          summary: 'Guided reading referencing case-distinct OER chapters.',
+          mediaDescription: null,
+          sourceAlias: 'src-guide-upper',
+          awardsMastery: false,
+          disjointFromScoredAssessments: true,
+        },
+      ],
+      attributionChain: [
+        {
+          entryId: 'attr-track-case-distinct-01-r1',
+          trackId: 'track-case-distinct-01',
+          revisionNumber: 1,
+          creatorDisplayName: 'Creator Fixture One',
+          licenseId: 'CC-BY-4.0',
+          licenseVersion: '4.0',
+          attributionText: 'Curated by Creator Fixture One from Open Math Collective (CC-BY-4.0).',
+          sourceCanonicalUrls: [UPPER_PATH_URL, LOWER_PATH_URL, LOWER_QUERY_URL],
+          inherited: false,
+        },
+      ],
+    })
+
+    expect(creatorTrackManifestSchema.safeParse(caseDistinctManifest).success).toBe(true)
+    const published = publishFixtureTrack({ trackId: 'track-case-distinct-01', manifest: caseDistinctManifest })
+    expect(published.sourceDependencies.map(d => d.canonicalUrl).sort()).toEqual([
+      UPPER_PATH_URL,
+      LOWER_QUERY_URL,
+      LOWER_PATH_URL,
+    ].sort())
+
+    // 2. Host/scheme case-only duplicate is still rejected as duplicate per RFC 3986.
+    const hostDupManifest = buildValidManifest({
+      trackId: 'track-host-dup-01',
+      sources: [
+        buildOerSource({ sourceAlias: 'src-guide-1', canonicalUrl: UPPER_PATH_URL }),
+        buildOerSource({ sourceAlias: 'src-guide-2', canonicalUrl: HOST_CASE_DUP_URL }),
+      ],
+      objectives: [
+        {
+          key: 'obj-vectors',
+          milestoneKey: 'ms-vectors',
+          order: 0,
+          title: 'Linear Combinations',
+          capability: 'Express points in a plane as linear combinations of basis vectors.',
+          estimatedMinutes: 45,
+          depth: 'foundational',
+          sourceAliases: ['src-guide-1'],
+        },
+      ],
+      prerequisiteEdges: [],
+      instructionalMaterials: [
+        {
+          materialId: 'mat-host-01',
+          objectiveKey: 'obj-vectors',
+          kind: 'reading_pointer',
+          title: 'Host Case Dup Test',
+          summary: 'Verifies RFC 3986 host normalization catches duplicates.',
+          mediaDescription: null,
+          sourceAlias: 'src-guide-1',
+          awardsMastery: false,
+          disjointFromScoredAssessments: true,
+        },
+      ],
+    })
+    expect(creatorTrackManifestSchema.safeParse(hostDupManifest).success).toBe(false)
+
+    // 3. Fork merging parent `/math/Guide?Ref=Alpha` + child `/math/guide?Ref=Alpha` preserves BOTH case-distinct dependencies!
+    const rootRev = publishFixtureTrack({
+      trackId: 'track-case-root-01',
+      manifest: buildValidManifest({
+        trackId: 'track-case-root-01',
+        sources: [buildOerSource({ canonicalUrl: UPPER_PATH_URL })],
+        attributionChain: [{
+          entryId: 'attr-track-case-root-01-r1',
+          trackId: 'track-case-root-01',
+          revisionNumber: 1,
+          creatorDisplayName: 'Creator Fixture One',
+          licenseId: 'CC-BY-4.0',
+          licenseVersion: '4.0',
+          attributionText: 'Curated by Creator Fixture One from Open Math Collective (CC-BY-4.0).',
+          sourceCanonicalUrls: [UPPER_PATH_URL],
+          inherited: false,
+        }],
+      }),
+    })
+    const forkedDraft = deriveForkedTrackDraft(rootRev, {
+      newDraftId: 'draft-case-fork-01',
+      newTrackId: 'track-case-fork-01',
+      newSlug: 'case-fork-track',
+      newCreatorDisplayName: 'Creator Fixture Two',
+      newCreatorHandle: 'creator-fixture-02',
+      ownerWorkspaceRef: 'ws-private-fixture-02',
+      updatedAtMs: NOW_MS + 1_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    const childRev = publishCreatorTrackDraft({
+      ...forkedDraft,
+      manifest: {
+        ...forkedDraft.manifest,
+        sources: [buildOerSource({ canonicalUrl: LOWER_PATH_URL })],
+      },
+    }, {
+      revisionId: 'rev-track-case-fork-01-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 2_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })
+    expect(childRev.sourceDependencies.map(d => d.canonicalUrl).sort()).toEqual([UPPER_PATH_URL, LOWER_PATH_URL].sort())
+  })
 })

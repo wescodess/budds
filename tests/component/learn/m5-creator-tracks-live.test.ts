@@ -779,4 +779,207 @@ describe('useLearnM5CreatorTracksLive', () => {
 
     wrapper.unmount()
   })
+
+  it('[Fix Cycle 1 / P1 #5] replaces optimistic publications/enrollments on authoritative server snapshot and immediately purges optimistic state on structured refusal', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const harness = createFakeConvexHarness()
+
+    const revA = buildPublishedRevision('creator_track_0001')
+    const draftB: CreatorTrackDraft = {
+      status: 'draft',
+      draftId: 'draft_b_0002',
+      trackId: 'creator_track_0002',
+      ownerWorkspaceRef: 'ws-ct-0001',
+      privateAuthorNotes: null,
+      basePublishedRevisionNumber: null,
+      forkLineage: null,
+      manifest: buildCleanManifest('creator_track_0002', 'optimistic-track-b'),
+      updatedAtMs: BASE_NOW_MS - 10_000,
+    }
+
+    const Host = defineComponent({
+      setup() {
+        const live = useLearnM5CreatorTracksLive({
+          allowed: true,
+          checkingAccess: false,
+          convexClient: harness.client,
+        })
+        return { live }
+      },
+      render() {
+        return h(CreatorTrackMonograph, this.live.monographProps.value)
+      },
+    })
+
+    const wrapper = mount(Host)
+    harness.subscriptions[0]!.emit(buildLiveDto({
+      publishedRevisions: [revA],
+      activeDraft: draftB,
+      enrolledTrackIds: [],
+    }))
+    await nextTick()
+
+    // 1. Optimistically publish Track B locally via controller (while server push hasn't arrived yet).
+    wrapper.vm.live.controller.setMode('publish_review')
+    await nextTick()
+    const optimisticPublished = wrapper.vm.live.controller.publishWorkingDraft()
+    expect(optimisticPublished?.trackId).toBe('creator_track_0002')
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).toContain('creator_track_0002')
+
+    // Authoritative server snapshot arrives suppressing/omitting Track B -> Track B MUST be immediately evicted (never survives via local merge!).
+    harness.subscriptions[0]!.emit(buildLiveDto({
+      publishedRevisions: [revA],
+      activeDraft: null,
+      suppressedSelectedTrack: {
+        suppressed: true,
+        trackId: 'creator_track_0002',
+        withdrawnSourceCount: 1,
+        inheritedWithdrawalTriggered: true,
+        suppressionTitle: CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE,
+        suppressionNotice: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+      },
+    }))
+    await nextTick()
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).toEqual(['creator_track_0001'])
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).not.toContain('creator_track_0002')
+    expect(wrapper.vm.live.controller.activeTrack.value?.trackId).toBe('creator_track_0001')
+
+    // 2. Structured mutation refusal on enroll -> immediately purges optimistic enrollment and exposes refusal cleanly!
+    harness.subscriptions[0]!.emit(buildLiveDto({
+      publishedRevisions: [revA],
+      activeDraft: draftB,
+      enrolledTrackIds: [],
+    }))
+    await nextTick()
+    wrapper.vm.live.controller.setMode('catalog')
+    await nextTick()
+
+    harness.setMutationHandler(async () => ({
+      ok: false,
+      enabled: true,
+      reason: 'source_withdrawn_suppressed',
+      detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+    }))
+    wrapper.vm.live.controller.enrollSelectedTrack()
+    await Promise.resolve()
+    await nextTick()
+    await nextTick()
+    expect(wrapper.vm.live.lastMutationReason.value).toBe('source_withdrawn_suppressed')
+    expect(wrapper.vm.live.lastMutationRefusal.value).toEqual({
+      reason: 'source_withdrawn_suppressed',
+      detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+    })
+    expect(wrapper.vm.live.monographProps.value.enrolledTrackIds).toEqual([])
+    expect(wrapper.vm.live.controller.isSelectedTrackEnrolled.value).toBe(false)
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).not.toContain('creator_track_0001')
+    expect(wrapper.vm.live.controller.actionError.value).toBe(CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE)
+    expect(wrapper.find('[data-testid="creator-track-action-error"]').text()).toContain(CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE)
+
+    // 3. Structured refusal on publish (e.g. standard20_isolation_suppressed / paid_commerce_confirmation_required) purges optimistic publication immediately!
+    harness.subscriptions[0]!.emit(buildLiveDto({
+      publishedRevisions: [revA],
+      activeDraft: draftB,
+      enrolledTrackIds: [],
+    }))
+    await nextTick()
+    wrapper.vm.live.controller.setMode('publish_review')
+    await nextTick()
+
+    harness.setMutationHandler(async () => ({
+      ok: false,
+      enabled: true,
+      reason: 'standard20_isolation_suppressed',
+      detail: 'Publication blocked by Learn Standard #20 isolation.',
+    }))
+    wrapper.vm.live.controller.publishWorkingDraft()
+    await Promise.resolve()
+    await nextTick()
+    expect(wrapper.vm.live.lastMutationReason.value).toBe('standard20_isolation_suppressed')
+    expect(wrapper.vm.live.controller.projectedCatalog.value.map(t => t.trackId)).not.toContain('creator_track_0002')
+    expect(wrapper.vm.live.controller.publishedSuccessRevision.value).toBeNull()
+    expect(wrapper.vm.live.controller.actionError.value).toBe('Publication blocked by Learn Standard #20 isolation.')
+
+    wrapper.unmount()
+  })
+
+  it('[Fix Cycle 1 / P2 #6] binds owner-only loadOwnerAssessmentPackage strictly isolated from public track state with zero reads when off', async () => {
+    const harness = createFakeConvexHarness()
+    const Host = defineComponent({
+      setup() {
+        const live = useLearnM5CreatorTracksLive({
+          allowed: true,
+          checkingAccess: false,
+          convexClient: harness.client,
+        })
+        return { live }
+      },
+      render() {
+        return h('div')
+      },
+    })
+
+    // 1. Off-mode: zero reads when flags are false.
+    const wrapperOff = mount(Host)
+    const offRes = await wrapperOff.vm.live.loadOwnerAssessmentPackage('assess_0001')
+    expect(offRes).toEqual({ ok: false, reason: 'm5_creator_tracks_disabled', data: null })
+    expect(harness.queryCalls).toHaveLength(0)
+    wrapperOff.unmount()
+
+    // 2. Enabled: validates ID pre-DB, queries getOwnerTrackAssessmentPackage, isolates result from public state, and returns null for non-owners.
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const wrapperOn = mount(Host)
+    harness.subscriptions[0]!.emit(buildLiveDto())
+    await nextTick()
+
+    expect(await wrapperOn.vm.live.loadOwnerAssessmentPackage('INVALID ID!')).toEqual({
+      ok: false,
+      reason: 'invalid_assessment_package_id',
+      data: null,
+    })
+    expect(harness.queryCalls).toHaveLength(0)
+
+    // Non-owner receives null cleanly.
+    harness.setQueryHandler(async () => null)
+    const nonOwnerRes = await wrapperOn.vm.live.loadOwnerAssessmentPackage('assess_other_owner')
+    expect(nonOwnerRes).toEqual({ ok: true, data: null })
+    expect(harness.queryCalls[0]).toEqual({
+      fnName: 'learnM5CreatorTracks:getOwnerTrackAssessmentPackage',
+      args: { assessmentPackageId: 'assess_other_owner' },
+    })
+
+    // Owner receives private #20 package while public liveState / monographProps / controller stay 100% isolated!
+    const secretPayload = {
+      enabled: true as const,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      assessmentPackageId: 'assess_0001',
+      trackId: 'creator_track_0001',
+      revisionNumber: 1,
+      status: 'authorized' as const,
+      heldOutItemCount: 1,
+      items: [{
+        itemId: 'item_0001',
+        prompt: 'Owner private exam prompt',
+        expectedAnswer: 'OWNER_ONLY_HELD_OUT_SECRET',
+        rubricCriteria: ['Strict owner grading criterion'],
+      }],
+      rubricCommitHash: DIGEST_A,
+      authorizedAtMs: BASE_NOW_MS,
+      updatedAt: BASE_NOW_MS,
+    }
+    harness.setQueryHandler(async () => secretPayload)
+    const ownerRes = await wrapperOn.vm.live.loadOwnerAssessmentPackage('assess_0001')
+    expect(ownerRes).toEqual({ ok: true, data: secretPayload })
+
+    const serializedPublic = JSON.stringify({
+      liveState: wrapperOn.vm.live.liveState.value,
+      monographProps: wrapperOn.vm.live.monographProps.value,
+      catalog: wrapperOn.vm.live.controller.projectedCatalog.value,
+    })
+    expect(serializedPublic).not.toContain('OWNER_ONLY_HELD_OUT_SECRET')
+    expect(serializedPublic).not.toContain('assess_0001')
+
+    wrapperOn.unmount()
+  })
 })

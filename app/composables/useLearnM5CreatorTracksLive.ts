@@ -47,6 +47,15 @@ export type PublishedCreatorTrackDetailDto = NonNullable<
   FunctionReturnType<typeof api.learnM5CreatorTracks.getPublishedCreatorTrack>
 >
 
+export type OwnerTrackAssessmentPackageLiveDto = NonNullable<
+  FunctionReturnType<typeof api.learnM5CreatorTracks.getOwnerTrackAssessmentPackage>
+>
+
+export interface LiveMutationRefusalState {
+  readonly reason: string
+  readonly detail: string | null
+}
+
 export interface LiveCreatorTrackConvexClientLike {
   readonly onUpdate?: <TResult = unknown>(
     queryRef: FunctionReference<'query'>,
@@ -92,6 +101,14 @@ export interface LiveServerSuppressedState {
 const STABLE_ID_RE = /^[a-z0-9][a-z0-9._:-]{1,63}$/u
 const STABLE_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{3,95}$/u
+
+const SUPPRESSION_REFUSAL_REASONS: ReadonlySet<string> = new Set([
+  'source_withdrawn_suppressed',
+  'standard_20_violation',
+  'standard20_isolation_suppressed',
+  'track_suppressed',
+  'withdrawal_authority_unavailable',
+])
 
 const normalizeOptionalStableId = (value: unknown): string | null => {
   if (typeof value !== 'string') return null
@@ -159,12 +176,17 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
   const submittingMutation = ref(false)
   const lastMutationReason = ref<string | null>(null)
   const lastMutationError = ref<string | null>(null)
+  const activeMutationRefusal = ref<LiveMutationRefusalState | null>(null)
+  const refusedSuppressedTrackIds = ref<readonly string[]>([])
+  const liveSyncGeneration = ref(0)
   const fetchingRead = ref(false)
+  const loadingOwnerAssessmentPackage = ref(false)
 
   let unsubscribe: (() => void) | undefined
   let subscriptionEpoch = 0
   let mutationEpoch = 0
   let readEpoch = 0
+  let assessmentReadEpoch = 0
   let disposed = false
 
   const backendEnabled = computed(() => isLearnM5OpenTrackSchemaEnabled())
@@ -184,6 +206,8 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
 
   function wipeHydratedState(): void {
     liveState.value = null
+    refusedSuppressedTrackIds.value = []
+    liveSyncGeneration.value += 1
   }
 
   function invalidateInFlightMutations(): void {
@@ -191,11 +215,13 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     submittingMutation.value = false
     lastMutationReason.value = null
     lastMutationError.value = null
+    activeMutationRefusal.value = null
   }
 
   function teardownSubscriptionAndWipe(opts: { readonly invalidateMutations: boolean }): void {
     subscriptionEpoch += 1
     readEpoch += 1
+    assessmentReadEpoch += 1
     if (unsubscribe) {
       try { unsubscribe() }
       catch { /* ignore teardown errors */ }
@@ -205,6 +231,7 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     liveStatus.value = 'idle'
     liveError.value = null
     fetchingRead.value = false
+    loadingOwnerAssessmentPackage.value = false
     if (opts.invalidateMutations) {
       invalidateInFlightMutations()
     }
@@ -250,6 +277,9 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
       }
     }
     liveState.value = next
+    activeMutationRefusal.value = null
+    refusedSuppressedTrackIds.value = []
+    liveSyncGeneration.value += 1
     liveError.value = null
     liveStatus.value = 'ready'
   }
@@ -356,6 +386,24 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
       }
       if (result && result.ok === false && typeof result.reason === 'string') {
         lastMutationReason.value = result.reason
+        const detail = 'detail' in result && typeof (result as { detail?: unknown }).detail === 'string'
+          ? (result as { detail: string }).detail
+          : null
+        activeMutationRefusal.value = { reason: result.reason, detail }
+        if (SUPPRESSION_REFUSAL_REASONS.has(result.reason)) {
+          const refusedTrackId = typeof args.trackId === 'string'
+            ? args.trackId
+            : (typeof args.draftId === 'string' && liveState.value?.activeDraft?.draftId === args.draftId
+                ? liveState.value.activeDraft.trackId
+                : null)
+          if (refusedTrackId && !refusedSuppressedTrackIds.value.includes(refusedTrackId)) {
+            refusedSuppressedTrackIds.value = [...refusedSuppressedTrackIds.value, refusedTrackId]
+          }
+        }
+        liveSyncGeneration.value += 1
+      }
+      else if (result && result.ok === true) {
+        activeMutationRefusal.value = null
       }
       return result
     }
@@ -367,8 +415,11 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
         mutationEpoch += 1
         submittingMutation.value = false
       }
-      lastMutationError.value = toLiveErrorMessage(cause)
+      const message = toLiveErrorMessage(cause)
+      lastMutationError.value = message
       lastMutationReason.value = refusal ? 'access_refused' : 'mutation_failed'
+      activeMutationRefusal.value = { reason: refusal ? 'access_refused' : 'mutation_failed', detail: message }
+      liveSyncGeneration.value += 1
       return { ok: false, reason: refusal ? 'access_refused' : 'mutation_failed' }
     }
     finally {
@@ -574,6 +625,46 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     })
   }
 
+  // Separately guarded owner-only Learn Standard #20 assessment package loader (strictly isolated from public track state).
+  const loadOwnerAssessmentPackage = async (
+    assessmentPackageId: string,
+  ): Promise<
+    | { readonly ok: true, readonly data: OwnerTrackAssessmentPackageLiveDto | null }
+    | { readonly ok: false, readonly reason: string, readonly data: null }
+  > => {
+    if (!backendEnabled.value) return { ok: false, reason: 'm5_creator_tracks_disabled', data: null }
+    if (!STABLE_ID_RE.test(assessmentPackageId)) return { ok: false, reason: 'invalid_assessment_package_id', data: null }
+    if (!isAllowed.value || effectiveCheckingAccess.value) return { ok: false, reason: 'access_pending_or_denied', data: null }
+    if (import.meta.server || !injectedClient || typeof injectedClient.query !== 'function') {
+      return { ok: false, reason: 'convex_client_unavailable', data: null }
+    }
+    assessmentReadEpoch += 1
+    const capturedEpoch = assessmentReadEpoch
+    loadingOwnerAssessmentPackage.value = true
+    try {
+      const data = await injectedClient.query<OwnerTrackAssessmentPackageLiveDto | null>(
+        api.learnM5CreatorTracks.getOwnerTrackAssessmentPackage,
+        { assessmentPackageId },
+      )
+      if (disposed || capturedEpoch !== assessmentReadEpoch) return { ok: false, reason: 'stale_epoch_discarded', data: null }
+      if (data === null || data === undefined) return { ok: true, data: null }
+      if (data.enabled !== true) return { ok: false, reason: 'm5_creator_tracks_disabled', data: null }
+      return { ok: true, data }
+    }
+    catch (cause) {
+      if (disposed || capturedEpoch !== assessmentReadEpoch) return { ok: false, reason: 'stale_epoch_discarded', data: null }
+      const refusal = isDefinitiveRefusalError(cause)
+      if (refusal) {
+        wipeHydratedState()
+        invalidateInFlightMutations()
+      }
+      return { ok: false, reason: refusal ? 'access_refused' : 'query_failed', data: null }
+    }
+    finally {
+      if (!disposed && capturedEpoch === assessmentReadEpoch) loadingOwnerAssessmentPackage.value = false
+    }
+  }
+
   const serverSuppressedState = computed<LiveServerSuppressedState | null>(() => {
     const s = liveState.value
     if (!s) return null
@@ -608,19 +699,39 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
         ? { status: 'complete', withdrawnCanonicalUrls: [] }
         : { status: 'unavailable', reason: liveError.value ? 'live_sync_error' : 'live_state_unavailable' })
     const openSchemaOn = s ? s.capabilities.openTrackSchema : (checking && backendEnabled.value)
+    const suppressedIds = [
+      ...refusedSuppressedTrackIds.value,
+      ...(s?.suppressedSelectedTrack ? [s.suppressedSelectedTrack.trackId] : []),
+    ]
+    const suppressedSet = new Set(suppressedIds)
+    const filteredRevisions = (s?.publishedRevisions ?? []).filter(rev => !suppressedSet.has(rev.trackId))
+    const filteredEnrolled = (s?.enrolledTrackIds ?? []).filter(id => !suppressedSet.has(id))
+    const filteredDraft = s?.activeDraft && !suppressedSet.has(s.activeDraft.trackId) ? s.activeDraft : null
     return {
       enabled: effectiveEnabled.value,
       checkingAccess: checking,
       openTrackSchemaEnabled: openSchemaOn,
       trackForkAndPublishEnabled: s ? s.capabilities.trackForkAndPublish : (checking && forkAndPublishEnabled.value),
       paidCreatorCommerceEnabled: s ? s.capabilities.paidCreatorCommerce : (checking && paidCommerceEnabled.value),
-      publishedRevisions: s?.publishedRevisions ?? [],
-      draft: s?.activeDraft ?? null,
+      publishedRevisions: filteredRevisions,
+      draft: filteredDraft,
       withdrawalAuthority: resolvedAuthority,
-      enrolledTrackIds: s?.enrolledTrackIds ?? [],
+      enrolledTrackIds: filteredEnrolled,
       purchaseEntitlements: s?.purchaseEntitlements ?? {},
       creatorIdentity: s?.creatorIdentity ?? null,
       nowMs: s?.evaluatedAtMs ?? (checking ? Date.now() : undefined),
+      liveSync: {
+        authoritative: true as const,
+        generation: liveSyncGeneration.value,
+        suppressedState: serverSuppressedState.value
+          ? {
+              ...serverSuppressedState.value,
+              trackId: s?.suppressedSelectedTrack?.trackId ?? null,
+            }
+          : null,
+        suppressedTrackIds: suppressedIds,
+        mutationRefusal: activeMutationRefusal.value,
+      },
     }
   })
 
@@ -651,6 +762,7 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     creatorIdentity: () => monographProps.value.creatorIdentity,
     initialMode: options.initialMode,
     nowMs: () => monographProps.value.nowMs,
+    liveSync: () => monographProps.value.liveSync,
     onModeChange: options.onModeChange,
     onEnroll: (payload) => {
       options.onEnroll?.(payload)
@@ -697,8 +809,10 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     liveError: readonly(liveError),
     submittingMutation: readonly(submittingMutation),
     fetchingRead: readonly(fetchingRead),
+    loadingOwnerAssessmentPackage: readonly(loadingOwnerAssessmentPackage),
     lastMutationReason: readonly(lastMutationReason),
     lastMutationError: readonly(lastMutationError),
+    lastMutationRefusal: readonly(activeMutationRefusal),
     saveDraft,
     forkTrack,
     publishDraft,
@@ -709,5 +823,6 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     transitionEntitlement,
     fetchPublishedCatalog,
     fetchPublishedTrack,
+    loadOwnerAssessmentPackage,
   }
 }

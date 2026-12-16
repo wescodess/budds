@@ -582,6 +582,7 @@ learnM5Capstones
 
 learnM5CreatorTracks
   configureCreatorTrackProduct [shared guard]: productId -> identifier or key, trackId -> identifier or key
+  confirmCreatorTrackPurchaseEntitlementInternal [shared guard]: buyerUserId -> identifier or key, idempotencyKey -> identifier or key, paymentConfirmationId -> identifier or key, productId -> identifier or key
   enrollInPublishedTrack [shared guard]: trackId -> identifier or key
   forkPublishedCreatorTrack [shared guard]: newDraftId -> identifier or key, newTrackId -> identifier or key, parentTrackId -> identifier or key
   getCreatorTrackStudioState [shared guard]: draftId -> identifier or key, selectedTrackId -> identifier or key

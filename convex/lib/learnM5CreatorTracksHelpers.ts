@@ -7,6 +7,7 @@ import { privacyDigest } from './learnPrivacyDigest'
 import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import type { LearnM5CreatorTrackOwnerCollection } from './learnV2PersonalExportCollections'
 import { LearnAccessError } from '../learnM2DailyLoop'
+import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import { isSafeMicroLabText } from '../../shared/learn-m4-microlabs'
 import {
   CREATOR_TRACK_LIMITS,
@@ -144,7 +145,7 @@ export interface OwnerEnrollmentSummaryDto {
   readonly revisionId: string
   readonly revisionNumber: number
   readonly pricingModel: 'free' | 'paid'
-  readonly status: 'active' | 'paused_withdrawn' | 'unenrolled'
+  readonly status: 'active' | 'paused_withdrawn' | 'unenrolled' | 'expired' | 'revoked'
   readonly availability: 'available' | 'source_withdrawn_suppressed' | 'withdrawal_authority_unavailable'
   readonly enrolledAtMs: number
 }
@@ -332,7 +333,32 @@ export type RecordCreatorTrackPurchaseEntitlementResult =
   | {
     readonly ok: false
     readonly enabled: true
-    readonly reason: 'product_not_found' | 'product_inactive' | 'product_creator_mismatch' | 'track_not_paid' | 'source_withdrawn_suppressed' | 'withdrawal_authority_unavailable' | 'entitlement_cap_exceeded'
+    readonly reason:
+      | 'paid_commerce_confirmation_required'
+      | 'product_not_found'
+      | 'product_inactive'
+      | 'product_creator_mismatch'
+      | 'track_not_paid'
+      | 'source_withdrawn_suppressed'
+      | 'withdrawal_authority_unavailable'
+    readonly detail: string
+  }
+
+export type ConfirmCreatorTrackPurchaseEntitlementInternalResult =
+  | CreatorTracksDisabledResult
+  | CreatorTracksCommerceDisabledResult
+  | {
+    readonly ok: false
+    readonly enabled: true
+    readonly reason:
+      | 'product_not_found'
+      | 'product_inactive'
+      | 'product_creator_mismatch'
+      | 'amount_currency_mismatch'
+      | 'track_not_paid'
+      | 'source_withdrawn_suppressed'
+      | 'withdrawal_authority_unavailable'
+      | 'entitlement_cap_exceeded'
     readonly detail: string
   }
   | {
@@ -350,7 +376,13 @@ export type TransitionCreatorTrackEntitlementResult =
   | {
     readonly ok: false
     readonly enabled: true
-    readonly reason: 'entitlement_not_found' | 'invalid_state_transition' | 'settlement_cap_exceeded' | 'idempotency_key_conflict'
+    readonly reason:
+      | 'entitlement_not_found'
+      | 'invalid_state_transition'
+      | 'settlement_cap_exceeded'
+      | 'idempotency_key_conflict'
+      | 'active_entitlement_conflict'
+      | 'entitlement_cap_exceeded'
     readonly detail: string
   }
   | {
@@ -623,17 +655,20 @@ export function buildRevisionFromRow(
 // Live Canonical Source Admission & Withdrawal Engine (G-01, G-02, G-08)
 // ============================================================================
 
-function hasLivePermittedSharedAuthority(auth: Authority | null): boolean {
+function hasLivePermittedSharedAuthorityWithContent(auth: Authority | null): boolean {
   if (!auth || auth.denied) return false
+  if (typeof auth.contentKey !== 'string' || auth.contentKey.trim().length === 0) return false
   const rows = [auth.root, auth.cache].filter((r): r is Doc<'phaseGSharedPublicSources'> => r !== null && r !== undefined)
   if (rows.length === 0) return false
+  let hasContentBackedPermittedRow = false
   for (const r of rows) {
     if (r.rightsStatus !== 'permitted') return false
     if (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license') return false
     if (r.license && hasOerContradictionText(r.license)) return false
     if (r.attribution && hasOerContradictionText(r.attribution)) return false
+    if (r.contentHash.trim().length > 0) hasContentBackedPermittedRow = true
   }
-  return true
+  return hasContentBackedPermittedRow
 }
 
 function hasAnySharedWithdrawalOrRestriction(auth: Authority | null): boolean {
@@ -661,11 +696,14 @@ export async function evaluateCanonicalUrlsLiveInTx(
   const withdrawnUrls = new Set<string>()
 
   for (const url of uniqueUrls) {
+    const pathUrl = deriveCanonicalRightsUrl(url)
+    const reprUrl = deriveCanonicalRepresentationUrl(url)
+    const isQueryBearing = Boolean(pathUrl && reprUrl && reprUrl !== pathUrl)
     const pathAuth = await readAuthority(ctx, url)
     const reprAuth = await readRepresentationAuthority(ctx, url, pathAuth?.cache ?? null)
-    const sharedDenied = !pathAuth || !reprAuth || hasAnySharedWithdrawalOrRestriction(pathAuth) || hasAnySharedWithdrawalOrRestriction(reprAuth)
-    const pathPermitted = hasLivePermittedSharedAuthority(pathAuth)
-    const reprPermitted = hasLivePermittedSharedAuthority(reprAuth)
+    const sharedDenied = !pathUrl || !reprUrl || !pathAuth || !reprAuth || hasAnySharedWithdrawalOrRestriction(pathAuth) || hasAnySharedWithdrawalOrRestriction(reprAuth)
+    const pathPermitted = hasLivePermittedSharedAuthorityWithContent(pathAuth)
+    const reprPermitted = hasLivePermittedSharedAuthorityWithContent(reprAuth)
     const reprRows = [reprAuth?.root, reprAuth?.cache].filter((r): r is Doc<'phaseGSharedPublicSources'> => r !== null && r !== undefined)
     const reprHasInvalidProvenance = reprRows.some(r => r.rightsStatus !== 'permitted' || (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license'))
     let snapshotWithdrawn = false
@@ -718,7 +756,9 @@ export async function evaluateCanonicalUrlsLiveInTx(
     }
 
     const denied = sharedDenied || snapshotWithdrawn
-    const hasLivePermittedOerAdmission = !denied && !reprHasInvalidProvenance && (pathPermitted || reprPermitted)
+    const hasLivePermittedOerAdmission = !denied
+      && !reprHasInvalidProvenance
+      && (isQueryBearing ? reprPermitted : (pathPermitted || reprPermitted))
     const entry: LiveCreatorTrackUrlAuthority = {
       canonicalUrl: url,
       pathAuth,
@@ -1448,13 +1488,31 @@ export function computeCreatorSettlementSplit(grossCents: number): {
   }
 }
 
+export interface EffectiveTrackEntitlementResolution {
+  readonly bestEntitlement: Doc<'learnM5CreatorTrackEntitlements'> | null
+  readonly activeEntitlement: Doc<'learnM5CreatorTrackEntitlements'> | null
+  readonly effectiveStatus: 'active' | 'expired' | 'revoked' | 'pending' | 'missing'
+}
+
 export function isEntitlementCurrentlyValidActive(
-  row: Pick<Doc<'learnM5CreatorTrackEntitlements'>, 'status' | 'refundedAtMs' | 'expiresAtMs'>,
+  row: Pick<Doc<'learnM5CreatorTrackEntitlements'>, 'serverConfirmed' | 'status' | 'refundedAtMs' | 'expiresAtMs'>,
   nowMs: number,
 ): boolean {
-  return row.status === 'active'
+  return row.serverConfirmed === true
+    && row.status === 'active'
     && row.refundedAtMs === null
     && (row.expiresAtMs === null || row.expiresAtMs > nowMs)
+}
+
+export function isEntitlementExpired(
+  row: Pick<Doc<'learnM5CreatorTrackEntitlements'>, 'serverConfirmed' | 'status' | 'refundedAtMs' | 'expiresAtMs'>,
+  nowMs: number,
+): boolean {
+  return row.serverConfirmed === true
+    && row.status === 'active'
+    && row.refundedAtMs === null
+    && row.expiresAtMs !== null
+    && row.expiresAtMs <= nowMs
 }
 
 export function compareEntitlementPriority(
@@ -1466,6 +1524,27 @@ export function compareEntitlementPriority(
   const bValid = isEntitlementCurrentlyValidActive(b, nowMs) ? 0 : 1
   if (aValid !== bValid) return aValid - bValid
   return cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId)
+}
+
+export function resolveEffectiveTrackEntitlement(
+  entitlements: readonly Doc<'learnM5CreatorTrackEntitlements'>[],
+  nowMs: number,
+): EffectiveTrackEntitlementResolution {
+  if (entitlements.length === 0) {
+    return { bestEntitlement: null, activeEntitlement: null, effectiveStatus: 'missing' }
+  }
+  const sorted = [...entitlements].sort((a, b) => compareEntitlementPriority(a, b, nowMs))
+  const best = sorted[0]!
+  if (isEntitlementCurrentlyValidActive(best, nowMs)) {
+    return { bestEntitlement: best, activeEntitlement: best, effectiveStatus: 'active' }
+  }
+  if (isEntitlementExpired(best, nowMs)) {
+    return { bestEntitlement: best, activeEntitlement: null, effectiveStatus: 'expired' }
+  }
+  if (best.status === 'pending') {
+    return { bestEntitlement: best, activeEntitlement: null, effectiveStatus: 'pending' }
+  }
+  return { bestEntitlement: best, activeEntitlement: null, effectiveStatus: 'revoked' }
 }
 
 export function toEntitlementDto(row: Doc<'learnM5CreatorTrackEntitlements'>): CreatorTrackPurchaseEntitlement {
@@ -1620,6 +1699,190 @@ export function buildCapabilitiesSnapshot(): {
     openTrackSchema: isLearnM5OpenTrackSchemaEnabled(),
     trackForkAndPublish: isLearnM5TrackForkAndPublishEnabled(),
     paidCreatorCommerce: isLearnM5PaidCreatorCommerceEnabled(),
+  }
+}
+
+export type AuthoritativeTrackForkLineageResult =
+  | { readonly ok: false, readonly overflow: true, readonly reason: string }
+  | {
+    readonly ok: true
+    readonly overflow: false
+    readonly priorRevs: Doc<'learnM5CreatorTrackRevisions'>[]
+    readonly ownerTrackDrafts: Doc<'learnM5CreatorTrackDrafts'>[]
+    readonly lineage: CreatorTrackForkLineage | null
+    readonly lineageJson: string | null
+    readonly parentRevisionDocId: Id<'learnM5CreatorTrackRevisions'> | undefined
+    readonly inheritedSourceCanonicalUrls: string[]
+    readonly ancestorTrackIds: string[]
+  }
+
+export async function resolveAuthoritativeTrackForkLineageInTx(
+  ctx: ReadCtx,
+  userId: string,
+  trackId: string,
+  targetDraft?: Doc<'learnM5CreatorTrackDrafts'> | null,
+): Promise<AuthoritativeTrackForkLineageResult> {
+  const [priorRevs, ownerTrackDrafts] = await Promise.all([
+    ctx.db
+      .query('learnM5CreatorTrackRevisions')
+      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', trackId))
+      .order('desc')
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack + 1),
+    ctx.db
+      .query('learnM5CreatorTrackDrafts')
+      .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', trackId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner + 1),
+  ])
+
+  if (priorRevs.some(r => r.authorUserId !== userId)) {
+    throw new LearnAccessError('Track ID belongs to another creator')
+  }
+  if (priorRevs.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack) {
+    return { ok: false, overflow: true, reason: 'track_revisions_scan_overflow' }
+  }
+  if (ownerTrackDrafts.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner) {
+    return { ok: false, overflow: true, reason: 'owner_track_drafts_scan_overflow' }
+  }
+
+  let authoritativeLineage: CreatorTrackForkLineage | null = null
+  let authoritativeLineageJson: string | null = null
+  let parentRevisionDocId: Id<'learnM5CreatorTrackRevisions'> | undefined
+  const inheritedUrlsPool: string[] = []
+  const ancestorTrackIdsPool: string[] = []
+
+  const bindCandidateLineage = (candidate: CreatorTrackForkLineage, sourceLabel: string): void => {
+    if (candidate.ancestorTrackIds.includes(trackId)) {
+      throw new LearnInputValidationError(`Fork lineage cycle detected in ${sourceLabel} for track "${trackId}"`)
+    }
+    const canonicalJson = canonicalizeCreatorTrackJson(candidate)
+    if (authoritativeLineage === null) {
+      authoritativeLineage = candidate
+      authoritativeLineageJson = canonicalJson
+    }
+    else if (authoritativeLineageJson !== canonicalJson) {
+      throw new LearnInputValidationError(`Conflicting fork lineage detected across ${sourceLabel} for track "${trackId}"`)
+    }
+    inheritedUrlsPool.push(...extractAllForkLineageUrls(candidate))
+    ancestorTrackIdsPool.push(...candidate.ancestorTrackIds)
+  }
+
+  for (const revRow of priorRevs) {
+    let rawRev: Record<string, unknown> | null = null
+    try {
+      const parsed = JSON.parse(revRow.revisionJson) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        rawRev = parsed as Record<string, unknown>
+      }
+    }
+    catch {
+      throw new LearnInputValidationError(`Stored prior revision "${revRow.revisionId}" JSON is malformed`)
+    }
+    const rowDeclaresFork = revRow.parentRevisionId !== null
+      || revRow.parentTrackId !== null
+      || revRow.forkDepth > 0
+      || revRow.ancestorTrackIds.length > 0
+      || (rawRev !== null && rawRev.forkLineage !== null && rawRev.forkLineage !== undefined)
+    if (rowDeclaresFork) {
+      const parsedLineage = creatorTrackForkLineageSchema.safeParse(rawRev?.forkLineage)
+      if (!parsedLineage.success) {
+        throw new LearnInputValidationError(`Stored prior revision "${revRow.revisionId}" fork lineage could not be validated`)
+      }
+      const lin = parsedLineage.data
+      if (
+        lin.parentRevisionId !== revRow.parentRevisionId
+        || lin.parentTrackId !== revRow.parentTrackId
+        || lin.depth !== revRow.forkDepth
+      ) {
+        throw new LearnInputValidationError(`Stored prior revision "${revRow.revisionId}" fork lineage metadata mismatch`)
+      }
+      bindCandidateLineage(lin, 'published revisions')
+      if (rawRev && Array.isArray(rawRev.sourceDependencies)) {
+        for (const dep of rawRev.sourceDependencies) {
+          if (dep && typeof dep === 'object' && 'inheritedFromTrackId' in dep && dep.inheritedFromTrackId !== null && 'canonicalUrl' in dep && typeof dep.canonicalUrl === 'string') {
+            inheritedUrlsPool.push(dep.canonicalUrl)
+          }
+        }
+      }
+    }
+  }
+
+  const allDrafts = new Map<string, Doc<'learnM5CreatorTrackDrafts'>>()
+  for (const d of ownerTrackDrafts) allDrafts.set(String(d._id), d)
+  if (targetDraft && targetDraft.trackId === trackId && targetDraft.userId === userId) {
+    allDrafts.set(String(targetDraft._id), targetDraft)
+  }
+
+  for (const draft of allDrafts.values()) {
+    inheritedUrlsPool.push(...draft.inheritedSourceCanonicalUrls)
+    ancestorTrackIdsPool.push(...draft.ancestorTrackIds)
+    const draftHasForkMetadata = draft.forkLineageJson !== null
+      || draft.parentRevisionDocId !== undefined
+      || draft.ancestorTrackIds.length > 0
+      || draft.inheritedSourceCanonicalUrls.length > 0
+    if (!draftHasForkMetadata) continue
+    if (draft.forkLineageJson === null) {
+      if (authoritativeLineage === null) {
+        throw new LearnInputValidationError(`Track draft "${draft.draftId}" carries inherited fork metadata without valid forkLineage`)
+      }
+      continue
+    }
+    let parsedRaw: unknown
+    try {
+      parsedRaw = JSON.parse(draft.forkLineageJson)
+    }
+    catch {
+      throw new LearnInputValidationError(`Stored draft "${draft.draftId}" fork lineage JSON is malformed`)
+    }
+    const parsedLineage = creatorTrackForkLineageSchema.safeParse(parsedRaw)
+    if (!parsedLineage.success) {
+      throw new LearnInputValidationError(`Stored draft "${draft.draftId}" fork lineage could not be validated`)
+    }
+    bindCandidateLineage(parsedLineage.data, 'track drafts')
+    if (draft.parentRevisionDocId !== undefined) {
+      if (parentRevisionDocId === undefined) parentRevisionDocId = draft.parentRevisionDocId
+      else if (parentRevisionDocId !== draft.parentRevisionDocId) {
+        throw new LearnInputValidationError(`Conflicting parentRevisionDocId across drafts for track "${trackId}"`)
+      }
+    }
+  }
+
+  if (authoritativeLineage !== null) {
+    const resolvedLineage: CreatorTrackForkLineage = authoritativeLineage
+    if (parentRevisionDocId !== undefined) {
+      const parentDoc = await ctx.db.get(parentRevisionDocId)
+      if (parentDoc && (parentDoc.revisionId !== resolvedLineage.parentRevisionId || parentDoc.trackId !== resolvedLineage.parentTrackId)) {
+        throw new LearnInputValidationError(`Parent revision document mismatch for track "${trackId}"`)
+      }
+    }
+    else {
+      const parentByRev = singleOrThrow(
+        await ctx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_revisionId', q => q.eq('revisionId', resolvedLineage.parentRevisionId))
+          .take(2),
+        'parent track revision',
+      )
+      if (parentByRev) {
+        if (parentByRev.trackId !== resolvedLineage.parentTrackId) {
+          throw new LearnInputValidationError(`Parent revision track mismatch for track "${trackId}"`)
+        }
+        parentRevisionDocId = parentByRev._id
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    overflow: false,
+    priorRevs,
+    ownerTrackDrafts,
+    lineage: authoritativeLineage,
+    lineageJson: authoritativeLineageJson,
+    parentRevisionDocId,
+    inheritedSourceCanonicalUrls: normalizeUniqueCanonicalUrls(inheritedUrlsPool),
+    ancestorTrackIds: authoritativeLineage !== null
+      ? [...(authoritativeLineage as CreatorTrackForkLineage).ancestorTrackIds]
+      : [...new Set(ancestorTrackIdsPool)],
   }
 }
 

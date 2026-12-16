@@ -1,6 +1,6 @@
 import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
-import { mutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_M5_CREATOR_TRACK_STORAGE_VERSION } from './lib/learnV2PersonalExportCollections'
@@ -17,7 +17,6 @@ import {
   buildSourceAuthorityPinsFromLive,
   cmpUpdatedDesc,
   collectTrackHeldOutTextsInTx,
-  compareEntitlementPriority,
   computeAssessmentRubricCommitHash,
   computeCreatorSettlementSplit,
   creatorTracksCommerceDisabled,
@@ -31,7 +30,7 @@ import {
   extractAllForkLineageUrls,
   extractAllManifestUrls,
   isCreatorTrackRowSourceWithdrawnForExportInTx,
-  isEntitlementCurrentlyValidActive,
+  isEntitlementExpired,
   isEntitlementTransitionAllowed,
   markOwnerHasM5CreatorTrackRecords,
   matchesCatalogSearchQuery,
@@ -39,12 +38,15 @@ import {
   parseHeldOutAssessmentItems,
   projectLearnM5CreatorTrackRowForOwnerExport,
   resolveActiveCreatorUserRowInTx,
+  resolveAuthoritativeTrackForkLineageInTx,
   resolveCreatorOwnerRowInTx,
+  resolveEffectiveTrackEntitlement,
   singleOrThrow,
   toEntitlementDto,
   validateExistingForkLineagePreserved,
   verifyManifestLiveT0Admission,
   type ConfigureCreatorTrackProductResult,
+  type ConfirmCreatorTrackPurchaseEntitlementInternalResult,
   type CreatorTrackSourceAuthorityPin,
   type CreatorTrackStudioStateResult,
   type EnrollInPublishedTrackResult,
@@ -307,6 +309,26 @@ export const getCreatorTrackStudioState = query({
         }
       }
 
+      const entitlementsByTrackId = new Map<string, Doc<'learnM5CreatorTrackEntitlements'>[]>()
+      for (const ent of ownerEntitlementsRaw) {
+        let bucket = entitlementsByTrackId.get(ent.trackId)
+        if (!bucket) {
+          bucket = []
+          entitlementsByTrackId.set(ent.trackId, bucket)
+        }
+        bucket.push(ent)
+      }
+
+      const purchaseEntitlements: Record<string, CreatorTrackPurchaseEntitlement> = {}
+      const effectiveEntitlementByTrackId = new Map<string, ReturnType<typeof resolveEffectiveTrackEntitlement>>()
+      for (const [trackId, list] of entitlementsByTrackId.entries()) {
+        const resolved = resolveEffectiveTrackEntitlement(list, nowMs)
+        effectiveEntitlementByTrackId.set(trackId, resolved)
+        if (resolved.bestEntitlement) {
+          purchaseEntitlements[trackId] = toEntitlementDto(resolved.bestEntitlement)
+        }
+      }
+
       const enrollments: OwnerEnrollmentSummaryDto[] = []
       const enrolledTrackIds: string[] = []
       for (const enr of [...ownerEnrollmentsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.enrollmentId, b.enrollmentId))) {
@@ -314,9 +336,23 @@ export const getCreatorTrackStudioState = query({
         const availability = !ev || ev.suppressed || !ev.available
           ? ('source_withdrawn_suppressed' as const)
           : ('available' as const)
-        const effectiveStatus = availability !== 'available' && enr.status === 'active'
-          ? ('paused_withdrawn' as const)
-          : enr.status
+        const isPaidEnrollment = enr.pricingModel === 'paid' || enr.entitlementId !== null || ev?.row.pricingModel === 'paid'
+        let effectiveStatus: OwnerEnrollmentSummaryDto['status'] = enr.status
+        if (availability !== 'available' && enr.status === 'active') {
+          effectiveStatus = 'paused_withdrawn'
+        }
+        else if (enr.status === 'active' && isPaidEnrollment) {
+          const trackEntitlements = entitlementsByTrackId.get(enr.trackId) ?? []
+          const resolved = effectiveEntitlementByTrackId.get(enr.trackId) ?? resolveEffectiveTrackEntitlement(trackEntitlements, nowMs)
+          if (resolved.activeEntitlement === null) {
+            const boundEnt = enr.entitlementId !== null
+              ? (trackEntitlements.find(e => e.entitlementId === enr.entitlementId) ?? null)
+              : null
+            effectiveStatus = (boundEnt !== null && isEntitlementExpired(boundEnt, nowMs)) || resolved.effectiveStatus === 'expired'
+              ? 'expired'
+              : 'revoked'
+          }
+        }
         enrollments.push({
           enrollmentId: enr.enrollmentId,
           trackId: enr.trackId,
@@ -329,13 +365,6 @@ export const getCreatorTrackStudioState = query({
         })
         if (effectiveStatus === 'active' && availability === 'available') {
           enrolledTrackIds.push(enr.trackId)
-        }
-      }
-
-      const purchaseEntitlements: Record<string, CreatorTrackPurchaseEntitlement> = {}
-      for (const ent of [...ownerEntitlementsRaw].sort((a, b) => compareEntitlementPriority(a, b, nowMs))) {
-        if (!Object.hasOwn(purchaseEntitlements, ent.trackId)) {
-          purchaseEntitlements[ent.trackId] = toEntitlementDto(ent)
         }
       }
 
@@ -618,16 +647,6 @@ export const saveCreatorTrackDraft = mutation({
     const identity = await deriveCreatorIdentityFromUserRow(ownerRow)
     const nowMs = Date.now()
 
-    // Ensure the caller does not overwrite another author's published trackId.
-    const existingPublishedForTrack = await ctx.db
-      .query('learnM5CreatorTrackRevisions')
-      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId))
-      .order('desc')
-      .take(1)
-    if (existingPublishedForTrack[0] && existingPublishedForTrack[0].authorUserId !== userId) {
-      throw new LearnAccessError('Track ID belongs to another creator')
-    }
-
     const existingDraft = singleOrThrow(
       await ctx.db
         .query('learnM5CreatorTrackDrafts')
@@ -635,6 +654,12 @@ export const saveCreatorTrackDraft = mutation({
         .take(2),
       'creator track draft',
     )
+
+    // Bind authoritative track-level ownership, immutable fork lineage & inherited source dependencies across ALL draftIds on `trackId`.
+    const trackLineage = await resolveAuthoritativeTrackForkLineageInTx(ctx, userId, args.trackId, existingDraft)
+    if (!trackLineage.ok) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: trackLineage.reason }
+    }
 
     if (!existingDraft) {
       const ownerDrafts = await ctx.db
@@ -649,20 +674,20 @@ export const saveCreatorTrackDraft = mutation({
       throw new LearnInputValidationError('Cannot change trackId on an existing draft')
     }
 
-    // Preserve immutable fork lineage & inherited upstream source dependencies through subsequent edits!
-    let inheritedSourceCanonicalUrls: string[] = []
+    // Preserve immutable fork lineage & inherited upstream source dependencies through subsequent edits & brand-new draftIds!
+    let inheritedSourceCanonicalUrls: string[] = [...trackLineage.inheritedSourceCanonicalUrls]
     let parentHeldOutTexts: readonly string[] = []
-    if (existingDraft && existingDraft.forkLineageJson !== null) {
-      const preserved = validateExistingForkLineagePreserved(existingDraft.forkLineageJson, manifest)
+    if (trackLineage.lineage !== null && trackLineage.lineageJson !== null) {
+      const preserved = validateExistingForkLineagePreserved(trackLineage.lineageJson, manifest)
       if (!preserved.ok) {
         throw new LearnInputValidationError(preserved.detail)
       }
       inheritedSourceCanonicalUrls = normalizeUniqueCanonicalUrls([
-        ...existingDraft.inheritedSourceCanonicalUrls,
+        ...inheritedSourceCanonicalUrls,
         ...extractAllForkLineageUrls(preserved.lineage),
       ])
-      const parentDoc = existingDraft.parentRevisionDocId
-        ? await ctx.db.get(existingDraft.parentRevisionDocId)
+      const parentDoc = trackLineage.parentRevisionDocId
+        ? await ctx.db.get(trackLineage.parentRevisionDocId)
         : singleOrThrow(
             await ctx.db
               .query('learnM5CreatorTrackRevisions')
@@ -670,7 +695,7 @@ export const saveCreatorTrackDraft = mutation({
               .take(2),
             'parent track revision',
           )
-      if (!parentDoc) {
+      if (!parentDoc || parentDoc.revisionId !== preserved.lineage.parentRevisionId || parentDoc.trackId !== preserved.lineage.parentTrackId) {
         return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
       }
       const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentDoc])
@@ -722,7 +747,7 @@ export const saveCreatorTrackDraft = mutation({
     const notes = args.privateAuthorNotes === undefined
       ? (existingDraft?.privateAuthorNotes ?? null)
       : (args.privateAuthorNotes === null ? null : args.privateAuthorNotes.trim())
-    const baseRevNum = existingPublishedForTrack[0]?.revisionNumber ?? null
+    const baseRevNum = trackLineage.priorRevs[0]?.revisionNumber ?? null
 
     await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
@@ -734,8 +759,11 @@ export const saveCreatorTrackDraft = mutation({
         privateAuthorNotes: notes,
         basePublishedRevisionNumber: baseRevNum,
         manifestJson: canonicalManifestJson,
+        forkLineageJson: trackLineage.lineageJson,
+        ...(trackLineage.parentRevisionDocId !== undefined ? { parentRevisionDocId: trackLineage.parentRevisionDocId } : {}),
         directSourceCanonicalUrls,
         inheritedSourceCanonicalUrls,
+        ancestorTrackIds: trackLineage.ancestorTrackIds,
         sourceAuthorityPins,
         revision: nextRevision,
         updatedAt: nowMs,
@@ -754,10 +782,11 @@ export const saveCreatorTrackDraft = mutation({
         privateAuthorNotes: notes,
         basePublishedRevisionNumber: baseRevNum,
         manifestJson: canonicalManifestJson,
-        forkLineageJson: null,
+        forkLineageJson: trackLineage.lineageJson,
+        ...(trackLineage.parentRevisionDocId !== undefined ? { parentRevisionDocId: trackLineage.parentRevisionDocId } : {}),
         directSourceCanonicalUrls,
-        inheritedSourceCanonicalUrls: [],
-        ancestorTrackIds: [],
+        inheritedSourceCanonicalUrls,
+        ancestorTrackIds: trackLineage.ancestorTrackIds,
         sourceAuthorityPins,
         revision: 1,
         createdAt: nowMs,
@@ -938,19 +967,29 @@ export const publishCreatorTrackDraft = mutation({
       return { ok: false, enabled: true, reason: 'draft_not_found', detail: 'Private track draft not found or access denied.' }
     }
 
-    const priorRevs = await ctx.db
-      .query('learnM5CreatorTrackRevisions')
-      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', draftRow.trackId))
-      .order('desc')
-      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack + 1)
-    if (priorRevs.some(r => r.authorUserId !== userId)) {
-      throw new LearnAccessError('Track ID belongs to another creator')
+    // Reconcile authoritative track-level ownership, fork lineage & inherited dependencies across ALL prior revisions & drafts!
+    const trackLineage = await resolveAuthoritativeTrackForkLineageInTx(ctx, userId, draftRow.trackId, draftRow)
+    if (!trackLineage.ok) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: trackLineage.reason }
     }
+    const priorRevs = trackLineage.priorRevs
     if (priorRevs.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack) {
       return { ok: false, enabled: true, reason: 'revision_cap_exceeded', detail: 'Maximum published revisions per track exceeded.' }
     }
 
-    const draftEval = await evaluateDraftLiveInTx(ctx, draftRow)
+    const effectiveInheritedUrls = normalizeUniqueCanonicalUrls([
+      ...draftRow.inheritedSourceCanonicalUrls,
+      ...trackLineage.inheritedSourceCanonicalUrls,
+    ])
+    const effectiveDraftRow: Doc<'learnM5CreatorTrackDrafts'> = {
+      ...draftRow,
+      forkLineageJson: trackLineage.lineageJson,
+      ...(trackLineage.parentRevisionDocId !== undefined ? { parentRevisionDocId: trackLineage.parentRevisionDocId } : {}),
+      inheritedSourceCanonicalUrls: effectiveInheritedUrls,
+      ancestorTrackIds: trackLineage.ancestorTrackIds,
+    }
+
+    const draftEval = await evaluateDraftLiveInTx(ctx, effectiveDraftRow)
     if (draftEval.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: draftEval.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
     }
@@ -958,6 +997,13 @@ export const publishCreatorTrackDraft = mutation({
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
     const draft = draftEval.draft
+
+    if (trackLineage.lineageJson !== null) {
+      const preserved = validateExistingForkLineagePreserved(trackLineage.lineageJson, draft.manifest)
+      if (!preserved.ok) {
+        throw new LearnInputValidationError(preserved.detail)
+      }
+    }
 
     // Enforce live T0 OER admission / expressly authorized original work gate before publishing!
     if (!draftEval.rights || !draftEval.rights.t0Eligible) {
@@ -974,8 +1020,8 @@ export const publishCreatorTrackDraft = mutation({
     let parentRevision: PublishedCreatorTrackRevision | undefined
     let parentHeldOutTexts: readonly string[] = []
     if (draft.forkLineage) {
-      const parentRow = draftRow.parentRevisionDocId
-        ? await ctx.db.get(draftRow.parentRevisionDocId)
+      const parentRow = effectiveDraftRow.parentRevisionDocId
+        ? await ctx.db.get(effectiveDraftRow.parentRevisionDocId)
         : singleOrThrow(
             await ctx.db
               .query('learnM5CreatorTrackRevisions')
@@ -983,7 +1029,7 @@ export const publishCreatorTrackDraft = mutation({
               .take(2),
             'parent track revision',
           )
-      if (!parentRow || parentRow.revisionId !== draft.forkLineage.parentRevisionId) {
+      if (!parentRow || parentRow.revisionId !== draft.forkLineage.parentRevisionId || parentRow.trackId !== draft.forkLineage.parentTrackId) {
         return { ok: false, enabled: true, reason: 'parent_revision_missing', detail: 'Authoritative parent published revision could not be found.' }
       }
       const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentRow])
@@ -1032,6 +1078,7 @@ export const publishCreatorTrackDraft = mutation({
       ...published.sourceDependencies.map(d => d.canonicalUrl),
       ...extractAllManifestUrls(published.manifest),
       ...extractAllForkLineageUrls(published.forkLineage),
+      ...effectiveInheritedUrls,
     ])
     const finalLiveUrls = await evaluateCanonicalUrlsLiveInTx(ctx, allDependencyUrls)
     if (finalLiveUrls.overflow) {
@@ -1079,6 +1126,10 @@ export const publishCreatorTrackDraft = mutation({
 
     await ctx.db.patch(draftRow._id, {
       basePublishedRevisionNumber: nextRevisionNumber,
+      forkLineageJson: trackLineage.lineageJson,
+      ...(trackLineage.parentRevisionDocId !== undefined ? { parentRevisionDocId: trackLineage.parentRevisionDocId } : {}),
+      inheritedSourceCanonicalUrls: effectiveInheritedUrls,
+      ancestorTrackIds: trackLineage.ancestorTrackIds,
       revision: draftRow.revision + 1,
       updatedAt: nowMs,
     })
@@ -1290,8 +1341,8 @@ export const enrollInPublishedTrack = mutation({
       if (ownerEntitlements.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
         return { ok: false, enabled: true, reason: 'billing_unavailable', enrollment: null }
       }
-      const best = [...ownerEntitlements].sort((a, b) => compareEntitlementPriority(a, b, nowMs))[0]
-      if (best) purchaseEntitlement = toEntitlementDto(best)
+      const resolved = resolveEffectiveTrackEntitlement(ownerEntitlements, nowMs)
+      if (resolved.bestEntitlement) purchaseEntitlement = toEntitlementDto(resolved.bestEntitlement)
     }
 
     const enrollmentResult = evaluateCreatorTrackEnrollment({
@@ -1322,7 +1373,12 @@ export const enrollInPublishedTrack = mutation({
     )
 
     if (existing) {
-      if (existing.revisionId === revRow.revisionId && existing.status === 'active') {
+      if (
+        existing.revisionId === revRow.revisionId
+        && existing.status === 'active'
+        && existing.pricingModel === revRow.pricingModel
+        && existing.entitlementId === enrollmentResult.entitlementId
+      ) {
         return {
           ok: true,
           enabled: true,
@@ -1503,31 +1559,7 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
     if (args.expiresAtMs !== undefined && args.expiresAtMs !== null && (!Number.isSafeInteger(args.expiresAtMs) || args.expiresAtMs < 0)) {
       throw new LearnInputValidationError('expiresAtMs must be a non-negative safe integer or null')
     }
-    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
-    const nowMs = Date.now()
-
-    // Deterministic idempotency check (blocks double-grant and cross-user idempotency collision/theft).
-    const existingByKey = singleOrThrow(
-      await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', args.idempotencyKey)).take(2),
-      'purchase entitlement idempotency key',
-    )
-    if (existingByKey) {
-      if (existingByKey.userId !== userId || existingByKey.productId !== args.productId) {
-        throw new LearnAccessError('Entitlement idempotency key belongs to a different buyer or product')
-      }
-      const existingSale = singleOrThrow(
-        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${existingByKey.entitlementId}`)).take(2),
-        'sale settlement',
-      )
-      return {
-        ok: true,
-        enabled: true,
-        entitlementDocId: existingByKey._id,
-        entitlement: toEntitlementDto(existingByKey),
-        settlementId: existingSale?.settlementId ?? null,
-        idempotentReplay: true,
-      }
-    }
+    await resolveCreatorOwnerRowInTx(ctx, userId)
 
     const product = singleOrThrow(
       await ctx.db.query('learnM5CreatorTrackProducts').withIndex('by_productId', q => q.eq('productId', args.productId)).take(2),
@@ -1562,15 +1594,123 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
 
+    // Fail closed: public buyer mutations NEVER self-mint server-confirmed entitlements or creator settlements.
+    // Authoritative activation requires independent payment processor confirmation via `confirmCreatorTrackPurchaseEntitlementInternal`.
+    return {
+      ok: false,
+      enabled: true,
+      reason: 'paid_commerce_confirmation_required',
+      detail: 'Paid track purchases require independent server-verified payment processor confirmation before entitlement activation.',
+    }
+  },
+})
+
+export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
+  args: {
+    buyerUserId: v.string(),
+    productId: v.string(),
+    idempotencyKey: v.string(),
+    paymentProvider: v.union(v.literal('stripe'), v.literal('polar')),
+    paymentConfirmationId: v.string(),
+    confirmedAmountCents: v.number(),
+    confirmedCurrency: v.string(),
+    expiresAtMs: v.optional(v.union(v.number(), v.null())),
+  },
+  handler: async (ctx, args): Promise<ConfirmCreatorTrackPurchaseEntitlementInternalResult> => {
+    if (!isLearnM5PaidCreatorCommerceEnabled()) return creatorTracksCommerceDisabled()
+    if (!isLearnM5OpenTrackSchemaEnabled()) return creatorTracksDisabled()
+    const buyerUserId = args.buyerUserId.trim()
+    if (buyerUserId.length < 3 || buyerUserId.length > 256 || !isSafeMicroLabText(buyerUserId)) {
+      throw new LearnInputValidationError('buyerUserId must be a valid user tokenIdentifier')
+    }
+    assertValidStableId(args.productId, 'productId')
+    assertValidIdempotencyKey(args.idempotencyKey, 'idempotencyKey')
+    assertValidIdempotencyKey(args.paymentConfirmationId, 'paymentConfirmationId')
+    if (!Number.isSafeInteger(args.confirmedAmountCents) || args.confirmedAmountCents < 0) {
+      throw new LearnInputValidationError('confirmedAmountCents must be a non-negative safe integer')
+    }
+    if (!/^[A-Z]{3}$/u.test(args.confirmedCurrency)) {
+      throw new LearnInputValidationError('confirmedCurrency must be a 3-letter ISO currency code')
+    }
+    if (args.expiresAtMs !== undefined && args.expiresAtMs !== null && (!Number.isSafeInteger(args.expiresAtMs) || args.expiresAtMs < 0)) {
+      throw new LearnInputValidationError('expiresAtMs must be a non-negative safe integer or null')
+    }
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, buyerUserId)
+    const nowMs = Date.now()
+
+    // Deterministic idempotency check (blocks double-grant and cross-user idempotency collision/theft).
+    const existingByKey = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', args.idempotencyKey)).take(2),
+      'purchase entitlement idempotency key',
+    )
+    if (existingByKey) {
+      if (existingByKey.userId !== buyerUserId || existingByKey.productId !== args.productId) {
+        throw new LearnAccessError('Entitlement idempotency key belongs to a different buyer or product')
+      }
+      const existingSale = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${existingByKey.entitlementId}`)).take(2),
+        'sale settlement',
+      )
+      return {
+        ok: true,
+        enabled: true,
+        entitlementDocId: existingByKey._id,
+        entitlement: toEntitlementDto(existingByKey),
+        settlementId: existingSale?.settlementId ?? null,
+        idempotentReplay: true,
+      }
+    }
+
+    const product = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackProducts').withIndex('by_productId', q => q.eq('productId', args.productId)).take(2),
+      'creator track product',
+    )
+    if (!product) {
+      return { ok: false, enabled: true, reason: 'product_not_found', detail: 'Creator track product not found.' }
+    }
+    if (product.status !== 'active') {
+      return { ok: false, enabled: true, reason: 'product_inactive', detail: 'Creator track product is not active.' }
+    }
+    if (args.confirmedAmountCents !== product.priceCents || args.confirmedCurrency !== product.currency) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'amount_currency_mismatch',
+        detail: 'Server-confirmed payment amount or currency does not match the active creator product.',
+      }
+    }
+
+    const latestRevs = await ctx.db
+      .query('learnM5CreatorTrackRevisions')
+      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', product.trackId))
+      .order('desc')
+      .take(1)
+    const latestRev = latestRevs[0]
+    if (!latestRev || latestRev.pricingModel !== 'paid') {
+      return { ok: false, enabled: true, reason: 'track_not_paid', detail: 'Target published track is not configured for paid creator commerce.' }
+    }
+    if (product.userId !== latestRev.authorUserId) {
+      return { ok: false, enabled: true, reason: 'product_creator_mismatch', detail: 'Creator track product owner does not match the published track author.' }
+    }
+
+    const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [latestRev])
+    if (evalRes.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Withdrawal authority unavailable.' }
+    }
+    const item = evalRes.evaluatedByRevisionId.get(latestRev.revisionId)
+    if (!item || item.suppressed || !item.available) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+
     // Never double-grant an already active entitlement for the same (buyer, trackId).
     const existingForTrack = await ctx.db
       .query('learnM5CreatorTrackEntitlements')
-      .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', product.trackId))
+      .withIndex('by_userId_and_trackId', q => q.eq('userId', buyerUserId).eq('trackId', product.trackId))
       .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
     if (existingForTrack.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
       return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
     }
-    const activeExisting = existingForTrack.find(e => isEntitlementCurrentlyValidActive(e, nowMs))
+    const activeExisting = resolveEffectiveTrackEntitlement(existingForTrack, nowMs).activeEntitlement
     if (activeExisting) {
       const existingSale = singleOrThrow(
         await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${activeExisting.entitlementId}`)).take(2),
@@ -1588,7 +1728,7 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
 
     const ownerEntitlements = await ctx.db
       .query('learnM5CreatorTrackEntitlements')
-      .withIndex('by_userId', q => q.eq('userId', userId))
+      .withIndex('by_userId', q => q.eq('userId', buyerUserId))
       .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
     if (ownerEntitlements.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
       return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
@@ -1597,9 +1737,9 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
     const activeCreatorRow = await resolveActiveCreatorUserRowInTx(ctx, product.userId)
     await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
-    const entitlementId = `ent-${sha256CreatorTrackHex(`${userId}:${product.productId}:${args.idempotencyKey}`).slice(0, 20)}`
+    const entitlementId = `ent-${sha256CreatorTrackHex(`${buyerUserId}:${product.productId}:${args.paymentProvider}:${args.paymentConfirmationId}:${args.idempotencyKey}`).slice(0, 20)}`
     const entitlementDocId = await ctx.db.insert('learnM5CreatorTrackEntitlements', {
-      userId,
+      userId: buyerUserId,
       creatorUserId: product.userId,
       storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
       policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
@@ -1759,12 +1899,39 @@ export const transitionCreatorTrackEntitlement = mutation({
       }
     }
 
-    if (!isEntitlementTransitionAllowed(entitlement.status, args.nextStatus)) {
+    if (!isEntitlementTransitionAllowed(entitlement.status, args.nextStatus) || (args.nextStatus === 'active' && entitlement.serverConfirmed !== true)) {
       return {
         ok: false,
         enabled: true,
         reason: 'invalid_state_transition',
         detail: `Transition "${entitlement.status}" -> "${args.nextStatus}" is prohibited.`,
+      }
+    }
+
+    // Load buyer's track entitlements atomically BEFORE any DB write to enforce single active grant & safe enrollment rebinding!
+    const buyerTrackEntitlements = await ctx.db
+      .query('learnM5CreatorTrackEntitlements')
+      .withIndex('by_userId_and_trackId', q => q.eq('userId', entitlement.userId).eq('trackId', entitlement.trackId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
+    if (buyerTrackEntitlements.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'entitlement_cap_exceeded',
+        detail: 'Maximum entitlements per buyer exceeded.',
+      }
+    }
+    const otherActiveEntitlement = resolveEffectiveTrackEntitlement(
+      buyerTrackEntitlements.filter(e => e._id !== entitlement._id),
+      nowMs,
+    ).activeEntitlement
+
+    if (args.nextStatus === 'active' && otherActiveEntitlement !== null) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'active_entitlement_conflict',
+        detail: 'Buyer already holds another valid active entitlement for this track.',
       }
     }
 
@@ -1803,7 +1970,8 @@ export const transitionCreatorTrackEntitlement = mutation({
       updatedAt: nowMs,
     })
 
-    // Immediately revoke paid track enrollment on refund/revocation/cancellation so post-refund access is blocked.
+    // Reconcile paid track enrollment on refund/revocation/cancellation:
+    // ONLY unenroll if bound to this entitlement AND no other valid active entitlement exists (otherwise rebind!).
     if (args.nextStatus === 'refunded' || args.nextStatus === 'revoked' || args.nextStatus === 'cancelled') {
       const buyerEnrollment = singleOrThrow(
         await ctx.db
@@ -1812,8 +1980,18 @@ export const transitionCreatorTrackEntitlement = mutation({
           .take(2),
         'buyer track enrollment',
       )
-      if (buyerEnrollment && buyerEnrollment.pricingModel === 'paid' && buyerEnrollment.status === 'active') {
-        await ctx.db.patch(buyerEnrollment._id, { status: 'unenrolled', updatedAt: nowMs })
+      if (buyerEnrollment && (buyerEnrollment.pricingModel === 'paid' || buyerEnrollment.entitlementId !== null)) {
+        if (buyerEnrollment.entitlementId === entitlement.entitlementId || buyerEnrollment.entitlementId === null) {
+          if (otherActiveEntitlement !== null) {
+            await ctx.db.patch(buyerEnrollment._id, {
+              entitlementId: otherActiveEntitlement.entitlementId,
+              updatedAt: nowMs,
+            })
+          }
+          else if (buyerEnrollment.status === 'active') {
+            await ctx.db.patch(buyerEnrollment._id, { status: 'unenrolled', updatedAt: nowMs })
+          }
+        }
       }
     }
 

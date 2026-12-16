@@ -1014,6 +1014,7 @@
   "learnM5Capstones:rotateCompetenceSigningKey": null,
   "learnM5Capstones:verifyCompetenceLink": null,
   "learnM5CreatorTracks:configureCreatorTrackProduct": null,
+  "learnM5CreatorTracks:confirmCreatorTrackPurchaseEntitlementInternal": null,
   "learnM5CreatorTracks:enrollInPublishedTrack": null,
   "learnM5CreatorTracks:forkPublishedCreatorTrack": null,
   "learnM5CreatorTracks:getCreatorTrackStudioState": null,
