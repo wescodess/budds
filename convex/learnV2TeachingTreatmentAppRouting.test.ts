@@ -772,10 +772,20 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
     enableFullM1Activation()
     const t = convexTest(schema, modules)
     const { seeded, stamp, now, owner } = await seedStampedTreatmentPhaseDGraph(t)
-    const foreign = t.withIdentity({ subject: 'foreign_treatment_cal', tokenIdentifier: 'https://clerk.test|foreign_treatment_cal' })
+    const foreignToken = 'https://clerk.test|foreign_treatment_cal'
+    const foreign = t.withIdentity({ subject: 'foreign_treatment_cal', tokenIdentifier: foreignToken })
 
-    // Put void in pre-plan calibration status and withdraw srcSnapshotB while srcSnapshotA survives with excerpt
+    // Seed entitled foreign treatment account so learnV2Root passes and ownedVoid / inspectOwnedJourneyVoidForTreatment are actually exercised
     await t.run(async (ctx) => {
+      const ownerRow = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', D15_OWNER.tokenIdentifier)).unique()
+      if (!ownerRow) throw new Error('expected seeded owner user row')
+      await ctx.db.insert('users', {
+        tokenIdentifier: foreignToken,
+        name: 'Foreign Treatment Learner',
+        email: 'foreign-treatment@example.com',
+        learnV2Entitlement: ownerRow.learnV2Entitlement,
+        learnTeachingMembership: ownerRow.learnTeachingMembership,
+      })
       for (const row of await ctx.db.query('studySessions').collect()) await ctx.db.delete(row._id)
       for (const row of await ctx.db.query('studyPlanRevisions').collect()) await ctx.db.delete(row._id)
       for (const row of await ctx.db.query('studyPlans').collect()) await ctx.db.delete(row._id)
@@ -817,8 +827,35 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
       .toMatchObject({ status: 'paused', reason: 'disclosure_unknown' })
     expect(await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
       .toMatchObject({ status: 'paused', reason: 'test_open' })
-    // Foreign caller still gets plain unavailable even while owner has an open check
+    // Foreign entitled treatment caller still gets plain unavailable even while owner has an open check
     expect(await foreign.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+    expect(await foreign.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+
+    // 4. Blueprint-only pilotScoped: true + active test_open MUST return plain unavailable on BOTH getMission and getCalibrationState (never paused)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.blueprintRevisionId, { pilotScoped: true })
+    })
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+    expect(await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.blueprintRevisionId, { pilotScoped: undefined })
+    })
+
+    // 5. Entitled owner with invalid learnTeachingMembership + active test_open MUST return plain unavailable on BOTH getMission and getCalibrationState
+    await t.run(async (ctx) => {
+      const ownerRow = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', D15_OWNER.tokenIdentifier)).unique()
+      if (!ownerRow?.learnTeachingMembership) throw new Error('expected owner membership')
+      await ctx.db.patch(ownerRow._id, {
+        learnTeachingMembership: { ...ownerRow.learnTeachingMembership, digest: 'invalid-tampered-digest' },
+      })
+    })
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: seeded.voidId }))
+      .toEqual({ status: 'unavailable' })
+    expect(await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: seeded.voidId }))
       .toEqual({ status: 'unavailable' })
   }, 60_000)
 

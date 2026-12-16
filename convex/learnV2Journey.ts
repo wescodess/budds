@@ -677,6 +677,10 @@ export async function inspectOwnedJourneyVoidForTreatment(
   id: Id<'learningVoids'>,
   cohort: JourneyTeachingCohort,
 ): Promise<{ readonly owned: boolean; readonly calibrationRecoverable: boolean }> {
+  if (isPhaseDTeachingRuntimeActive()) {
+    const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return { owned: false, calibrationRecoverable: false }
+  }
   try {
     const owned = await ownedVoid(ctx, userId, id, LEARN_MEASUREMENT_CAPABILITIES.responses, cohort)
     if (!owned || owned.row.status === 'archived') return { owned: false, calibrationRecoverable: false }
@@ -734,6 +738,23 @@ export async function readJourneyCalibrationState(
       }
       if (!owned || owned.row.status === 'archived') return null
 
+      let blueprint: BlueprintRow | null
+      try {
+        blueprint = await currentBlueprint(privacyCtx, userId, owned.row)
+      }
+      catch (error) {
+        if (error instanceof LearnBlueprintAuthorityError || error instanceof LearnTeachingScopeError) return null
+        if (error instanceof Error && error.message === 'Active Blueprint pointer is unavailable') return null
+        throw error
+      }
+      if (
+        !blueprint
+        || !cohort.allows([owned.row.teachingExecutionRef, blueprint.teachingExecutionRef])
+        || (cohort.teachingGuard && hasStoredPilotScope(blueprint))
+      ) {
+        return null
+      }
+
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && await hasOpenLearnHelp(privacyCtx, userId)) {
         const endpointName = options?.admissionEndpointName ?? 'learnV2Journey.getCalibrationState'
         const admission = await inspectLearnHelpForOwner(
@@ -770,23 +791,6 @@ export async function readJourneyCalibrationState(
             ...(checkDestination ? { checkDestination } : {}),
           })
         }
-      }
-
-      let blueprint: BlueprintRow | null
-      try {
-        blueprint = await currentBlueprint(privacyCtx, userId, owned.row)
-      }
-      catch (error) {
-        if (error instanceof LearnBlueprintAuthorityError || error instanceof LearnTeachingScopeError) return null
-        if (error instanceof Error && error.message === 'Active Blueprint pointer is unavailable') return null
-        throw error
-      }
-      if (
-        !blueprint
-        || !cohort.allows([owned.row.teachingExecutionRef, blueprint.teachingExecutionRef])
-        || (cohort.teachingGuard && hasStoredPilotScope(blueprint))
-      ) {
-        return null
       }
 
       const objectives = await privacyCtx.db.query('learnObjectives')
