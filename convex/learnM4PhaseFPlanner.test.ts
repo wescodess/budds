@@ -3,7 +3,7 @@ import { convexTest, type TestConvex } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
-import { readAuthority, readRepresentationAuthority, withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
+import { commitVerifiedPublicAccess, readAuthority, readRepresentationAuthority, withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 import {
   M4_PHASE_F_BOUNDED_LIMITS,
   deleteOwnerLearnM4PhaseFRecordsBatchInTx,
@@ -21,6 +21,7 @@ import {
   LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
   LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
   computePhaseFPlannerSnapshotDigest,
+  phaseFPlannerSnapshotSchema,
   type PhaseFPlannerSnapshot,
 } from '../shared/learn-m4-phase-f-planner'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
@@ -2357,5 +2358,202 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       learningVoidId: seeded.learningVoidId, milestoneId: seeded.otherMilestoneId,
       measurementObjectiveId: seeded.otherObjectiveId, preregistrationId: 'prereg-s0-t1-3-root-ov',
     })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+  })
+
+  test('P1-B registered E2E: unseeded fresh Today void bootstraps authoritative milestone assignment and frozen next-move decision from getPhaseFPlannerState and fails closed on live withdrawal', async () => {
+    phaseFFlags.nextMovePlanner = true
+    phaseFFlags.milestoneSequencingExperiment = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedPhaseFOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    // Seed verified live public source + objective source link (fresh Today void with zero decisions/assignments)
+    const { snapId, folderSnapId } = await t.run(async (ctx) => {
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: SOURCE_A,
+        fetched: SOURCE_A,
+        hash: 'sha256:p1b-fresh-source-hash',
+        rightsProvenance: 'link_license',
+        license: 'CC-BY-4.0',
+        now: BASE_TIME,
+        mode: 'admit',
+      })
+      if (committed.kind !== 'ok') {
+        throw new Error(`Expected admitted public access, got ${committed.kind}`)
+      }
+      const pubIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'ext-p1b-fresh-pub',
+        canonicalUrl: SOURCE_A,
+        publicLocator: SOURCE_A,
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        sourceIdentityId: pubIdentityId,
+        revision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        publicLocator: SOURCE_A,
+        privateLocator: SOURCE_A,
+        contentHash: 'sha256:p1b-fresh-source-hash',
+        sourceRevision: 'source.v1',
+        publicAccess: committed.publicAccess,
+        publicRightsKey: committed.primaryRightsKey,
+        publicRightsRevision: committed.primaryRightsRevision,
+        createdAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: USER_A.tokenIdentifier,
+        objectiveId: seeded.objectiveId,
+        sourceSnapshotId: snapId,
+        coverage: 'strong',
+      })
+
+      // Second objective backed by a folder document source (tests folder-doc withdrawal fail-closed too)
+      const docId = await ctx.db.insert('documents', {
+        userId: USER_A.tokenIdentifier,
+        folderId: seeded.folderId,
+        filename: 'bayes-lecture-notes.pdf',
+        status: 'success',
+        fileSize: 1024,
+      })
+      const folderIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        origin: 'folder_document',
+        externalKey: 'ext-p1b-fresh-folder',
+        folderDocumentId: docId,
+      })
+      const folderSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        sourceIdentityId: folderIdentityId,
+        folderId: seeded.folderId,
+        revision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        createdAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: USER_A.tokenIdentifier,
+        objectiveId: seeded.otherObjectiveId,
+        sourceSnapshotId: folderSnapId,
+        coverage: 'strong',
+      })
+      return { snapId, folderSnapId }
+    })
+
+    // 1. Fresh unseeded getPhaseFPlannerState returns real server-derived bootstrapCandidates
+    const freshState = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(freshState).not.toBeNull()
+    expect(freshState!.decisions).toEqual([])
+    expect(freshState!.milestoneAssignments).toEqual([])
+    expect(freshState!.withdrawnSourceDetected).toBe(false)
+
+    const boot1 = freshState!.bootstrapCandidates.find(c => c.objectiveId === seeded.objectiveId)
+    expect(boot1).toBeDefined()
+    expect(boot1!.availability).toBe('available')
+    expect(boot1!.milestoneId).toBe(seeded.milestoneId)
+    expect(boot1!.milestoneRevisionId).toBe(deriveCanonicalMilestoneRevisionId(seeded.blueprintRevisionId, seeded.milestoneId))
+    expect(boot1!.sourceCanonicalUrls).toEqual([SOURCE_A])
+    expect(boot1!.sourceSnapshotIds).toEqual([snapId])
+    expect(boot1!.evidenceDigest).toMatch(/^[0-9a-f]{64}$/u)
+    expect(boot1!.snapshot).not.toBeNull()
+    expect(boot1!.snapshotJson).not.toBeNull()
+    // Validate returned snapshot directly against the real strict PhaseFPlannerSnapshot schema!
+    const parsedSnap = phaseFPlannerSnapshotSchema.parse(JSON.parse(boot1!.snapshotJson!))
+    expect(parsedSnap.sourceDependencies).toHaveLength(1)
+    expect(parsedSnap.sourceDependencies[0]!.canonicalUrl).toBe(SOURCE_A)
+
+    // 2. Pass bootstrapCandidate DIRECTLY into registered assignMilestoneSequencing & freezeNextMoveDecision (ZERO synthetic fields!)
+    const assigned = await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      milestoneId: boot1!.milestoneId!,
+      milestoneRevisionId: boot1!.milestoneRevisionId!,
+      measurementObjectiveId: boot1!.objectiveId,
+      preregistrationId: boot1!.preregistrationId,
+      sourceCanonicalUrls: boot1!.sourceCanonicalUrls,
+    })
+    expect(assigned).toMatchObject({ ok: true, enabled: true, awardsMastery: false })
+
+    const frozen = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: boot1!.objectiveId,
+      idempotencyKey: 'p1b-fresh-bootstrap-freeze-1',
+      snapshotJson: boot1!.snapshotJson!,
+    })
+    expect(frozen).toMatchObject({ ok: true, enabled: true, workState: 'unstarted', awardsMastery: false })
+
+    // 3. Canonically withdraw SOURCE_A -> bootstrap candidate immediately suppresses fail-closed AND rejects fresh freeze/assign!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_A], reason: 'noarchive', now: BASE_TIME + 5_000 })
+    })
+    const withdrawnState = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(withdrawnState!.withdrawnSourceDetected).toBe(true)
+    const withdrawnBoot1 = withdrawnState!.bootstrapCandidates.find(c => c.objectiveId === seeded.objectiveId)
+    expect(withdrawnBoot1).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      snapshot: null,
+      snapshotJson: null,
+      sourceCanonicalUrls: [],
+      sourceSnapshotIds: [],
+    })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: boot1!.objectiveId,
+      idempotencyKey: 'p1b-fresh-bootstrap-freeze-after-withdraw',
+      snapshotJson: boot1!.snapshotJson!,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 4. Purging a folder-document objective source ALSO fails closed across bootstrap read, freeze, and milestone assignment!
+    const boot2Before = freshState!.bootstrapCandidates.find(c => c.objectiveId === seeded.otherObjectiveId)
+    expect(boot2Before?.availability).toBe('available')
+    await t.run(async (ctx) => {
+      await ctx.db.patch(folderSnapId, { evidencePurgedAt: BASE_TIME + 6_000 })
+    })
+    const afterFolderPurge = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterFolderPurge!.bootstrapCandidates.find(c => c.objectiveId === seeded.otherObjectiveId)).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      snapshot: null,
+      snapshotJson: null,
+    })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      milestoneId: boot2Before!.milestoneId!,
+      milestoneRevisionId: boot2Before!.milestoneRevisionId!,
+      measurementObjectiveId: boot2Before!.objectiveId,
+      preregistrationId: boot2Before!.preregistrationId,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: boot2Before!.objectiveId,
+      idempotencyKey: 'p1b-folder-purge-freeze',
+      snapshotJson: boot2Before!.snapshotJson!,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 5. Off-mode returns null with zero bootstrap projection
+    phaseFFlags.nextMovePlanner = false
+    phaseFFlags.milestoneSequencingExperiment = false
+    expect(await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+      learningVoidId: seeded.learningVoidId,
+    })).toBeNull()
   })
 })

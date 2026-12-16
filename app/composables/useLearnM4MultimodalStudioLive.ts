@@ -15,9 +15,10 @@ import type { FunctionReference, FunctionReturnType } from 'convex/server'
 import { api } from '#convex/api'
 import type { Id } from '~~/convex/_generated/dataModel'
 import { isLearnM4MultimodalStudioBackendEnabled } from '#shared/learn-m4-multimodal-capabilities'
-import type {
-  AudioMilestoneQuotaResult,
-  PublicCachedConceptMicroLab,
+import {
+  isM4StudioDefinitiveRefusalReason,
+  type AudioMilestoneQuotaResult,
+  type PublicCachedConceptMicroLab,
 } from '#shared/learn-m4-multimodal-voids'
 import { useLearnV2Access } from '~/composables/useLearnV2Access'
 import { useLearnM4MultimodalStudio } from '~/composables/useLearnM4MultimodalStudio'
@@ -57,21 +58,7 @@ const LIVE_RATING_TO_SM2_QUALITY: Readonly<Record<MultimodalSm2RatingId, 1 | 4 |
 const normalizeOptionalId = (value: unknown): string | null => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null)
 const toLiveErrorMessage = (cause: unknown): string => (cause instanceof Error && cause.message.trim().length > 0 ? cause.message : 'Multimodal Studio sync failed.')
 
-const DEFINITIVE_STUDIO_REFUSAL_REASONS: ReadonlySet<string> = new Set([
-  'multimodal_studio_disabled',
-  'source_withdrawn_suppressed',
-  'access_denied',
-  'access_pending_or_denied',
-  'unauthorized',
-  'unauthenticated',
-  'forbidden',
-  'entitlement_denied',
-  'pilot_access_revoked',
-  'account_deleted',
-  'account_deletion_active',
-])
-
-const DEFINITIVE_STUDIO_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+(?:active|in\s+progress)|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|multimodal_studio_disabled|capability\s+disabled|does\s+not\s+match\s+owning|does\s+not\s+belong\s+to\s+owned)/i
+const DEFINITIVE_STUDIO_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+(?:active|in\s+progress)|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|standard20[\s_-]*isolation(?:[\s_-]*suppressed)?|multimodal_studio_disabled|capability\s+disabled|does\s+not\s+match\s+owning|does\s+not\s+belong\s+to\s+owned)/i
 
 export type MultimodalLiveFailureKind = 'refusal' | 'transient'
 
@@ -89,10 +76,10 @@ export function classifyMultimodalLiveError(cause: unknown): MultimodalLiveFailu
       return 'refusal'
     }
     const code = typeof rec.code === 'string' ? rec.code.toLowerCase() : ''
-    if (code === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(code)) return 'refusal'
+    if (code === 'disabled' || isM4StudioDefinitiveRefusalReason(code)) return 'refusal'
     if (typeof rec.data === 'string') {
       const normalizedData = rec.data.toLowerCase()
-      if (normalizedData === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(normalizedData)) {
+      if (normalizedData === 'disabled' || isM4StudioDefinitiveRefusalReason(normalizedData)) {
         return 'refusal'
       }
     }
@@ -101,7 +88,7 @@ export function classifyMultimodalLiveError(cause: unknown): MultimodalLiveFailu
       for (const field of [dataRec.code, dataRec.reason]) {
         if (typeof field === 'string') {
           const lower = field.toLowerCase()
-          if (lower === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(lower)) return 'refusal'
+          if (lower === 'disabled' || isM4StudioDefinitiveRefusalReason(lower)) return 'refusal'
         }
       }
     }
@@ -115,7 +102,7 @@ function isDefinitiveStudioRefusalResult(
 ): boolean {
   if (!result) return false
   if (result.enabled === false) return true
-  if (result.ok === false && typeof result.reason === 'string' && DEFINITIVE_STUDIO_REFUSAL_REASONS.has(result.reason)) {
+  if (result.ok === false && isM4StudioDefinitiveRefusalReason(result.reason)) {
     return true
   }
   return false
@@ -199,6 +186,11 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
     serverRefused.value = false
     const nextMap = new Map<string, Id<'learnObjectives'>>()
     for (const item of next.maintenanceDrillItems) nextMap.set(item.card.cardId, item.objectiveId)
+    for (const item of next.eligibleMaintenanceDrillItems ?? []) {
+      if (!nextMap.has(item.card.cardId)) {
+        nextMap.set(item.card.cardId, item.objectiveId)
+      }
+    }
     objectiveIdByCardId = nextMap
     liveState.value = next
   }
@@ -242,10 +234,8 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
 
   const effectiveEnabled = computed(() => backendEnabled.value && !serverRefused.value && (isAllowed.value || isCheckingAccess.value))
   const effectiveCheckingAccess = computed(() => isCheckingAccess.value || (canSubscribe.value && liveStatus.value === 'pending'))
-  const mappedDrillItems = computed(() => {
-    const state = liveState.value
-    if (!state) return null
-    const items = state.maintenanceDrillItems.flatMap((item) => {
+  const mapAvailableLiveDrillItems = (items: MultimodalStudioLiveStateDto['maintenanceDrillItems']) =>
+    items.flatMap((item) => {
       const c = item.card
       if (c.availability !== 'available' || c.prompt === null) return []
       return [{
@@ -261,6 +251,11 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
         ...(item.explanation !== undefined ? { explanation: item.explanation } : {}),
       }]
     })
+
+  const mappedDrillItems = computed(() => {
+    const state = liveState.value
+    if (!state) return null
+    const items = mapAvailableLiveDrillItems(state.maintenanceDrillItems)
     if (items.length > 0) return items
     const suppressed = state.maintenanceDrillQueue.excludedReasons.filter(r => r.reason === 'source_withdrawn_suppressed')
     if (suppressed.length === 0) return null
@@ -271,6 +266,12 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
       easeFactor: 2.5, repetitions: 0, intervalDays: 1, isWithdrawn: true, provenanceTier: 'T2' as const,
       rightsDependent: false, sourceDependencies: [], awardsMastery: false as const,
     }))
+  })
+
+  const mappedEligibleDrillItems = computed(() => {
+    const state = liveState.value
+    if (!state) return null
+    return mapAvailableLiveDrillItems(state.eligibleMaintenanceDrillItems ?? state.maintenanceDrillItems)
   })
 
   function enqueueSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -388,7 +389,7 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   const studio = useLearnM4MultimodalStudio({
     enabled: effectiveEnabled, checkingAccess: effectiveCheckingAccess,
     audioLecture: () => liveState.value?.audioLecture ?? null, activeViewingLesson: () => liveState.value?.activeViewingLesson ?? null,
-    drillItems: mappedDrillItems, oralTeachBackPrompt: () => liveState.value?.oralTeachBackPrompt ?? null,
+    drillItems: mappedDrillItems, liveEligibleDrillItems: mappedEligibleDrillItems, oralTeachBackPrompt: () => liveState.value?.oralTeachBackPrompt ?? null,
     oralTeachBackFeedback: () => liveState.value?.oralTeachBackFeedback ?? null, quotaInput: () => liveState.value?.quotaInput ?? null,
     subjectTitle: () => liveState.value?.subjectTitle ?? null, milestoneTitle: () => liveState.value?.milestoneTitle ?? null,
     initialMode: options.initialMode, nowMs: () => liveState.value?.evaluatedAtMs, playbackTickMs: options.playbackTickMs,

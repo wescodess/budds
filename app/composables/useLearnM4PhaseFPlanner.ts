@@ -304,6 +304,7 @@ export function useLearnM4PhaseFPlanner(options: UseLearnM4PhaseFPlannerOptions)
     decisions: computed(() => liveState.value?.decisions ?? []),
     milestoneAssignments: computed(() => liveState.value?.milestoneAssignments ?? []),
     deliveredExposures: computed(() => liveState.value?.deliveredExposures ?? []),
+    bootstrapCandidates: computed(() => liveState.value?.bootstrapCandidates ?? []),
     withdrawnSourceDetected: computed(() => liveState.value?.withdrawnSourceDetected ?? false),
     freezeNextMoveDecision: (params: ScopedArgs<typeof api.learnM4PhaseFPlanner.freezeNextMoveDecision>) => runGuardedMutation<FunctionReturnType<typeof api.learnM4PhaseFPlanner.freezeNextMoveDecision>>('nextMove', api.learnM4PhaseFPlanner.freezeNextMoveDecision, params),
     evaluateOrAdvanceNextMoveDecision: (params: ScopedArgs<typeof api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision>) => runGuardedMutation<FunctionReturnType<typeof api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision>>('nextMove', api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, params),

@@ -10,11 +10,17 @@ import {
   LEARN_M4_PHASE_F_CAPABILITIES,
   LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
   LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+  phaseFPlannerSnapshotSchema,
+  serializeCanonicalPhaseFJson,
+  type PhaseFPlannerSnapshot,
 } from '~~/shared/learn-m4-phase-f-planner'
 import {
   LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+  M4_STUDIO_DEFINITIVE_REFUSAL_REASONS,
   buildConceptMicroLabCacheKey,
+  computeMaintenanceDrillNextReview,
   evaluateAudioMilestoneQuota,
+  isM4StudioDefinitiveRefusalReason,
   projectCachedConceptMicroLab,
   projectPublicActiveViewingLesson,
   projectPublicMaintenanceDrillCard,
@@ -22,6 +28,10 @@ import {
   selectMaintenanceDrillQueue,
   type M3BillingEntitlementSnapshot,
 } from '~~/shared/learn-m4-multimodal-voids'
+import {
+  projectSafeSlideGuide,
+  resolveCitationNumbers,
+} from '~/utils/learn-m4-multimodal-ui'
 import {
   LEARN_M4_MICROLAB_CONTRACT_VERSION,
   MICROLAB_T0_PROVENANCE_LABEL,
@@ -344,9 +354,53 @@ function buildLiveStudioSnapshot() {
       conceptLabel: 'Base-Rate Dominance',
       explanation: 'Multiply prior odds by the likelihood ratio to obtain posterior odds.',
     }],
+    eligibleMaintenanceDrillItems: [{
+      card: projectedCard,
+      objectiveId: OBJ_ID,
+      conceptLabel: 'Base-Rate Dominance',
+      explanation: 'Multiply prior odds by the likelihood ratio to obtain posterior odds.',
+    }],
     conceptLabCacheEntries: [cacheEntry],
     quotaInput,
     audioQuota: evaluateAudioMilestoneQuota(quotaInput),
+  }
+}
+
+function buildValidPhaseFBootstrapCandidate(options: {
+  readonly blueprintRevisionId: Id<'learnBlueprintRevisions'>
+  readonly objectiveId: Id<'learnObjectives'>
+  readonly milestoneId: Id<'learnMilestones'>
+  readonly evidenceDigestHex?: string
+}) {
+  const evidenceDigest = options.evidenceDigestHex ?? 'a'.repeat(64)
+  const milestoneRevisionId = `mrev:${options.blueprintRevisionId}:${options.milestoneId}`
+  const snapshot: PhaseFPlannerSnapshot = phaseFPlannerSnapshotSchema.parse({
+    policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+    teachingEpochId: 'baseline-epoch-v1',
+    opportunityId: `boot:${options.blueprintRevisionId}:${options.objectiveId}`,
+    conceptId: `obj:${options.objectiveId}`,
+    masteryRung: 'independent',
+    evidenceAvailability: 'available',
+    recentUnassistedAttempts: 3,
+    recentAssistedAttempts: 0,
+    daysSinceLastPractice: 2,
+    hasActiveMisconception: false,
+    activeInteractiveLabAvailable: false,
+    evidenceDigest,
+    capturedAtMs: BASE_NOW_MS,
+    sourceDependencies: [{ canonicalUrl: SOURCE_URL }],
+  })
+  return {
+    objectiveId: options.objectiveId,
+    milestoneId: options.milestoneId,
+    milestoneRevisionId,
+    preregistrationId: `prereg:${options.blueprintRevisionId}`,
+    sourceCanonicalUrls: [SOURCE_URL],
+    sourceSnapshotIds: [] as Id<'learnSourceSnapshots'>[],
+    evidenceDigest,
+    availability: 'available' as const,
+    snapshot,
+    snapshotJson: serializeCanonicalPhaseFJson(snapshot),
   }
 }
 
@@ -543,16 +597,24 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       let assessmentRevision = 1
       let submittedSubmissionId: string | null = null
       let plannerWorkState: 'unstarted' | 'admitted' | 'submitted' = 'unstarted'
+      let hasDecision = false
+      let hasAssignment = false
+      let getAssessmentCallCount = 0
       const plannerListeners: Array<(payload: unknown) => void> = []
       const plannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
       const assessmentMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+      const bootstrapCandidate = buildValidPhaseFBootstrapCandidate({
+        blueprintRevisionId: REV_ID,
+        objectiveId: OBJ_ID,
+        milestoneId: 'ms_1' as Id<'learnMilestones'>,
+      })
 
       const deliveredOptions = [
         { optionId: 'opt_denatures', text: 'The enzyme loses its folded active site above 55 °C.' },
         { optionId: 'opt_freezes', text: 'The substrate turns into a solid crystal above 55 °C.' },
       ]
 
-      const pushPlannerState = (hasDecision: boolean) => {
+      const pushPlannerState = () => {
         const snapshot = {
           enabled: true,
           capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
@@ -572,7 +634,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
                 snapshotDigest: 'c'.repeat(64),
                 workState: plannerWorkState,
                 plannedMove: 'held_out_transfer_check',
-                reasonCode: 'independent_ready',
+                reasonCode: 'independent_held_out_transfer',
                 availability: 'available',
                 decision: null,
                 pointOfUse: null,
@@ -585,23 +647,26 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
                 updatedAt: BASE_NOW_MS,
               }]
             : [],
-          milestoneAssignments: [{
-            assignmentId: 'assign_today_1',
-            assignmentKey: 'mseq_today_1',
-            milestoneId: 'ms_1',
-            milestoneRevisionId: 'mrev:rev_m4_host_1:ms_1',
-            measurementObjectiveId: OBJ_ID,
-            analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
-            arm: 'adaptive',
-            rootAssignmentKey: 'mseq_today_1',
-            availability: 'available',
-            assignment: null,
-            awardsMastery: false,
-            revision: 1,
-            createdAt: BASE_NOW_MS,
-            updatedAt: BASE_NOW_MS,
-          }],
+          milestoneAssignments: hasAssignment
+            ? [{
+                assignmentId: 'assign_today_1',
+                assignmentKey: 'mseq_today_1',
+                milestoneId: 'ms_1',
+                milestoneRevisionId: bootstrapCandidate.milestoneRevisionId,
+                measurementObjectiveId: OBJ_ID,
+                analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                arm: 'adaptive',
+                rootAssignmentKey: 'mseq_today_1',
+                availability: 'available',
+                assignment: null,
+                awardsMastery: false,
+                revision: 1,
+                createdAt: BASE_NOW_MS,
+                updatedAt: BASE_NOW_MS,
+              }]
+            : [],
           deliveredExposures: [],
+          bootstrapCandidates: [bootstrapCandidate],
         }
         for (const listener of plannerListeners) {
           listener(snapshot)
@@ -613,7 +678,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           const name = getFunctionName(refFn)
           if (name === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
             plannerListeners.push(onNext)
-            queueMicrotask(() => pushPlannerState(false))
+            queueMicrotask(() => pushPlannerState())
           }
           return vi.fn()
         }),
@@ -640,6 +705,15 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
             }
           }
           if (name === 'learnV2Assessments:getAssessment') {
+            getAssessmentCallCount += 1
+            if (assessmentPhase === 'ready') {
+              // Realistic pre-grant state: getAssessment returns unavailable until delivery is granted!
+              return {
+                status: 'unavailable',
+                version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+                reasonCodes: ['not_delivered'],
+              }
+            }
             return {
               status: 'delivered',
               version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
@@ -697,14 +771,22 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           const name = getFunctionName(refFn)
           if (name.startsWith('learnM4PhaseFPlanner:')) {
             plannerMutations.push({ name, args })
+            if (name === 'learnM4PhaseFPlanner:assignMilestoneSequencing') {
+              hasAssignment = true
+              pushPlannerState()
+              return { ok: true, enabled: true, assignmentKey: 'mseq_today_1', milestoneRevisionId: bootstrapCandidate.milestoneRevisionId, arm: 'adaptive' }
+            }
             if (name === 'learnM4PhaseFPlanner:freezeNextMoveDecision') {
-              pushPlannerState(true)
+              // Enforce real strict server schema validation against PhaseFPlannerSnapshot!
+              phaseFPlannerSnapshotSchema.parse(JSON.parse(String(args.snapshotJson)))
+              hasDecision = true
+              pushPlannerState()
               return { ok: true, enabled: true, decisionKey: 'pfd_today_1', workState: 'unstarted' }
             }
             if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
               if (args.targetWorkState === 'admitted') plannerWorkState = 'admitted'
               if (args.targetWorkState === 'submitted') plannerWorkState = 'submitted'
-              pushPlannerState(true)
+              pushPlannerState()
               return { ok: true, enabled: true, decisionKey: 'pfd_today_1', workState: plannerWorkState }
             }
             if (name === 'learnM4PhaseFPlanner:recordDeliveredExposure') {
@@ -762,6 +844,8 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         }),
       }
 
+      // Realistic unseeded getToday shape: NO synthetic phaseFPlanner, NO inline phaseFGradedActivity,
+      // and pre-grant assessment.state ({ phase: 'ready', revision: 1 })!
       todayQueryDataRef.value = {
         status: 'ready',
         learningVoidId: VOID_ID,
@@ -774,19 +858,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         timezone: 'UTC',
         assessment: {
           kind: 'check',
-          state: { status: 'available', assessmentOpportunityId: OPP_ID, phase: 'ready', submissionId: null },
-        },
-        phaseFGradedActivity: {
-          enabled: true,
-          format: 'single_choice',
-          assessmentOpportunityId: OPP_ID,
-          opportunityMode: 'standard',
-          subjectTitle: 'Biology 201',
-          activityTitle: 'Thermal Denaturation Check',
-          deliveredOptions,
-        },
-        phaseFPlanner: {
-          snapshotJson: JSON.stringify({ snapshotVersion: 'v1' }),
+          state: { status: 'available', assessmentOpportunityId: OPP_ID, revision: 1, phase: 'ready', submissionId: null },
         },
       }
 
@@ -809,14 +881,44 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       })
       await flushHostAsync(8)
 
-      // 1. Real TodayPage -> real TodaySession -> real PhaseFGradedActivityEntry rendered with delivered options!
+      // 1. Fresh unseeded session automatically bootstraps assignMilestoneSequencing + freezeNextMoveDecision
+      //    using real schema-valid PhaseFPlannerSnapshot from server bootstrapCandidates!
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(plannerMutations.some(
+          call => call.name === 'learnM4PhaseFPlanner:assignMilestoneSequencing'
+            && call.args.milestoneId === 'ms_1'
+            && call.args.measurementObjectiveId === OBJ_ID,
+        )).toBe(true)
+        expect(plannerMutations.some(call => call.name === 'learnM4PhaseFPlanner:freezeNextMoveDecision')).toBe(true)
+      }, { timeout: 5_000, interval: 20 })
+
+      const freezeCall = plannerMutations.find(call => call.name === 'learnM4PhaseFPlanner:freezeNextMoveDecision')!
+      expect(() => phaseFPlannerSnapshotSchema.parse(JSON.parse(String(freezeCall.args.snapshotJson)))).not.toThrow()
+
+      // Pre-grant probe returned unavailable -> Phase F bench is NOT mounted yet!
+      expect(getAssessmentCallCount).toBeGreaterThanOrEqual(1)
+      expect(wrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+
+      // 2. Grant delivery on the EXACT SAME opportunityId (phase: 'ready' -> 'test_open', revision: 1 -> 2):
+      //    assessment discovery watcher MUST immediately re-trigger getAssessment and mount the Phase F bench!
+      assessmentPhase = 'test_open'
+      assessmentRevision = 2
+      todayQueryDataRef.value = {
+        ...(todayQueryDataRef.value as Record<string, unknown>),
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_ID, revision: 2, phase: 'test_open', submissionId: null },
+        },
+      }
+
       await vi.waitFor(async () => {
         await flushPromises()
         await nextTick()
         expect(wrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
         expect(wrapper.get('[data-testid="phase-f-choice-option-A"]').text()).toContain('loses its folded active site')
-        // 2. Planner automatically subscribed, froze decision, admitted activity, and recorded delivered exposure!
-        expect(plannerMutations.some(call => call.name === 'learnM4PhaseFPlanner:freezeNextMoveDecision')).toBe(true)
+        // Planner advances frozen decision to admitted and records delivered exposure on the newly assigned milestone!
         expect(plannerMutations.some(
           call => call.name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision'
             && call.args.targetWorkState === 'admitted'
@@ -1101,6 +1203,20 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
             },
           ],
           deliveredExposures: [],
+          bootstrapCandidates: [
+            buildValidPhaseFBootstrapCandidate({
+              blueprintRevisionId: REV_ID,
+              objectiveId: OBJ_1,
+              milestoneId: 'ms_1' as Id<'learnMilestones'>,
+              evidenceDigestHex: '1'.repeat(64),
+            }),
+            buildValidPhaseFBootstrapCandidate({
+              blueprintRevisionId: REV_ID,
+              objectiveId: OBJ_2,
+              milestoneId: 'ms_2' as Id<'learnMilestones'>,
+              evidenceDigestHex: '2'.repeat(64),
+            }),
+          ],
         }
         for (const listener of plannerListeners) {
           listener(snapshot)
@@ -1324,9 +1440,6 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           activityTitle: 'Session 1 Check',
           deliveredOptions: deliveredOptions1,
         },
-        phaseFPlanner: {
-          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 1 }),
-        },
       }
 
       const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
@@ -1385,9 +1498,6 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           opportunityMode: 'standard',
           activityTitle: 'Session 2 Check',
           deliveredOptions: deliveredOptions2,
-        },
-        phaseFPlanner: {
-          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 2 }),
         },
       }
 
@@ -1463,6 +1573,14 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
                 decisions: [],
                 milestoneAssignments: [],
                 deliveredExposures: [],
+                bootstrapCandidates: [
+                  buildValidPhaseFBootstrapCandidate({
+                    blueprintRevisionId: (args.blueprintRevisionId ?? REV_A) as Id<'learnBlueprintRevisions'>,
+                    objectiveId: OBJ_B,
+                    milestoneId: 'ms_b' as Id<'learnMilestones'>,
+                    evidenceDigestHex: 'b'.repeat(64),
+                  }),
+                ],
               })
             })
           }
@@ -1587,9 +1705,6 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           activityTitle: 'Session B Check',
           deliveredOptions: deliveredOptionsB,
         },
-        phaseFPlanner: {
-          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 'B' }),
-        },
       }
       await flushHostAsync(6)
 
@@ -1614,10 +1729,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         timezone: 'UTC',
         assessment: {
           kind: 'check',
-          state: { status: 'available', assessmentOpportunityId: OPP_B, phase: 'test_open', submissionId: null },
-        },
-        phaseFPlanner: {
-          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 'B_same_void' }),
+          state: { status: 'available', assessmentOpportunityId: OPP_B, revision: 2, phase: 'test_open', submissionId: null },
         },
       }
       await flushHostAsync(6)
@@ -2297,5 +2409,447 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       replaceSpy.mockRestore()
       wrapperC.unmount()
     }, 30_000)
+
+    it('P1-C paired regression: wipes hydrated Studio/drill card and disables retry immediately on BOTH source_withdrawn_suppressed AND standard20_isolation_suppressed even with unchanged subscription', async () => {
+      hoistedFlags.multimodalStudioBackend = true
+      expect(M4_STUDIO_DEFINITIVE_REFUSAL_REASONS).toContain('source_withdrawn_suppressed')
+      expect(M4_STUDIO_DEFINITIVE_REFUSAL_REASONS).toContain('standard20_isolation_suppressed')
+      expect(isM4StudioDefinitiveRefusalReason('source_withdrawn_suppressed')).toBe(true)
+      expect(isM4StudioDefinitiveRefusalReason('standard20_isolation_suppressed')).toBe(true)
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-m4-multimodal-entry', () => ({
+        LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED: true,
+        MultimodalStudioQuietVoidFolioEntry: markRaw(MultimodalStudioQuietVoidFolio),
+        loadLearnM4MultimodalStudioLive: () => import('~/composables/useLearnM4MultimodalStudioLive'),
+      }))
+      vi.doMock('~/lib/learn-m4-microlab-entry', () => ({
+        LEARN_M4_MICROLAB_ENTRY_ENABLED: true,
+        MicroLabQuietVoidSheetEntry: markRaw(MicroLabQuietVoidSheet),
+        loadLearnM4MicroLabTemplates: () => import('#shared/learn-m4-microlabs'),
+      }))
+      vi.doMock('~/lib/learn-m4-code-sandbox-entry', () => ({
+        LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED: true,
+        CodeSandboxQuietVoidSheetEntry: markRaw(CodeSandboxQuietVoidSheet),
+        loadLearnM4CodeSandboxTemplates: () => import('#shared/learn-m4-wasm-sandbox'),
+      }))
+      vi.doMock('~/lib/learn-m4-void-host-entry', async () => {
+        const { default: FreshVoidHostPanel } = await import('~/components/learn-v2/m4-host/LearnM4VoidHostPanel.vue')
+        return {
+          LEARN_M4_VOID_HOST_ENTRY_ENABLED: true,
+          LearnM4VoidHostEntry: markRaw(FreshVoidHostPanel),
+        }
+      })
+
+      const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
+      const VoidPage = (await import('~/pages/app/learn/[learningVoidId]/index.vue')).default
+      const { useLearnM4MultimodalStudioLive } = await import('~/composables/useLearnM4MultimodalStudioLive')
+
+      for (const refusalReason of ['source_withdrawn_suppressed', 'standard20_isolation_suppressed'] as const) {
+        // 1. Direct live composable proof with UNCHANGED subscription snapshot
+        const listeners: Array<(payload: unknown) => void> = []
+        const live = useLearnM4MultimodalStudioLive({
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          allowed: true,
+          checkingAccess: false,
+          initialMode: 'drill',
+          convexClient: {
+            onUpdate: (_refFn, _args, onNext) => {
+              listeners.push(onNext as (payload: unknown) => void)
+              return () => {}
+            },
+            mutation: async () => ({ ok: false, enabled: true, reason: refusalReason }),
+          },
+        })
+        // Push initial clean snapshot ONCE and NEVER push another subscription update!
+        listeners[0]!(buildLiveStudioSnapshot())
+        await nextTick()
+        expect(live.studio.lifecycle.value).toBe('ready')
+        live.studio.revealDrillCard()
+        expect(live.studio.cardRevealed.value).toBe(true)
+        expect(live.studio.activeDrillItem.value?.explanation).toContain('Multiply prior odds')
+
+        await live.studio.rateDrillCard('good')
+        await flushHostAsync(2)
+
+        // Hydrated Studio/drill content & revealed explanation MUST be wiped IMMEDIATELY with retry disabled!
+        expect(live.studio.lifecycle.value).toBe('disabled')
+        expect(live.studio.projectedDrillDeck.value).toBeNull()
+        expect(live.studio.activeDrillItem.value).toBeNull()
+        expect(live.studio.cardRevealed.value).toBe(false)
+        expect(live.studio.drillRatingRetryable.value).toBe(false)
+        expect(live.studio.drillRatingError.value).toBeNull()
+        expect(live.lastMutationReason.value).toBe(refusalReason)
+        expect(live.liveState.value).toBeNull()
+
+        // 2. Real Void page host proof with UNCHANGED subscription snapshot
+        routeState.query = { section: 'overview' }
+        const convexClient = {
+          onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+            if (getFunctionName(refFn) === 'learnM4MultimodalStudio:getMultimodalStudioState') {
+              queueMicrotask(() => onNext(buildLiveStudioSnapshot()))
+            }
+            return vi.fn()
+          }),
+          mutation: vi.fn(async () => ({ ok: false, enabled: true, reason: refusalReason })),
+        }
+        const Host = defineComponent({
+          setup() {
+            provide(FreshConvexKey, convexClient as never)
+            return () => h(VoidPage)
+          },
+        })
+        const wrapper = await mountSuspended(Host, { attachTo: document.body })
+        await vi.waitFor(async () => {
+          await flushPromises()
+          await nextTick()
+          expect(wrapper.get('[data-testid="learn-v2-open-multimodal-studio"]').attributes('disabled')).toBeUndefined()
+        }, { timeout: 5_000, interval: 20 })
+
+        await wrapper.get('[data-testid="learn-v2-open-multimodal-studio"]').trigger('click')
+        await vi.waitFor(async () => {
+          await flushPromises()
+          await nextTick()
+          expect(wrapper.find('[data-testid="learn-v2-void-m4-studio-host"]').exists()).toBe(true)
+        }, { timeout: 5_000, interval: 20 })
+
+        await wrapper.get('[data-testid="multimodal-mode-drill"]').trigger('click')
+        await flushHostAsync(2)
+        await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+        expect(wrapper.text()).toContain('Multiply prior odds')
+        await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+        await vi.waitFor(async () => {
+          await flushPromises()
+          await nextTick()
+          expect(wrapper.find('[data-testid="learn-v2-void-m4-studio-host"]').exists()).toBe(false)
+          expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(true)
+        }, { timeout: 5_000, interval: 20 })
+
+        expect(wrapper.text()).not.toContain('Multiply prior odds')
+        const studioBtn = wrapper.get('[data-testid="learn-v2-open-multimodal-studio"]')
+        expect(studioBtn.attributes('disabled')).toBeDefined()
+        expect(studioBtn.attributes('aria-disabled')).toBe('true')
+        wrapper.unmount()
+      }
+    }, 30_000)
+
+    it('P1-D capacity-limited drill session regression: preserves [A, B] membership across 300s SM-2 queue rotation [A, B] -> [B, C] under BOTH subscription-before-resolve and resolve-before-subscription orderings, adopts [B, C] on restart, and drops withdrawn B fail-closed', async () => {
+      hoistedFlags.multimodalStudioBackend = true
+      vi.resetModules()
+      const { useLearnM4MultimodalStudioLive } = await import('~/composables/useLearnM4MultimodalStudioLive')
+
+      type DrillSpec = {
+        readonly cardId: string
+        readonly conceptId: string
+        readonly conceptLabel: string
+        readonly prompt: string
+        readonly explanation: string
+        readonly dueAtMs: number
+        readonly stabilityDays: number
+        readonly easeFactor: number
+        readonly repetitions: number
+        readonly intervalDays: number
+      }
+
+      const baseSpecs = (): { cardA: DrillSpec, cardB: DrillSpec, cardC: DrillSpec } => ({
+        cardA: {
+          cardId: 'drill-cap-a',
+          conceptId: 'cap-concept-a',
+          conceptLabel: 'Capacity Concept A',
+          prompt: 'Explain conservation of probability mass across partitions.',
+          explanation: 'Disjoint exhaustive events sum to unity.',
+          dueAtMs: BASE_NOW_MS - 30_000,
+          stabilityDays: 1,
+          easeFactor: 2.5,
+          repetitions: 1,
+          intervalDays: 1,
+        },
+        cardB: {
+          cardId: 'drill-cap-b',
+          conceptId: 'cap-concept-b',
+          conceptLabel: 'Capacity Concept B',
+          prompt: 'Explain conditional independence under a shared parent.',
+          explanation: 'Conditioning on the common cause factorizes joint likelihoods.',
+          dueAtMs: BASE_NOW_MS - 20_000,
+          stabilityDays: 1,
+          easeFactor: 2.5,
+          repetitions: 1,
+          intervalDays: 1,
+        },
+        cardC: {
+          cardId: 'drill-cap-c',
+          conceptId: 'cap-concept-c',
+          conceptLabel: 'Capacity Concept C',
+          prompt: 'Explain why posterior odds scale linearly with likelihood ratios.',
+          explanation: 'Multiplying prior odds by the likelihood ratio yields posterior odds.',
+          dueAtMs: BASE_NOW_MS - 10_000,
+          stabilityDays: 1,
+          easeFactor: 2.5,
+          repetitions: 1,
+          intervalDays: 1,
+        },
+      })
+
+      const applyGoodSm2 = (spec: DrillSpec, nowMs: number): DrillSpec => {
+        const res = computeMaintenanceDrillNextReview({
+          quality: 4,
+          repetitions: spec.repetitions,
+          intervalDays: spec.intervalDays,
+          easeFactor: spec.easeFactor,
+          reviewedAtMs: nowMs,
+          masteryRung: 'retained',
+        })
+        return {
+          ...spec,
+          dueAtMs: res.nextDueAtMs,
+          stabilityDays: res.stabilityDays,
+          easeFactor: res.easeFactor,
+          repetitions: res.repetitions,
+          intervalDays: res.intervalDays,
+        }
+      }
+
+      const buildCapacitySnapshot = (specs: readonly DrillSpec[], nowMs: number, withdrawnCardIds: ReadonlySet<string> = new Set()) => {
+        const base = buildLiveStudioSnapshot()
+        const rawCards = specs.map(spec => ({
+          contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+          mode: 'maintenance_drill' as const,
+          cardId: spec.cardId,
+          conceptId: spec.conceptId,
+          masteryRung: 'retained',
+          evidenceAvailability: withdrawnCardIds.has(spec.cardId) ? ('source_withdrawn_suppressed' as const) : ('available' as const),
+          ...(withdrawnCardIds.has(spec.cardId) ? { isWithdrawn: true } : {}),
+          prompt: spec.prompt,
+          estimatedSeconds: 120,
+          dueAtMs: spec.dueAtMs,
+          stabilityDays: spec.stabilityDays,
+          easeFactor: spec.easeFactor,
+          repetitions: spec.repetitions,
+          intervalDays: spec.intervalDays,
+          provenanceTier: 'T0' as const,
+          rightsDependent: true,
+          sourceDependencies: [{ canonicalUrl: SOURCE_URL, license: 'CC-BY-4.0', attribution: 'OpenStax Intro Stats 2e' }],
+          awardsMastery: false as const,
+        }))
+        const specById = new Map(specs.map(s => [s.cardId, s]))
+        const queue = selectMaintenanceDrillQueue(rawCards, { nowMs, withdrawnCanonicalUrls: [] })
+        const selectedItems = queue.selectedCards.map(card => ({
+          card,
+          objectiveId: OBJ_ID,
+          conceptLabel: specById.get(card.cardId)!.conceptLabel,
+          explanation: specById.get(card.cardId)!.explanation,
+        }))
+        const eligibleItems = rawCards
+          .filter(c => !withdrawnCardIds.has(c.cardId))
+          .map(raw => ({
+            card: projectPublicMaintenanceDrillCard(raw, { nowMs, withdrawnCanonicalUrls: [] }),
+            objectiveId: OBJ_ID,
+            conceptLabel: specById.get(raw.cardId)!.conceptLabel,
+            explanation: specById.get(raw.cardId)!.explanation,
+          }))
+          .filter(item => item.card.availability === 'available' && item.card.prompt !== null)
+        return {
+          ...base,
+          evaluatedAtMs: nowMs,
+          withdrawnSourceDetected: withdrawnCardIds.size > 0,
+          maintenanceDrillQueue: queue,
+          maintenanceDrillItems: selectedItems,
+          eligibleMaintenanceDrillItems: eligibleItems,
+        }
+      }
+
+      // ---- Ordering 1: subscription refresh [B, C] arrives BEFORE rating mutation resolves ----
+      {
+        const { cardA, cardB, cardC } = baseSpecs()
+        const cardARated = applyGoodSm2(cardA, BASE_NOW_MS + 1_000)
+        const cardBRated = applyGoodSm2(cardB, BASE_NOW_MS + 2_000)
+        const listeners: Array<(payload: unknown) => void> = []
+        const resolvers: Array<(val: unknown) => void> = []
+
+        const live = useLearnM4MultimodalStudioLive({
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          allowed: true,
+          checkingAccess: false,
+          initialMode: 'drill',
+          convexClient: {
+            onUpdate: (_refFn, _args, onNext) => {
+              listeners.push(onNext as (payload: unknown) => void)
+              return () => {}
+            },
+            mutation: () => new Promise(resolve => resolvers.push(resolve)),
+          },
+        })
+
+        const initialSnap = buildCapacitySnapshot([cardA, cardB, cardC], BASE_NOW_MS)
+        expect(initialSnap.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b'])
+        expect(initialSnap.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b', 'drill-cap-c'])
+        listeners[0]!(initialSnap)
+        await nextTick()
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b'])
+
+        // Rate A; push server queue rotation [B, C] BEFORE mutation promise resolves!
+        live.studio.revealDrillCard()
+        const rateAPromise = live.studio.rateDrillCard('good')
+        expect(live.studio.drillSubmitting.value).toBe(true)
+
+        const rotatedAfterASnap = buildCapacitySnapshot([cardARated, cardB, cardC], BASE_NOW_MS + 1_000)
+        expect(rotatedAfterASnap.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-cap-b', 'drill-cap-c'])
+        listeners[0]!(rotatedAfterASnap)
+        await nextTick()
+
+        // Active membership [A, B] AND pending confirmation MUST remain intact!
+        expect(live.studio.drillSubmitting.value).toBe(true)
+        expect(live.studio.cardIndex.value).toBe(0)
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b'])
+
+        // Resolve rating A -> advances cleanly to B with A confirmed in ratedCards!
+        resolvers[0]!({ ok: true, enabled: true, awardsMastery: false })
+        await rateAPromise
+        await nextTick()
+        expect(live.studio.cardIndex.value).toBe(1)
+        expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-cap-b')
+        expect(live.studio.ratedCards.value['drill-cap-a']?.rating).toBe('good')
+
+        // Rate B -> completes [A, B] cleanly!
+        live.studio.revealDrillCard()
+        const rateBPromise = live.studio.rateDrillCard('good')
+        listeners[0]!(buildCapacitySnapshot([cardARated, cardBRated, cardC], BASE_NOW_MS + 2_000))
+        await nextTick()
+        resolvers[1]!({ ok: true, enabled: true, awardsMastery: false })
+        await rateBPromise
+        await nextTick()
+        expect(live.studio.drillComplete.value).toBe(true)
+        expect(Object.keys(live.studio.ratedCards.value).sort()).toEqual(['drill-cap-a', 'drill-cap-b'])
+
+        // Explicit restart adopts fresh server-selected queue cleanly (now featuring C!)
+        live.studio.restartDrill()
+        await nextTick()
+        expect(live.studio.drillComplete.value).toBe(false)
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toContain('drill-cap-c')
+      }
+
+      // ---- Ordering 2: rating mutation resolves BEFORE subscription refresh [B, C] arrives + withdrawal negative control ----
+      {
+        const { cardA, cardB, cardC } = baseSpecs()
+        const cardARated = applyGoodSm2(cardA, BASE_NOW_MS + 1_000)
+        const cardBRated = applyGoodSm2(cardB, BASE_NOW_MS + 2_000)
+        const listeners: Array<(payload: unknown) => void> = []
+
+        const live = useLearnM4MultimodalStudioLive({
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          allowed: true,
+          checkingAccess: false,
+          initialMode: 'drill',
+          convexClient: {
+            onUpdate: (_refFn, _args, onNext) => {
+              listeners.push(onNext as (payload: unknown) => void)
+              return () => {}
+            },
+            mutation: async () => ({ ok: true, enabled: true, awardsMastery: false }),
+          },
+        })
+
+        listeners[0]!(buildCapacitySnapshot([cardA, cardB, cardC], BASE_NOW_MS))
+        await nextTick()
+
+        // Rate A -> resolves FIRST -> advances to cardIndex = 1 (B)
+        live.studio.revealDrillCard()
+        await live.studio.rateDrillCard('good')
+        await nextTick()
+        expect(live.studio.cardIndex.value).toBe(1)
+        expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-cap-b')
+        expect(live.studio.ratedCards.value['drill-cap-a']?.rating).toBe('good')
+
+        // Subscription refresh [B, C] arrives AFTER mutation resolved -> MUST preserve [A, B], cardIndex=1, ratedCards[A]!
+        const rotatedAfterASnap = buildCapacitySnapshot([cardARated, cardB, cardC], BASE_NOW_MS + 1_000)
+        expect(rotatedAfterASnap.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-cap-b', 'drill-cap-c'])
+        listeners[0]!(rotatedAfterASnap)
+        await nextTick()
+        expect(live.studio.cardIndex.value).toBe(1)
+        expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-cap-b')
+        expect(live.studio.ratedCards.value['drill-cap-a']?.rating).toBe('good')
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b'])
+
+        // Rate B -> completes cleanly!
+        live.studio.revealDrillCard()
+        await live.studio.rateDrillCard('good')
+        await nextTick()
+        expect(live.studio.drillComplete.value).toBe(true)
+        expect(Object.keys(live.studio.ratedCards.value).sort()).toEqual(['drill-cap-a', 'drill-cap-b'])
+
+        // Restart -> adopts fresh queue [C, A] (since C is overdue and A/B are rescheduled)
+        listeners[0]!(buildCapacitySnapshot([cardARated, cardBRated, cardC], BASE_NOW_MS + 2_000))
+        live.studio.restartDrill()
+        await nextTick()
+        expect(live.studio.projectedDrillDeck.value?.cards[0]?.card.cardId).toBe('drill-cap-c')
+
+        // Negative control: start fresh [A, B] session, rate A, then genuinely WITHDRAW B -> B MUST be dropped immediately!
+        listeners[0]!(buildCapacitySnapshot([cardA, cardB, cardC], BASE_NOW_MS + 3_000))
+        live.studio.restartDrill()
+        await nextTick()
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-cap-a', 'drill-cap-b'])
+        live.studio.revealDrillCard()
+        await live.studio.rateDrillCard('good')
+        await nextTick()
+        expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-cap-b')
+        live.studio.revealDrillCard()
+        expect(live.studio.cardRevealed.value).toBe(true)
+
+        // Server withdraws B -> B MUST be dropped/wiped immediately fail-closed!
+        listeners[0]!(buildCapacitySnapshot([cardARated, cardB, cardC], BASE_NOW_MS + 4_000, new Set(['drill-cap-b'])))
+        await nextTick()
+        expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).not.toContain('drill-cap-b')
+        expect(live.studio.cardRevealed.value).toBe(false)
+        expect(live.studio.activeDrillItem.value?.card.cardId).not.toBe('drill-cap-b')
+      }
+    }, 30_000)
+
+    it('P2-Low RFC 3986 citation URL case preservation: lowercases scheme + host while preserving pathname (/Intro vs /intro) and search (?x=R vs ?x=r) case', () => {
+      const deps = [
+        { canonicalUrl: 'https://openstax.org/Intro?x=R', license: 'CC-BY-4.0', attribution: 'OpenStax Intro' },
+      ] as const
+
+      // Scheme + host case-insensitive match succeeds
+      expect(resolveCitationNumbers(['HTTPS://OPENSTAX.ORG/Intro?x=R'], deps)).toEqual([1])
+      // Pathname case mismatch MUST NOT match
+      expect(resolveCitationNumbers(['https://openstax.org/intro?x=R'], deps)).toEqual([])
+      // Search query case mismatch MUST NOT match
+      expect(resolveCitationNumbers(['https://openstax.org/Intro?x=r'], deps)).toEqual([])
+
+      // Slide guide citation validation also preserves pathname and query case
+      const baseSlideGuide = {
+        contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+        guideId: 'guide-case-1',
+        title: 'Case Preservation Guide',
+        summary: 'Demonstrates RFC 3986 host lowercasing with path and query case preservation.',
+        provenanceTier: 'T0' as const,
+        rightsDependent: true,
+        sourceDependencies: [...deps],
+        awardsMastery: false as const,
+        slides: [{
+          slideId: 'slide-1',
+          shortTitle: 'RFC 3986 Case',
+          title: 'Preserving Path and Query Case',
+          focalHeading: 'Canonical URL comparison',
+          diagramItems: [{ id: 'item-1', label: 'Host', value: 'Case-insensitive' }],
+          takeaways: ['Scheme and host lowercase while path and query remain exact.'],
+          speakerNotes: 'Keep pathname and search query case intact during citation lookup.',
+          fallbackText: 'Text fallback explaining RFC 3986 canonical URL case preservation.',
+          citedSourceUrls: ['https://OPENSTAX.ORG/Intro?x=R'],
+        }],
+      }
+      expect(projectSafeSlideGuide(baseSlideGuide, []).status).toBe('ready')
+      expect(projectSafeSlideGuide({
+        ...baseSlideGuide,
+        slides: [{ ...baseSlideGuide.slides[0]!, citedSourceUrls: ['https://openstax.org/intro?x=R'] }],
+      }, []).status).toBe('rejected')
+      expect(projectSafeSlideGuide({
+        ...baseSlideGuide,
+        slides: [{ ...baseSlideGuide.slides[0]!, citedSourceUrls: ['https://openstax.org/Intro?x=r'] }],
+      }, []).status).toBe('rejected')
+    })
   })
 })

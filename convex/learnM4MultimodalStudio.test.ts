@@ -3275,4 +3275,65 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
       quality: 4,
     })).toMatchObject({ ok: true, cardId: 'card-short-neg-both' })
   })
+
+  test('P1-D registered projection: exposes live eligibleMaintenanceDrillItems across 300s capacity rotation while stripping withdrawn cards fail-closed', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const urlA = 'https://oer.example.org/p1d/card-a'
+    const urlB = 'https://oer.example.org/p1d/card-b'
+    const urlC = 'https://oer.example.org/p1d/card-c'
+    for (const [cardId, conceptId, dueOffset, sourceUrl] of [
+      ['card-cap-a', 'cap-concept-a', -30_000, urlA],
+      ['card-cap-b', 'cap-concept-b', -20_000, urlB],
+      ['card-cap-c', 'cap-concept-c', -10_000, urlC],
+    ] as const) {
+      expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: seeded.learningVoidId,
+        objectiveId: seeded.objIndependent,
+        artifactKind: 'maintenance_drill_card',
+        payloadJson: JSON.stringify({
+          ...buildDrillCardPayload({ cardId, conceptId, sourceUrl }),
+          estimatedSeconds: 120,
+          dueAtMs: BASE_TIME + dueOffset,
+        }),
+      })).toMatchObject({ ok: true })
+    }
+
+    // Initial projection: 300s cap selects [A, B] (240s), excludes C for duration_cap_exceeded,
+    // and exposes all 3 live eligible cards [A, B, C] in eligibleMaintenanceDrillItems!
+    const beforeState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(beforeState!.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-a', 'card-cap-b'])
+    expect(beforeState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-a', 'card-cap-b', 'card-cap-c'])
+
+    // Rate A -> SM-2 pushes A past B and C -> queue rotates to [B, C], while A remains live in eligibleMaintenanceDrillItems!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-cap-a',
+      quality: 4,
+    })).toMatchObject({ ok: true, cardId: 'card-cap-a' })
+
+    const afterRateState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterRateState!.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-b', 'card-cap-c'])
+    expect(afterRateState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-b', 'card-cap-c', 'card-cap-a'])
+
+    // Canonically withdraw B's source -> B is IMMEDIATELY removed from BOTH maintenanceDrillItems AND eligibleMaintenanceDrillItems!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [urlB], reason: 'noarchive', now: BASE_TIME + 5_000 })
+    })
+    const afterWithdrawState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterWithdrawState!.maintenanceDrillItems.map(i => i.card.cardId)).not.toContain('card-cap-b')
+    expect(afterWithdrawState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).not.toContain('card-cap-b')
+    expect(afterWithdrawState!.eligibleMaintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-cap-c', 'card-cap-a'])
+  })
 })

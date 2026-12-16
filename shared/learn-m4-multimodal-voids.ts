@@ -152,6 +152,50 @@ export const AUDIO_MILESTONE_QUOTA_REASONS = Object.freeze([
 ] as const)
 export type AudioMilestoneQuotaReason = typeof AUDIO_MILESTONE_QUOTA_REASONS[number]
 
+/**
+ * Canonical, exhaustive list of terminal Multimodal Studio refusal reasons
+ * (capability disablement, canonical rights withdrawal, Learn Standard #20
+ * isolation suppression, access/entitlement revocation, and account deletion).
+ *
+ * Shared by `convex/learnM4MultimodalStudio.ts` and
+ * `app/composables/useLearnM4MultimodalStudioLive.ts` so every terminal server
+ * refusal immediately wipes hydrated Studio/drill state and disables retry.
+ */
+export const M4_STUDIO_DEFINITIVE_REFUSAL_REASONS = Object.freeze([
+  'multimodal_studio_disabled',
+  'source_withdrawn_suppressed',
+  'standard20_isolation_suppressed',
+  'access_denied',
+  'access_pending_or_denied',
+  'unauthorized',
+  'unauthenticated',
+  'forbidden',
+  'entitlement_denied',
+  'pilot_access_revoked',
+  'account_deleted',
+  'account_deletion_active',
+] as const)
+export type M4StudioDefinitiveRefusalReason = typeof M4_STUDIO_DEFINITIVE_REFUSAL_REASONS[number]
+
+export const M4_STUDIO_MUTATION_FAILURE_REASONS = Object.freeze([
+  ...M4_STUDIO_DEFINITIVE_REFUSAL_REASONS,
+  'ineligible_mastery_rung',
+  'drill_card_not_found',
+  'prompt_not_found',
+  'void_drill_cap_exceeded',
+  'void_artifact_cap_exceeded',
+  'void_cache_cap_exceeded',
+] as const)
+export type M4StudioMutationFailureReason =
+  | typeof M4_STUDIO_MUTATION_FAILURE_REASONS[number]
+  | AudioMilestoneQuotaReason
+
+const M4_STUDIO_DEFINITIVE_REFUSAL_REASON_SET: ReadonlySet<string> = new Set(M4_STUDIO_DEFINITIVE_REFUSAL_REASONS)
+
+export function isM4StudioDefinitiveRefusalReason(reason: unknown): reason is M4StudioDefinitiveRefusalReason {
+  return typeof reason === 'string' && M4_STUDIO_DEFINITIVE_REFUSAL_REASON_SET.has(reason)
+}
+
 export const AUDIO_MILESTONE_FUNDING_SOURCES = Object.freeze([
   'studio_included',
   'media_pack_credits',

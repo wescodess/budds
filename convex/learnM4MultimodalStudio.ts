@@ -40,7 +40,7 @@ import {
   projectPublicOralTeachBackFeedback, projectPublicOralTeachBackPrompt, selectMaintenanceDrillQueue,
   validateActiveViewingVideoLesson, validateAudioMilestoneLecture, validateConceptMicroLabCacheEntry,
   validateMaintenanceDrillCandidate, validateOralTeachBackFeedback, validateOralTeachBackPrompt,
-  type AudioMilestoneQuotaInput, type AudioMilestoneQuotaResult, type MaintenanceDrillCandidate,
+  type AudioMilestoneQuotaInput, type AudioMilestoneQuotaResult, type M4StudioMutationFailureReason, type MaintenanceDrillCandidate,
   type MaintenanceDrillQueueResult, type MaintenanceDrillSm2Result,
   type MicroLabSourceDependency, type PublicActiveViewingLesson, type PublicCachedConceptMicroLab,
   type PublicMaintenanceDrillCard, type PublicMilestoneLecture,
@@ -92,6 +92,7 @@ export interface MultimodalStudioStateResult {
   readonly oralTeachBackFeedbackHistory: PublicOralTeachBackFeedback[]
   readonly maintenanceDrillQueue: MaintenanceDrillQueueResult
   readonly maintenanceDrillItems: MultimodalStudioDrillItem[]
+  readonly eligibleMaintenanceDrillItems: MultimodalStudioDrillItem[]
   readonly conceptLabCacheEntries: PublicCachedConceptMicroLab[]
   readonly quotaInput: AudioMilestoneQuotaInput
   readonly audioQuota: AudioMilestoneQuotaResult
@@ -106,23 +107,23 @@ type MultimodalDisabledResult = {
 
 export type UpsertMultimodalArtifactResult =
   | MultimodalDisabledResult
-  | { readonly ok: false, readonly enabled: true, readonly reason: string, readonly masteryRung?: string, readonly audioQuota?: AudioMilestoneQuotaResult }
+  | { readonly ok: false, readonly enabled: true, readonly reason: M4StudioMutationFailureReason, readonly masteryRung?: string, readonly audioQuota?: AudioMilestoneQuotaResult }
   | { readonly ok: true, readonly enabled: true, readonly artifactKind: 'maintenance_drill_card', readonly artifactKey: string, readonly drillStateId: Id<'learnM4MaintenanceDrillStates'>, readonly revision: number, readonly awardsMastery: false, readonly projected: PublicMaintenanceDrillCard }
   | { readonly ok: true, readonly enabled: true, readonly artifactKind: StoredArtifactKind, readonly artifactKey: string, readonly artifactId: Id<'learnM4MultimodalArtifacts'>, readonly revision: number, readonly awardsMastery: false, readonly projected: PublicMilestoneLecture | PublicActiveViewingLesson | PublicOralTeachBackPrompt, readonly audioQuota?: AudioMilestoneQuotaResult }
 
 export type RecordOralTeachBackFeedbackResult =
   | MultimodalDisabledResult
-  | { readonly ok: false, readonly enabled: true, readonly reason: string }
+  | { readonly ok: false, readonly enabled: true, readonly reason: M4StudioMutationFailureReason }
   | { readonly ok: true, readonly enabled: true, readonly artifactId: Id<'learnM4MultimodalArtifacts'>, readonly feedbackId: string, readonly promptId: string, readonly revision: number, readonly awardsMastery: false, readonly projected: PublicOralTeachBackFeedback }
 
 export type RecordMaintenanceDrillRatingResult =
   | MultimodalDisabledResult
-  | { readonly ok: false, readonly enabled: true, readonly reason: string, readonly masteryRung?: string }
+  | { readonly ok: false, readonly enabled: true, readonly reason: M4StudioMutationFailureReason, readonly masteryRung?: string }
   | { readonly ok: true, readonly enabled: true, readonly drillStateId: Id<'learnM4MaintenanceDrillStates'>, readonly cardId: string, readonly revision: number, readonly awardsMastery: false, readonly sm2Result: MaintenanceDrillSm2Result, readonly projectedCard: PublicMaintenanceDrillCard }
 
 export type UpsertConceptLabCacheEntryResult =
   | MultimodalDisabledResult
-  | { readonly ok: false, readonly enabled: true, readonly reason: string }
+  | { readonly ok: false, readonly enabled: true, readonly reason: M4StudioMutationFailureReason }
   | { readonly ok: true, readonly enabled: true, readonly cacheEntryId: Id<'learnM4ConceptLabCache'>, readonly cacheKey: string, readonly revision: number, readonly awardsMastery: false, readonly projected: PublicCachedConceptMicroLab }
 
 export const M4_MULTIMODAL_BOUNDED_LIMITS = Object.freeze({
@@ -134,7 +135,7 @@ export const M4_MULTIMODAL_BOUNDED_LIMITS = Object.freeze({
 
 const STABLE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/u
 const disabledResp = () => ({ ok: false as const, enabled: false as const, policyVersion: LEARN_M4_MULTIMODAL_POLICY_VERSION, reason: 'multimodal_studio_disabled' as const })
-const failReason = <R extends string>(reason: R) => ({ ok: false as const, enabled: true as const, reason })
+const failReason = <R extends M4StudioMutationFailureReason>(reason: R) => ({ ok: false as const, enabled: true as const, reason })
 const cmpUpdatedKey = (a: { updatedAt: number }, b: { updatedAt: number }, ka: string, kb: string) => (b.updatedAt - a.updatedAt) || (ka < kb ? -1 : ka > kb ? 1 : 0)
 
 function singleOrThrow<T>(rows: readonly T[], label: string): T | null {
@@ -623,6 +624,39 @@ export const getMultimodalStudioState = query({
       }
       const maintenanceDrillQueue = selectMaintenanceDrillQueue(drillCandidates, { nowMs, withdrawnCanonicalUrls: voidWithdrawnUrls })
       const maintenanceDrillItems = maintenanceDrillQueue.selectedCards.map(card => ({ card, ...drillMetaByCardId.get(card.cardId)! }))
+      const selectedCardIds = new Set(maintenanceDrillItems.map(item => item.card.cardId))
+      const nonCapacityExcludedIds = new Set(
+        maintenanceDrillQueue.excludedReasons
+          .filter(entry =>
+            entry.reason === 'source_withdrawn_suppressed'
+            || entry.reason === 'ineligible_mastery_rung'
+            || entry.reason === 'evidence_unavailable',
+          )
+          .map(entry => entry.cardId),
+      )
+      const overflowEligibleItems: MultimodalStudioDrillItem[] = []
+      for (const candidate of drillCandidates) {
+        if (selectedCardIds.has(candidate.cardId) || nonCapacityExcludedIds.has(candidate.cardId)) continue
+        if (
+          !isMasteryRungEligibleForMaintenanceDrill(candidate.masteryRung)
+          || candidate.evidenceAvailability !== 'available'
+          || candidate.isWithdrawn === true
+          || candidate.isSuppressed === true
+        ) {
+          continue
+        }
+        const projected = projectPublicMaintenanceDrillCard(candidate, { nowMs, withdrawnCanonicalUrls: voidWithdrawnUrls })
+        if (projected.availability !== 'available' || projected.prompt === null) continue
+        overflowEligibleItems.push({ card: projected, ...drillMetaByCardId.get(candidate.cardId)! })
+      }
+      overflowEligibleItems.sort((left, right) =>
+        (left.card.dueAtMs - right.card.dueAtMs)
+        || (left.card.stabilityDays - right.card.stabilityDays)
+        || (left.card.easeFactor - right.card.easeFactor)
+        || (left.card.conceptId < right.card.conceptId ? -1 : left.card.conceptId > right.card.conceptId ? 1 : 0)
+        || (left.card.cardId < right.card.cardId ? -1 : left.card.cardId > right.card.cardId ? 1 : 0),
+      )
+      const eligibleMaintenanceDrillItems = [...maintenanceDrillItems, ...overflowEligibleItems]
       const conceptLabCacheEntries: PublicCachedConceptMicroLab[] = []
       if (isLearnM4ConceptLabCacheEnabled()) {
         for (const { row, rawEntry, declaredUrls, rowUrls } of parsedCaches) {
@@ -654,7 +688,7 @@ export const getMultimodalStudioState = query({
         awardsMastery: false as const, evaluatedAtMs: nowMs, withdrawnSourceDetected: anyRowWithdrawn,
         audioLecture: primaryAudioLecture, audioLectures, activeViewingLesson: activeViewingLessons[0] ?? null, activeViewingLessons,
         oralTeachBackPrompt: primaryOralTeachBackPrompt, oralTeachBackPrompts, oralTeachBackFeedback: primaryOralTeachBackFeedback,
-        oralTeachBackFeedbackHistory: oralTeachBackFeedback, maintenanceDrillQueue, maintenanceDrillItems, conceptLabCacheEntries, quotaInput, audioQuota,
+        oralTeachBackFeedbackHistory: oralTeachBackFeedback, maintenanceDrillQueue, maintenanceDrillItems, eligibleMaintenanceDrillItems, conceptLabCacheEntries, quotaInput, audioQuota,
       }
       assertMultimodalStandard20Clean(response, 'Multimodal Studio state response')
       if (detectMultimodalStoredStandard20Echo(response, storedGuards).leaked) return null

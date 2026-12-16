@@ -26,13 +26,14 @@ import { getFrozenLearnTeachingEpoch } from './lib/learnV2TeachingEpochRegistry'
 import { agreeingTeachingRef, observeRootTeachingAccount, parseStoredTeachingRef, sameTeachingExecutionRef, toStoredLearnTeachingExecutionRef, versionedTeachingRegistration, type StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
 import { LearnAccessError } from './learnM2DailyLoop'
 import {
-  LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, PHASE_F_PLANNER_LIMITS,
+  LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, PHASE_F_MASTERY_LADDER_RUNGS, PHASE_F_PLANNER_LIMITS,
   assertPhaseFPlannerStandard20Clean, assignMilestoneSequencingArm, computePhaseFPlannerSnapshotDigest,
   derivePhaseFNextMove, evaluatePhaseFDecisionAtPointOfUse, isPhaseFMilestoneSequencingExperimentEnabled,
   isPhaseFNextMovePlannerEnabled, isValidPhaseFSourceHttpsUrl, linkGraphSuccessorAssignment, normalizePhaseFCanonicalUrl,
   phaseFMilestoneAssignmentSchema, phaseFPlannedMoveDecisionSchema, phaseFPlannerSnapshotSchema,
   replayPhaseFNextMoveDecision, serializeCanonicalPhaseFJson, validatePhaseFDeliveredExposure,
-  type PhaseFDeliveredExposure, type PhaseFEvidenceAvailability, type PhaseFExposureStatus, type PhaseFMilestoneAssignment, type PhaseFNextMove,
+  type PhaseFDeliveredExposure, type PhaseFEvidenceAvailability, type PhaseFExposureStatus, type PhaseFMasteryLadderRung,
+  type PhaseFMilestoneAssignment, type PhaseFNextMove,
   type PhaseFPlannedMoveDecision, type PhaseFPlannerSnapshot, type PhaseFPointOfUseResult, type PhaseFReplayResult,
   type PhaseFSequencingArm, type PhaseFSourceDependency, type PhaseFWorkState,
 } from '../shared/learn-m4-phase-f-planner'
@@ -103,6 +104,20 @@ export interface PhaseFDeliveredExposureStateItem {
   readonly updatedAt: number
 }
 
+export interface PhaseFBootstrapCandidate {
+  readonly objectiveId: Id<'learnObjectives'>
+  readonly milestoneId: Id<'learnMilestones'> | null
+  readonly milestoneRevisionId: string | null
+  readonly preregistrationId: string
+  readonly sourceCanonicalUrls: string[]
+  readonly sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+  readonly evidenceDigest: string
+  readonly availability: 'available' | 'evidence_unavailable' | 'source_withdrawn_suppressed'
+  readonly snapshot: PhaseFPlannerSnapshot | null
+  readonly snapshotJson: string | null
+  readonly teachingEpochBinding?: StoredLearnTeachingExecutionRef
+}
+
 export interface PhaseFPlannerStateResult {
   readonly enabled: true
   readonly capabilities: { readonly nextMovePlanner: boolean, readonly milestoneSequencingExperiment: boolean }
@@ -116,6 +131,7 @@ export interface PhaseFPlannerStateResult {
   readonly decisions: PhaseFDecisionStateItem[]
   readonly milestoneAssignments: PhaseFMilestoneAssignmentStateItem[]
   readonly deliveredExposures: PhaseFDeliveredExposureStateItem[]
+  readonly bootstrapCandidates: PhaseFBootstrapCandidate[]
 }
 
 type NextMoveDisabledResult = { readonly ok: false, readonly enabled: false, readonly policyVersion: typeof LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, readonly reason: 'phase_f_next_move_planner_disabled' }
@@ -142,6 +158,14 @@ export type RecordDeliveredExposureResult =
   | { readonly ok: true, readonly enabled: true, readonly idempotentReplay: boolean, readonly exposureId: Id<'learnM4PhaseFDeliveredExposures'>, readonly exposureKey: string, readonly exposureStatus: PhaseFExposureStatus, readonly sourceWithdrawnSuppressed: boolean, readonly revision: number, readonly awardsMastery: false, readonly exposure: PhaseFDeliveredExposure }
 
 export const M4_PHASE_F_BOUNDED_LIMITS = Object.freeze({ maxDecisionsPerVoid: 48, maxAssignmentsPerVoid: 32, maxExposuresPerVoid: 64, maxAncestorDepth: 8, maxSourceIdentitiesPerVoid: 128, maxSnapshotsPerIdentity: 8, maxPayloadJsonBytes: 64_000, maxCleanupBatchSize: 32 } as const)
+
+const PHASE_F_BOOTSTRAP_LIMITS = Object.freeze({
+  maxObjectivesPerRevision: 64,
+  maxMilestonesPerRevision: 64,
+  maxObjectiveSourcesPerObjective: PHASE_F_PLANNER_LIMITS.maxSourceDependencies,
+} as const)
+const BASELINE_BOOTSTRAP_TEACHING_EPOCH_ID = 'baseline-epoch-v1' as const
+const PHASE_F_LADDER_RUNG_SET = new Set<string>(PHASE_F_MASTERY_LADDER_RUNGS)
 
 const STABLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
 const HEX_DIGEST_RE = /^[0-9a-f]{16,128}$/u
@@ -316,6 +340,290 @@ async function hasWithdrawnSnapshotDepsInTx(
     if (!status.ok) return true
   }
   return false
+}
+
+async function hasWithdrawnObjectiveSourcesInTx(
+  ctx: ReadCtx,
+  userId: string,
+  learningVoid: VoidAuditRef,
+  objectiveId: Id<'learnObjectives'>,
+  checkCache: LiveWithdrawalCheckCache = createLiveWithdrawalCheckCache(),
+): Promise<boolean> {
+  const links = await ctx.db
+    .query('learnObjectiveSources')
+    .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objectiveId))
+    .take(PHASE_F_BOOTSTRAP_LIMITS.maxObjectiveSourcesPerObjective + 1)
+  if (links.length > PHASE_F_BOOTSTRAP_LIMITS.maxObjectiveSourcesPerObjective) return true
+  for (const link of links) {
+    if (hasStoredPilotScope(link)) continue
+    const status = await verifySourceSnapshotLiveInTx(ctx, userId, learningVoid, link.sourceSnapshotId, checkCache)
+    if (!status.ok) return true
+  }
+  return false
+}
+
+function firstValidPublicSourceHttpsUrl(candidates: readonly (string | undefined)[]): string | null {
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (trimmed && isValidPhaseFSourceHttpsUrl(trimmed)) {
+      return normalizePhaseFCanonicalUrl(trimmed)
+    }
+  }
+  return null
+}
+
+async function buildPhaseFBootstrapCandidatesInTx(
+  ctx: ReadCtx,
+  userId: string,
+  scope: { readonly learningVoid: Doc<'learningVoids'>, readonly blueprintRevision: Doc<'learnBlueprintRevisions'> },
+  teachingAuth: ResolvedTeachingAuthority,
+  evaluatedAtMs: number,
+  liveAuthorityByUrl: Map<string, LiveCanonicalUrlAuthority>,
+  voidWithdrawnUrls: ReadonlySet<string>,
+  ladderCache: Map<string, Doc<'learnMasteryLadderRecords'>[] | null>,
+  checkCache: LiveWithdrawalCheckCache,
+): Promise<{ readonly bootstrapCandidates: PhaseFBootstrapCandidate[], readonly bootstrapWithdrawnDetected: boolean }> {
+  if (
+    teachingAuth.status === 'invalid'
+    || (scope.blueprintRevision.status !== 'accepted' && scope.blueprintRevision.status !== 'active')
+  ) {
+    return { bootstrapCandidates: [], bootstrapWithdrawnDetected: false }
+  }
+
+  const revId = scope.blueprintRevision._id
+  const [objectivesRaw, milestonesRaw] = await Promise.all([
+    ctx.db
+      .query('learnObjectives')
+      .withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', revId))
+      .take(PHASE_F_BOOTSTRAP_LIMITS.maxObjectivesPerRevision + 1),
+    ctx.db
+      .query('learnMilestones')
+      .withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', revId))
+      .take(PHASE_F_BOOTSTRAP_LIMITS.maxMilestonesPerRevision + 1),
+  ])
+  if (
+    objectivesRaw.length > PHASE_F_BOOTSTRAP_LIMITS.maxObjectivesPerRevision
+    || milestonesRaw.length > PHASE_F_BOOTSTRAP_LIMITS.maxMilestonesPerRevision
+  ) {
+    return { bootstrapCandidates: [], bootstrapWithdrawnDetected: false }
+  }
+
+  const milestoneById = new Map<string, Doc<'learnMilestones'>>()
+  for (const milestone of milestonesRaw) {
+    milestoneById.set(String(milestone._id), milestone)
+  }
+
+  const contractRevId = toContractStableId(String(revId))
+  const preregistrationId = assertSafeStableId(`prereg:${contractRevId.slice(0, 64)}`, 'preregistrationId')
+  const isVoidUrlWithdrawn = buildWithdrawnUrlMatcher(voidWithdrawnUrls)
+  const teachingEpochId = teachingAuth.status === 'treatment' ? teachingAuth.ref.epochId : BASELINE_BOOTSTRAP_TEACHING_EPOCH_ID
+
+  const bootstrapCandidates: PhaseFBootstrapCandidate[] = []
+  let bootstrapWithdrawnDetected = false
+
+  for (const objective of objectivesRaw) {
+    if (hasStoredPilotScope(objective)) continue
+    const milestone = objective.milestoneId !== undefined ? (milestoneById.get(String(objective.milestoneId)) ?? null) : null
+    const milestoneId = milestone ? milestone._id : null
+    const milestoneRevisionId = milestone ? deriveCanonicalMilestoneRevisionId(revId, milestone._id) : null
+
+    let availability: PhaseFBootstrapCandidate['availability'] = 'available'
+    const ladderInspection = await inspectObjectiveLadderWithdrawalInTx(
+      ctx,
+      userId,
+      scope.learningVoid,
+      revId,
+      objective._id,
+      { ladderCache, checkCache },
+    )
+    const ladder = ladderInspection.ladder
+    if (ladderInspection.withdrawn || ladderInspection.overflow) {
+      availability = 'source_withdrawn_suppressed'
+      bootstrapWithdrawnDetected = true
+    }
+    else if (
+      ladderInspection.duplicateLadder
+      || ladderInspection.scopeMismatch
+      || (ladder !== null && (
+        ladder.evidenceAvailability !== 'available'
+        || ladder.revokedAtUtcMs !== undefined
+        || (ladder.teachingEpochPin !== undefined && teachingAuth.status === 'treatment' && (
+          ladder.teachingEpochPin.epochId !== teachingAuth.ref.epochId
+          || ladder.teachingEpochPin.digest !== teachingAuth.ref.digest
+        ))
+      ))
+    ) {
+      availability = 'evidence_unavailable'
+    }
+
+    const objectiveSourceLinks = await ctx.db
+      .query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id))
+      .take(PHASE_F_BOOTSTRAP_LIMITS.maxObjectiveSourcesPerObjective + 1)
+    const sourceDependencies: PhaseFSourceDependency[] = []
+    const sourceCanonicalUrls: string[] = []
+    const sourceSnapshotIds: Id<'learnSourceSnapshots'>[] = []
+    const seenUrls = new Set<string>()
+    const seenSnapIds = new Set<string>()
+
+    if (objectiveSourceLinks.length > PHASE_F_BOOTSTRAP_LIMITS.maxObjectiveSourcesPerObjective) {
+      availability = 'source_withdrawn_suppressed'
+      bootstrapWithdrawnDetected = true
+    }
+    else {
+      for (const link of objectiveSourceLinks) {
+        if (hasStoredPilotScope(link)) continue
+        const snapStatus = await verifySourceSnapshotLiveInTx(ctx, userId, scope.learningVoid, link.sourceSnapshotId, checkCache)
+        if (!snapStatus.ok) {
+          availability = 'source_withdrawn_suppressed'
+          bootstrapWithdrawnDetected = true
+          break
+        }
+        const snap = await ctx.db.get(link.sourceSnapshotId)
+        if (!snap || snap.userId !== userId || snap.learningVoidId !== scope.learningVoid._id || hasStoredPilotScope(snap)) {
+          availability = 'source_withdrawn_suppressed'
+          bootstrapWithdrawnDetected = true
+          break
+        }
+        const identity = await ctx.db.get(snap.sourceIdentityId)
+        if (!identity || identity.userId !== userId || identity.learningVoidId !== scope.learningVoid._id || hasStoredPilotScope(identity)) {
+          availability = 'source_withdrawn_suppressed'
+          bootstrapWithdrawnDetected = true
+          break
+        }
+        const snapKey = String(snap._id)
+        if (!seenSnapIds.has(snapKey)) {
+          seenSnapIds.add(snapKey)
+          sourceSnapshotIds.push(snap._id)
+        }
+        const publicUrl = firstValidPublicSourceHttpsUrl([
+          identity.canonicalUrl,
+          identity.publicLocator,
+          snap.publicLocator,
+          identity.privateLocator,
+          snap.privateLocator,
+        ])
+        if (publicUrl !== null) {
+          let liveAuth = liveAuthorityByUrl.get(publicUrl)
+          if (!liveAuth) {
+            const pathAuth = await readAuthority(ctx, publicUrl)
+            const reprAuth = await readRepresentationAuthority(ctx, publicUrl, pathAuth?.cache ?? null)
+            liveAuth = !pathAuth || !reprAuth
+              ? { canonicalUrl: publicUrl, pathRightsRevision: 0, representationRightsRevision: 0, denied: true }
+              : { canonicalUrl: publicUrl, pathRightsRevision: pathAuth.revision, representationRightsRevision: reprAuth.revision, denied: pathAuth.denied || reprAuth.denied }
+            liveAuthorityByUrl.set(publicUrl, liveAuth)
+          }
+          if (liveAuth.denied || isVoidUrlWithdrawn(publicUrl)) {
+            availability = 'source_withdrawn_suppressed'
+            bootstrapWithdrawnDetected = true
+            break
+          }
+          if (!seenUrls.has(publicUrl) && sourceDependencies.length < PHASE_F_PLANNER_LIMITS.maxSourceDependencies) {
+            seenUrls.add(publicUrl)
+            sourceCanonicalUrls.push(publicUrl)
+            sourceDependencies.push({
+              canonicalUrl: publicUrl,
+              sourceSnapshotId: toContractStableId(snapKey),
+            })
+          }
+        }
+      }
+    }
+
+    const masteryRung: PhaseFMasteryLadderRung = ladder !== null && PHASE_F_LADDER_RUNG_SET.has(ladder.rung)
+      ? (ladder.rung as PhaseFMasteryLadderRung)
+      : 'unseen'
+    const recentUnassistedAttempts = ladder !== null
+      ? Math.min(PHASE_F_PLANNER_LIMITS.maxRecentAttempts, ladder.independentBasis.length + ladder.retainedBasis.length)
+      : 0
+    const recentAssistedAttempts = ladder !== null && ladder.practisingEvidenceSubmissionId !== undefined ? 1 : 0
+    const lastPracticeAtMs = ladder !== null
+      ? (ladder.lastVerifiedResultAtUtcMs ?? ladder.practisingAtUtcMs ?? ladder.lastTeachingOrHelpAtUtcMs ?? null)
+      : null
+    const daysSinceLastPractice = lastPracticeAtMs !== null && evaluatedAtMs >= lastPracticeAtMs
+      ? Math.min(PHASE_F_PLANNER_LIMITS.maxDaysSinceLastPractice, Math.max(0, Math.floor((evaluatedAtMs - lastPracticeAtMs) / 86_400_000)))
+      : null
+    const hasActiveMisconception = masteryRung === 'needs_review'
+    const capturedAtMs = Math.max(evaluatedAtMs, ladder?.updatedAt ?? 0)
+    const evidenceDigest = (await privacyDigest([
+      'phase-f-bootstrap-evidence:v1',
+      String(scope.learningVoid._id),
+      String(revId),
+      String(objective._id),
+      milestoneRevisionId ?? 'none',
+      masteryRung,
+      teachingEpochId,
+      ...sourceSnapshotIds.map(String).sort(),
+      ...sourceCanonicalUrls.slice().sort(),
+    ])).slice(7)
+
+    if (availability !== 'available') {
+      bootstrapCandidates.push({
+        objectiveId: objective._id,
+        milestoneId,
+        milestoneRevisionId,
+        preregistrationId,
+        sourceCanonicalUrls: [],
+        sourceSnapshotIds: [],
+        evidenceDigest,
+        availability,
+        snapshot: null,
+        snapshotJson: null,
+      })
+      continue
+    }
+
+    const contractObjId = toContractStableId(String(objective._id))
+    const candidateSnapshot: PhaseFPlannerSnapshot = phaseFPlannerSnapshotSchema.parse({
+      policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+      teachingEpochId,
+      opportunityId: assertSafeStableId(`boot:${contractRevId.slice(0, 48)}:${contractObjId.slice(0, 48)}`, 'opportunityId'),
+      conceptId: assertSafeStableId(`obj:${contractObjId.slice(0, 110)}`, 'conceptId'),
+      masteryRung,
+      evidenceAvailability: 'available',
+      recentUnassistedAttempts,
+      recentAssistedAttempts,
+      daysSinceLastPractice,
+      hasActiveMisconception,
+      activeInteractiveLabAvailable: false,
+      evidenceDigest,
+      capturedAtMs,
+      sourceDependencies,
+    })
+    const previewDecision = derivePhaseFNextMove(candidateSnapshot, { enabled: true })
+    if (previewDecision.status !== 'planned') {
+      bootstrapCandidates.push({
+        objectiveId: objective._id,
+        milestoneId,
+        milestoneRevisionId,
+        preregistrationId,
+        sourceCanonicalUrls: [],
+        sourceSnapshotIds: [],
+        evidenceDigest,
+        availability: 'evidence_unavailable',
+        snapshot: null,
+        snapshotJson: null,
+      })
+      continue
+    }
+
+    bootstrapCandidates.push({
+      objectiveId: objective._id,
+      milestoneId,
+      milestoneRevisionId,
+      preregistrationId,
+      sourceCanonicalUrls,
+      sourceSnapshotIds,
+      evidenceDigest,
+      availability: 'available',
+      snapshot: candidateSnapshot,
+      snapshotJson: serializeCanonicalPhaseFJson(candidateSnapshot),
+      ...(teachingAuth.status === 'treatment' ? { teachingEpochBinding: teachingAuth.ref } : {}),
+    })
+  }
+
+  return { bootstrapCandidates, bootstrapWithdrawnDetected }
 }
 
 const INVALID_OPPORTUNITY_PHASES = new Set<string>(['invalid', 'cancelled', 'abandoned'])
@@ -854,7 +1162,20 @@ export const getPhaseFPlannerState = query({
           awardsMastery: false as const, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
         }
       }))
-      const response = { enabled: true as const, capabilities: { nextMovePlanner: nextMoveEnabled, milestoneSequencingExperiment: sequencingEnabled }, policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, learningVoidId: vid, blueprintRevisionId: revId, withdrawnSourceDetected, awardsMastery: false as const, evaluatedAtMs: Date.now(), decisions, milestoneAssignments, deliveredExposures }
+      const evaluatedAtMs = Date.now()
+      const { bootstrapCandidates, bootstrapWithdrawnDetected } = await buildPhaseFBootstrapCandidatesInTx(
+        budgetCtx,
+        userId,
+        scope,
+        teachingAuth,
+        evaluatedAtMs,
+        liveAuthorityByUrl,
+        voidWithdrawnUrls,
+        ladderCache,
+        checkCache,
+      )
+      if (bootstrapWithdrawnDetected) withdrawnSourceDetected = true
+      const response = { enabled: true as const, capabilities: { nextMovePlanner: nextMoveEnabled, milestoneSequencingExperiment: sequencingEnabled }, policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, learningVoidId: vid, blueprintRevisionId: revId, withdrawnSourceDetected, awardsMastery: false as const, evaluatedAtMs, decisions, milestoneAssignments, deliveredExposures, bootstrapCandidates }
       assertPhaseFPlannerStandard20Clean(response, 'Phase F planner state response'); return response
     }, null)
   },
@@ -917,6 +1238,7 @@ export const freezeNextMoveDecision = mutation({
     if (ladderEval.suppressed) return failReason('source_withdrawn_suppressed')
     if (ladderEval.availability === 'evidence_unavailable') return failReason('evidence_unavailable')
     const sourceUrls = normalizeUniqueUrls(snapshot.sourceDependencies.map(d => d.canonicalUrl))
+    if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, scope.objective!._id)) return failReason('source_withdrawn_suppressed')
     if (await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, snapshot.sourceDependencies)) return failReason('source_withdrawn_suppressed')
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, sourceUrls)
     const derived = derivePhaseFNextMove(snapshot, { enabled: true, withdrawnCanonicalUrls: voidWithdrawnUrls })
@@ -1064,12 +1386,14 @@ export const assignMilestoneSequencing = mutation({
       combinedUrls = normalizeUniqueUrls([...sourceUrls, ...parentChain.rows.flatMap(r => r.sourceCanonicalUrls)])
       const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.flatMap(r => rowPinUrls(r)), ...sourceUrls])
       if (authorityCtx.voidWithdrawnUrls.size > 0 || parentChain.rows.some(r => isRowSuppressed(r, authorityCtx.liveAuthorityByUrl, authorityCtx.voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, scope.objective!._id)) return failReason('source_withdrawn_suppressed')
       if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.map(r => ({ blueprintRevisionId: r.blueprintRevisionId, objectiveId: r.measurementObjectiveId })), { blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id }])) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       assignment = linkGraphSuccessorAssignment(parentAssignment, { learnerKey, successorMilestoneRevisionId: milestoneRevisionId, successorBlueprintRevisionId: contractBlueprintRevId, measurementObjectiveId: contractObjectiveId, linkedAtMs: Math.max(nowMs, parentAssignment.assignedAtMs) })
       rootAssignmentKey = parentRow.rootAssignmentKey
     } else {
       const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls); if (authorityCtx.voidWithdrawnUrls.size > 0) return failReason('source_withdrawn_suppressed')
+      if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, scope.objective!._id)) return failReason('source_withdrawn_suppressed')
       if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, [{ blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id }])) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       const serverRandomizationSalt = `srv_salt_${(await privacyDigest(['phase-f-server-randomization-salt:v1', analysisVersion, preregistrationId, String(scope.learningVoid._id), String(scope.blueprintRevision._id), String(milestone._id), teachingAuth.ref?.digest ?? 'baseline'])).slice(7, 55)}`
