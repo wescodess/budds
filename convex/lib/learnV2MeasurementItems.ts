@@ -580,7 +580,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
           family,
           pin,
           links.length <= itemLimits.sources ? links : null,
-          { forceCanonicalCheck: family.pilotSpaceId === undefined, learningVoid },
+          { learningVoid },
         )
         evidenceChecks.set(evidenceKey, verifiedEvidence)
         excerpts.set(verifiedEvidence.excerpt._id, verifiedEvidence.excerpt)

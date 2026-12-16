@@ -227,7 +227,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       if (
         family.pilotSpaceId === undefined
         && identity.origin !== 'folder_document'
-        && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck: true })
+        && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)
       ) {
         return 'evidence_unavailable'
       }

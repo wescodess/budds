@@ -33,7 +33,7 @@ import {
 } from '../shared/learn-v2-responses'
 import { measurementPromptDigestPayload, type LearnDeliveredOption } from '../shared/learn-v2-measurement'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
-import { withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
+import { commitVerifiedPublicAccess, withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 
 const policy = vi.hoisted(() => ({
   enrollment: true,
@@ -1856,6 +1856,29 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       sources: [liveSource1],
     })).toMatchObject({ decision: 'reject', coverage: 'complete' })
 
+    // Stage 0 D2 regression: contracted negation ("doesn't") MUST reject even with authentic recomputed digests!
+    const contractedNegMember = {
+      ...multiSelectMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Warming doesn\'t raise collision frequency inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const contractedNegDigests = await buildDigests(contractedNegMember)
+    expect(await verifyKeyedSourceKey({
+      member: contractedNegMember,
+      ...contractedNegDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: contractedNegMember,
+      ...contractedNegDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toBeNull()
+
     // Positive control: original "increases" paraphrase still passes!
     expect(await verifyKeyedSourceKey({
       member: multiSelectMember,
@@ -2055,6 +2078,27 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       },
     })
     expect(insufficientGen).toBeNull()
+
+    // Stage 0 D1 regression: "shall" and "cannot" are also classified as modal/invariant and MUST fail closed!
+    for (const extraModal of ['shall', 'cannot'] as const) {
+      const extraModalPool = [
+        `The selective catalyst ${extraModal} increase reaction speed across physiological thermal windows.`,
+        ...modalPlusThreePlural.slice(1),
+      ]
+      const fExtraModal = await buildFixtures(extraModalPool, `f1_${extraModal}`, 2)
+      expect(await generateKeyedMeasurementFamily({
+        family: fExtraModal.family,
+        sources: fExtraModal.sources,
+        keyedContext: {
+          sourceWithdrawn: false,
+          excerptOverflow: false,
+          protocolMismatch: false,
+          scoringBinding: null,
+          objective: fExtraModal.objective,
+          excerpts: fExtraModal.sources.map((source, idx) => ({ source, excerpt: fExtraModal.excerpts[idx]! })),
+        },
+      })).toBeNull()
+    }
 
     // Case 2: 1 modal proposition + 5 non-modal propositions -> skips modal target and emits 3
     // valid symmetric non-modal forms with zero modal giveaways and exact verb agreement.
@@ -2264,13 +2308,30 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         const snapshotIds: Id<'learnSourceSnapshots'>[] = []
         const excerptIds: Id<'learnSourceExcerpts'>[] = []
         for (const entry of fiveSources) {
+          const contentHash = await measurementDigest(entry.excerpt)
+          const committed = await commitVerifiedPublicAccess(ctx, {
+            submitted: entry.url,
+            fetched: entry.url,
+            hash: contentHash,
+            rightsProvenance: 'link_license',
+            license: 'CC-BY-4.0',
+            now,
+            mode: 'admit',
+          })
+          if (committed.kind !== 'ok') {
+            throw new Error(`commitVerifiedPublicAccess failed: ${committed.kind}`)
+          }
           const identityId = await ctx.db.insert('learnSourceIdentities', {
             userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
           })
           const snapId = await ctx.db.insert('learnSourceSnapshots', {
             userId, learningVoidId, blueprintRevisionId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
             status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
-            privateLocator: entry.url, contentHash: await measurementDigest(entry.excerpt), sourceRevision: 'source.v1', createdAt: now,
+            privateLocator: entry.url, contentHash, sourceRevision: 'source.v1',
+            publicAccess: committed.publicAccess,
+            publicRightsKey: committed.primaryRightsKey,
+            publicRightsRevision: committed.primaryRightsRevision,
+            createdAt: now,
           })
           const exId = await ctx.db.insert('learnSourceExcerpts', {
             userId, sourceSnapshotId: snapId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
