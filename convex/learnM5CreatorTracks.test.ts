@@ -2379,6 +2379,76 @@ describe('convex/learnM5CreatorTracks (M5-02B Backend)', () => {
       ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_userId_and_trackId', q => q.eq('userId', USER_B.tokenIdentifier).eq('trackId', 'track_p1_34')).take(10))
     expect(allBuyerEnts.filter(e => e.status === 'active')).toHaveLength(1)
 
+    // --- [Stage 0 Cycle 1] Payment confirmation ID deduplication across idempotencyKeys + fork trackId conflict ---
+    const settlementCountBeforeReplay = (await t.run(ctx =>
+      ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).take(20))).length
+    const entCountBeforeReplay = (await t.run(ctx =>
+      ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_userId_and_trackId', q => q.eq('userId', USER_B.tokenIdentifier).eq('trackId', 'track_p1_34')).take(20))).length
+
+    // Replaying an existing (paymentProvider, paymentConfirmationId) with a DIFFERENT idempotencyKey for another buyer fails closed!
+    await expect(t.mutation(internal.learnM5CreatorTracks.confirmCreatorTrackPurchaseEntitlementInternal, {
+      buyerUserId: USER_C.tokenIdentifier,
+      productId: 'prod_p1_34',
+      idempotencyKey: 'internal_replay_diff_buyer_new_key',
+      paymentProvider: 'stripe',
+      paymentConfirmationId: 'pi_ent1_b',
+      confirmedAmountCents: 3500,
+      confirmedCurrency: 'USD',
+    })).rejects.toThrow(/already bound/i)
+
+    // Replaying an existing idempotencyKey with a DIFFERENT paymentConfirmationId fails closed!
+    await expect(t.mutation(internal.learnM5CreatorTracks.confirmCreatorTrackPurchaseEntitlementInternal, {
+      buyerUserId: USER_B.tokenIdentifier,
+      productId: 'prod_p1_34',
+      idempotencyKey: 'internal_ent1_b',
+      paymentProvider: 'stripe',
+      paymentConfirmationId: 'pi_ent1_b_tampered',
+      confirmedAmountCents: 3500,
+      confirmedCurrency: 'USD',
+    })).rejects.toThrow(/different buyer, product, or confirmed payment/i)
+
+    // Replaying an expired (paymentProvider, paymentConfirmationId) with a fresh idempotencyKey for the SAME buyer
+    // returns idempotent replay of the original entitlement with ZERO new active grant and ZERO new settlement!
+    const replaySameBuyerExpired = await t.mutation(internal.learnM5CreatorTracks.confirmCreatorTrackPurchaseEntitlementInternal, {
+      buyerUserId: USER_B.tokenIdentifier,
+      productId: 'prod_p1_34',
+      idempotencyKey: 'internal_ent1_b_new_webhook_delivery',
+      paymentProvider: 'stripe',
+      paymentConfirmationId: 'pi_ent1_b',
+      confirmedAmountCents: 3500,
+      confirmedCurrency: 'USD',
+    })
+    expect(replaySameBuyerExpired).toMatchObject({
+      ok: true,
+      idempotentReplay: true,
+      entitlement: { entitlementId: ent1Res.entitlement.entitlementId },
+    })
+
+    const settlementCountAfterReplay = (await t.run(ctx =>
+      ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier)).take(20))).length
+    const entCountAfterReplay = (await t.run(ctx =>
+      ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_userId_and_trackId', q => q.eq('userId', USER_B.tokenIdentifier).eq('trackId', 'track_p1_34')).take(20))).length
+    expect(settlementCountAfterReplay).toBe(settlementCountBeforeReplay)
+    expect(entCountAfterReplay).toBe(entCountBeforeReplay)
+
+    // Forking onto an unpublished newTrackId that already has a draft under a different draftId fails closed (`track_id_conflict`).
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_unpub_conflict_1',
+      trackId: 'track_unpub_conflict',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_unpub_conflict',
+        slug: 'track-unpub-conflict',
+        sourceUrl: OER_URL_ROOT,
+      })),
+    })
+    const forkIntoExistingUnpublishedTrack = await asA.mutation(api.learnM5CreatorTracks.forkPublishedCreatorTrack, {
+      parentTrackId: 'track_p1_34',
+      newDraftId: 'draft_unpub_conflict_2',
+      newTrackId: 'track_unpub_conflict',
+      newSlug: 'track-unpub-conflict-fork',
+    })
+    expect(forkIntoExistingUnpublishedTrack).toMatchObject({ ok: false, enabled: true, reason: 'track_id_conflict' })
+
     // --- [P2-low #8] Direct export page queries short-circuit with empty page when hasM5CreatorTrackRecords is unset ---
     const authC = await authorizeExport(asC)
     for (const collection of LEARN_M5_CREATOR_TRACK_OWNER_COLLECTIONS) {

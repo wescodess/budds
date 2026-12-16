@@ -393,9 +393,11 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
         if (SUPPRESSION_REFUSAL_REASONS.has(result.reason)) {
           const refusedTrackId = typeof args.trackId === 'string'
             ? args.trackId
-            : (typeof args.draftId === 'string' && liveState.value?.activeDraft?.draftId === args.draftId
-                ? liveState.value.activeDraft.trackId
-                : null)
+            : (typeof args.parentTrackId === 'string'
+                ? args.parentTrackId
+                : (typeof args.draftId === 'string' && liveState.value?.activeDraft?.draftId === args.draftId
+                    ? liveState.value.activeDraft.trackId
+                    : null))
           if (refusedTrackId && !refusedSuppressedTrackIds.value.includes(refusedTrackId)) {
             refusedSuppressedTrackIds.value = [...refusedSuppressedTrackIds.value, refusedTrackId]
           }

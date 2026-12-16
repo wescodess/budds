@@ -980,6 +980,24 @@ describe('useLearnM5CreatorTracksLive', () => {
     expect(serializedPublic).not.toContain('OWNER_ONLY_HELD_OUT_SECRET')
     expect(serializedPublic).not.toContain('assess_0001')
 
+    // [Stage 0 Cycle 1] forkTrack source_withdrawn_suppressed refusal immediately suppresses parentTrackId from catalog props.
+    harness.setMutationHandler(async () => ({
+      ok: false,
+      enabled: true,
+      reason: 'source_withdrawn_suppressed',
+      detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+    }))
+    const forkRefusal = await wrapperOn.vm.live.forkTrack({
+      parentTrackId: 'creator_track_0001',
+      newDraftId: 'draft_fork_0002',
+      newTrackId: 'creator_track_0002',
+      newSlug: 'creator-track-fork-2',
+    })
+    expect(forkRefusal).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    await nextTick()
+    expect(wrapperOn.vm.live.monographProps.value.liveSync?.suppressedTrackIds).toContain('creator_track_0001')
+    expect(wrapperOn.vm.live.controller.projectedCatalog.value.some(t => t.trackId === 'creator_track_0001')).toBe(false)
+
     wrapperOn.unmount()
   })
 })

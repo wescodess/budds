@@ -847,7 +847,12 @@ export const forkPublishedCreatorTrack = mutation({
     if (ownerDrafts.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner) {
       return { ok: false, enabled: true, reason: 'draft_cap_exceeded', detail: 'Maximum private drafts per creator exceeded.' }
     }
-    if (existingTrackRevs.length > 0 || existingDraftForId.length > 0 || args.newTrackId === args.parentTrackId) {
+    if (
+      existingTrackRevs.length > 0
+      || existingDraftForId.length > 0
+      || ownerDrafts.some(d => d.trackId === args.newTrackId)
+      || args.newTrackId === args.parentTrackId
+    ) {
       return { ok: false, enabled: true, reason: 'track_id_conflict', detail: 'Fork newTrackId or newDraftId is already in use.' }
     }
 
@@ -1638,14 +1643,24 @@ export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
     const ownerRow = await resolveCreatorOwnerRowInTx(ctx, buyerUserId)
     const nowMs = Date.now()
 
-    // Deterministic idempotency check (blocks double-grant and cross-user idempotency collision/theft).
-    const existingByKey = singleOrThrow(
-      await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', args.idempotencyKey)).take(2),
-      'purchase entitlement idempotency key',
-    )
+    // Deterministic idempotency & payment-confirmation deduplication (blocks double-grant,
+    // cross-buyer/cross-product replay, and re-minting settlements from one confirmation ID).
+    const confirmationEntitlementId = `ent-${sha256CreatorTrackHex(`payment:${args.paymentProvider}:${args.paymentConfirmationId}`).slice(0, 20)}`
+    const [existingByKeyRows, existingByConfirmationRows] = await Promise.all([
+      ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', args.idempotencyKey)).take(2),
+      ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_entitlementId', q => q.eq('entitlementId', confirmationEntitlementId)).take(2),
+    ])
+    const existingByKey = singleOrThrow(existingByKeyRows, 'purchase entitlement idempotency key')
+    const existingByConfirmation = singleOrThrow(existingByConfirmationRows, 'purchase entitlement payment confirmation')
     if (existingByKey) {
-      if (existingByKey.userId !== buyerUserId || existingByKey.productId !== args.productId) {
-        throw new LearnAccessError('Entitlement idempotency key belongs to a different buyer or product')
+      if (
+        existingByKey.userId !== buyerUserId
+        || existingByKey.productId !== args.productId
+        || existingByKey.entitlementId !== confirmationEntitlementId
+        || existingByKey.priceCents !== args.confirmedAmountCents
+        || existingByKey.currency !== args.confirmedCurrency
+      ) {
+        throw new LearnAccessError('Entitlement idempotency key belongs to a different buyer, product, or confirmed payment')
       }
       const existingSale = singleOrThrow(
         await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${existingByKey.entitlementId}`)).take(2),
@@ -1656,6 +1671,28 @@ export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
         enabled: true,
         entitlementDocId: existingByKey._id,
         entitlement: toEntitlementDto(existingByKey),
+        settlementId: existingSale?.settlementId ?? null,
+        idempotentReplay: true,
+      }
+    }
+    if (existingByConfirmation) {
+      if (
+        existingByConfirmation.userId !== buyerUserId
+        || existingByConfirmation.productId !== args.productId
+        || existingByConfirmation.priceCents !== args.confirmedAmountCents
+        || existingByConfirmation.currency !== args.confirmedCurrency
+      ) {
+        throw new LearnAccessError('Payment confirmation ID is already bound to a different purchase entitlement')
+      }
+      const existingSale = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${existingByConfirmation.entitlementId}`)).take(2),
+        'sale settlement',
+      )
+      return {
+        ok: true,
+        enabled: true,
+        entitlementDocId: existingByConfirmation._id,
+        entitlement: toEntitlementDto(existingByConfirmation),
         settlementId: existingSale?.settlementId ?? null,
         idempotentReplay: true,
       }
@@ -1737,7 +1774,7 @@ export const confirmCreatorTrackPurchaseEntitlementInternal = internalMutation({
     const activeCreatorRow = await resolveActiveCreatorUserRowInTx(ctx, product.userId)
     await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
-    const entitlementId = `ent-${sha256CreatorTrackHex(`${buyerUserId}:${product.productId}:${args.paymentProvider}:${args.paymentConfirmationId}:${args.idempotencyKey}`).slice(0, 20)}`
+    const entitlementId = confirmationEntitlementId
     const entitlementDocId = await ctx.db.insert('learnM5CreatorTrackEntitlements', {
       userId: buyerUserId,
       creatorUserId: product.userId,
