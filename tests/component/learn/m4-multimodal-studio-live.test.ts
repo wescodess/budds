@@ -1,0 +1,557 @@
+import { nextTick, ref } from 'vue'
+import { mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { FunctionReference } from 'convex/server'
+import type { Id } from '~~/convex/_generated/dataModel'
+import {
+  LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+  buildConceptMicroLabCacheKey,
+  evaluateAudioMilestoneQuota,
+  projectCachedConceptMicroLab,
+  projectPublicActiveViewingLesson,
+  projectPublicMaintenanceDrillCard,
+  projectPublicMilestoneLecture,
+  projectPublicOralTeachBackFeedback,
+  projectPublicOralTeachBackPrompt,
+  selectMaintenanceDrillQueue,
+  type M3BillingEntitlementSnapshot,
+} from '~~/shared/learn-m4-multimodal-voids'
+import {
+  LEARN_M4_MICROLAB_CONTRACT_VERSION,
+  MICROLAB_T0_PROVENANCE_LABEL,
+  getDeclarativeMicroLabTemplateById,
+} from '~~/shared/learn-m4-microlabs'
+import MultimodalStudioQuietVoidFolio from '~/components/learn-v2/multimodal/MultimodalStudioQuietVoidFolio.vue'
+import {
+  useLearnM4MultimodalStudioLive,
+  type LiveMultimodalConvexClientLike,
+  type MultimodalStudioLiveStateDto,
+} from '~/composables/useLearnM4MultimodalStudioLive'
+
+const m4LiveFlag = vi.hoisted(() => ({ enabled: false }))
+
+vi.mock('#shared/learn-m4-multimodal-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~~/shared/learn-m4-multimodal-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M4_MULTIMODAL_CAPABILITIES() {
+      return m4LiveFlag.enabled
+    },
+    get LEARN_M4_MULTIMODAL_CAPABILITIES() {
+      return Object.freeze({
+        studioBackend: m4LiveFlag.enabled,
+        audioMilestoneLectures: m4LiveFlag.enabled,
+        oralTeachBack: m4LiveFlag.enabled,
+        maintenanceDrills: m4LiveFlag.enabled,
+        activeViewingVideo: m4LiveFlag.enabled,
+        conceptLabCache: m4LiveFlag.enabled,
+      })
+    },
+    isLearnM4MultimodalStudioBackendEnabled: () => m4LiveFlag.enabled,
+  }
+})
+
+const BASE_NOW_MS = 1_765_800_000_000
+const SOURCE_URL = 'https://openstax.org/details/books/introductory-statistics-2e'
+const VOID_A_ID = 'void_a' as Id<'learningVoids'>
+const VOID_B_ID = 'void_b' as Id<'learningVoids'>
+const REV_A_ID = 'rev_a' as Id<'learnBlueprintRevisions'>
+const OBJ_A_ID = 'obj_a' as Id<'learnObjectives'>
+
+function buildStudioEntitlement(): M3BillingEntitlementSnapshot {
+  return {
+    policyVersion: 'learn-v2.m3-billing.v1',
+    effectiveTier: 'studio',
+    displayName: 'Studio',
+    subscriptionStatus: 'active',
+    reason: 'paid_active',
+    isPaidActive: true,
+    provider: 'stripe',
+    billingInterval: 'monthly',
+    cancelAtPeriodEnd: false,
+    currentPeriodEndAt: BASE_NOW_MS + 30 * 86_400_000,
+    evaluatedAt: BASE_NOW_MS,
+    maxActiveSubjects: null,
+    effectivePortfolioSubjectCeiling: 64,
+    dailyHostedTutorTurns: 300,
+    allowedHarnessLanes: ['web_open_weight', 'budds_bridge', 'remote_mcp', 'byok_openrouter'],
+    managedFrontierReasoningAllowed: true,
+    audioOverviewsAllowed: true,
+    oralDefensePacksAllowed: true,
+  }
+}
+
+function buildLiveServerSnapshot(options: {
+  readonly voidId?: Id<'learningVoids'>
+  readonly subjectTitle?: string
+  readonly withdrawn?: boolean
+} = {}): MultimodalStudioLiveStateDto {
+  const withdrawnUrls = options.withdrawn ? [SOURCE_URL] : []
+  const lecture = projectPublicMilestoneLecture({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'audio_milestone_lecture',
+    lectureId: 'lec-live-1',
+    subjectId: 'subj-prob',
+    milestoneId: 'ms-bayes',
+    title: 'Prior Odds and Likelihood Ratio Intuition',
+    summary: 'Two-host synthesis explaining why rare base rates dominate screening false alarms.',
+    conceptIds: ['base-rate-dominance'],
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: SOURCE_URL,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+    targetDurationMinutes: 6,
+    hostFormat: 'two_host_grounded',
+    awardsMastery: false,
+    audioUrl: 'https://media.budds.example.org/audio/live-1.mp3',
+    transcriptSegments: [
+      {
+        segmentIndex: 0,
+        speaker: 'host_a',
+        startSeconds: 0,
+        endSeconds: 180,
+        text: 'Consider a rare event occurring in one percent of cases.',
+        citedSourceUrls: [SOURCE_URL],
+      },
+      {
+        segmentIndex: 1,
+        speaker: 'host_b',
+        startSeconds: 180,
+        endSeconds: 360,
+        text: 'Multiplying prior odds by the likelihood ratio updates posterior odds cleanly.',
+        citedSourceUrls: [SOURCE_URL],
+      },
+    ],
+  }, withdrawnUrls)
+
+  const activeViewing = projectPublicActiveViewingLesson({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'active_viewing_video',
+    lessonId: 'vid-live-1',
+    title: 'Visualizing Posterior Odds Updates',
+    conceptIds: ['base-rate-dominance'],
+    videoUrl: 'https://media.budds.example.org/video/live-1.mp4',
+    durationSeconds: 240,
+    captionTrack: {
+      language: 'en',
+      cues: [{ startSeconds: 0, endSeconds: 120, text: 'Start with the prior prevalence rectangle.' }],
+    },
+    accessibleTranscript: 'Start with the prior prevalence rectangle and scale each arm by likelihood.',
+    preWatchPredictionPrompt: 'Predict whether false positives outnumber true positives at 1% prevalence.',
+    takeawaysPrompt: 'Summarize how specificity changes the false-alarm volume.',
+    uncertaintyPrompt: 'Identify one assumption about test independence that could fail.',
+    freshTransferPrompt: 'Apply odds updating to a two-stage spam filter.',
+    textOnlyFallbackSummary: 'Text-only summary walking through prior odds and likelihood ratios.',
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: SOURCE_URL,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+    awardsMastery: false,
+  }, withdrawnUrls)
+
+  const oralPrompt = projectPublicOralTeachBackPrompt({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'oral_teach_back',
+    protocolCode: 'SPEAK',
+    promptId: 'speak-live-1',
+    conceptId: 'base-rate-dominance',
+    title: 'Explain base-rate dominance aloud',
+    prompt: 'In sixty seconds, explain why a high-sensitivity test still yields many false alarms for rare events.',
+    targetDurationSeconds: 60,
+    supportsTranscriptFallback: true,
+    awardsMastery: false,
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: SOURCE_URL,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+  }, withdrawnUrls)
+
+  const oralFeedback = projectPublicOralTeachBackFeedback({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'oral_teach_back',
+    protocolCode: 'SPEAK',
+    feedbackId: 'fb-live-1',
+    promptId: 'speak-live-1',
+    conceptId: 'base-rate-dominance',
+    intelligibilityBand: 'clear',
+    organizationBand: 'well_structured',
+    conceptCoverageNotes: ['Clearly contrasted true positives against unaffected base volume.'],
+    followUpPrompt: 'How does posterior odds shift when a second independent test is positive?',
+    transcriptExcerpt: 'Because ninety-nine percent are unaffected, even a five percent false positive rate dominates.',
+    awardsMastery: false,
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: SOURCE_URL,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+  }, withdrawnUrls)
+
+  const rawCard = {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'maintenance_drill' as const,
+    cardId: 'drill-live-1',
+    conceptId: 'base-rate-dominance',
+    masteryRung: 'retained',
+    evidenceAvailability: 'available' as const,
+    prompt: 'State the Bayes odds-form relationship between prior odds and posterior odds.',
+    estimatedSeconds: 45,
+    dueAtMs: BASE_NOW_MS - 1_000,
+    stabilityDays: 6,
+    easeFactor: 2.5,
+    repetitions: 2,
+    intervalDays: 6,
+    provenanceTier: 'T0' as const,
+    rightsDependent: true,
+    sourceDependencies: [
+      {
+        canonicalUrl: SOURCE_URL,
+        license: 'CC-BY-4.0',
+        attribution: 'OpenStax Introductory Statistics 2e',
+      },
+    ],
+    awardsMastery: false as const,
+  }
+  const drillQueue = selectMaintenanceDrillQueue([rawCard], {
+    nowMs: BASE_NOW_MS,
+    withdrawnCanonicalUrls: withdrawnUrls,
+  })
+  const projectedCard = projectPublicMaintenanceDrillCard(rawCard, {
+    nowMs: BASE_NOW_MS,
+    withdrawnCanonicalUrls: withdrawnUrls,
+  })
+
+  const digest = 'a'.repeat(64)
+  const baseTemplate = structuredClone(getDeclarativeMicroLabTemplateById('bfs-queue-traversal')!)
+  const cacheEntry = projectCachedConceptMicroLab({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'concept_lab_cache',
+    cacheKey: buildConceptMicroLabCacheKey({
+      conceptSlug: 'cs-graph-bfs-traversal',
+      engineKind: 'algorithm_stepper',
+      schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+      sourceDigest: digest,
+    }),
+    conceptSlug: 'cs-graph-bfs-traversal',
+    engineKind: 'algorithm_stepper',
+    schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+    sourceDigest: digest,
+    cachedAtMs: BASE_NOW_MS,
+    awardsMastery: false,
+    template: {
+      ...baseTemplate,
+      provenanceTier: 'T0',
+      provenanceLabel: MICROLAB_T0_PROVENANCE_LABEL,
+      rightsDependent: true,
+      sourceDependencies: [
+        {
+          canonicalUrl: SOURCE_URL,
+          license: 'CC-BY-4.0',
+          attribution: 'OpenStax Introductory Statistics 2e',
+        },
+      ],
+    },
+  }, withdrawnUrls)
+
+  const quotaInput = {
+    entitlement: buildStudioEntitlement(),
+    requestedDurationMinutes: 6,
+    studioIncludedMinutesLimit: 120,
+    studioMinutesUsedThisPeriod: 12,
+    mediaPackRemainingMinutes: 0,
+  }
+  const audioQuota = evaluateAudioMilestoneQuota(quotaInput)
+
+  return {
+    enabled: true,
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    learningVoidId: options.voidId ?? VOID_A_ID,
+    blueprintRevisionId: REV_A_ID,
+    subjectTitle: options.subjectTitle ?? 'Probability & Inference',
+    milestoneTitle: lecture.availability === 'available' ? lecture.title : 'Probability & Inference',
+    awardsMastery: false,
+    evaluatedAtMs: BASE_NOW_MS,
+    withdrawnSourceDetected: options.withdrawn === true,
+    audioLecture: lecture,
+    audioLectures: [lecture],
+    activeViewingLesson: activeViewing,
+    activeViewingLessons: [activeViewing],
+    oralTeachBackPrompt: oralPrompt,
+    oralTeachBackPrompts: [oralPrompt],
+    oralTeachBackFeedback: oralFeedback,
+    oralTeachBackFeedbackHistory: [oralFeedback],
+    maintenanceDrillQueue: drillQueue,
+    maintenanceDrillItems: projectedCard.availability === 'available'
+      ? [{
+          card: projectedCard,
+          objectiveId: OBJ_A_ID,
+          conceptLabel: 'Base-Rate Dominance',
+          explanation: 'Posterior odds equal prior odds multiplied by the likelihood ratio.',
+        }]
+      : [],
+    conceptLabCacheEntries: [cacheEntry],
+    quotaInput,
+    audioQuota,
+  }
+}
+
+interface MockSubscription {
+  readonly queryRef: FunctionReference<'query'>
+  readonly args: Record<string, unknown>
+  readonly onNext: (value: MultimodalStudioLiveStateDto | null) => void
+  readonly onError?: (error: unknown) => void
+  unsubscribed: boolean
+}
+
+function createMockConvexClient() {
+  const subscriptions: MockSubscription[] = []
+  const mutationCalls: Array<{ ref: FunctionReference<'mutation'>, args: Record<string, unknown> }> = []
+  let nextMutationResult: unknown = { ok: true, enabled: true, awardsMastery: false }
+
+  const client: LiveMultimodalConvexClientLike = {
+    onUpdate: (queryRef, args, onNext, onError) => {
+      const sub: MockSubscription = {
+        queryRef,
+        args,
+        onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+        onError,
+        unsubscribed: false,
+      }
+      subscriptions.push(sub)
+      return () => {
+        sub.unsubscribed = true
+      }
+    },
+    mutation: async <TResult = unknown>(mutationRef: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+      mutationCalls.push({ ref: mutationRef, args })
+      return nextMutationResult as TResult
+    },
+  }
+
+  return {
+    client,
+    subscriptions,
+    mutationCalls,
+    setNextMutationResult: (val: unknown) => { nextMutationResult = val },
+  }
+}
+
+describe('useLearnM4MultimodalStudioLive — live Convex connector & G-01/G-06/G-08 guarantees', () => {
+  beforeEach(() => {
+    m4LiveFlag.enabled = false
+  })
+
+  afterEach(() => {
+    m4LiveFlag.enabled = false
+    vi.restoreAllMocks()
+  })
+
+  it('guarantees zero Convex subscriptions or mutations when capability flag is false (default-off)', async () => {
+    const mock = createMockConvexClient()
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: mock.client,
+    })
+
+    expect(live.backendEnabled.value).toBe(false)
+    expect(live.canSubscribe.value).toBe(false)
+    expect(live.studio.lifecycle.value).toBe('disabled')
+    expect(live.studio.isEnabled.value).toBe(false)
+    expect(mock.subscriptions).toHaveLength(0)
+
+    const rateRes = await live.submitDrillRating('drill-live-1', 'good')
+    expect(rateRes).toEqual({ ok: false, reason: 'drill_card_not_found' })
+    expect(mock.mutationCalls).toHaveLength(0)
+
+    const fbRes = await live.submitOralTeachBackFeedback('{}')
+    expect(fbRes).toEqual({ ok: false, reason: 'studio_state_unavailable' })
+    expect(mock.mutationCalls).toHaveLength(0)
+  })
+
+  it('keeps subscriptions inactive and disables CTAs while checkingAccess is pending (G-06 / G-08)', async () => {
+    m4LiveFlag.enabled = true
+    const mock = createMockConvexClient()
+    const allowed = ref(false)
+    const checkingAccess = ref(true)
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed,
+      checkingAccess,
+      convexClient: mock.client,
+    })
+
+    expect(live.canSubscribe.value).toBe(false)
+    expect(mock.subscriptions).toHaveLength(0)
+    expect(live.studio.lifecycle.value).toBe('pending_access')
+    expect(live.studio.controlsDisabled.value).toBe(true)
+    expect(live.studio.audioPlaybackDisabled.value).toBe(true)
+
+    const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+      props: {
+        enabled: live.studio.isEnabled.value,
+        checkingAccess: checkingAccess.value,
+        showBackAction: true,
+        audioLecture: live.studio.projectedLecture.value,
+        activeViewingLesson: live.studio.projectedActiveViewing.value,
+        quotaInput: live.liveState.value?.quotaInput ?? null,
+      },
+    })
+    expect(wrapper.find('[data-testid="multimodal-pending-access-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="multimodal-back-button"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="multimodal-back-button"]').attributes('aria-disabled')).toBe('true')
+    wrapper.unmount()
+
+    expect(await live.submitOralTeachBackFeedback('{}')).toEqual({ ok: false, reason: 'studio_state_unavailable' })
+    expect(mock.mutationCalls).toHaveLength(0)
+  })
+
+  it('hydrates live Convex snapshot across all surfaces, forwards SM-2 ratings, and wipes state synchronously on allowed -> false', async () => {
+    m4LiveFlag.enabled = true
+    const mock = createMockConvexClient()
+    const allowed = ref(true)
+    const checkingAccess = ref(false)
+    let adapterSrc: string | null = null
+    const pauseMock = vi.fn()
+    const loadMock = vi.fn()
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed,
+      checkingAccess,
+      convexClient: mock.client,
+      mediaAdapter: {
+        getSrc: () => adapterSrc,
+        setSrc: (src) => { adapterSrc = src },
+        setCurrentTime: vi.fn(),
+        setPlaybackRate: vi.fn(),
+        play: vi.fn(() => Promise.resolve()),
+        pause: pauseMock,
+        load: loadMock,
+      },
+    })
+
+    expect(mock.subscriptions).toHaveLength(1)
+    expect(mock.subscriptions[0]!.args).toEqual({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+    })
+    // Before snapshot arrives, lifecycle stays pending_access (controls disabled).
+    expect(live.liveStatus.value).toBe('pending')
+    expect(live.studio.lifecycle.value).toBe('pending_access')
+    expect(live.studio.controlsDisabled.value).toBe(true)
+
+    // Deliver server snapshot.
+    const snapshot = buildLiveServerSnapshot()
+    mock.subscriptions[0]!.onNext(snapshot)
+    await nextTick()
+
+    expect(live.liveStatus.value).toBe('ready')
+    expect(live.studio.lifecycle.value).toBe('ready')
+    expect(live.studio.controlsDisabled.value).toBe(false)
+    expect(live.studio.projectedLecture.value?.lectureId).toBe('lec-live-1')
+    expect(live.studio.projectedSlideGuide.value?.slides.length).toBeGreaterThan(0)
+    expect(live.studio.projectedDrillDeck.value?.cards).toHaveLength(1)
+    expect(live.studio.projectedOralPrompt.value?.promptId).toBe('speak-live-1')
+    expect(live.studio.projectedOralFeedback.value?.feedbackId).toBe('fb-live-1')
+    expect(live.conceptLabCacheEntries.value).toHaveLength(1)
+    expect(live.audioQuota.value?.allowed).toBe(true)
+
+    // Triggering SM-2 drill rating fires real mutation with exact server-validator fields.
+    live.studio.setMode('drill')
+    live.studio.revealDrillCard()
+    live.studio.rateDrillCard('good')
+    await nextTick()
+    expect(mock.mutationCalls).toHaveLength(1)
+    expect(mock.mutationCalls[0]!.args).toEqual({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      objectiveId: OBJ_A_ID,
+      cardId: 'drill-live-1',
+      quality: 4,
+    })
+
+    // Start playback on Audio Brief, then flip allowed: true -> false synchronously (G-01).
+    live.studio.setMode('audio')
+    live.studio.togglePlayback()
+    expect(live.studio.isPlaying.value).toBe(true)
+
+    allowed.value = false
+    expect(mock.subscriptions[0]!.unsubscribed).toBe(true)
+    expect(live.liveState.value).toBeNull()
+    expect(live.studio.lifecycle.value).toBe('disabled')
+    expect(live.studio.projectedLecture.value).toBeNull()
+    expect(live.studio.projectedDrillDeck.value).toBeNull()
+    expect(live.conceptLabCacheEntries.value).toEqual([])
+    expect(live.studio.isPlaying.value).toBe(false)
+    expect(adapterSrc).toBeNull()
+    expect(pauseMock).toHaveBeenCalled()
+    expect(loadMock).toHaveBeenCalled()
+
+    // Late stale callback from unsubscribed subscription is strictly ignored (G-08).
+    mock.subscriptions[0]!.onNext(snapshot)
+    expect(live.liveState.value).toBeNull()
+    expect(live.studio.lifecycle.value).toBe('disabled')
+  })
+
+  it('wipes previous void state synchronously on void change and surfaces live canonical withdrawal suppression', async () => {
+    m4LiveFlag.enabled = true
+    const mock = createMockConvexClient()
+    const voidId = ref<Id<'learningVoids'>>(VOID_A_ID)
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: voidId,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: mock.client,
+    })
+
+    expect(mock.subscriptions).toHaveLength(1)
+    mock.subscriptions[0]!.onNext(buildLiveServerSnapshot({ voidId: VOID_A_ID, subjectTitle: 'Void A Subject' }))
+    expect(live.studio.safeSubjectTitle.value).toBe('Void A Subject')
+    expect(live.studio.lifecycle.value).toBe('ready')
+
+    // Switch void: old subscription is unsubscribed and hydrated state wiped synchronously before new data arrives.
+    voidId.value = VOID_B_ID
+    expect(mock.subscriptions[0]!.unsubscribed).toBe(true)
+    expect(mock.subscriptions).toHaveLength(2)
+    expect(live.liveState.value).toBeNull()
+    expect(live.studio.projectedLecture.value).toBeNull()
+    expect(live.studio.lifecycle.value).toBe('pending_access')
+
+    // Stale Void A delivery after switch must NOT overwrite Void B.
+    mock.subscriptions[0]!.onNext(buildLiveServerSnapshot({ voidId: VOID_A_ID, subjectTitle: 'Stale Void A' }))
+    expect(live.liveState.value).toBeNull()
+
+    // Void B delivers a canonically withdrawn snapshot -> fail-closed suppressed UI state.
+    mock.subscriptions[1]!.onNext(buildLiveServerSnapshot({ voidId: VOID_B_ID, subjectTitle: 'Void B Subject', withdrawn: true }))
+    expect(live.studio.lifecycle.value).toBe('suppressed')
+    expect(live.studio.projectedLecture.value).toBeNull()
+    expect(live.studio.authorizedAudioUrl.value).toBeNull()
+    expect(live.conceptLabCacheEntries.value[0]?.availability).toBe('source_withdrawn_suppressed')
+    expect(live.conceptLabCacheEntries.value[0]?.template).toBeNull()
+  })
+})

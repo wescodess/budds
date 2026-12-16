@@ -76,6 +76,15 @@ export const M2_DAILY_LOOP_EXPORT_FLAGS = {
   keyof Doc<'users'>
 >
 
+export const M4_MULTIMODAL_EXPORT_FLAGS = {
+  learnM4MultimodalArtifacts: 'hasLearnM4MultimodalRecords',
+  learnM4MaintenanceDrillStates: 'hasLearnM4MultimodalRecords',
+  learnM4ConceptLabCache: 'hasLearnM4MultimodalRecords',
+} as const satisfies Record<
+  'learnM4MultimodalArtifacts' | 'learnM4MaintenanceDrillStates' | 'learnM4ConceptLabCache',
+  keyof Doc<'users'>
+>
+
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   const field = PILOT_EXPORT_FLAGS[collection]
@@ -259,6 +268,9 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnSubjectPortfolioProfiles: 'metadata',
   learnWeeklyAvailabilityProfiles: 'metadata',
   learnMisconceptionResolutions: 'metadata',
+  learnM4MultimodalArtifacts: 'metadata',
+  learnM4MaintenanceDrillStates: 'metadata',
+  learnM4ConceptLabCache: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY
