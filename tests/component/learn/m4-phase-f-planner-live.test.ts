@@ -7,6 +7,7 @@ import {
   LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
 } from '~~/shared/learn-m4-phase-f-planner'
 import {
+  classifyPhaseFPlannerError,
   useLearnM4PhaseFPlanner,
   type PhaseFPlannerConvexClientLike,
   type PhaseFPlannerLiveStateDto,
@@ -376,6 +377,8 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
     expect(ctrl.state.value).toBeNull()
     expect(ctrl.decisions.value).toEqual([])
     expect(ctrl.lastMutationReason.value).toBe('source_withdrawn_suppressed')
+    expect(classifyPhaseFPlannerError(new Error('Account deletion is active'))).toBe('refusal')
+    expect(classifyPhaseFPlannerError(new Error('Account deletion is in progress'))).toBe('refusal')
 
     scope.stop()
   })

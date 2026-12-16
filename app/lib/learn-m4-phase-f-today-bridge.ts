@@ -371,8 +371,7 @@ export function createLearnM4PhaseFTodayBridge(
       decision => decision.availability === 'available' && !decision.supersededByDecisionKey,
     )
     if (objectiveId) {
-      const exact = available.find(decision => String(decision.objectiveId) === objectiveId)
-      if (exact) return exact
+      return available.find(decision => String(decision.objectiveId) === objectiveId) ?? null
     }
     return available[0] ?? null
   }
@@ -382,8 +381,7 @@ export function createLearnM4PhaseFTodayBridge(
       assignment => assignment.availability === 'available',
     )
     if (objectiveId) {
-      const exact = available.find(assignment => String(assignment.measurementObjectiveId) === objectiveId)
-      if (exact) return exact
+      return available.find(assignment => String(assignment.measurementObjectiveId) === objectiveId) ?? null
     }
     return available[0] ?? null
   }
@@ -423,6 +421,7 @@ export function createLearnM4PhaseFTodayBridge(
   async function syncActivityAdmitted(assessmentOpportunityId: string): Promise<void> {
     const planner = plannerRef.value
     if (disposed || !planner || !planner.state.value) return
+    if (!authoritativeOpportunityId.value || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
     if (
       activeDecision
@@ -442,10 +441,12 @@ export function createLearnM4PhaseFTodayBridge(
         }
       }
     }
+    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     await ensureDeliveredExposureRecorded(assessmentOpportunityId)
   }
 
   async function notifyActivityAdmitted(assessmentOpportunityId: string): Promise<void> {
+    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     if (admittedOpportunityId.value !== assessmentOpportunityId) {
       admittedOpportunityId.value = assessmentOpportunityId
     }
@@ -455,6 +456,7 @@ export function createLearnM4PhaseFTodayBridge(
   async function syncResponseSubmitted(assessmentOpportunityId: string, submissionId: string): Promise<void> {
     const planner = plannerRef.value
     if (disposed || !planner || !planner.state.value) return
+    if (!authoritativeOpportunityId.value || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
     if (activeDecision && planner.canRunNextMoveActions.value) {
       const submitKey = `${activeDecision.decisionKey}:${submissionId}`
@@ -470,6 +472,7 @@ export function createLearnM4PhaseFTodayBridge(
             submittedKeys.delete(submitKey)
             return
           }
+          if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
         }
         const submitRes = await planner.evaluateOrAdvanceNextMoveDecision({
           decisionKey: activeDecision.decisionKey,
@@ -482,10 +485,12 @@ export function createLearnM4PhaseFTodayBridge(
         }
       }
     }
+    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     await ensureDeliveredExposureRecorded(assessmentOpportunityId)
   }
 
   async function notifyResponseSubmitted(assessmentOpportunityId: string, submissionId: string): Promise<void> {
+    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
     if (admittedOpportunityId.value !== assessmentOpportunityId) {
       admittedOpportunityId.value = assessmentOpportunityId
     }
@@ -510,10 +515,11 @@ export function createLearnM4PhaseFTodayBridge(
         () => readyRow.value?.phaseFPlanner?.snapshotJson ?? null,
         () => currentObjectiveId.value,
         () => currentSessionId.value,
+        () => authoritativeOpportunityId.value,
         () => admittedOpportunityId.value,
         () => submittedWork.value,
       ],
-      ([canNextMove, canSeq, _decisions, _assignments, snapshotJson, objectiveId, sessionId, admittedOppId, submitted]) => {
+      ([canNextMove, canSeq, _decisions, _assignments, snapshotJson, objectiveId, sessionId, currentOppId, admittedOppId, submitted]) => {
         if (disposed) return
         const planner = plannerRef.value
         if (!planner || !planner.state.value) return
@@ -540,10 +546,10 @@ export function createLearnM4PhaseFTodayBridge(
           }
         }
 
-        if (submitted) {
+        if (submitted && currentOppId && submitted.opportunityId === currentOppId) {
           void syncResponseSubmitted(submitted.opportunityId, submitted.submissionId)
         }
-        else if (admittedOppId && (canNextMove || canSeq)) {
+        else if (admittedOppId && currentOppId && admittedOppId === currentOppId && (canNextMove || canSeq)) {
           void syncActivityAdmitted(admittedOppId)
         }
       },
@@ -606,11 +612,28 @@ export function createLearnM4PhaseFTodayBridge(
     }
   })
 
-  // Wipe ephemeral state synchronously whenever access is revoked, canvas check locks, or session changes.
+  // Wipe ephemeral state synchronously whenever access is revoked, canvas check locks, or session/void/opportunity changes.
   watch(
-    [() => isAllowed.value, () => isCheckingAccess.value, () => hasBlockingCanvasCheck.value, () => currentSessionId.value],
-    ([allowedNow, checkingNow, canvasLocked]) => {
-      if (!allowedNow || checkingNow || canvasLocked) {
+    [
+      () => isAllowed.value,
+      () => isCheckingAccess.value,
+      () => hasBlockingCanvasCheck.value,
+      () => currentSessionId.value,
+      () => currentVoidId.value,
+      () => authoritativeOpportunityId.value,
+    ],
+    (
+      [allowedNow, checkingNow, canvasLocked, nextSessionId, nextVoidId, nextOppId],
+      [_prevAllowed, _prevChecking, _prevCanvasLocked, prevSessionId, prevVoidId, prevOppId],
+    ) => {
+      if (
+        !allowedNow
+        || checkingNow
+        || canvasLocked
+        || nextSessionId !== prevSessionId
+        || nextVoidId !== prevVoidId
+        || nextOppId !== prevOppId
+      ) {
         clearEphemeralHostState()
       }
     },
@@ -852,6 +875,8 @@ export function createLearnM4PhaseFTodayBridge(
     if (oppId) {
       void ensureDeliveredExposureRecorded(oppId)
     }
+    submittedWork.value = null
+    admittedOpportunityId.value = null
   }
 
   function dispose(): void {

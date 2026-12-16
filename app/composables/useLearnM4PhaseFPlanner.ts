@@ -40,7 +40,7 @@ const DEFINITIVE_PHASE_F_REFUSAL_REASONS: ReadonlySet<string> = new Set([
   'account_deletion_active',
 ])
 
-const DEFINITIVE_PHASE_F_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|teaching\s+epoch\s+authority\s+is\s+invalid|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+active|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|phase_f_next_move_planner_disabled|phase_f_milestone_sequencing_disabled|capability\s+disabled|does\s+not\s+belong\s+to\s+owned|does\s+not\s+reference\s+an\s+owned)/i
+const DEFINITIVE_PHASE_F_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|teaching\s+epoch\s+authority\s+is\s+invalid|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+(?:active|in\s+progress)|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|phase_f_next_move_planner_disabled|phase_f_milestone_sequencing_disabled|capability\s+disabled|does\s+not\s+belong\s+to\s+owned|does\s+not\s+reference\s+an\s+owned)/i
 
 export type PhaseFPlannerFailureKind = 'refusal' | 'transient'
 

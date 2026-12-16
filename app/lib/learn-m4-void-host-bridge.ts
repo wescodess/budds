@@ -247,19 +247,6 @@ export function createLearnM4VoidHostBridge(
     { flush: 'sync' },
   )
 
-  // Support deep-link query ?m4=studio|microlab|code_sandbox when allowed & not checking access.
-  watch(
-    [() => options.initialSurface ? toValue(options.initialSurface) : null, () => effectiveAllowed.value, () => isCheckingAccess.value],
-    ([rawSurface, allowedNow, checkingNow]) => {
-      if (!allowedNow || checkingNow) return
-      const normalized = normalizeSurfaceParam(rawSurface)
-      if (normalized) {
-        activeSurface.value = normalized
-      }
-    },
-    { immediate: true },
-  )
-
   const studioController = computed<LearnM4MultimodalStudioController | null>(() =>
     liveStudioRef.value?.studio ?? null,
   )
@@ -275,6 +262,30 @@ export function createLearnM4VoidHostBridge(
       && liveStudioRef.value
       && liveStudioRef.value.studio.isEnabled.value,
     ),
+  )
+
+  // Prevent a blank Studio host container on live refusal, disablement, or module-load failure.
+  watch(
+    [() => activeSurface.value, () => studioEnabled.value, () => studioCheckingAccess.value],
+    ([surface, enabledNow, studioCheckingNow]) => {
+      if (surface === 'studio' && !studioCheckingNow && !enabledNow) {
+        activeSurface.value = null
+      }
+    },
+    { flush: 'sync' },
+  )
+
+  // Support deep-link query ?m4=studio|microlab|code_sandbox when allowed & not checking access.
+  watch(
+    [() => options.initialSurface ? toValue(options.initialSurface) : null, () => effectiveAllowed.value, () => isCheckingAccess.value],
+    ([rawSurface, allowedNow, checkingNow]) => {
+      if (!allowedNow || checkingNow) return
+      const normalized = normalizeSurfaceParam(rawSurface)
+      if (normalized) {
+        openSurface(normalized)
+      }
+    },
+    { immediate: true },
   )
 
   const microLabOptions = computed<readonly VoidMicroLabOption[]>(() => {
@@ -345,7 +356,10 @@ export function createLearnM4VoidHostBridge(
 
   function openSurface(surface: LearnM4VoidSurfaceId): void {
     if (disposed || !effectiveAllowed.value || isCheckingAccess.value) return
-    if (surface === 'studio' && !LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED) return
+    if (surface === 'studio') {
+      if (!LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED) return
+      if (!studioCheckingAccess.value && !studioEnabled.value) return
+    }
     if (surface === 'microlab' && !LEARN_M4_MICROLAB_ENTRY_ENABLED) return
     if (surface === 'code_sandbox' && !LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED) return
     activeSurface.value = surface

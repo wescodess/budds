@@ -71,7 +71,7 @@ const DEFINITIVE_STUDIO_REFUSAL_REASONS: ReadonlySet<string> = new Set([
   'account_deletion_active',
 ])
 
-const DEFINITIVE_STUDIO_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+active|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|multimodal_studio_disabled|capability\s+disabled|does\s+not\s+match\s+owning|does\s+not\s+belong\s+to\s+owned)/i
+const DEFINITIVE_STUDIO_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+(?:active|in\s+progress)|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|multimodal_studio_disabled|capability\s+disabled|does\s+not\s+match\s+owning|does\s+not\s+belong\s+to\s+owned)/i
 
 export type MultimodalLiveFailureKind = 'refusal' | 'transient'
 

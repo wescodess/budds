@@ -577,6 +577,12 @@ describe('useLearnM4MultimodalStudioLive — live Convex connector & G-01/G-06/G
         resolveWith: null,
         expectedReason: 'mutation_failed',
       },
+      {
+        label: 'mutation throws account deletion in progress refusal',
+        rejectWith: new Error('Account deletion is in progress'),
+        resolveWith: null,
+        expectedReason: 'mutation_failed',
+      },
     ] as const
 
     for (const refusalCase of refusalCases) {

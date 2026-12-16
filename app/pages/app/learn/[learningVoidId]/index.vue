@@ -116,6 +116,7 @@ let m4CloseFocusGeneration = 0
 
 function openM4VoidSurface(surface: LearnM4VoidSurfaceId): void {
   if (!m4VoidBridge || checkingAccess.value || !allowed.value || readFailure.value) return
+  if (surface === 'studio' && !m4VoidBridge.studioCheckingAccess.value && !m4VoidBridge.studioEnabled.value) return
   lastOpenedM4Surface = surface
   m4VoidBridge.openSurface(surface)
 }
@@ -124,6 +125,11 @@ async function closeM4VoidSurface(): Promise<void> {
   if (!m4VoidBridge) return
   const targetSurface = m4VoidBridge.activeSurface.value ?? lastOpenedM4Surface
   m4VoidBridge.closeSurface()
+  if (route.query.m4 !== undefined) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.m4
+    void Promise.resolve(router.replace({ query: nextQuery })).catch(() => {})
+  }
   const captured = ++m4CloseFocusGeneration
   await nextTick()
   if (captured !== m4CloseFocusGeneration) return
@@ -281,8 +287,8 @@ async function closeM4VoidSurface(): Promise<void> {
                 ref="m4StudioLauncherRef"
                 type="button"
                 data-testid="learn-v2-open-multimodal-studio"
-                :disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value"
-                :aria-disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value ? 'true' : undefined"
+                :disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value || !m4VoidBridge.studioEnabled.value"
+                :aria-disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value || !m4VoidBridge.studioEnabled.value ? 'true' : undefined"
                 :class="`inline-flex min-h-11 items-center justify-center rounded-xl border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary hover:bg-secondary disabled:pointer-events-none disabled:opacity-50 ${m4FocusRingClass}`"
                 @click="openM4VoidSurface('studio')"
               >
