@@ -104,7 +104,11 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
     if ((source.rightsStatus === 'permitted' || !options.allowUnaccepted) && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
       return null
     }
-    const excerpt = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', id)).unique()
+    // A snapshot-only reference cannot identify one of several excerpts.
+    const excerpts = await ctx.db.query('learnSourceExcerpts')
+      .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', id)).take(2)
+    if (excerpts.length > 1) return null
+    const excerpt = excerpts[0] ?? null
     if (excerpt?.evidencePurgedAt !== undefined) return null
     return { source, excerpt }
   })

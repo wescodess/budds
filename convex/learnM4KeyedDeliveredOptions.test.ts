@@ -1,12 +1,16 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { anyApi, type ApiFromModules } from 'convex/server'
+import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
+import type { MutationCtx } from './_generated/server'
 import schema from './schema'
+import { readTodayAdmission, readTodayAdmissionLedger } from './lib/learnV2TodayAdmission'
+import { privacyDigest, retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
 import {
   MEASUREMENT_HARNESS_VERSION,
+  MEASUREMENT_NOVELTY_VERSION,
   measurementDigest,
   measurementItemAdapters,
 } from './lib/learnV2MeasurementItems'
@@ -38,6 +42,7 @@ import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { commitVerifiedPublicAccess, withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 
 const policy = vi.hoisted(() => ({
+  delivery: false,
   enrollment: true,
   responses: true,
   scoring: true,
@@ -71,7 +76,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
     ...value,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...value.LEARN_MEASUREMENT_CAPABILITIES,
-      delivery: false,
+      get delivery() { return policy.delivery },
       todayCanvasChecks: false,
       get enrollment() { return policy.enrollment },
       get responses() { return policy.responses },
@@ -481,6 +486,7 @@ async function enrollAndGrantColdOpportunity(f: Awaited<ReturnType<typeof setupK
 beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+  policy.delivery = false
   policy.enrollment = true
   policy.responses = true
   policy.scoring = true
@@ -2709,6 +2715,201 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     expect([...collectMagnitudeSpecificConcepts('Above the upper thermal limit, non-covalent active-site bonds unfold, refold, and leave the scaffold intact.')]).toEqual([])
   })
 
+  type DelayedWorld = Pick<Awaited<ReturnType<typeof setupKeyedFamily>>, 't' | 'owner'> & {
+    familyId: Id<'learnMeasurementFamilies'>
+    assignmentId: Id<'learnMeasurementAssignments'>
+  }
+
+  // Simulate an already-open v1 publication with a historical approval. Keep
+  // the publication, allocation and Today bindings consistent so a stale
+  // digest cannot masquerade as rejection of an unsupported answer.
+  async function storedLegacyAlternative({ t, familyId, assignmentId }: DelayedWorld, row: Doc<'learnAssessmentOpportunities'>, text: string) {
+    await t.run(async ctx => {
+      const { userId } = row
+      const assignment = await ctx.db.get(assignmentId)
+      const family = await ctx.db.get(familyId)
+      const ledger = await readTodayAdmissionLedger(ctx, userId)
+      if (assignment?.status !== 'admitted' || assignment.allocation.kind !== 'three_case' || !family?.validationId
+        || row.assessmentPins.kind !== 'measurement' || row.contextPins.kind !== 'session' || !ledger) throw new Error('Invalid delayed fixture')
+      const { learningVoidId, blueprintRevisionId, objectiveId, blueprintRecordRevision, assessmentContractVersion, assessmentContractDigest, depth } = family
+      const scope = { learningVoidId, blueprintRevisionId, objectiveId, blueprintRecordRevision, assessmentContractVersion, assessmentContractDigest, depth }
+      const publication = async () => {
+        const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+          q.eq('userId', userId).eq('familyId', familyId).eq('familyRevision', family.revision)).take(7)
+        const members = await Promise.all(items.map(async item => {
+          const studyCase = (await ctx.db.get(item.caseId))!
+          return { itemId: item._id, revision: item.revision, caseId: item.caseId, formLabel: item.formLabel, reserve: item.reserve,
+            prompt: item.promptDigest, scoring: item.scoringSpecDigest, supports: item.supportManifestDigest, generator: item.generatorVersion, input: item.inputDigest,
+            scenario: studyCase.scenarioFingerprint, solution: studyCase.solutionFingerprint, identity: studyCase.identityPolicyVersion }
+        }))
+        return measurementDigest({ scope, revision: family.revision, equivalenceVersion: family.equivalenceVersion,
+          descriptor: family.equivalenceDescriptor, coreFormCount: family.coreFormCount, validator: measurementItemAdapters.version,
+          novelty: MEASUREMENT_NOVELTY_VERSION, members })
+      }
+      const original = await publication()
+      expect((await ctx.db.get(family.validationId))?.subjectDigest).toBe(original)
+      const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
+      expect(item.generatorVersion).toBe('learn-v2.keyed-source-grounded.v1')
+      const deliveredOptions = item.deliveredOptions!.map(option =>
+        option.text.includes('reduces nitrogen uptake') ? { ...option, text } : option)
+      expect(deliveredOptions.map(option => option.text)).toContain(text)
+      const promptDigest = await measurementDigest(measurementPromptDigestPayload({
+        prompt: item.prompt!, declaredStimulus: item.declaredStimulus ?? null, responseSpec: item.responseSpec, deliveredOptions,
+      }))
+      await ctx.db.patch(item._id, { deliveredOptions, promptDigest })
+      const subjectDigest = await publication()
+      expect(subjectDigest).not.toBe(original)
+      for (const validation of await ctx.db.query('learnMeasurementValidations').take(40)) {
+        if (validation.subjectDigest === original) await ctx.db.patch(validation._id, { subjectDigest })
+      }
+      const itemPins = { ...row.assessmentPins.itemPins, promptDigest }
+      const assessmentPins = { ...row.assessmentPins, itemPins }
+      await ctx.db.patch(row._id, { assessmentPins })
+      await ctx.db.patch(assignmentId, { allocation: { ...assignment.allocation, day7: itemPins } })
+      const { sessionRevision: _revision, ...binding } = row.contextPins
+      const bindingDigest = await privacyDigest([binding, learningVoidId, blueprintRevisionId, blueprintRecordRevision,
+        objectiveId, assessmentContractDigest, assessmentPins, row.purpose, row.scoringBinding, row.originalSlot,
+        row.replacesOpportunityId ?? null, row.replacementReason ?? null])
+      await ctx.db.patch(ledger._id, { entries: ledger.entries.map(entry => entry.opportunityId === row._id ? { ...entry, bindingDigest } : entry) })
+    })
+  }
+
+  async function addFixtureSource(ctx: MutationCtx, scope: Pick<Doc<'learnMeasurementFamilies'>, 'userId' | 'learningVoidId' | 'blueprintRevisionId' | 'objectiveId'>,
+    entry: { externalKey: string, url: string, locator: string, excerpt: string }, marked: boolean) {
+    const { userId, learningVoidId, blueprintRevisionId, objectiveId } = scope
+    const now = Date.now()
+    const contentHash = await measurementDigest(entry.excerpt)
+    const authority = marked && await commitVerifiedPublicAccess(ctx, {
+      submitted: entry.url, fetched: entry.url, hash: contentHash, rightsProvenance: 'link_license', license: 'CC-BY-4.0', mode: 'admit', now,
+    })
+    if (authority && authority.kind !== 'ok') throw new Error('Missing source authority')
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+      userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
+    })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+      userId, learningVoidId, blueprintRevisionId, sourceIdentityId, revision: 1, recordRevision: 1,
+      status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+      privateLocator: entry.url, contentHash, sourceRevision: 'source.v1', createdAt: now,
+      ...(authority && { publicAccess: authority.publicAccess, publicRightsKey: authority.primaryRightsKey, publicRightsRevision: authority.primaryRightsRevision }),
+    })
+    await ctx.db.insert('learnSourceExcerpts', {
+      userId, sourceSnapshotId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
+    })
+    await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
+    return sourceSnapshotId
+  }
+
+  const delayedCases = [
+    'valid', 'legacy-opposite', 'legacy-unsupported', 'before-opening', 'after-opening', 'after-grant', 'extra-excerpt', 'extra-after-grant', 'withdraw-marked',
+  ] as const
+  type DelayedCase = typeof delayedCases[number]
+
+  async function verifyDelayed(world: DelayedWorld, scenario: DelayedCase) {
+    const { t, owner, familyId, assignmentId } = world
+    const userId = OWNER.tokenIdentifier
+    const ordinary = () => t.query(commands.getValidatedFamily, { tokenIdentifier: userId, familyId })
+    const locate = async () => (await t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+        q.eq('userId', userId).eq('assignmentId', assignmentId).eq('horizonDays', 7)).unique()))!
+    const day7 = await locate()
+    const ref = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: day7._id }
+    const newSource = () => t.run(async ctx => {
+      // This explicitly supports a distractor, without touching any existing item pin.
+      const id = await addFixtureSource(ctx, day7, {
+        externalKey: 'extra', url: 'https://enzyme-notes.example.invalid/p1a/extra', locator: 'extra',
+        excerpt: 'The supplement reduces nitrogen uptake across the root surface.',
+      }, true)
+      expect((await ctx.db.query('learnMeasurementSupports').take(100)).some(s => s.sourceSnapshotId === id)).toBe(false)
+    })
+    expect((await ordinary()).members).toHaveLength(3)
+    if (scenario === 'before-opening') await newSource()
+    vi.setSystemTime(day7.openAt! + 1000)
+    const materialize = makeFunctionReference<'mutation', { userId: string, through: number }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
+    await t.mutation(materialize, { userId, through: Date.now() })
+    const row = await locate()
+    const admission = () => t.run(async ctx => readTodayAdmission(ctx, userId, (await ctx.db.get(row._id))!))
+    const presented = async () => {
+      const today = await owner.query(api.learnV2Today.getToday, {})
+      return 'admittedChecks' in today && !!today.admittedChecks?.some(entry => entry.assessmentOpportunityId === row._id)
+    }
+    if (scenario === 'before-opening') {
+      await expect(ordinary()).rejects.toThrow('evidence_unavailable')
+      expect.soft(row.todayAdmission).not.toBe('open')
+      expect.soft((await admission()).entry).toBeNull()
+      expect.soft(await presented()).toBe(false)
+      return
+    }
+    expect(row).toMatchObject({ todayAdmission: 'open', phase: 'ready' })
+    expect((await admission()).entry).not.toBeNull()
+    expect(await presented()).toBe(true)
+    const grant = () => owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      ...ref, expectedRevision: row.revision, idempotencyKey: 'paired-day7-grant-001',
+    })
+    const read = () => owner.query(api.learnV2Assessments.getAssessment, ref)
+    const deliver = () => owner.mutation(api.learnV2Assessments.getAssessmentDelivery, { ...ref, idempotencyKey: 'paired-day7-read-001' })
+    const reused = ['valid', 'after-grant', 'extra-after-grant', 'withdraw-marked'].includes(scenario)
+    if (reused) {
+      expect(await grant()).toMatchObject({ status: 'granted' })
+      expect(await read()).toMatchObject({ status: 'delivered', deliveredOptions: expect.arrayContaining([
+        expect.objectContaining({ text: 'The supplement reduces nitrogen uptake across the root surface.' }),
+      ]) })
+      expect((await deliver()).value?.status).toBe('delivered')
+      expect((await locate()).phase).toBe('test_open')
+    }
+    const opposite = 'The supplement increases oxygen transport through cell membranes.'
+    if (scenario === 'legacy-opposite' || scenario === 'legacy-unsupported') {
+      await storedLegacyAlternative(world, row, scenario === 'legacy-opposite' ? opposite : 'The supplement reduces starch release from storage granules.')
+    } else if (scenario === 'after-opening' || scenario === 'after-grant') await newSource()
+    else if (scenario.startsWith('extra-') || scenario === 'withdraw-marked') {
+      vi.setSystemTime(Date.now() + 1000)
+      const affectedId = await t.run(async ctx => {
+        const source = (await ctx.db.query('learnSourceSnapshots').take(8)).find(s => s.privateLocator?.endsWith('/sec-2'))!
+        if (row.assessmentPins.kind !== 'measurement') throw new Error('Missing day 7 item')
+        const { itemId } = row.assessmentPins.itemPins
+        const supports = await ctx.db.query('learnMeasurementSupports').take(100)
+        expect(supports.some(s => s.itemId === itemId && s.sourceSnapshotId === source._id)).toBe(true)
+        if (scenario.startsWith('extra-')) {
+          const id = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: source._id, locator: 'added paragraph',
+            excerpt: 'The supplement reduces water loss during extended drought conditions.', rightsStatus: 'permitted' })
+          expect(supports.some(s => s.sourceExcerptId === id)).toBe(false)
+        } else {
+          expect(source.publicAccess).toBeDefined()
+          await withdrawObservedPublicAccess(ctx, { urls: [source.privateLocator!], reason: 'noarchive', now: Date.now() })
+        }
+        return source._id
+      })
+      await expect.soft(t.run(ctx => sourceBodyAvailable(ctx, userId, affectedId))).resolves.toBe(false)
+      await expect.soft(t.run(ctx => retainedSourceExcerpt(ctx, userId, affectedId))).resolves.toBeNull()
+    }
+    const valid = scenario === 'valid' || scenario === 'legacy-opposite'
+    if (valid) expect((await ordinary()).members).toHaveLength(3)
+    else await expect(ordinary()).rejects.toThrow(scenario === 'legacy-unsupported' ? 'source_key_coverage_unknown' : 'evidence_unavailable')
+    const decision = await admission()
+    expect.soft(!!decision.entry).toBe(valid)
+    expect.soft(decision.reason).toBe(valid ? null : 'evidence_unavailable')
+    expect.soft(await presented()).toBe(valid)
+    // An earlier receipt or open grant must not return a stale decision or payload.
+    expect.soft((await grant()).status).toBe(valid ? 'granted' : 'unavailable')
+    // The read-only endpoint must route a refusal on a previously granted
+    // check through the existing interruption-recording mutation.
+    const mustRecord = reused && !valid
+    if (mustRecord) await expect.soft(read()).rejects.toMatchObject({
+      data: { code: 'help_delivery_required', admission: { status: 'denied', reasonCode: 'unavailable' } },
+    })
+    const values = mustRecord ? [] : [await read()]
+    const mutation = (await deliver()).value
+    for (const value of [...values, mutation]) {
+      expect.soft(value?.status).toBe(valid ? 'delivered' : 'unavailable')
+      if (!valid) {
+        expect.soft(value).not.toHaveProperty('deliveredOptions')
+        expect.soft(value).not.toHaveProperty('prompt')
+      } else if (value?.status === 'delivered') {
+        expect(value.deliveredOptions).toHaveLength(4)
+        if (scenario === 'legacy-opposite') expect(value.deliveredOptions?.map(opt => opt.text)).toContain(opposite)
+      }
+    }
+  }
+
   function registeredValidationFixture() {
     vi.stubEnv('LEARN_V2_ENABLED', 'true')
     expect(vi.isMockFunction(measurementItemAdapters.generate)).toBe(false)
@@ -2759,6 +2960,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       readonly expectNoItems?: boolean
       readonly legacy?: boolean
       readonly scoreWrong?: boolean
+      readonly delayed?: DelayedCase
       readonly scoreMatching?: { text: string, expected: 0 | 100 }
       readonly change?: 'prompt' | 'stimulus' | 'evidence' | 'swap' | 'version'
       readonly sources?: ReadonlyArray<{ readonly externalKey: string, readonly url: string, readonly locator: string, readonly excerpt: string }>
@@ -2796,18 +2998,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
           userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
         })
         for (const entry of sourceEntries) {
-          const identityId = await ctx.db.insert('learnSourceIdentities', {
-            userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
-          })
-          const snapId = await ctx.db.insert('learnSourceSnapshots', {
-            userId, learningVoidId, blueprintRevisionId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
-            status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
-            privateLocator: entry.url, contentHash: await measurementDigest(entry.excerpt), sourceRevision: 'source.v1', createdAt: now,
-          })
-          await ctx.db.insert('learnSourceExcerpts', {
-            userId, sourceSnapshotId: snapId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
-          })
-          await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: snapId, coverage: 'strong' })
+          await addFixtureSource(ctx, { userId, learningVoidId, blueprintRevisionId, objectiveId }, entry, !!input.delayed)
         }
         await ctx.db.insert('learnAssessmentCatalogs', {
           userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
@@ -2831,7 +3022,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       }
       const begun = await t.mutation(commands.beginFamilyGeneration, {
         tokenIdentifier: userId, studySessionId, expectedSessionRevision: 1,
-        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: input.scoreWrong || input.scoreMatching ? 3 : 2, equivalenceVersion: 'equivalence.v1',
+        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: input.scoreWrong || input.scoreMatching || input.delayed ? 3 : 2, equivalenceVersion: 'equivalence.v1',
         equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `m4-p1a-${input.suffix}`,
       })
       if (!begun.leaseToken) throw new Error(`Expected active lease for ${input.suffix}`)
@@ -2904,7 +3095,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       })
 
       const validated = await t.mutation(commands.validateFamily, { ...leaseArgs, expectedRevision: staged.revision })
-      if (input.scoreWrong || input.scoreMatching) {
+      if (input.scoreWrong || input.scoreMatching || input.delayed) {
         if (validated.status !== 'validated' || !('revision' in validated)) throw new Error('Expected keyed validation')
         expect(await t.mutation(commands.publishFamily, { ...leaseArgs, expectedRevision: validated.revision }))
           .toMatchObject({ status: 'published' })
@@ -2929,7 +3120,8 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         // Select by the visible observation, never the private key.
         if (input.scoreMatching) expect(delivered.prompt).toContain('explicitly pair with the treatment?')
         else expect(delivered.prompt).not.toContain('assigned sources')
-        const selected = delivered.deliveredOptions?.find(opt => opt.text.includes(input.scoreMatching?.text ?? 'reduces nitrogen uptake'))
+        const requested = input.delayed ? 'reduces water loss' : input.scoreMatching?.text ?? 'reduces nitrogen uptake'
+        const selected = delivered.deliveredOptions?.find(opt => opt.text.includes(requested))
         if (!selected) throw new Error('Missing expected choice')
         const submission = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
           submission: {
@@ -2941,7 +3133,8 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
         if (submission.kind !== 'accepted') throw new Error('Expected sealed keyed submission')
         expect(await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
           version: LEARN_V2_PUBLIC_API_VERSION, submissionId: submission.submissionId, idempotencyKey: 'factual-score-001',
-        })).toMatchObject({ status: 'scored', result: { scorePercent: input.scoreMatching?.expected ?? 0 } })
+        })).toMatchObject({ status: 'scored', result: { scorePercent: input.delayed ? 100 : input.scoreMatching?.expected ?? 0 } })
+        if (input.delayed) await verifyDelayed({ t, owner, familyId: begun.familyId, assignmentId: enrolled.assignmentId }, input.delayed)
       }
       return validated
     }
@@ -3183,23 +3376,38 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     }
   })
 
-  test('M4 Exit P1-A regression: factual questions require counterevidence through grading', async () => {
-    const { baseSources, validateChoices } = registeredValidationFixture()
-    for (const forceMatching of [false, true]) {
-      expect(await validateChoices({
-        suffix: forceMatching ? 'descriptor-only' : 'factual-silence',
-        factual: true, forceMatching, expectNoItems: true, matchOriginalSubstring: '',
-      })).toMatchObject({ status: 'quarantined' })
-    }
-    const subjects = ['The treatment', 'The supplement', 'The catalyst', 'The buffer', 'The additive']
-    const effects = ['water loss during extended drought conditions', 'oxygen transport through cell membranes',
+  const subjects = ['The treatment', 'The supplement', 'The catalyst', 'The buffer', 'The additive']
+  const effects = ['water loss during extended drought conditions', 'oxygen transport through cell membranes',
       'enzyme activity in alkaline solutions', 'nitrogen uptake across the root surface', 'sugar storage in developing fruits']
+  function factualFixture() {
+    const { baseSources, validateChoices } = registeredValidationFixture()
     const factual = {
       factual: true, matchOriginalSubstring: 'reduces water loss',
       sources: baseSources.map((src, i) => ({
         ...src, excerpt: [i, ...effects.map((_, j) => j).filter(j => j !== i)]
           .map(j => `${subjects[i]} ${i === j ? 'reduces' : 'increases'} ${effects[j]}.`).join(' '),
       })),
+    }
+    return { factual, validateChoices }
+  }
+
+  test.each(delayedCases)('delayed Today enforces ordinary keyed family validity (%s)', async delayed => {
+    policy.delivery = true
+    const { factual, validateChoices } = factualFixture()
+    const sources = factual.sources.map((entry, i) => i === 4
+      ? { ...entry, excerpt: entry.excerpt + ' The additive reduces starch release from storage granules.' } : entry)
+    expect(await validateChoices({
+      ...factual, suffix: 'day7-' + delayed, delayed, sources, legacy: delayed.startsWith('legacy-'),
+    })).toMatchObject({ status: 'validated' })
+  })
+
+  test('M4 Exit P1-A regression: factual questions require counterevidence through grading', async () => {
+    const { factual, validateChoices } = factualFixture()
+    for (const forceMatching of [false, true]) {
+      expect(await validateChoices({
+        suffix: forceMatching ? 'descriptor-only' : 'factual-silence',
+        factual: true, forceMatching, expectNoItems: true, matchOriginalSubstring: '',
+      })).toMatchObject({ status: 'quarantined' })
     }
     expect(await validateChoices({
       ...factual, suffix: 'factual-counterevidence', scoreWrong: true,

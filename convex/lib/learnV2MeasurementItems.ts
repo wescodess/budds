@@ -549,6 +549,11 @@ export const equalGroupsFamilyRenderer = {
   },
 }
 type Loaded = Awaited<ReturnType<typeof loadFamily>>
+
+export function requiresKeyedFamilyEvidence(item: Doc<'learnMeasurementItems'>) {
+  return item.generatorVersion === KEYED_MEASUREMENT_GENERATOR_VERSION || item.generatorVersion === LEGACY_FACTUAL_GENERATOR_VERSION
+}
+
 async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasurementFamilies'>) {
   const userId = family.userId
   const learningVoid = await requireMeasurementScope(ctx, userId, family)
@@ -557,8 +562,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
   if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') fail('pins_mismatch')
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
   if (items.length < 2 || items.length > 6 || items.length !== family.totalFormCount) fail('family_members_invalid')
-  const completeEvidence = items.some(item => item.generatorVersion === KEYED_MEASUREMENT_GENERATOR_VERSION
-    || item.generatorVersion === LEGACY_FACTUAL_GENERATOR_VERSION)
+  const completeEvidence = items.some(requiresKeyedFamilyEvidence)
   if (completeEvidence && items.some(item => item.generatorVersion !== items[0]!.generatorVersion)) fail('pins_mismatch')
   const members: Array<{ item: Doc<'learnMeasurementItems'>, spec: Doc<'learnMeasurementScoringSpecs'>, member: Member, caseRow: Case }> = []
   const excerpts = new Map<Id<'learnSourceExcerpts'>, Doc<'learnSourceExcerpts'>>()
@@ -894,6 +898,25 @@ export async function getValidatedMeasurementFamily(ctx: QueryCtx | MutationCtx,
     revision: family.revision, equivalenceVersion: family.equivalenceVersion, equivalenceDescriptor: family.equivalenceDescriptor, status: family.status,
     coreFormCount: family.coreFormCount, members: loaded.members.map(({ item }) => ({ pins: itemPins(item, family, item.publicationValidationId!), reserve: item.reserve })) })
 }
+
+// Publication alone cannot establish that the complete family still has valid
+// evidence. Use the same live inventory and pin comparison for every delivery.
+export async function measurementFamilyDeliveryReason(
+  ctx: QueryCtx | MutationCtx, userId: string, pins: LearnMeasurementItemPins, studyCase: Doc<'learnAssessmentCases'> | null,
+) {
+  try {
+    const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.familyId)
+    const caseRow = studyCase ?? await ctx.db.get(pins.caseId)
+    return manifest.members.some(member => (pins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
+      || pins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
+      && measurementCanonical({ ...member.pins, noveltyPolicyVersion: pins.noveltyPolicyVersion }) === measurementCanonical(pins))
+      ? null : 'pins_mismatch'
+  } catch (error) {
+    if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof z.ZodError)) throw error
+    return error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable'
+  }
+}
+
 export async function selectUnusedMeasurementReserve(ctx: QueryCtx, userId: string, familyId: Id<'learnMeasurementFamilies'>, excludedCaseIds: string[]) {
   const manifest = await getValidatedMeasurementFamily(ctx, userId, familyId)
   for (const member of manifest.members.filter(member => member.reserve && !excludedCaseIds.includes(member.pins.caseId))) {
