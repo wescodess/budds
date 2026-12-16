@@ -1014,6 +1014,7 @@ async function evaluateStoredDecisionLiveInTx(
 ) {
   const rowWithdrawn = evaluateRowWithdrawnUrls(rowUrls, row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls)
   const snapDepsWithdrawn = parsed.snapshot ? await hasWithdrawnSnapshotDepsInTx(ctx, userId, learningVoid, parsed.snapshot.sourceDependencies, checkCache) : false
+  const objSourcesWithdrawn = await hasWithdrawnObjectiveSourcesInTx(ctx, userId, learningVoid, row.objectiveId, checkCache)
   const ladderSuppressed = (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, row.blueprintRevisionId, row.objectiveId, undefined, undefined, ladderCache, checkCache)).suppressed
   const pinCheck = await verifyPhaseFDecisionPinsInTx(
     ctx,
@@ -1025,7 +1026,7 @@ async function evaluateStoredDecisionLiveInTx(
   const pinsWithdrawn = pinCheck.status === 'withdrawn'
   const pinsOverflow = pinCheck.status === 'overflow'
   const pinsInvalid = pinCheck.status === 'invalid'
-  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || ladderSuppressed || pinsWithdrawn || pinsOverflow || (row.rightsDependent && rowUrls.length === 0)
+  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || objSourcesWithdrawn || ladderSuppressed || pinsWithdrawn || pinsOverflow || (row.rightsDependent && rowUrls.length === 0)
   const effectiveWithdrawn = isSuppressed ? new Set([...rowWithdrawn, ...rowUrls]) : rowWithdrawn
   let replay: PhaseFReplayResult | null = null
   if (!isSuppressed) { try { replay = replayPhaseFNextMoveDecision(parsed.snapshotRaw, parsed.decisionRaw, { withdrawnCanonicalUrls: effectiveWithdrawn }) } catch { replay = null } }
@@ -1131,6 +1132,7 @@ export const getPhaseFPlannerState = query({
       const isAssignmentChainSuppressed = async (chain: { readonly complete: boolean, readonly rows: Doc<'learnM4PhaseFMilestoneAssignments'>[] }) => {
         if (!chain.complete || chain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))) return true
         for (const node of chain.rows) {
+          if (await hasWithdrawnObjectiveSourcesInTx(budgetCtx, userId, scope.learningVoid, node.measurementObjectiveId, checkCache)) return true
           const objLadder = await evaluateObjectiveLadderAvailabilityInTx(budgetCtx, userId, scope.learningVoid, node.blueprintRevisionId, node.measurementObjectiveId, undefined, undefined, ladderCache, checkCache)
           if (objLadder.suppressed) return true
         }
@@ -1371,6 +1373,10 @@ export const assignMilestoneSequencing = mutation({
       const chain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, existing); if (!chain.complete) return failReason('source_withdrawn_suppressed')
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, chain.rows.flatMap(r => rowPinUrls(r)))
       if (chain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      const replayCheckCache = createLiveWithdrawalCheckCache()
+      for (const node of chain.rows) {
+        if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, node.measurementObjectiveId, replayCheckCache)) return failReason('source_withdrawn_suppressed')
+      }
       if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, chain.rows.map(r => ({ blueprintRevisionId: r.blueprintRevisionId, objectiveId: r.measurementObjectiveId })))) return failReason('source_withdrawn_suppressed')
       return { ok: true as const, enabled: true as const, idempotentReplay: true as const, assignmentId: existing._id, assignmentKey: existing.assignmentKey, milestoneRevisionId: existing.milestoneRevisionId, arm: existing.arm, rootAssignmentKey: existing.rootAssignmentKey, revision: existing.revision, awardsMastery: false as const, assignment: storedParsed.data }
     }
@@ -1386,7 +1392,11 @@ export const assignMilestoneSequencing = mutation({
       combinedUrls = normalizeUniqueUrls([...sourceUrls, ...parentChain.rows.flatMap(r => r.sourceCanonicalUrls)])
       const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.flatMap(r => rowPinUrls(r)), ...sourceUrls])
       if (authorityCtx.voidWithdrawnUrls.size > 0 || parentChain.rows.some(r => isRowSuppressed(r, authorityCtx.liveAuthorityByUrl, authorityCtx.voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
-      if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, scope.objective!._id)) return failReason('source_withdrawn_suppressed')
+      const parentCheckCache = createLiveWithdrawalCheckCache()
+      for (const node of parentChain.rows) {
+        if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, node.measurementObjectiveId, parentCheckCache)) return failReason('source_withdrawn_suppressed')
+      }
+      if (await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, scope.objective!._id, parentCheckCache)) return failReason('source_withdrawn_suppressed')
       if (await isAnyObjectiveLadderSuppressedInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.map(r => ({ blueprintRevisionId: r.blueprintRevisionId, objectiveId: r.measurementObjectiveId })), { blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id }])) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       assignment = linkGraphSuccessorAssignment(parentAssignment, { learnerKey, successorMilestoneRevisionId: milestoneRevisionId, successorBlueprintRevisionId: contractBlueprintRevId, measurementObjectiveId: contractObjectiveId, linkedAtMs: Math.max(nowMs, parentAssignment.assignedAtMs) })
@@ -1491,12 +1501,20 @@ export const recordDeliveredExposure = mutation({
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls)
     let assignmentLadderWithdrawn = false
     for (const node of assignmentChain.rows) {
-      if ((await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, scope.learningVoid, node.blueprintRevisionId, node.measurementObjectiveId, undefined, undefined, undefined, checkCache)).suppressed) {
+      if (
+        await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, node.measurementObjectiveId, checkCache)
+        || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, scope.learningVoid, node.blueprintRevisionId, node.measurementObjectiveId, undefined, undefined, undefined, checkCache)).suppressed
+      ) {
         assignmentLadderWithdrawn = true
         break
       }
     }
-    const decisionSnapWithdrawn = decisionRow !== null && (!decisionParsed?.snapshot || await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies, checkCache) || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, scope.learningVoid, decisionRow.blueprintRevisionId, decisionRow.objectiveId, undefined, undefined, undefined, checkCache)).suppressed)
+    const decisionSnapWithdrawn = decisionRow !== null && (
+      !decisionParsed?.snapshot
+      || await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies, checkCache)
+      || await hasWithdrawnObjectiveSourcesInTx(ctx, userId, scope.learningVoid, decisionRow.objectiveId, checkCache)
+      || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, scope.learningVoid, decisionRow.blueprintRevisionId, decisionRow.objectiveId, undefined, undefined, undefined, checkCache)).suppressed
+    )
     const anySourceWithdrawn = voidWithdrawnUrls.size > 0 || decisionPinsWithdrawn || assignmentLadderWithdrawn || decisionSnapWithdrawn || !assignmentChain.complete || assignmentChain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls)) || (decisionRow !== null && isRowSuppressed(decisionRow, liveAuthorityByUrl, voidWithdrawnUrls, decisionParsed?.declaredUrls ?? []))
 
     const effectiveExposure = anySourceWithdrawn ? validatePhaseFDeliveredExposure({ ...requestedExposure, exposureStatus: 'withdrawn_suppressed', deliveredMove: null }) : requestedExposure
@@ -1545,7 +1563,10 @@ export async function isPhaseFRowSourceWithdrawnForExportInTx(ctx: QueryCtx, use
     if (await isRowDirectlyWithdrawnForExportInTx(ctx, userId, dec.learningVoidId, dec, dec.snapshotJson)) return true
     const learningVoid = await ctx.db.get(dec.learningVoidId)
     if (!learningVoid || learningVoid.userId !== userId || hasStoredPilotScope(learningVoid)) return true
-    if ((await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, dec.blueprintRevisionId, dec.objectiveId, undefined, undefined, undefined, checkCache)).suppressed) {
+    if (
+      await hasWithdrawnObjectiveSourcesInTx(ctx, userId, learningVoid, dec.objectiveId, checkCache)
+      || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, dec.blueprintRevisionId, dec.objectiveId, undefined, undefined, undefined, checkCache)).suppressed
+    ) {
       return true
     }
     const pinCheck = await verifyPhaseFDecisionPinsInTx(
@@ -1563,7 +1584,10 @@ export async function isPhaseFRowSourceWithdrawnForExportInTx(ctx: QueryCtx, use
     if (!learningVoid || learningVoid.userId !== userId || hasStoredPilotScope(learningVoid)) return true
     for (const node of chain.rows) {
       if (await isRowDirectlyWithdrawnForExportInTx(ctx, userId, row.learningVoidId, node)) return true
-      if ((await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, node.blueprintRevisionId, node.measurementObjectiveId, undefined, undefined, undefined, checkCache)).suppressed) {
+      if (
+        await hasWithdrawnObjectiveSourcesInTx(ctx, userId, learningVoid, node.measurementObjectiveId, checkCache)
+        || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, node.blueprintRevisionId, node.measurementObjectiveId, undefined, undefined, undefined, checkCache)).suppressed
+      ) {
         return true
       }
     }

@@ -8,6 +8,7 @@ import {
   M4_PHASE_F_BOUNDED_LIMITS,
   deleteOwnerLearnM4PhaseFRecordsBatchInTx,
   deriveCanonicalMilestoneRevisionId,
+  isPhaseFRowSourceWithdrawnForExportInTx,
   projectLearnM4PhaseFRowForOwnerExport,
 } from './learnM4PhaseFPlanner'
 import { M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST, M1_CLOSED_BETA_TEACHING_EPOCH_ID } from './lib/learnV2TeachingEpochRegistry'
@@ -2519,9 +2520,30 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       snapshotJson: boot1!.snapshotJson!,
     })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
 
-    // 4. Purging a folder-document objective source ALSO fails closed across bootstrap read, freeze, and milestone assignment!
+    // 4. Post-bootstrap folder-document purge MUST fail closed across ALREADY-FROZEN decisions,
+    //    milestone assignments, idempotent replays, decision advances, delivered exposures, AND off-mode export!
     const boot2Before = freshState!.bootstrapCandidates.find(c => c.objectiveId === seeded.otherObjectiveId)
     expect(boot2Before?.availability).toBe('available')
+    const assigned2Before = await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      milestoneId: boot2Before!.milestoneId!,
+      milestoneRevisionId: boot2Before!.milestoneRevisionId!,
+      measurementObjectiveId: boot2Before!.objectiveId,
+      preregistrationId: boot2Before!.preregistrationId,
+    })
+    expect(assigned2Before).toMatchObject({ ok: true })
+    if (!assigned2Before.ok) throw new Error('Expected pre-purge assignment2 to succeed')
+    const frozen2Before = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: boot2Before!.objectiveId,
+      idempotencyKey: 'p1b-folder-pre-purge-freeze',
+      snapshotJson: boot2Before!.snapshotJson!,
+    })
+    expect(frozen2Before).toMatchObject({ ok: true })
+    if (!frozen2Before.ok) throw new Error('Expected pre-purge freeze2 to succeed')
+
     await t.run(async (ctx) => {
       await ctx.db.patch(folderSnapId, { evidencePurgedAt: BASE_TIME + 6_000 })
     })
@@ -2533,6 +2555,16 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       snapshot: null,
       snapshotJson: null,
     })
+    expect(afterFolderPurge!.decisions.find(d => d.decisionKey === frozen2Before.decisionKey)).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      plannedMove: null,
+      decision: null,
+    })
+    expect(afterFolderPurge!.milestoneAssignments.find(a => a.assignmentKey === assigned2Before.assignmentKey)).toMatchObject({
+      availability: 'source_withdrawn_suppressed',
+      assignment: null,
+    })
+    // Replay of already-stored assignment & decision AND new freeze/advance/exposure ALL fail closed!
     expect(await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
       learningVoidId: seeded.learningVoidId,
       blueprintRevisionId: seeded.blueprintRevisionId,
@@ -2548,6 +2580,35 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       idempotencyKey: 'p1b-folder-purge-freeze',
       snapshotJson: boot2Before!.snapshotJson!,
     })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId,
+      decisionKey: frozen2Before.decisionKey,
+      targetWorkState: 'admitted',
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId,
+      assignmentKey: assigned2Before.assignmentKey,
+      decisionKey: frozen2Before.decisionKey,
+      exposureKey: 'p1b-folder-purge-exposure-001',
+      exposureStatus: 'delivered',
+      deliveredMove: 'worked_example',
+      recordedAtMs: BASE_TIME + 7_000,
+      outcomeWindowClosedAtMs: null,
+    })).toMatchObject({
+      ok: true,
+      exposureStatus: 'withdrawn_suppressed',
+      sourceWithdrawnSuppressed: true,
+    })
+    // Off-mode export helper ALSO marks already-stored decision and assignment as withdrawn!
+    const exportSuppressed = await t.run(async (ctx) => {
+      const decRow = await ctx.db.get(frozen2Before.decisionId)
+      const assignRow = await ctx.db.get(assigned2Before.assignmentId)
+      return {
+        decision: decRow ? await isPhaseFRowSourceWithdrawnForExportInTx(ctx, USER_A.tokenIdentifier, 'learnM4PhaseFNextMoveDecisions', decRow) : false,
+        assignment: assignRow ? await isPhaseFRowSourceWithdrawnForExportInTx(ctx, USER_A.tokenIdentifier, 'learnM4PhaseFMilestoneAssignments', assignRow) : false,
+      }
+    })
+    expect(exportSuppressed).toEqual({ decision: true, assignment: true })
 
     // 5. Off-mode returns null with zero bootstrap projection
     phaseFFlags.nextMovePlanner = false
