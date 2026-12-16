@@ -3049,4 +3049,182 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
     })
     expect(exportWithdrawn).toEqual({ decA: true, decB: true, assignA: true, assignB: true })
   })
+
+  test('M4 Exit P1-B regression: getPhaseFPlannerState exposes idempotencyKey so returning to unstarted Session A across advancing Date.now() recovers pfd_1 cleanly while freezeNextMoveDecision preserves strict snapshotDigest validation', async () => {
+    phaseFFlags.nextMovePlanner = true
+    phaseFFlags.milestoneSequencingExperiment = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedPhaseFOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    const { oppA, oppB } = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const oppTpl = (await ctx.db.get(m.rows.learnAssessmentOpportunities))!
+      if (oppTpl.assessmentPins.kind !== 'measurement') {
+        throw new Error('Expected measurement opportunity template')
+      }
+      const itemTpl = (await ctx.db.get(m.rows.learnMeasurementItems))!
+      const { _id: _iId, _creationTime: _iCt, ...itemRest } = itemTpl
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        ...itemRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        itemKey: 'p1b-advancing-clock-item',
+      })
+      const itemPins = { ...oppTpl.assessmentPins.itemPins, itemId }
+      const { _id: _oId, _creationTime: _oCt, submissionId: _origSub, ...oppRest } = oppTpl
+      const oppA = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        delayedCheckId: 'p1b-sess-a',
+        assessmentPins: { kind: 'measurement', itemPins },
+      })
+      const oppB = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        delayedCheckId: 'p1b-sess-b',
+        assessmentPins: { kind: 'measurement', itemPins },
+      })
+      return { oppA, oppB }
+    })
+
+    let nowMs = BASE_TIME + 10_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    try {
+      // 1. At T1: Session A freezes an unstarted decision (decA) with deterministic scoped idempotencyKey.
+      const stateT1 = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+        learningVoidId: seeded.learningVoidId,
+      })
+      const bootT1 = stateT1!.bootstrapCandidates.find(c => c.objectiveId === seeded.objectiveId)!
+      expect(bootT1.availability).toBe('available')
+      expect(bootT1.snapshot?.capturedAtMs).toBe(nowMs)
+
+      const idemA = `today-freeze:sess-a:${String(oppA)}:${String(seeded.objectiveId)}:${bootT1.evidenceDigest.slice(0, 16)}`
+      const idemB = `today-freeze:sess-b:${String(oppB)}:${String(seeded.objectiveId)}:${bootT1.evidenceDigest.slice(0, 16)}`
+
+      const decA = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        idempotencyKey: idemA,
+        snapshotJson: bootT1.snapshotJson!,
+      })
+      if (!decA.ok) throw new Error('Expected Session A freeze at T1 to succeed')
+      expect(decA.workState).toBe('unstarted')
+
+      // 2. Advance clock to T2 > T1: switch to Session B before Session A is admitted.
+      nowMs = BASE_TIME + 70_000
+      const stateT2 = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+        learningVoidId: seeded.learningVoidId,
+      })
+      const bootT2 = stateT2!.bootstrapCandidates.find(c => c.objectiveId === seeded.objectiveId)!
+      expect(bootT2.snapshot?.capturedAtMs).toBe(nowMs)
+      expect(bootT2.evidenceDigest).toBe(bootT1.evidenceDigest)
+      expect(computePhaseFPlannerSnapshotDigest(bootT2.snapshot!)).not.toBe(decA.snapshotDigest)
+
+      // Projected Session A row exposes idempotencyKey === idemA (and does NOT match idemB).
+      const projectedAatT2 = stateT2!.decisions.find(d => d.decisionKey === decA.decisionKey)
+      expect(projectedAatT2).toMatchObject({
+        decisionKey: decA.decisionKey,
+        idempotencyKey: idemA,
+        workState: 'unstarted',
+        originalActivityPinId: null,
+        availability: 'available',
+      })
+      expect(stateT2!.decisions.find(d => d.idempotencyKey === idemB)).toBeUndefined()
+
+      // Session B freezes its own distinct decB and admits oppB cleanly while decA stays untouched.
+      const decB = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        idempotencyKey: idemB,
+        snapshotJson: bootT2.snapshotJson!,
+      })
+      if (!decB.ok) throw new Error('Expected Session B freeze at T2 to succeed')
+      expect(decB.decisionKey).not.toBe(decA.decisionKey)
+
+      expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        decisionKey: decB.decisionKey,
+        targetWorkState: 'admitted',
+        originalActivityPinId: String(oppB),
+      })).toMatchObject({
+        ok: true,
+        decisionKey: decB.decisionKey,
+        workState: 'admitted',
+        originalActivityPinId: String(oppB),
+      })
+
+      // 3. Advance clock to T3 > T2: return to Session A with a fresh capturedAtMs = T3!
+      nowMs = BASE_TIME + 130_000
+      const stateT3 = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+        learningVoidId: seeded.learningVoidId,
+      })
+      const bootT3 = stateT3!.bootstrapCandidates.find(c => c.objectiveId === seeded.objectiveId)!
+      expect(bootT3.snapshot?.capturedAtMs).toBe(nowMs)
+      expect(bootT3.evidenceDigest).toBe(bootT1.evidenceDigest)
+      expect(computePhaseFPlannerSnapshotDigest(bootT3.snapshot!)).not.toBe(decA.snapshotDigest)
+
+      // Strict snapshotDigest validation MUST remain 100% enforced on raw freezeNextMoveDecision replay!
+      await expect(asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        idempotencyKey: idemA,
+        snapshotJson: bootT3.snapshotJson!,
+      })).rejects.toThrow(/idempotencyKey already bound to a different Phase F decision/i)
+
+      // Authoritative recovery via projected decision.idempotencyKey resolves Session A's EXACT decA
+      // without re-calling freezeNextMoveDecision, then advances decA cleanly to admitted with oppA!
+      const recoveredA = stateT3!.decisions.find(
+        d =>
+          d.availability === 'available'
+          && !d.supersededByDecisionKey
+          && d.objectiveId === seeded.objectiveId
+          && d.originalActivityPinId === null
+          && d.workState === 'unstarted'
+          && d.idempotencyKey === idemA,
+      )
+      expect(recoveredA).toBeDefined()
+      expect(recoveredA!.decisionKey).toBe(decA.decisionKey)
+
+      expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        decisionKey: recoveredA!.decisionKey,
+        targetWorkState: 'admitted',
+        originalActivityPinId: String(oppA),
+      })).toMatchObject({
+        ok: true,
+        decisionKey: decA.decisionKey,
+        workState: 'admitted',
+        originalActivityPinId: String(oppA),
+      })
+
+      const finalState = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, {
+        learningVoidId: seeded.learningVoidId,
+      })
+      expect(finalState!.decisions).toHaveLength(2)
+      expect(finalState!.decisions.find(d => d.decisionKey === decA.decisionKey)).toMatchObject({
+        idempotencyKey: idemA,
+        workState: 'admitted',
+        originalActivityPinId: String(oppA),
+      })
+      expect(finalState!.decisions.find(d => d.decisionKey === decB.decisionKey)).toMatchObject({
+        idempotencyKey: idemB,
+        workState: 'admitted',
+        originalActivityPinId: String(oppB),
+      })
+    }
+    finally {
+      nowSpy.mockRestore()
+    }
+  })
 })

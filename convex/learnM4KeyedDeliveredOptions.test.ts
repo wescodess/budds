@@ -11,8 +11,10 @@ import {
   measurementItemAdapters,
 } from './lib/learnV2MeasurementItems'
 import {
+  collectMagnitudeSpecificConcepts,
   compareKeyedMeasurementFamily,
   detectKeyedOptionGiveawayCue,
+  extractDirectedComparisons,
   generateKeyedMeasurementFamily,
   runKeyedMeasurementHarness,
   verifyKeyedFamilyEquivalence,
@@ -2672,5 +2674,410 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     })
     expect(enrollAfterWithdraw.status).toBe('not_admitted')
     expect(enrollAfterWithdraw.reasonCodes).toContain('evidence_unavailable')
+  })
+
+  test('M4 Exit P1-A regression: directed comparison operands reject reversals (pH > 7 vs 7 > pH) while allowing algebraic inversions (7 < pH), and productive multipliers reject ungrounded claims through registered validateFamily', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    expect(vi.isMockFunction(measurementItemAdapters.generate)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.sourceKey)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.harness)).toBe(false)
+
+    // 1. Direct canonicalization & non-multiplier false-positive invariants
+    expect(extractDirectedComparisons('The enzyme remains active at pH > 7 inside alkaline buffers.')[0]?.canonical).toBe('7 < ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7 < pH inside alkaline buffers.')[0]?.canonical).toBe('7 < ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7.0 < pH inside alkaline buffers.')[0]?.canonical).toBe('7 < ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7 > pH inside alkaline buffers.')[0]?.canonical).toBe('ph < 7')
+    expect(extractDirectedComparisons('The enzyme remains active at pH < 7 inside alkaline buffers.')[0]?.canonical).toBe('ph < 7')
+    expect(extractDirectedComparisons('The enzyme remains active at pH >= 7 inside alkaline buffers.')[0]?.canonical).toBe('7 <= ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7 <= pH inside alkaline buffers.')[0]?.canonical).toBe('7 <= ph')
+    expect(extractDirectedComparisons('The enzyme remains active at pH = 7 inside alkaline buffers.')[0]?.canonical).toBe('7 = ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7 = pH inside alkaline buffers.')[0]?.canonical).toBe('7 = ph')
+    expect(extractDirectedComparisons('The enzyme remains active at pH != 7 inside alkaline buffers.')[0]?.canonical).toBe('7 != ph')
+    expect(extractDirectedComparisons('The enzyme remains active at 7 ≠ pH inside alkaline buffers.')[0]?.canonical).toBe('7 != ph')
+    expect(extractDirectedComparisons('The enzyme remains active when pH is greater than 7 inside alkaline buffers.')[0]?.canonical).toBe('7 < ph')
+    expect(extractDirectedComparisons('The enzyme remains active when 7 is less than pH inside alkaline buffers.')[0]?.canonical).toBe('7 < ph')
+    expect(extractDirectedComparisons('The enzyme remains active when 7 is greater than pH inside alkaline buffers.')[0]?.canonical).toBe('ph < 7')
+    // Non-multiplier *-fold biology/engineering words MUST NOT false-trigger productive multiplier detection.
+    expect([...collectMagnitudeSpecificConcepts('Above the upper thermal limit, non-covalent active-site bonds unfold, refold, and leave the scaffold intact.')]).toEqual([])
+
+    const userId = OWNER.tokenIdentifier
+    const now = Date.now()
+    const baseSources = [
+      {
+        externalKey: 'p1a-src-1',
+        url: 'https://enzyme-notes.example.invalid/p1a/sec-1',
+        locator: 'p1a:sec-1',
+        excerpt: 'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.',
+      },
+      {
+        externalKey: 'p1a-src-2',
+        url: 'https://enzyme-notes.example.invalid/p1a/sec-2',
+        locator: 'p1a:sec-2',
+        excerpt: 'Warming raises collision frequency inside the active thermal range.',
+      },
+      {
+        externalKey: 'p1a-src-3',
+        url: 'https://enzyme-notes.example.invalid/p1a/sec-3',
+        locator: 'p1a:sec-3',
+        excerpt: 'Competitive inhibitors bind directly to the active site and raise apparent Km without changing Vmax.',
+      },
+      {
+        externalKey: 'p1a-src-4',
+        url: 'https://enzyme-notes.example.invalid/p1a/sec-4',
+        locator: 'p1a:sec-4',
+        excerpt: 'Allosteric effectors bind at regulatory sites and shift the enzyme between tense and relaxed states.',
+      },
+      {
+        externalKey: 'p1a-src-5',
+        url: 'https://enzyme-notes.example.invalid/p1a/sec-5',
+        locator: 'p1a:sec-5',
+        excerpt: 'Buffer solutions resist rapid pH shifts by neutralizing added strong acids or bases.',
+      },
+    ] as const
+
+    // Helper: seed real Convex world, stage via real generateFamilyCandidates, rewrite ONE target form's
+    // accepted option text with authentic recomputed promptDigest, then run REGISTERED commands.validateFamily!
+    const runRegisteredValidationWithAcceptedOptionRewrite = async (input: {
+      readonly suffix: string
+      readonly sources?: ReadonlyArray<{ readonly externalKey: string, readonly url: string, readonly locator: string, readonly excerpt: string }>
+      readonly matchOriginalSubstring: string
+      readonly replacementAcceptedText: string
+    }) => {
+      const sourceEntries = input.sources ?? baseSources
+      const t = convexTest(schema, modules)
+      const owner = t.withIdentity(OWNER)
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+
+      const studySessionId = await t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId, name: `P1A ${input.suffix}`, documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', {
+          userId, folderId, title: `P1A Void ${input.suffix}`, status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+        })
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+        })
+        await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+        const objectiveId = await ctx.db.insert('learnObjectives', {
+          userId, blueprintRevisionId, order: 0, title: 'Enzyme Kinetics Quantitative', depth: 'working', assessmentContract: RUBRIC,
+        })
+        const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+          userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1, blueprintRevisionId, blueprintRecordRevision: 1,
+          status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+        })
+        await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+        const sessId = await ctx.db.insert('studySessions', {
+          userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
+        })
+        for (const entry of sourceEntries) {
+          const identityId = await ctx.db.insert('learnSourceIdentities', {
+            userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
+          })
+          const snapId = await ctx.db.insert('learnSourceSnapshots', {
+            userId, learningVoidId, blueprintRevisionId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+            status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+            privateLocator: entry.url, contentHash: await measurementDigest(entry.excerpt), sourceRevision: 'source.v1', createdAt: now,
+          })
+          await ctx.db.insert('learnSourceExcerpts', {
+            userId, sourceSnapshotId: snapId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
+          })
+          await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: snapId, coverage: 'strong' })
+        }
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
+          instrumentationEpoch: 'synthetic.m4-06b-epoch.v1', historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1',
+          measurementCapability: { enabled: true },
+        })
+        return sessId
+      })
+
+      const descriptor = {
+        operation: 'Select quantitative mechanism',
+        contentCoverage: 'Enzyme Kinetics Quantitative',
+        transferDemand: 'Quantitative threshold and scaling',
+        responseModality: 'keyed',
+        scoreScale: 'percent_0_100',
+        criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+        thresholdVersion: 'threshold.v1',
+        rationale: 'P1-A registered validation fixture.',
+        difficultyPrior: 'Provisional.',
+      }
+      const begun = await t.mutation(commands.beginFamilyGeneration, {
+        tokenIdentifier: userId, studySessionId, expectedSessionRevision: 1,
+        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: 2, equivalenceVersion: 'equivalence.v1',
+        equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `m4-p1a-${input.suffix}`,
+      })
+      if (!begun.leaseToken) throw new Error(`Expected active lease for ${input.suffix}`)
+      const leaseArgs = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
+      const staged = await t.mutation(commands.generateFamilyCandidates, leaseArgs)
+      expect(staged).toMatchObject({ status: 'quarantined', revision: 2 })
+      if (!('revision' in staged)) throw new Error(`Expected staged revision for ${input.suffix}`)
+
+      // Rewrite ONLY the target accepted option text and recompute promptDigest authentically!
+      await t.run(async (ctx) => {
+        const items = await ctx.db.query('learnMeasurementItems')
+          .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+            q.eq('userId', userId).eq('familyId', begun.familyId))
+          .take(7)
+        let patched = false
+        for (const item of items) {
+          const spec = await ctx.db.get(item.scoringSpecId!)
+          if (!spec?.payload || spec.payload.kind !== 'keyed' || !item.deliveredOptions) continue
+          const acceptedId = spec.payload.acceptedSets[0]?.[0]
+          const acceptedOpt = item.deliveredOptions.find(opt => opt.optionId === acceptedId)
+          if (!acceptedOpt || !acceptedOpt.text.includes(input.matchOriginalSubstring)) continue
+          const updatedOptions = item.deliveredOptions.map(opt =>
+            opt.optionId === acceptedId ? { ...opt, text: input.replacementAcceptedText } : opt,
+          )
+          const updatedPromptDigest = await measurementDigest(measurementPromptDigestPayload({
+            prompt: item.prompt!,
+            declaredStimulus: item.declaredStimulus ?? null,
+            responseSpec: item.responseSpec,
+            deliveredOptions: updatedOptions,
+          }))
+          await ctx.db.patch(item._id, {
+            deliveredOptions: updatedOptions,
+            promptDigest: updatedPromptDigest,
+          })
+          patched = true
+        }
+        if (!patched) {
+          throw new Error(`Did not find staged accepted option matching "${input.matchOriginalSubstring}" for ${input.suffix}`)
+        }
+      })
+
+      return await t.mutation(commands.validateFamily, { ...leaseArgs, expectedRevision: staged.revision })
+    }
+
+    // 2. Registered family validation negative controls (MUST quarantine!)
+    // (a) Operand reversal: pH > 7 -> 7 > pH
+    expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+      suffix: 'ph-reversed-operand',
+      matchOriginalSubstring: 'pH > 7',
+      replacementAcceptedText: 'The enzyme remains active at 7 > pH inside alkaline cytosolic buffers.',
+    })).toMatchObject({ status: 'quarantined' })
+
+    // (b) Productive multipliers added to "Warming raises collision frequency..." -> tenfold, fivefold, 10-fold, 10x, 5-times
+    for (const [tag, optionText] of [
+      ['mult-tenfold', 'Warming raises collision frequency tenfold inside the active thermal range.'],
+      ['mult-fivefold', 'Warming raises collision frequency fivefold inside the active thermal range.'],
+      ['mult-10-fold', 'Warming raises collision frequency 10-fold inside the active thermal range.'],
+      ['mult-10x', 'Warming raises collision frequency 10x inside the active thermal range.'],
+      ['mult-5-times', 'Warming raises collision frequency 5-times inside the active thermal range.'],
+    ] as const) {
+      expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+        suffix: tag,
+        matchOriginalSubstring: 'collision frequency',
+        replacementAcceptedText: optionText,
+      })).toMatchObject({ status: 'quarantined' })
+    }
+
+    // 3. Registered family validation positive controls (MUST validate cleanly without false positives!)
+    // (a) Algebraically equivalent inversion: pH > 7 -> 7 < pH
+    expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+      suffix: 'ph-equiv-inversion',
+      matchOriginalSubstring: 'pH > 7',
+      replacementAcceptedText: 'The enzyme remains active at 7 < pH inside alkaline cytosolic buffers.',
+    })).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+
+    // (b) Faithfully grounded productive multiplier: source explicitly states "tenfold"
+    const tenfoldGroundedSources = baseSources.map((src, idx) =>
+      idx === 1
+        ? { ...src, excerpt: 'Warming raises collision frequency tenfold inside the active thermal range.' }
+        : src,
+    )
+    expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+      suffix: 'mult-grounded-tenfold',
+      sources: tenfoldGroundedSources,
+      matchOriginalSubstring: 'collision frequency',
+      replacementAcceptedText: 'Warming increases collision frequency tenfold inside the active thermal range.',
+    })).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+    expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+      suffix: 'mult-grounded-ten-fold-hyphen',
+      sources: tenfoldGroundedSources,
+      matchOriginalSubstring: 'collision frequency',
+      replacementAcceptedText: 'Warming increases collision frequency ten-fold inside the active thermal range.',
+    })).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+    // Mismatched multiplier against tenfold source MUST still quarantine!
+    expect(await runRegisteredValidationWithAcceptedOptionRewrite({
+      suffix: 'mult-mismatched-fivefold',
+      sources: tenfoldGroundedSources,
+      matchOriginalSubstring: 'collision frequency',
+      replacementAcceptedText: 'Warming increases collision frequency fivefold inside the active thermal range.',
+    })).toMatchObject({ status: 'quarantined' })
+
+    // 4. Exhaustive unit-level matrix on verifyKeyedSourceKey & runKeyedMeasurementHarness
+    const buildStandaloneFixture = async (excerptText: string, idSuffix: string) => {
+      const contentHash = await measurementDigest(excerptText)
+      const excerptDigest = await measurementDigest(excerptText)
+      const locator = `p1a:${idSuffix}`
+      const locatorDigest = await measurementDigest(locator)
+      const source = {
+        _id: `snap_p1a_${idSuffix}` as Id<'learnSourceSnapshots'>,
+        _creationTime: now,
+        userId,
+        learningVoidId: 'void_p1a' as Id<'learningVoids'>,
+        sourceIdentityId: `ident_p1a_${idSuffix}` as Id<'learnSourceIdentities'>,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted' as const,
+        effectiveStatus: 'user_accepted' as const,
+        rightsStatus: 'permitted' as const,
+        conflictStatus: 'clear' as const,
+        contentHash,
+        sourceRevision: 'source.v1',
+        createdAt: now,
+      } as Doc<'learnSourceSnapshots'>
+      const excerpt = {
+        _id: `ex_p1a_${idSuffix}` as Id<'learnSourceExcerpts'>,
+        _creationTime: now,
+        userId,
+        sourceSnapshotId: source._id,
+        locator,
+        excerpt: excerptText,
+        rightsStatus: 'permitted' as const,
+      } as Doc<'learnSourceExcerpts'>
+      const pinBase = {
+        sourceSnapshotId: source._id,
+        sourceSnapshotRevision: 1,
+        sourceRecordRevision: 1,
+        sourceContentHash: contentHash,
+        sourceRevision: 'source.v1',
+        sourceExcerptId: excerpt._id,
+        excerptDigest,
+        locatorDigest,
+        supportRevision: 1,
+        rightsStatus: 'permitted' as const,
+        accessStatus: 'available' as const,
+        conflictStatus: 'none' as const,
+        entailment: 'entailed' as const,
+        verifierVersion: 'verifier.v1',
+        verifierModel: 'deterministic',
+      }
+      const support = { ...pinBase, supportDigest: await measurementDigest(pinBase) }
+      const claims = (['stimulus', 'key', 'solution'] as const).map((part, order) => ({
+        order,
+        part,
+        claim: `${part} bound to ${idSuffix}.`,
+        revision: 1,
+        supports: [support],
+      }))
+      const evaluate = async (acceptedText: string) => {
+        const member = {
+          formLabel: 'A' as const,
+          reserve: false,
+          prompt: `In enzyme kinetics, which statement holds for ${idSuffix}?`,
+          declaredStimulus: `Evaluate the ${idSuffix} condition.`,
+          responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+          deliveredOptions: [
+            { optionId: 'srv_opt_1', text: acceptedText },
+            { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+          ],
+          privateScoring: { kind: 'keyed' as const, acceptedSets: [['srv_opt_1']], normalizationVersion: 'normalize.v1' },
+          referenceSolution: 'Select slot 1.',
+          derivation: 'Pinned to quantitative clause.',
+          scoringBinding: DETERMINISTIC_BINDING,
+          claims,
+        }
+        const itemDigest = await measurementDigest(measurementPromptDigestPayload({
+          prompt: member.prompt,
+          declaredStimulus: member.declaredStimulus,
+          responseSpec: member.responseSpec,
+          deliveredOptions: member.deliveredOptions,
+        }))
+        const scoringDigest = await measurementDigest({
+          payload: member.privateScoring,
+          referenceSolution: member.referenceSolution,
+          derivation: member.derivation,
+          scoringBinding: member.scoringBinding,
+        })
+        const claimManifest = await Promise.all(member.claims.map(async c => ({
+          ...c,
+          claimDigest: await measurementDigest(c.claim),
+        })))
+        const sourceKeyDigest = await measurementDigest(claimManifest)
+        const sourceKey = await verifyKeyedSourceKey({
+          member, itemDigest, scoringDigest, sourceKeyDigest, excerpts: [excerpt], sources: [source],
+        })
+        const harness = await runKeyedMeasurementHarness({
+          member, itemDigest, scoringDigest, sourceKeyDigest, excerpts: [excerpt], sources: [source],
+        })
+        return { sourceKey, harness }
+      }
+      return { evaluate }
+    }
+
+    const phFixture = await buildStandaloneFixture(
+      'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.',
+      'ph-matrix',
+    )
+    for (const badPh of [
+      'The enzyme remains active at 7 > pH inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH < 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH >= 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH ≥ 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH = 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH == 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH != 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH ≠ 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH > 8 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH 7 inside alkaline cytosolic buffers.',
+    ]) {
+      const res = await phFixture.evaluate(badPh)
+      expect(res.sourceKey).toMatchObject({ decision: 'reject', coverage: 'complete' })
+      expect(res.harness).toBeNull()
+    }
+    for (const goodPh of [
+      'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at 7 < pH inside alkaline cytosolic buffers.',
+      'The enzyme remains active at 7.0 < pH inside alkaline cytosolic buffers.',
+    ]) {
+      const res = await phFixture.evaluate(goodPh)
+      expect(res.sourceKey).toMatchObject({ decision: 'pass', coverage: 'complete' })
+      expect(res.harness).not.toBeNull()
+    }
+
+    const engCompFixture = await buildStandaloneFixture(
+      'The enzyme remains active when pH is greater than 7 inside alkaline cytosolic buffers.',
+      'ph-english-comp',
+    )
+    expect((await engCompFixture.evaluate('The enzyme remains active when 7 is greater than pH inside alkaline cytosolic buffers.')).sourceKey).toMatchObject({ decision: 'reject' })
+    expect((await engCompFixture.evaluate('The enzyme remains active when pH is less than 7 inside alkaline cytosolic buffers.')).sourceKey).toMatchObject({ decision: 'reject' })
+    expect((await engCompFixture.evaluate('The enzyme remains active when 7 is less than pH inside alkaline cytosolic buffers.')).sourceKey).toMatchObject({ decision: 'pass' })
+
+    const multFixture = await buildStandaloneFixture(
+      'Warming raises collision frequency inside the active thermal range.',
+      'mult-matrix',
+    )
+    for (const badMult of [
+      'Warming raises collision frequency tenfold inside the active thermal range.',
+      'Warming raises collision frequency fivefold inside the active thermal range.',
+      'Warming raises collision frequency sixfold inside the active thermal range.',
+      'Warming raises collision frequency hundredfold inside the active thermal range.',
+      'Warming raises collision frequency ten-fold inside the active thermal range.',
+      'Warming raises collision frequency 10-fold inside the active thermal range.',
+      'Warming raises collision frequency 10x inside the active thermal range.',
+      'Warming raises collision frequency 0.5x inside the active thermal range.',
+      'Warming raises collision frequency 10× inside the active thermal range.',
+      'Warming raises collision frequency 5-times inside the active thermal range.',
+      'Warming raises collision frequency 10 times inside the active thermal range.',
+      'Warming raises collision frequency ten times inside the active thermal range.',
+      'Warming raises collision frequency quintuply inside the active thermal range.',
+      'Warming raises collision frequency manifold inside the active thermal range.',
+      'Warming raises collision frequency multifold inside the active thermal range.',
+      'Warming raises collision frequency by doubling inside the active thermal range.',
+      'Warming raises collision frequency by tripling inside the active thermal range.',
+      'Warming raises collision frequency by halving inside the active thermal range.',
+      'Warming raises collision frequency by an order of magnitude inside the active thermal range.',
+      'Warming raises collision frequency by orders of magnitude inside the active thermal range.',
+    ]) {
+      const res = await multFixture.evaluate(badMult)
+      expect(res.sourceKey).toMatchObject({ decision: 'reject', coverage: 'complete' })
+      expect(res.harness).toBeNull()
+    }
+    expect((await multFixture.evaluate('Warming increases collision frequency inside the active thermal range.')).sourceKey).toMatchObject({ decision: 'pass', coverage: 'complete' })
   })
 })
