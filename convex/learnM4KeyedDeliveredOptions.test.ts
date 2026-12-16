@@ -1776,10 +1776,10 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     const clauses = [
       'The folded enzyme does not unfold at moderate room temperature.',
       'The selective catalyst has tight binding affinity for phosphorylated intermediates.',
-      'Active-site bonds stabilize transition states across aqueous reaction pathways.',
-      'Membrane channels carry sodium ions across polarized axonal membranes.',
-      'Phosphatase complexes catalyze rapid hydrolysis of terminal phosphate groups.',
+      'A phosphatase complex catalyzes rapid hydrolysis of terminal phosphate groups.',
+      'The anchoring subunit attaches regulatory domains to intracellular membranes.',
       'An edge proxy caches immutable response headers across regional nodes.',
+      'Membrane channels carry sodium ions across polarized axonal membranes.',
       'Allosteric effectors modify catalytic turnover without occupying active pockets.',
     ]
     const sources = clauses.map((text, idx) => ({
@@ -1838,7 +1838,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
 
     const allOptionTexts = generated!.members.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
     for (const text of allOptionTexts) {
-      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|neutraliz|oxidiz)\b/iu)
+      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|attache|detache|neutraliz|oxidiz)\b/iu)
       expect(detectKeyedOptionGiveawayCue(text)).toBeNull()
     }
 
@@ -1852,21 +1852,41 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     expect(singularMembers.length).toBeGreaterThanOrEqual(1)
     for (const m of singularMembers) {
       for (const opt of m.deliveredOptions ?? []) {
-        expect(opt.text).not.toMatch(/^(?:The folded enzyme|The selective catalyst) (?:stabilize|carry|catalyze|cache|modify)\b/u)
+        expect(opt.text).not.toMatch(/^(?:The folded enzyme|The selective catalyst) (?:carry|catalyze|attach|cache|modify)\b/u)
       }
     }
 
-    // Plural subjects cross-paired with singular "caches" / "catalyzes" must emit "cache" / "catalyze", never "cach" / "catalyz".
-    const pluralSubjects = ['Active-site bonds ', 'Membrane channels ', 'Phosphatase complexes ', 'Allosteric effectors ']
-    const pluralMembers = generated!.members.filter(m =>
+    // Plural-first ordering guarantees plural subjects cross-pair with singular "catalyzes" / "attaches" / "caches".
+    const pluralFirst = await generateKeyedMeasurementFamily({
+      family,
+      sources: [...sources.slice(5), ...sources.slice(0, 5)],
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: {
+          _id: 'obj_gram' as Id<'learnObjectives'>,
+          title: 'Biochemical Catalysis',
+          assessmentContract: { version: 'contract.v1', masteryRubric: { version: 'rubric.v1', criteria: [] } },
+        } as unknown as Doc<'learnObjectives'>,
+        excerpts: [...sources.slice(5), ...sources.slice(0, 5)].map(source => ({
+          source,
+          excerpt: excerpts.find(e => e.sourceSnapshotId === source._id)!,
+        })),
+      },
+    })
+    expect(pluralFirst).not.toBeNull()
+    const pluralSubjects = ['Membrane channels ', 'Allosteric effectors ']
+    const pluralMembers = pluralFirst!.members.filter(m =>
       (m.deliveredOptions ?? []).some(o => pluralSubjects.some(p => o.text.startsWith(p))),
     )
-    expect(pluralMembers.length).toBeGreaterThanOrEqual(1)
-    for (const m of pluralMembers) {
-      for (const opt of m.deliveredOptions ?? []) {
-        expect(opt.text).not.toMatch(/\b(?:catalyz|stabiliz|cach)\b/iu)
-        expect(opt.text).not.toMatch(/^(?:Active-site bonds|Membrane channels|Phosphatase complexes|Allosteric effectors) (?:does|has|caches|catalyzes|stabilizes)\b/u)
-      }
+    expect(pluralMembers.length).toBe(2)
+    const pluralOptionTexts = pluralMembers.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
+    expect(pluralOptionTexts.some(t => /\b(?:catalyze|attach|cache)\b/u.test(t))).toBe(true)
+    for (const text of pluralOptionTexts) {
+      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|attache|detache)\b/iu)
+      expect(text).not.toMatch(/^(?:Membrane channels|Allosteric effectors) (?:does|has|caches|catalyzes|attaches)\b/u)
     }
   })
 })

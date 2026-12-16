@@ -366,7 +366,7 @@ function stemToken(token: string): string {
   if (token.endsWith('ies') && token.length > 4) return `${token.slice(0, -3)}y`
   if (token.endsWith('ing') && token.length > 5) return token.slice(0, -3)
   if (token.endsWith('ied') && token.length > 4) return `${token.slice(0, -3)}y`
-  if (token.endsWith('es') && token.length > 4 && !/(?:ache|cache)s$/u.test(token) && /(?:ss|sh|ch|x|zz|o)es$/u.test(token)) {
+  if (token.endsWith('es') && token.length > 4 && !/^(?:aches|(?:re|pre)?caches)$/u.test(token) && /(?:ss|sh|ch|x|zz|o)es$/u.test(token)) {
     return token.slice(0, -2)
   }
   if (token.endsWith('ed') && token.length > 4) return token.slice(0, -2)
@@ -453,7 +453,7 @@ function toPluralVerb(verb: string): string {
   if (irregular) return irregular
   if (INVARIANT_MODAL_OR_PAST.has(lower) || classifyVerbNumber(lower) === 'plural') return lower
   if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`
-  if (!/(?:ache|cache)s$/u.test(lower) && /(?:ss|sh|ch|x|zz|o)es$/u.test(lower)) return lower.slice(0, -2)
+  if (!/^(?:aches|(?:re|pre)?caches)$/u.test(lower) && /(?:ss|sh|ch|x|zz|o)es$/u.test(lower)) return lower.slice(0, -2)
   if (lower.endsWith('s') && !lower.endsWith('ss') && !lower.endsWith('us') && !lower.endsWith('is')) {
     return lower.slice(0, -1)
   }
@@ -564,7 +564,7 @@ function parseProposition(rawClause: string): ParsedProposition | null {
     let finiteIdx = 0
     while (finiteIdx < predWords.length - 1) {
       const wordLower = predWords[finiteIdx]!.toLowerCase()
-      if (TRUE_AUXILIARIES.has(wordLower) || wordLower === 'not' || wordLower === 'never' || !LEADING_AUXILIARY_OR_ADVERB.has(wordLower)) {
+      if (TRUE_AUXILIARIES.has(wordLower) || wordLower === 'not' || !LEADING_AUXILIARY_OR_ADVERB.has(wordLower)) {
         break
       }
       finiteIdx += 1
