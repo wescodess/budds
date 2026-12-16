@@ -126,9 +126,9 @@ window.__m5CapstonesTest = {
       prerequisites: options.prerequisites ?? null,
       sealedDefense: options.sealedDefense ?? null,
       publicVerification: options.publicVerification ?? null,
-      withdrawalAuthority: options.withdrawalAuthority ?? { status: 'complete', withdrawnCanonicalUrls: [] },
+      withdrawalAuthority: options.withdrawalAuthority,
       revocationState: options.revocationState ?? 'active',
-      nowMs: options.nowMs ?? 1765800000000,
+      nowMs: options.nowMs,
       initialStation: options.initialStation,
     })
 
@@ -471,6 +471,34 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
         captureScreenshot: true,
       },
       {
+        name: 'defense-scored-failed',
+        options: {
+          ...baseMount,
+          lifecycleState: 'defense_scored',
+          sealedDefense: { ...SAMPLE_DEFENSE, passed: false, scorePercent: 62, allEssentialCriteriaMet: false },
+          initialStation: 'defense',
+        },
+      },
+      {
+        name: 'owner-deleted-redacted',
+        options: {
+          ...baseMount,
+          lifecycleState: 'capstone_awarded',
+          sealedDefense: SAMPLE_DEFENSE,
+          publicVerification: {
+            schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+            issuer: COMPETENCE_LINK_ISSUER,
+            credentialRef: 'cred_9k7x2m4q8p1w6n3v8t5y',
+            status: 'unavailable',
+            verified: false,
+            reason: 'owner_deleted',
+            reissuanceRequired: true,
+            verifiedAt: BASE_NOW_MS,
+          },
+          initialStation: 'apply',
+        },
+      },
+      {
         name: 'awarded-verified',
         options: {
           ...baseMount,
@@ -558,11 +586,12 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
             ).toBeGreaterThanOrEqual(44)
           }
 
-          if (scenario.name === 'withdrawn-source') {
+          if (scenario.name === 'withdrawn-source' || scenario.name === 'owner-deleted-redacted') {
             const text = await page.evaluate(() => document.body.textContent ?? '')
             expect(text).not.toContain('raft-wal-engine')
             expect(text).not.toContain('raft-wal-tradeoffs-memo.md')
             expect(text).not.toContain(CAPABILITY_LABEL)
+            expect(await page.locator('[data-testid="capstone-station-switcher"]').count()).toBe(0)
           }
 
           if (scenario.name === 'checking-access-worst-case') {
@@ -607,6 +636,8 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
       prerequisites: SAMPLE_PREREQS,
       sealedDefense: SAMPLE_DEFENSE,
       publicVerification: verifiedProjection,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      nowMs: BASE_NOW_MS,
       linkConsentEnabled: true,
       initialStation: 'verify',
     })
@@ -647,5 +678,12 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
       return Boolean(panel && document.activeElement && panel.contains(document.activeElement) && document.activeElement !== document.body)
     })
     expect(focusInsideAlert).toBe(true)
+
+    // Dropping withdrawalAuthority to null after withdrawal stays fail-closed in real browser
+    await page.evaluate(() => window.__m5CapstonesTest.updateProps({ withdrawalAuthority: null }))
+    await page.getByTestId('capstone-withdrawn-panel').waitFor({ state: 'visible' })
+    const afterNullText = await page.evaluate(() => document.body.textContent ?? '')
+    expect(afterNullText).not.toContain('raft-wal-engine')
+    expect(afterNullText).not.toContain(CAPABILITY_LABEL)
   }, 60_000)
 })

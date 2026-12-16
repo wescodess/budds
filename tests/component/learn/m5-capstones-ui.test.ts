@@ -257,11 +257,11 @@ function mountFolio(overrides: Partial<{
       prerequisites: overrides.prerequisites !== undefined ? overrides.prerequisites : buildPrerequisites(),
       sealedDefense: overrides.sealedDefense !== undefined ? overrides.sealedDefense : null,
       publicVerification: overrides.publicVerification !== undefined ? overrides.publicVerification : null,
-      withdrawalAuthority: overrides.withdrawalAuthority !== undefined ? overrides.withdrawalAuthority : { status: 'complete', withdrawnCanonicalUrls: [] },
+      withdrawalAuthority: 'withdrawalAuthority' in overrides ? overrides.withdrawalAuthority : { status: 'complete', withdrawnCanonicalUrls: [] },
       backingSourceUrls: overrides.backingSourceUrls ?? null,
       revocationState: overrides.revocationState ?? 'active',
       heldOutTexts: overrides.heldOutTexts ?? null,
-      nowMs: overrides.nowMs ?? BASE_NOW_MS,
+      nowMs: 'nowMs' in overrides ? overrides.nowMs : BASE_NOW_MS,
       initialStation: overrides.initialStation,
     },
   })
@@ -303,6 +303,8 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
         deliverable: buildDeliverable(),
         localLabSummary: buildLocalLabSummary(),
         prerequisites: buildPrerequisites(),
+        withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+        nowMs: BASE_NOW_MS,
         subjectTitle: 'Custom Distributed Track',
         onAttachDeliverable: onAttach,
       })
@@ -357,6 +359,7 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
         totalLines += source.split('\n').length - (source.endsWith('\n') ? 1 : 0)
         const codeOnly = source.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/^\s*\/\/.*$/gmu, '')
         expect(codeOnly, filePath).not.toMatch(/\bMath\s*\.\s*random\s*\(/u)
+        expect(codeOnly, filePath).not.toMatch(/1_?765_?800_?000_?000/u)
         expect(source, filePath).not.toMatch(/#convex\/api|from\s+['"]~?\/?server\//u)
         if (filePath.endsWith('.vue')) {
           expect(source, filePath).not.toMatch(/\?\s*:\s*boolean\b/u)
@@ -884,9 +887,10 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(expiredReceiptWrapper.text()).not.toContain('Local bridge observation recorded')
     })
 
-    it('disables reissue CTA and blocks requestReissueLink on owner_deleted and non-eligible revoked states (Stage 0 #6)', async () => {
+    it('redacts owner_deleted and non-eligible revoked states completely and blocks reissuance (Stage 0 #6 / P1 #2)', async () => {
       const ownerDeletedWrapper = mountFolio({
         lifecycleState: 'capstone_awarded',
+        subjectTitle: 'Deleted Account Confidential Track',
         sealedDefense: buildSealedDefense(),
         publicVerification: {
           schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
@@ -898,18 +902,27 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
           reissuanceRequired: true,
           verifiedAt: BASE_NOW_MS,
         },
-        initialStation: 'verify',
+        initialStation: 'apply',
       })
       expect(ownerDeletedWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(ownerDeletedWrapper.get('[data-testid="capstone-withdrawn-panel"]').attributes('role')).toBe('alert')
+      expect(ownerDeletedWrapper.find('[data-testid="capstone-folio-frame"]').exists()).toBe(false)
+      expect(ownerDeletedWrapper.find('[data-testid="capstone-station-switcher"]').exists()).toBe(false)
       expect(ownerDeletedWrapper.vm.controller.state.value.publicVerifier?.reason).toBe('owner_deleted')
+      expect(ownerDeletedWrapper.vm.controller.state.value.publicVerifier?.credentialRef).toBeNull()
+      expect(ownerDeletedWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(ownerDeletedWrapper.vm.controller.state.value.bridge).toBeNull()
+      expect(ownerDeletedWrapper.vm.controller.state.value.defense).toBeNull()
+      expect(ownerDeletedWrapper.vm.controller.state.value.subjectTitle).toBe('Applied Capstones')
       expect(ownerDeletedWrapper.vm.controller.canReissueLink.value).toBe(false)
       expect(ownerDeletedWrapper.vm.controller.requestReissueLink()).toBe(false)
-      expect(ownerDeletedWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
-      expect(ownerDeletedWrapper.get('[data-testid="capstone-dock-primary"]').attributes('aria-disabled')).toBe('true')
-      await ownerDeletedWrapper.get('[data-testid="capstone-dock-primary"]').trigger('click')
-      expect(ownerDeletedWrapper.emitted('reissue-link')).toBeUndefined()
+      expect(ownerDeletedWrapper.vm.controller.setStation('apply')).toBe(false)
+      expect(ownerDeletedWrapper.vm.controller.setStation('defense')).toBe(false)
+      expect(ownerDeletedWrapper.text()).not.toContain('Deleted Account Confidential Track')
+      expect(ownerDeletedWrapper.text()).not.toContain('raft-wal-engine')
+      expect(ownerDeletedWrapper.text()).not.toContain(CREDENTIAL_REF)
 
-      // Non-eligible owner-revoked (no passed defense)
+      // Non-eligible owner-revoked (no passed defense) -> full redacted alert panel
       const ineligibleNoDefense = mountFolio({
         lifecycleState: 'local_outcome_recorded',
         sealedDefense: null,
@@ -917,14 +930,14 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
         initialStation: 'verify',
       })
       expect(ineligibleNoDefense.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(ineligibleNoDefense.get('[data-testid="capstone-withdrawn-panel"]').exists()).toBe(true)
+      expect(ineligibleNoDefense.find('[data-testid="capstone-folio-frame"]').exists()).toBe(false)
+      expect(ineligibleNoDefense.vm.controller.state.value.deliverable).toBeNull()
       expect(ineligibleNoDefense.vm.controller.canReissueLink.value).toBe(false)
       expect(ineligibleNoDefense.vm.controller.requestReissueLink()).toBe(false)
-      expect(ineligibleNoDefense.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
-      expect(ineligibleNoDefense.get('[data-testid="capstone-dock-primary"]').attributes('aria-disabled')).toBe('true')
-      await ineligibleNoDefense.get('[data-testid="capstone-dock-primary"]').trigger('click')
-      expect(ineligibleNoDefense.emitted('reissue-link')).toBeUndefined()
+      expect(ineligibleNoDefense.vm.controller.setStation('apply')).toBe(false)
 
-      // Non-eligible owner-revoked (prerequisite not retained)
+      // Non-eligible owner-revoked (prerequisite not retained) -> full redacted alert panel
       const ineligiblePrereq = mountFolio({
         lifecycleState: 'capstone_awarded',
         sealedDefense: buildSealedDefense(),
@@ -932,10 +945,395 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
         revocationState: 'revoked',
         initialStation: 'verify',
       })
-      expect(ineligiblePrereq.vm.controller.state.value.awardEligibility?.eligible).toBe(false)
+      expect(ineligiblePrereq.get('[data-testid="capstone-withdrawn-panel"]').exists()).toBe(true)
+      expect(ineligiblePrereq.find('[data-testid="capstone-folio-frame"]').exists()).toBe(false)
+      expect(ineligiblePrereq.vm.controller.state.value.deliverable).toBeNull()
+      expect(ineligiblePrereq.vm.controller.state.value.awardEligibility).toBeNull()
       expect(ineligiblePrereq.vm.controller.canReissueLink.value).toBe(false)
       expect(ineligiblePrereq.vm.controller.requestReissueLink()).toBe(false)
-      expect(ineligiblePrereq.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
     })
+  })
+
+  describe('Fix Cycle 1 Option A+ regression guards (P1 #1..#2, P2 #3..#5, clipboard rejection)', () => {
+    it('keeps withdrawn capstones fail-closed when withdrawalAuthority transitions withdrawn -> null/undefined (P1 #1)', async () => {
+      const verifiedProjection = await buildVerifiedPublicProjection()
+      const wrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+        nowMs: BASE_NOW_MS,
+        initialStation: 'verify',
+      })
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('awarded_verified')
+      expect(wrapper.vm.controller.publicLinkActive.value).toBe(true)
+      expect(wrapper.vm.controller.state.value.deliverable).not.toBeNull()
+      expect(wrapper.vm.controller.state.value.publicVerifier?.credentialRef).toBe(CREDENTIAL_REF)
+
+      // 1. Live withdrawal redacts everything
+      await wrapper.setProps({ withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [SOURCE_URL_1] } })
+      await nextTick()
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(wrapper.vm.controller.state.value.backingSourceWithdrawn).toBe(true)
+      expect(wrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(wrapper.vm.controller.state.value.publicVerifier?.credentialRef).toBeNull()
+      expect(wrapper.vm.controller.publicLinkActive.value).toBe(false)
+
+      // 2. Dropping withdrawalAuthority to null MUST stay fail-closed and NEVER restore deliverable, credentialRef, or active link
+      await wrapper.setProps({ withdrawalAuthority: null })
+      await nextTick()
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(wrapper.get('[data-testid="capstone-withdrawn-panel"]').exists()).toBe(true)
+      expect(wrapper.vm.controller.state.value.backingSourceWithdrawn).toBe(true)
+      expect(wrapper.vm.controller.state.value.publicVerifier?.status).toBe('unavailable')
+      expect(wrapper.vm.controller.state.value.publicVerifier?.reason).toBe('withdrawal_authority_unavailable')
+      expect(wrapper.vm.controller.state.value.publicVerifier?.credentialRef).toBeNull()
+      expect(wrapper.vm.controller.state.value.publicVerifier?.opaqueUrl).toBeNull()
+      expect(wrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(wrapper.vm.controller.state.value.writeup).toBeNull()
+      expect(wrapper.vm.controller.state.value.bridge).toBeNull()
+      expect(wrapper.vm.controller.state.value.defense).toBeNull()
+      expect(wrapper.vm.controller.publicLinkActive.value).toBe(false)
+      expect(wrapper.vm.controller.canReissueLink.value).toBe(false)
+      expect(wrapper.text()).not.toContain('raft-wal-engine')
+      expect(wrapper.text()).not.toContain(CREDENTIAL_REF)
+      expect(wrapper.text()).not.toContain(CAPABILITY_LABEL)
+
+      // 3. Dropping withdrawalAuthority to undefined also stays fail-closed
+      await wrapper.setProps({ withdrawalAuthority: undefined })
+      await nextTick()
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(wrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(wrapper.vm.controller.publicLinkActive.value).toBe(false)
+      expect(wrapper.vm.controller.state.value.publicVerifier?.reason).toBe('withdrawal_authority_unavailable')
+
+      // 4. Fresh mount without withdrawalAuthority fails closed immediately on enabled states
+      const missingAuthWrapper = mountFolio({ withdrawalAuthority: undefined, nowMs: BASE_NOW_MS })
+      expect(missingAuthWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(missingAuthWrapper.get('[data-testid="capstone-withdrawn-panel"]').exists()).toBe(true)
+      expect(missingAuthWrapper.vm.controller.state.value.deliverable).toBeNull()
+    }, 15_000)
+
+    it('wipes all private content on live transition to owner_deleted or non-reissuable revocation and blocks private stations (P1 #2)', async () => {
+      const verifiedProjection = await buildVerifiedPublicProjection()
+      const wrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        subjectTitle: 'Confidential Storage Cohort',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        initialStation: 'apply',
+      })
+      await wrapper.get('[data-testid="capstone-station-verify"]').trigger('click')
+      expect(wrapper.vm.controller.liveAnnouncement.value).not.toBe('')
+      ;(wrapper.get('[data-testid="capstone-station-apply"]').element as HTMLButtonElement).focus()
+
+      // Live flip to owner_deleted wipes all private fields, focuses alert heading, and removes private stations
+      await wrapper.setProps({
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'unavailable',
+          verified: false,
+          reason: 'owner_deleted',
+          reissuanceRequired: true,
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      await nextTick()
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-station')).toBe('verify')
+      expect(wrapper.get('[data-testid="capstone-withdrawn-panel"]').attributes('data-redacted-reason')).toBe('owner_deleted')
+      expect(wrapper.find('[data-testid="capstone-station-switcher"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="capstone-folio-frame"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="capstone-back-button"]').exists()).toBe(false)
+      expect(wrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(wrapper.vm.controller.state.value.writeup).toBeNull()
+      expect(wrapper.vm.controller.state.value.bridge).toBeNull()
+      expect(wrapper.vm.controller.state.value.defense).toBeNull()
+      expect(wrapper.vm.controller.state.value.prerequisites).toHaveLength(0)
+      expect(wrapper.vm.controller.state.value.subjectTitle).toBe('Applied Capstones')
+      expect(wrapper.vm.controller.state.value.publicVerifier?.credentialRef).toBeNull()
+      expect(wrapper.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wrapper.vm.controller.setStation('apply')).toBe(false)
+      expect(wrapper.vm.controller.setStation('defense')).toBe(false)
+      expect(wrapper.vm.controller.setDeliverableTab('github')).toBe(false)
+      expect(wrapper.vm.controller.requestAttachDeliverable()).toBe(false)
+      expect(wrapper.text()).not.toContain('Confidential Storage Cohort')
+      expect(wrapper.text()).not.toContain('raft-wal-engine')
+      expect(wrapper.text()).not.toContain('raft-wal-tradeoffs-memo.md')
+      expect(wrapper.text()).not.toContain(CREDENTIAL_REF)
+      expect(document.activeElement?.tagName).toBe('H2')
+      expect(wrapper.get('[data-testid="capstone-withdrawn-panel"]').element.contains(document.activeElement)).toBe(true)
+
+      // Non-reissuable revocation reasons (prior_revocation_requires_reissuance, key_revoked) also redact fully even when revocationState === 'revoked'
+      const prevRevokedWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        revocationState: 'revoked',
+        previouslyRevokedOrWithdrawn: true,
+      })
+      expect(prevRevokedWrapper.get('[data-testid="capstone-withdrawn-panel"]').exists()).toBe(true)
+      expect(prevRevokedWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(prevRevokedWrapper.vm.controller.canReissueLink.value).toBe(false)
+
+      const keyRevokedWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'revoked',
+          verified: false,
+          reason: 'key_revoked',
+          reissuanceRequired: true,
+          verifiedAt: BASE_NOW_MS,
+        },
+        revocationState: 'revoked',
+      })
+      expect(keyRevokedWrapper.get('[data-testid="capstone-withdrawn-panel"]').attributes('data-redacted-reason')).toBe('key_revoked')
+      expect(keyRevokedWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(keyRevokedWrapper.vm.controller.canReissueLink.value).toBe(false)
+    }, 15_000)
+
+    it('fails closed without throwing ZodError on duplicate objective IDs, prerequisite overflow, or invalid aggregate inputs (P2 #3)', async () => {
+      const verifiedProjection = await buildVerifiedPublicProjection()
+
+      // 1. Duplicate objective ID introduced on live awarded_verified state wipes active link without throwing
+      const dupWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        initialStation: 'verify',
+      })
+      expect(dupWrapper.vm.controller.publicLinkActive.value).toBe(true)
+      const [firstPrereq] = buildPrerequisites()
+      await expect(dupWrapper.setProps({ prerequisites: [firstPrereq!, { ...firstPrereq! }] })).resolves.toBeUndefined()
+      await nextTick()
+      expect(dupWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(dupWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason')).toBe('invalid_envelope')
+      expect(dupWrapper.vm.controller.publicLinkActive.value).toBe(false)
+      expect(dupWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(dupWrapper.vm.controller.state.value.publicVerifier).toBeNull()
+
+      // 2. Cardinality overflow (> 64 prerequisites) wipes active link without throwing
+      const overflowWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        initialStation: 'verify',
+      })
+      const overflowPrereqs: CapstonePrerequisiteItemInput[] = Array.from({ length: 65 }, (_, i) => ({
+        objectiveId: `obj-prereq-${i + 1}`,
+        rung: 'retained',
+        liveReadiness: true,
+        evidenceAvailability: 'available',
+        label: `Retained prerequisite objective ${i + 1}`,
+      }))
+      await expect(overflowWrapper.setProps({ prerequisites: overflowPrereqs })).resolves.toBeUndefined()
+      await nextTick()
+      expect(overflowWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(overflowWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason')).toBe('invalid_envelope')
+      expect(overflowWrapper.vm.controller.publicLinkActive.value).toBe(false)
+
+      // 3. Invalid aggregate inputs (short < 3 char milestoneTitle / capabilityLabel, non-array prereqs, invalid heldOutTexts) fail closed without throwing
+      const shortLabelWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+      })
+      await expect(shortLabelWrapper.setProps({ milestoneTitle: 'AB' })).resolves.toBeUndefined()
+      expect(shortLabelWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason')).toBe('invalid_envelope')
+      expect(shortLabelWrapper.vm.controller.publicLinkActive.value).toBe(false)
+
+      const badShapeCtrl = useLearnM5Capstones({
+        enabled: true,
+        checkingAccess: false,
+        deliverable: buildDeliverable(),
+        prerequisites: 'not-an-array' as unknown as readonly CapstonePrerequisiteItemInput[],
+        withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+        nowMs: BASE_NOW_MS,
+      })
+      expect(badShapeCtrl.lifecycle.value).toBe('unavailable')
+      expect(badShapeCtrl.state.value.unavailableReason).toBe('invalid_envelope')
+
+      const badHeldOutCtrl = useLearnM5Capstones({
+        enabled: true,
+        checkingAccess: false,
+        deliverable: buildDeliverable(),
+        heldOutTexts: [123 as unknown as string],
+        withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+        nowMs: BASE_NOW_MS,
+      })
+      expect(badHeldOutCtrl.lifecycle.value).toBe('unavailable')
+      expect(badHeldOutCtrl.state.value.unavailableReason).toBe('invalid_envelope')
+    }, 15_000)
+
+    it('fails closed when nowMs is omitted or non-finite and rejects expired credentials without any hardcoded clock (P2 #4)', async () => {
+      const verifiedProjection = await buildVerifiedPublicProjection()
+
+      // 1. Omitted nowMs fails closed immediately (never uses 1765800000000 fallback)
+      const omittedClockWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        nowMs: undefined,
+      })
+      expect(omittedClockWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(omittedClockWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason')).toBe('invalid_envelope')
+      expect(omittedClockWrapper.vm.controller.publicLinkActive.value).toBe(false)
+      expect(omittedClockWrapper.vm.controller.state.value.publicVerifier).toBeNull()
+
+      // 2. Non-finite / invalid nowMs values fail closed
+      for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 1.5]) {
+        const badClockWrapper = mountFolio({
+          lifecycleState: 'capstone_awarded',
+          sealedDefense: buildSealedDefense(),
+          publicVerification: verifiedProjection,
+          linkConsentEnabled: true,
+          nowMs: badNow,
+        })
+        expect(badClockWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason'), String(badNow)).toBe('invalid_envelope')
+        expect(badClockWrapper.vm.controller.publicLinkActive.value).toBe(false)
+        badClockWrapper.unmount()
+      }
+
+      // 3. Advancing authoritative nowMs past credential expiry immediately rejects credential fail-closed
+      const expiryWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        nowMs: BASE_NOW_MS,
+        initialStation: 'verify',
+      })
+      expect(expiryWrapper.vm.controller.publicLinkActive.value).toBe(true)
+      const prevEpoch = expiryWrapper.vm.controller.controllerEpoch.value
+
+      await expiryWrapper.setProps({ nowMs: BASE_NOW_MS + 365 * 86_400_000 })
+      await nextTick()
+      expect(expiryWrapper.vm.controller.controllerEpoch.value).toBeGreaterThan(prevEpoch)
+      expect(expiryWrapper.vm.controller.publicLinkActive.value).toBe(false)
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.status).toBe('expired')
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.verified).toBe(false)
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.reason).toBe('credential_expired')
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.reissuanceRequired).toBe(true)
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.opaqueUrl).toBeNull()
+      expect(expiryWrapper.vm.controller.state.value.publicVerifier?.capabilityLabel).toBeNull()
+      expect(expiryWrapper.find('[data-testid="capstone-opaque-url"]').exists()).toBe(false)
+
+      // Dropping nowMs to undefined on live awarded state wipes active verification immediately
+      await expiryWrapper.setProps({ nowMs: undefined })
+      await nextTick()
+      expect(expiryWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(expiryWrapper.vm.controller.state.value.deliverable).toBeNull()
+    }, 15_000)
+
+    it('distinguishes passed and failed defense_scored states truthfully and forbids restarting sealed defense (P2 #5)', async () => {
+      // 1. Authoritative defense_pending allows begin CTA
+      const pendingWrapper = mountFolio({ lifecycleState: 'defense_pending' })
+      expect(pendingWrapper.vm.controller.canBeginSealedDefense.value).toBe(true)
+      expect(pendingWrapper.vm.controller.isDefensePassed.value).toBe(false)
+
+      // 2. Passed defense_scored (awaiting Phase E Retained prerequisite / award) -> isDefensePassed true, CANNOT restart defense
+      const passedScoredWrapper = mountFolio({
+        lifecycleState: 'defense_scored',
+        sealedDefense: buildSealedDefense({ passed: true, scorePercent: 92 }),
+        prerequisites: buildPrerequisites([{ rung: 'independent' }]),
+      })
+      expect(passedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('defense_scored')
+      expect(passedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-station')).toBe('defense')
+      expect(passedScoredWrapper.vm.controller.isDefensePassed.value).toBe(true)
+      expect(passedScoredWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
+      expect(passedScoredWrapper.vm.controller.requestBeginSealedDefense()).toBe(false)
+      expect(passedScoredWrapper.vm.controller.requestEnterDefenseHandoff()).toBe(false)
+      expect(passedScoredWrapper.get('[data-testid="capstone-defense-passed"]').text()).toContain('Unassisted defense passed')
+      expect(passedScoredWrapper.find('[data-testid="capstone-defense-handoff"]').exists()).toBe(false)
+      expect(passedScoredWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
+      await passedScoredWrapper.get('[data-testid="capstone-dock-primary"]').trigger('click')
+      expect(passedScoredWrapper.emitted('begin-sealed-defense')).toBeUndefined()
+      expect(passedScoredWrapper.emitted('enter-defense-handoff')).toBeUndefined()
+      expect(passedScoredWrapper.text()).not.toContain('92')
+      expect(passedScoredWrapper.text()).not.toContain(RUBRIC_SHA256)
+
+      // 3. Failed defense_scored -> isDefensePassed false, renders recorded not-passed verdict without #20 score/rubric leaks, CANNOT restart
+      const failedScoredWrapper = mountFolio({
+        lifecycleState: 'defense_scored',
+        sealedDefense: buildSealedDefense({ passed: false, scorePercent: 62, allEssentialCriteriaMet: false }),
+      })
+      expect(failedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('defense_scored')
+      expect(failedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-station')).toBe('defense')
+      expect(failedScoredWrapper.vm.controller.isDefensePassed.value).toBe(false)
+      expect(failedScoredWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
+      expect(failedScoredWrapper.vm.controller.requestBeginSealedDefense()).toBe(false)
+      expect(failedScoredWrapper.vm.controller.requestEnterDefenseHandoff()).toBe(false)
+      expect(failedScoredWrapper.get('[data-testid="capstone-defense-failed"]').text()).toContain('Not passed (retake ineligible)')
+      expect(failedScoredWrapper.find('[data-testid="capstone-defense-passed"]').exists()).toBe(false)
+      expect(failedScoredWrapper.find('[data-testid="capstone-defense-handoff"]').exists()).toBe(false)
+      expect(failedScoredWrapper.get('[data-stage-id="scored"]').attributes('data-stage-status')).toBe('error')
+      expect(failedScoredWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
+      await failedScoredWrapper.get('[data-testid="capstone-dock-primary"]').trigger('click')
+      expect(failedScoredWrapper.emitted('begin-sealed-defense')).toBeUndefined()
+      expect(failedScoredWrapper.text()).not.toContain('62')
+      expect(failedScoredWrapper.text()).not.toContain(RUBRIC_SHA256)
+
+      // 4. Non-authoritative verdict claiming passed: true still reports isDefensePassed === false and blocks restart
+      const nonAuthScoredWrapper = mountFolio({
+        lifecycleState: 'defense_scored',
+        sealedDefense: buildSealedDefense({ passed: true, authoritative: false }),
+      })
+      expect(nonAuthScoredWrapper.vm.controller.isDefensePassed.value).toBe(false)
+      expect(nonAuthScoredWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
+      expect(nonAuthScoredWrapper.get('[data-testid="capstone-defense-failed"]').exists()).toBe(true)
+    })
+
+    it('keeps copiedLink false and skips onCopyLink when clipboard write rejects or is unavailable', async () => {
+      const verifiedProjection = await buildVerifiedPublicProjection()
+      const rejectingWrite = vi.fn().mockRejectedValue(new Error('Clipboard permission denied'))
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: rejectingWrite }, configurable: true })
+
+      const wrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: verifiedProjection,
+        linkConsentEnabled: true,
+        initialStation: 'verify',
+      })
+
+      expect(await wrapper.vm.controller.copyOpaqueLink()).toBe(false)
+      await nextTick()
+      expect(rejectingWrite).toHaveBeenCalledWith(`${COMPETENCE_LINK_ISSUER}/v/${CREDENTIAL_REF}`)
+      expect(wrapper.vm.controller.copiedLink.value).toBe(false)
+      expect(wrapper.emitted('copy-link')).toBeUndefined()
+      expect(wrapper.find('[data-testid="capstone-copied-status"]').exists()).toBe(false)
+      expect(wrapper.vm.controller.liveAnnouncement.value).toContain('Copy the opaque verification URL directly')
+      expect(wrapper.vm.controller.publicLinkActive.value).toBe(true)
+
+      // Missing clipboard API also fails gracefully without setting copiedLink or emitting copy-link
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+      expect(await wrapper.vm.controller.copyOpaqueLink()).toBe(false)
+      expect(wrapper.vm.controller.copiedLink.value).toBe(false)
+      expect(wrapper.emitted('copy-link')).toBeUndefined()
+      expect(wrapper.vm.controller.liveAnnouncement.value).toContain('Clipboard copy unavailable')
+
+      // Stale clipboard rejection after epoch change (e.g., withdrawal) does not clobber wiped liveAnnouncement
+      let rejectClip!: (err: Error) => void
+      const pendingReject = new Promise<void>((_, reject) => { rejectClip = reject })
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => pendingReject }, configurable: true })
+      const staleTask = wrapper.vm.controller.copyOpaqueLink()
+      await wrapper.setProps({ withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [SOURCE_URL_1] } })
+      rejectClip(new Error('Late rejection'))
+      expect(await staleTask).toBe(false)
+      expect(wrapper.vm.controller.liveAnnouncement.value).toBe('')
+      expect(wrapper.vm.controller.copiedLink.value).toBe(false)
+    }, 15_000)
   })
 })

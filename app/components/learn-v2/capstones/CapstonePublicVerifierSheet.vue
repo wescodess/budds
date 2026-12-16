@@ -1,20 +1,10 @@
 <script setup lang="ts">
 import { Check, EyeOff, ShieldAlert, ShieldCheck } from '@lucide/vue'
-import {
-  CAPSTONE_VERIFIER_EXPOSED_FIELDS,
-  CAPSTONE_VERIFIER_WITHHELD_FIELDS,
-  formatCapstoneUtcDate,
-  type CapstonePublicVerifierProjection,
-} from '~/composables/useLearnM5Capstones'
+import { CAPSTONE_VERIFIER_EXPOSED_FIELDS, CAPSTONE_VERIFIER_WITHHELD_FIELDS, formatCapstoneUtcDate, type CapstonePublicVerifierProjection } from '~/composables/useLearnM5Capstones'
 
 // Strictly required boolean props only (G-08: zero optional booleans).
 defineProps<{
-  isRevoked: boolean
-  publicLinkActive: boolean
-  tokenShort: string
-  waitingReason: string
-  capabilityLabel: string
-  verifier: CapstonePublicVerifierProjection | null
+  isRevoked: boolean; publicLinkActive: boolean; tokenShort: string; waitingReason: string; capabilityLabel: string; verifier: CapstonePublicVerifierProjection | null
 }>()
 </script>
 
@@ -31,9 +21,7 @@ defineProps<{
         <ShieldAlert class="mt-0.5 size-[18px] shrink-0 text-destructive" aria-hidden="true" />
         <div class="flex min-w-0 flex-1 flex-col gap-1">
           <span class="text-sm font-medium text-foreground">Verification record unavailable (revoked or withdrawn)</span>
-          <span class="text-sm leading-relaxed text-foreground break-words">
-            This competence link has been revoked by the owner or suspended due to a backing source rights withdrawal. Budds fails closed and serves no capability claim, repository metadata, or source excerpt.
-          </span>
+          <span class="text-sm leading-relaxed text-foreground break-words">This competence link has been revoked by the owner or suspended due to a backing source rights withdrawal. Budds fails closed and serves no capability claim, repository metadata, or source excerpt.</span>
         </div>
       </div>
       <dl class="flex flex-col divide-y divide-border">
