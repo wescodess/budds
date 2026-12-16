@@ -401,6 +401,7 @@ const NON_MULTIPLIER_FOLD_WORDS = new Set([
 ])
 
 const MULTIPLIER_WORD_TO_NUMBER: Readonly<Record<string, string>> = {
+  zero: '0',
   one: '1',
   two: '2',
   three: '3',
@@ -413,6 +414,7 @@ const MULTIPLIER_WORD_TO_NUMBER: Readonly<Record<string, string>> = {
   ten: '10',
   eleven: '11',
   twelve: '12',
+  dozen: '12',
   thirteen: '13',
   fourteen: '14',
   fifteen: '15',
@@ -432,6 +434,7 @@ const MULTIPLIER_WORD_TO_NUMBER: Readonly<Record<string, string>> = {
   thousand: '1000',
   million: '1000000',
   billion: '1000000000',
+  trillion: '1000000000000',
 }
 
 const QUANTIFIER_TIMES_WORDS = new Set([
@@ -1111,6 +1114,12 @@ const NUMERIC_MULTIPLIER_SUFFIX_RE = /(?<![\p{L}\d])(\d+(?:\.\d+)?)[x×](?![\p{L
 const NUMERIC_MULTIPLIER_PREFIX_RE = /(?<![\p{L}\d])×(\d+(?:\.\d+)?)(?![\p{L}\d])/gu
 const TIMES_MULTIPLIER_RE = /\b(\d+(?:\.\d+)?|[a-z]+)[\s-]+times\b/giu
 const ORDER_OF_MAGNITUDE_RE = /\b(?:(\d+(?:\.\d+)?|[a-z]+)[\s-]+)?orders?\s+of\s+magnitude\b/giu
+const COUNT_TERM = String.raw`(?:${Object.keys(MULTIPLIER_WORD_TO_NUMBER).join('|')}|half|thirds?|quarters?|\d+(?:\.\d+)?)`
+const COUNT_JOIN = String.raw`[\s-]+(?:(?:and(?:[\s-]+a)?|point)[\s-]+)?`
+const COMPOUND_MULTIPLIER_RE = new RegExp(
+  String.raw`\b(${COUNT_TERM}(?:${COUNT_JOIN}${COUNT_TERM})+)(?:[\s-]*fold|[\s-]+(times|orders?\s+of\s+magnitude))\b`,
+  'giu',
+)
 
 export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: readonly string[]): Set<string> {
   const concepts = new Set<string>()
@@ -1118,7 +1127,14 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
     .normalize('NFKC')
     .replace(INVISIBLE_FORMAT_RE, '')
     .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/gu, '-')
-  const tokens = preTokenized ?? tokenizeNormalized(normalized)
+  // Consume the entire phrase before matching single terms. "Two hundred times"
+  // must support neither "three hundred times" nor a separate "hundred times".
+  const remaining = normalized.replace(COMPOUND_MULTIPLIER_RE, (_, count: string, unit?: string) => {
+    const kind = unit?.toLowerCase().startsWith('order') ? 'order' : 'mult'
+    concepts.add(`${kind}:compound:${count.toLowerCase().replace(/[\s-]+/gu, ' ')}`)
+    return ' '
+  })
+  const tokens = remaining === normalized && preTokenized ? preTokenized : tokenizeNormalized(remaining)
 
   for (const tok of tokens) {
     const concept = MAGNITUDE_SPECIFIC_CONCEPTS[tok]
@@ -1129,7 +1145,7 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
 
   PRODUCTIVE_FOLD_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = PRODUCTIVE_FOLD_RE.exec(normalized)) !== null) {
+  while ((match = PRODUCTIVE_FOLD_RE.exec(remaining)) !== null) {
     const compact = match[0]!.toLowerCase().replace(/-/gu, '')
     if (NON_MULTIPLIER_FOLD_WORDS.has(compact)) continue
     const prefix = match[1]!.toLowerCase()
@@ -1145,17 +1161,17 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   }
 
   NUMERIC_MULTIPLIER_SUFFIX_RE.lastIndex = 0
-  while ((match = NUMERIC_MULTIPLIER_SUFFIX_RE.exec(normalized)) !== null) {
+  while ((match = NUMERIC_MULTIPLIER_SUFFIX_RE.exec(remaining)) !== null) {
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   NUMERIC_MULTIPLIER_PREFIX_RE.lastIndex = 0
-  while ((match = NUMERIC_MULTIPLIER_PREFIX_RE.exec(normalized)) !== null) {
+  while ((match = NUMERIC_MULTIPLIER_PREFIX_RE.exec(remaining)) !== null) {
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   TIMES_MULTIPLIER_RE.lastIndex = 0
-  while ((match = TIMES_MULTIPLIER_RE.exec(normalized)) !== null) {
+  while ((match = TIMES_MULTIPLIER_RE.exec(remaining)) !== null) {
     const rawCount = match[1]!.toLowerCase()
     if (/^\d+(?:\.\d+)?$/u.test(rawCount)) {
       concepts.add(`mult:${normalizeNumericCore(rawCount)}`)
@@ -1169,7 +1185,7 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   }
 
   ORDER_OF_MAGNITUDE_RE.lastIndex = 0
-  while ((match = ORDER_OF_MAGNITUDE_RE.exec(normalized)) !== null) {
+  while ((match = ORDER_OF_MAGNITUDE_RE.exec(remaining)) !== null) {
     concepts.add('order_of_magnitude')
     const rawCount = match[1]?.toLowerCase()
     if (rawCount) {

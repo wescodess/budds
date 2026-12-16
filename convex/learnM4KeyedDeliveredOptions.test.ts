@@ -2909,6 +2909,27 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       replacementAcceptedText: 'Warming increases collision frequency fivefold inside the active thermal range.',
     })).toMatchObject({ status: 'quarantined' })
 
+    // The word next to "times" or "fold" alone does not identify the magnitude.
+    for (const [suffix, source, changed] of [
+      ['hundreds', 'two hundred times', 'three hundred times'],
+      ['compound-fold', 'twenty-five-fold', 'thirty-five-fold'],
+      ['hundredfold', 'two hundredfold', 'three hundredfold'],
+      ['conjunction', 'two hundred and five times', 'three hundred and five times'],
+      ['fraction', 'two and a half times', 'three and a half times'],
+      ['decimal', 'two point five times', 'four point five times'],
+    ] as const) {
+      const claim = (amount: string) => `The amplifier increases signal amplitude ${amount} under normal operating conditions.`
+      const sources = baseSources.map((src, idx) => idx === 1 ? { ...src, excerpt: claim(source) } : src)
+      const validate = (variant: string, amount: string) => runRegisteredValidationWithAcceptedOptionRewrite({
+        suffix: `mult-${suffix}-${variant}`,
+        sources,
+        matchOriginalSubstring: 'signal amplitude',
+        replacementAcceptedText: claim(amount),
+      })
+      expect(await validate('same', source), source).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+      expect(await validate('changed', changed), changed).toMatchObject({ status: 'quarantined' })
+    }
+
     // 4. Exhaustive unit-level matrix on verifyKeyedSourceKey & runKeyedMeasurementHarness
     const buildStandaloneFixture = async (excerptText: string, idSuffix: string) => {
       const contentHash = await measurementDigest(excerptText)
