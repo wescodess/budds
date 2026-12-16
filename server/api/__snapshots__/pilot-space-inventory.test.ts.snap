@@ -560,6 +560,13 @@ learnM4MultimodalStudio
   upsertConceptLabCacheEntry [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
   upsertMultimodalArtifact [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, objectiveId -> learnObjectives
 
+learnM4PhaseFPlanner
+  assignMilestoneSequencing [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, measurementObjectiveId -> learnObjectives, milestoneId -> learnMilestones, milestoneRevisionId -> identifier or key, parentMilestoneRevisionId -> identifier or key, preregistrationId -> identifier or key
+  evaluateOrAdvanceNextMoveDecision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, learningVoidId -> learningVoids, liveTeachingEpochId -> identifier or key, originalActivityPinId -> identifier or key, originalSubmissionPinId -> identifier or key
+  freezeNextMoveDecision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, replacesDecisionKey -> identifier or key, teachingEpochBinding.epochId -> identifier or key
+  getPhaseFPlannerState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  recordDeliveredExposure [shared guard]: assignmentKey -> identifier or key, blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, exposureKey -> identifier or key, learningVoidId -> learningVoids
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
@@ -1620,6 +1627,18 @@ learnM4MaintenanceDrillStates [owner]
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives
 learnM4MultimodalArtifacts [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+learnM4PhaseFDeliveredExposures [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+learnM4PhaseFMilestoneAssignments [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
+  measurementObjectiveId -> learnObjectives
+  milestoneId -> learnMilestones
+learnM4PhaseFNextMoveDecisions [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives

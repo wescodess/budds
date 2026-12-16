@@ -85,6 +85,20 @@ export const M4_MULTIMODAL_EXPORT_FLAGS = {
   keyof Doc<'users'>
 >
 
+export const LEARN_M4_PHASE_F_STORAGE_VERSION = 'learn-v2.m4-phase-f-storage.v1' as const
+export const LEARN_M4_PHASE_F_OWNER_COLLECTIONS = Object.freeze([
+  'learnM4PhaseFDeliveredExposures',
+  'learnM4PhaseFMilestoneAssignments',
+  'learnM4PhaseFNextMoveDecisions',
+] as const)
+export type LearnM4PhaseFOwnerCollection = typeof LEARN_M4_PHASE_F_OWNER_COLLECTIONS[number]
+export const M4_PHASE_F_EXPORT_FLAGS = {
+  learnM4PhaseFNextMoveDecisions: 'hasLearnM4PhaseFRecords',
+  learnM4PhaseFMilestoneAssignments: 'hasLearnM4PhaseFRecords',
+  learnM4PhaseFDeliveredExposures: 'hasLearnM4PhaseFRecords',
+} as const satisfies Record<LearnM4PhaseFOwnerCollection, keyof Doc<'users'>>
+export const isLearnM4PhaseFCollection = (table: string): table is LearnM4PhaseFOwnerCollection => Object.hasOwn(M4_PHASE_F_EXPORT_FLAGS, table)
+
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   const field = PILOT_EXPORT_FLAGS[collection]
@@ -271,6 +285,9 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnM4MultimodalArtifacts: 'metadata',
   learnM4MaintenanceDrillStates: 'metadata',
   learnM4ConceptLabCache: 'metadata',
+  learnM4PhaseFNextMoveDecisions: 'metadata',
+  learnM4PhaseFMilestoneAssignments: 'metadata',
+  learnM4PhaseFDeliveredExposures: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY

@@ -2,7 +2,7 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { M2_DAILY_LOOP_EXPORT_FLAGS, M4_MULTIMODAL_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { LEARN_M4_PHASE_F_STORAGE_VERSION, M2_DAILY_LOOP_EXPORT_FLAGS, M4_MULTIMODAL_EXPORT_FLAGS, M4_PHASE_F_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../../../shared/learn-m2-capabilities'
 import { LEARN_M4_MULTIMODAL_STORAGE_VERSION } from '../../../shared/learn-m4-multimodal-capabilities'
 import { LEARN_PHASE_E_STORAGE_VERSION } from '../../../shared/learn-phase-e-capabilities'
@@ -331,6 +331,7 @@ export default definePilotRoute(async (event) => {
           || Object.hasOwn(PHASE_G_FOLDERLESS_EXPORT_FLAGS, collection)
         const m2DailyLoopCollection = Object.hasOwn(M2_DAILY_LOOP_EXPORT_FLAGS, collection)
         const m4MultimodalCollection = Object.hasOwn(M4_MULTIMODAL_EXPORT_FLAGS, collection)
+        const m4PhaseFCollection = Object.hasOwn(M4_PHASE_F_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
         if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
@@ -339,7 +340,8 @@ export default definePilotRoute(async (event) => {
         if (phaseGCollection && !metadata.phaseGCollections?.some(table => table === collection)) continue
         if (m2DailyLoopCollection && !metadata.m2DailyLoopCollections?.some(table => table === collection)) continue
         if (m4MultimodalCollection && !metadata.m4MultimodalCollections?.some(table => table === collection)) continue
-        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection || phaseGCollection || m2DailyLoopCollection || m4MultimodalCollection
+        if (m4PhaseFCollection && !metadata.m4PhaseFCollections?.some(table => table === collection)) continue
+        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection || phaseGCollection || m2DailyLoopCollection || m4MultimodalCollection || m4PhaseFCollection
         const count = await addJsonStream(`${collection}.json`, readCollection(collection), conditionalCollection)
         if (!conditionalCollection || count > 0) counts[collection] = count
       }
@@ -434,6 +436,17 @@ export default definePilotRoute(async (event) => {
                   .filter(table => Object.hasOwn(counts, table))
                   .map(table => ({ collection: table, projection: 'redacted_metadata' })),
                 omitted: ['raw_payloads', 'transcripts', 'withdrawn_sources', 'rubric_snapshots', 'answer_keys'],
+              },
+            }
+          : {}),
+        ...(Object.keys(M4_PHASE_F_EXPORT_FLAGS).some(table => Object.hasOwn(counts, table))
+          ? {
+              m4PhaseFStorage: {
+                version: LEARN_M4_PHASE_F_STORAGE_VERSION,
+                policies: (Object.keys(M4_PHASE_F_EXPORT_FLAGS) as Array<keyof typeof M4_PHASE_F_EXPORT_FLAGS>)
+                  .filter(table => Object.hasOwn(counts, table))
+                  .map(table => ({ collection: table, projection: 'redacted_metadata' })),
+                omitted: ['snapshot_payloads', 'decision_payloads', 'assignment_payloads', 'exposure_payloads', 'withdrawn_sources', 'rubric_snapshots', 'answer_keys'],
               },
             }
           : {}),
