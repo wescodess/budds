@@ -880,7 +880,7 @@ describe('Pillar 2 — Real Web Crypto Ed25519 Signing, budds.competence.v1 Enve
     }))
     expect(verifiedCryptoKey.verified).toBe(true)
 
-    // 4. Retired-but-unrevoked historical key with valid signature -> verified!
+    // 4. Retired-but-unrevoked historical key: valid ONLY when issued on or before retiredAtMs!
     expect(evaluateCompetenceKeyStatus(makeKeyEntry(kp, {
       status: 'retired',
       retiredAtMs: BASE_TS - 1_000,
@@ -889,14 +889,35 @@ describe('Pillar 2 — Real Web Crypto Ed25519 Signing, budds.competence.v1 Enve
       canVerify: true,
       reason: 'retired_verify_only_key',
     })
-    const verifiedRetired = await verifyCompetenceCertificate(envelope, makeLiveAuthority(kp, {
-      keyRegistry: [makeKeyEntry(kp, { status: 'retired', retiredAtMs: BASE_TS - 1_000 })],
+    const verifiedRetiredAtBoundary = await verifyCompetenceCertificate(envelope, makeLiveAuthority(kp, {
+      keyRegistry: [makeKeyEntry(kp, { status: 'retired', retiredAtMs: envelope.claim.issuedAt })],
     }))
-    expect(verifiedRetired.verified).toBe(true)
-    expect(verifiedRetired.status).toBe('verified')
-    expect(verifiedRetired.reason).toBe('verified')
+    expect(verifiedRetiredAtBoundary.verified).toBe(true)
+    expect(verifiedRetiredAtBoundary.status).toBe('verified')
+    expect(verifiedRetiredAtBoundary.reason).toBe('verified')
 
-    // Key registry schema rejects revoked without revokedAtMs, active with revokedAtMs, missing public key material, and private JWK `d`
+    const rejectedPostRetirement = await verifyCompetenceCertificate(envelope, makeLiveAuthority(kp, {
+      keyRegistry: [makeKeyEntry(kp, { status: 'retired', retiredAtMs: envelope.claim.issuedAt - 1 })],
+    }))
+    expect(rejectedPostRetirement).toMatchObject({
+      verified: false,
+      status: 'invalid',
+      reason: 'key_retired_for_issuance',
+      reissuanceRequired: true,
+    })
+
+    const rejectedPreActivation = await verifyCompetenceCertificate(envelope, makeLiveAuthority(kp, {
+      keyRegistry: [makeKeyEntry(kp, { status: 'active', activatedAtMs: envelope.claim.issuedAt + 1 })],
+    }))
+    expect(rejectedPreActivation).toMatchObject({
+      verified: false,
+      status: 'invalid',
+      reason: 'invalid_claim',
+      reissuanceRequired: true,
+    })
+
+    // Key registry schema rejects retired without retiredAtMs, revoked without revokedAtMs, active with revokedAtMs, missing public key material, and private JWK `d`
+    expect(() => competenceSigningKeyRegistryEntrySchema.parse(makeKeyEntry(kp, { status: 'retired' }))).toThrow()
     expect(() => competenceSigningKeyRegistryEntrySchema.parse(makeKeyEntry(kp, { status: 'revoked' }))).toThrow()
     expect(() => competenceSigningKeyRegistryEntrySchema.parse(makeKeyEntry(kp, { status: 'active', revokedAtMs: BASE_TS }))).toThrow()
     expect(() => competenceSigningKeyRegistryEntrySchema.parse({ keyId: SAMPLE_KEY_ID, algorithm: 'Ed25519', status: 'active' })).toThrow()
@@ -1058,12 +1079,14 @@ describe('Pillar 2 — Real Web Crypto Ed25519 Signing, budds.competence.v1 Enve
     }))
     expect(mismatchedMilestone).toMatchObject({ verified: false, status: 'invalid', reason: 'policy_violation', reissuanceRequired: true })
 
-    // Defense-in-depth: even validly Ed25519-signed adversarial envelopes with emails/IPs/URLs/#20 in labels fail closed
+    // Defense-in-depth: even validly Ed25519-signed envelopes with emails/IPs/URLs/domain-paths/#20 in labels fail closed
     const adversarialLabels = [
       { capabilityLabel: 'Reach alice@example.com for proof', milestoneTitle: APPROVED_LABELS.milestoneTitle },
       { capabilityLabel: APPROVED_LABELS.capabilityLabel, milestoneTitle: 'Visit https://attacker.example/profile' },
       { capabilityLabel: 'Mail mailto:learner@example.com', milestoneTitle: APPROVED_LABELS.milestoneTitle },
       { capabilityLabel: 'Server 192.168.1.10 benchmark', milestoneTitle: APPROVED_LABELS.milestoneTitle },
+      { capabilityLabel: 'Reach host 192.168.1.5.', milestoneTitle: APPROVED_LABELS.milestoneTitle },
+      { capabilityLabel: APPROVED_LABELS.capabilityLabel, milestoneTitle: 'Portfolio at example.design/portfolio' },
       { capabilityLabel: APPROVED_LABELS.capabilityLabel, milestoneTitle: 'Node 2001:db8::1 benchmark' },
       { capabilityLabel: 'Hidden grading rubric details', milestoneTitle: APPROVED_LABELS.milestoneTitle },
     ]
@@ -1076,6 +1099,19 @@ describe('Pillar 2 — Real Web Crypto Ed25519 Signing, budds.competence.v1 Enve
       const res = await verifyCompetenceCertificate(crafted, makeLiveAuthority(kp, { approvedLabels: labels }))
       expect(res).toMatchObject({ verified: false, status: 'invalid', reason: 'policy_violation', reissuanceRequired: true })
     }
+
+    // Legitimate engineering labels with slashes/versions remain accepted
+    const legitimateEngineeringLabels: ApprovedCompetenceLabels = {
+      capabilityLabel: 'HTTP/2 & TLS 1.3 TCP/IP Stack',
+      milestoneTitle: 'Release v2.1.0 Systems Milestone',
+    }
+    const legitEnvelope = await signCompetenceCertificate(
+      makeCompetenceClaim(legitimateEngineeringLabels),
+      { keyId: SAMPLE_KEY_ID, privateKey: kp.privateKey },
+    )
+    expect((await verifyCompetenceCertificate(legitEnvelope, makeLiveAuthority(kp, {
+      approvedLabels: legitimateEngineeringLabels,
+    }))).verified).toBe(true)
 
     // Single-symbol held-out prompt caught during verification
     const singleSymbolLabels: ApprovedCompetenceLabels = {

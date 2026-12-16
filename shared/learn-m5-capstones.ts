@@ -121,8 +121,8 @@ const URL_SCHEME_RE = /\b(?:https?|mailto|ftp|file|data|javascript|tel)\s*:/iu
 const PROTOCOL_RELATIVE_URL_RE = /(?:^|[\s([{"'])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/iu
 const WWW_URL_RE = /\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/iu
 const KNOWN_TLD_DOMAIN_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|edu|gov|mil|int|io|dev|app|ai|co|me|gg|tv|cc|ly|to|sh|so|uk|de|fr|jp|ca|au|us|eu|in|cn|br|nl|se|ch|es|it|pl|ru|kr|info|biz|xyz|tech|cloud|site|online|store|blog|news|page|link|wiki|codes|systems|local|internal|localhost)(?:\/[^\s]*|\b)/iu
-const DEEP_DOMAIN_PATH_RE = /\b(?:[a-z0-9-]+\.){2,}[a-z]{2,24}\/\S*/iu
-const IPV4_ADDRESS_RE = /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])/u
+const DEEP_DOMAIN_PATH_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?\/\S*/iu
+const IPV4_ADDRESS_RE = /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\.[0-9])(?![0-9])/u
 const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u
 const HEX_GROUP_RE = /^[0-9a-f]{1,4}$/iu
 
@@ -1004,6 +1004,9 @@ export const competenceSigningKeyRegistryEntrySchema = z.object({
   if (entry.revokedAtMs !== undefined && entry.activatedAtMs !== undefined && entry.revokedAtMs < entry.activatedAtMs) {
     addIssue(ctx, ['revokedAtMs'], 'revokedAtMs must be >= activatedAtMs')
   }
+  if (entry.status === 'retired' && entry.retiredAtMs === undefined) {
+    addIssue(ctx, ['retiredAtMs'], 'retired key requires retiredAtMs')
+  }
   if (entry.status === 'revoked' && entry.revokedAtMs === undefined) {
     addIssue(ctx, ['revokedAtMs'], 'revoked key requires revokedAtMs')
   }
@@ -1166,7 +1169,7 @@ export type CompetenceLiveAuthority = z.infer<typeof competenceLiveAuthoritySche
 export type CompetenceVerificationReason =
   | 'verified' | 'malformed_envelope' | 'revoked' | 'prior_revocation_requires_reissuance'
   | 'owner_deleted' | 'withdrawal_authority_unavailable' | 'backing_source_withdrawn'
-  | 'key_unknown' | 'key_revoked' | 'invalid_signature' | 'policy_violation' | 'invalid_claim'
+  | 'key_unknown' | 'key_revoked' | 'key_retired_for_issuance' | 'invalid_signature' | 'policy_violation' | 'invalid_claim'
   | 'credential_expired' | 'credential_not_yet_valid' | 'phase_e_ladder_not_ready'
   | 'missing_backing_sources'
 
@@ -1256,11 +1259,20 @@ export async function verifyCompetenceCertificate(
     return failClosed(claim.credentialRef, 'revoked', 'backing_source_withdrawn', true)
   }
 
-  // 4. Key registry lookup (`retired` keys still verify historical certificates; `revoked` fails closed)
+  // 4. Key registry lookup (`retired` keys verify only certificates issued on/before retirement; `revoked` fails closed)
   const keyEntry = authority.keyRegistry.find(entry => entry.keyId === envelope.keyId)
   if (!keyEntry) return failClosed(claim.credentialRef, 'invalid', 'key_unknown', true)
   const keyEval = evaluateCompetenceKeyStatus(keyEntry)
   if (!keyEval.canVerify) return failClosed(claim.credentialRef, 'revoked', 'key_revoked', true)
+  if (
+    keyEntry.status === 'retired'
+    && (keyEntry.retiredAtMs === undefined || claim.issuedAt > keyEntry.retiredAtMs)
+  ) {
+    return failClosed(claim.credentialRef, 'invalid', 'key_retired_for_issuance', true)
+  }
+  if (keyEntry.activatedAtMs !== undefined && claim.issuedAt < keyEntry.activatedAtMs) {
+    return failClosed(claim.credentialRef, 'invalid', 'invalid_claim', true)
+  }
 
   // 5. Real cryptographic Ed25519 signature + canonical payloadSha256 verification
   const canonicalPayload = serializeCanonicalPhaseFJson(claim)
