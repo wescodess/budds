@@ -171,8 +171,9 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const enabled = Boolean(toValue(options.enabled)); const checkingAccess = Boolean(toValue(options.checkingAccess))
     const caps = resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)
     capabilities.value = caps
+    if (readRawIdentity() !== undefined) hadExplicitIdentity.value = true
     if (!enabled || !caps.openTrackSchema) {
-      clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; hadExplicitIdentity.value = false; lifecycle.value = 'disabled'
+      clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; lifecycle.value = 'disabled'
       commitEpoch(computeCreatorTrackFingerprint({ state: 'disabled', enabled, checkingAccess, mode: activeMode.value, caps })); return
     }
     const parsedId = readParsedIdentity()

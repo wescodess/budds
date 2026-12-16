@@ -1230,10 +1230,11 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     expect(emptyLiteralCtrl.canForkAndPublish.value).toBe(false)
 
     // 3. Reactive ws_a -> undefined sign-out with stale external alphaDraft MUST fail closed (disclosure_rejected, zero fallback to DEFAULT_IDENTITY)
+    const enabledRef = ref(true)
     const idRef = ref<CreatorTrackIdentity | null | undefined>(CREATOR_A)
     const draftRef = ref<CreatorTrackDraft | null>(alphaDraft)
     const signOutCtrl = useLearnM5CreatorTracks({
-      enabled: true,
+      enabled: enabledRef,
       checkingAccess: false,
       capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
       withdrawalAuthority: EMPTY_AUTH,
@@ -1250,6 +1251,16 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     expect(signOutCtrl.unavailableReason.value).toBe('disclosure_rejected')
     expect(signOutCtrl.workingDraft.value).toBeNull()
     expect(signOutCtrl.canForkAndPublish.value).toBe(false)
+
+    // Disable -> re-enable while signed out and stale external alphaDraft remains MUST STILL fail closed (never reset identity latch)
+    enabledRef.value = false
+    expect(signOutCtrl.lifecycle.value).toBe('disabled')
+    enabledRef.value = true
+    expect(signOutCtrl.lifecycle.value).toBe('unavailable')
+    expect(signOutCtrl.unavailableReason.value).toBe('disclosure_rejected')
+    expect(signOutCtrl.workingDraft.value).toBeNull()
+    expect(signOutCtrl.canForkAndPublish.value).toBe(false)
+    expect(signOutCtrl.publishWorkingDraft()).toBeNull()
 
     // Even once draft clears to null, signed-out undefined identity MUST stay non-forkable/non-publishable (no DEFAULT_IDENTITY fallback)
     draftRef.value = null
