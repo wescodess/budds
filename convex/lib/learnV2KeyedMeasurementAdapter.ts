@@ -7,12 +7,15 @@ import {
   type LearnDeliveredOption,
 } from '../../shared/learn-v2-measurement'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
+import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
 import { detectMeasurementDeliveredOptionsLeak, tokenizeNormalized } from '../../shared/learn-v2-rubric-echo-guard'
 import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { deterministicLearnScoringVerdict } from './learnV2MeasurementScoring'
 import type { SeparationDecision } from './learnV2SeparationPolicy'
 
-export const KEYED_MEASUREMENT_GENERATOR_VERSION = 'learn-v2.keyed-source-grounded.v1' as const
+export const KEYED_MEASUREMENT_GENERATOR_VERSION = 'learn-v2.keyed-source-grounded.v2' as const
+export const LEGACY_FACTUAL_GENERATOR_VERSION = 'learn-v2.keyed-source-grounded.v1' as const
+const SOURCE_MATCHING_VERSION = 'learn-v2.keyed-source-matching.v1'
 export const KEYED_MEASUREMENT_ENGINE_VERSION = 'learn-v2.keyed-deterministic-engine.v1' as const
 export const KEYED_MEASUREMENT_RESPONSE_VERSION = 'learn-v2.keyed-response.v1' as const
 export const KEYED_MEASUREMENT_NORMALIZATION_VERSION = 'learn-v2.keyed-normalization.v1' as const
@@ -83,6 +86,9 @@ export interface KeyedAdapterMemberLike {
 }
 
 export interface KeyedValidationInput {
+  readonly family?: Doc<'learnMeasurementFamilies'>
+  readonly objective?: Doc<'learnObjectives'>
+  readonly generatorVersion?: string
   readonly member: KeyedAdapterMemberLike
   readonly itemDigest: string
   readonly scoringDigest: string
@@ -1125,9 +1131,20 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   return collectMagnitudeEvidence(text, preTokenized).concepts
 }
 
+// Preserve the position of each amount, its target and any reference quantity.
+// Token sets cannot distinguish "X tenfold relative to Y" from the reverse,
+// even when just one multiplier occurs. Permit only surface changes here.
+function orderedMagnitudeClause(text: string): string {
+  return capitalizeLead(collapseHyphenatedFoldMultipliers(text)
+    .replace(/,\s+(?=and\b|or\b)/gu, ' ')
+    .replace(/\bthe\s+/gu, '')
+    .replace(/\braises\b/gu, 'increases')
+    .replace(/\s+/gu, ' ')
+    .trim())
+}
+
 function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]) {
   const concepts = new Set<string>()
-  let occurrences = 0
   let unparsedCount = false
   const normalized = text
     .normalize('NFKC')
@@ -1136,7 +1153,6 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
   // Consume the entire phrase before matching single terms. "Two hundred times"
   // must support neither "three hundred times" nor a separate "hundred times".
   const remaining = normalized.replace(COMPOUND_MULTIPLIER_RE, (_, count: string, unit?: string) => {
-    occurrences++
     const kind = unit?.toLowerCase().startsWith('order') ? 'order' : 'mult'
     concepts.add(`${kind}:compound:${count.toLowerCase().replace(/[\s-]+/gu, ' ')}`)
     return ' '
@@ -1146,8 +1162,6 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
   for (const tok of tokens) {
     const concept = MAGNITUDE_SPECIFIC_CONCEPTS[tok]
     if (concept !== undefined) {
-      // Fused forms such as "tenfold" also match PRODUCTIVE_FOLD_RE below.
-      if (!tok.endsWith('fold')) occurrences++
       concepts.add(concept)
     }
   }
@@ -1157,7 +1171,6 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
   while ((match = PRODUCTIVE_FOLD_RE.exec(remaining)) !== null) {
     const compact = match[0]!.toLowerCase().replace(/-/gu, '')
     if (NON_MULTIPLIER_FOLD_WORDS.has(compact)) continue
-    occurrences++
     const prefix = match[1]!.toLowerCase()
     if (/^\d+(?:\.\d+)?$/u.test(prefix)) {
       concepts.add(`mult:${normalizeNumericCore(prefix)}`)
@@ -1172,20 +1185,17 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
 
   NUMERIC_MULTIPLIER_SUFFIX_RE.lastIndex = 0
   while ((match = NUMERIC_MULTIPLIER_SUFFIX_RE.exec(remaining)) !== null) {
-    occurrences++
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   NUMERIC_MULTIPLIER_PREFIX_RE.lastIndex = 0
   while ((match = NUMERIC_MULTIPLIER_PREFIX_RE.exec(remaining)) !== null) {
-    occurrences++
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   TIMES_MULTIPLIER_RE.lastIndex = 0
   while ((match = TIMES_MULTIPLIER_RE.exec(remaining)) !== null) {
     const rawCount = match[1]!.toLowerCase()
-    occurrences++
     if (/^\d+(?:\.\d+)?$/u.test(rawCount)) {
       concepts.add(`mult:${normalizeNumericCore(rawCount)}`)
     }
@@ -1202,7 +1212,6 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
 
   ORDER_OF_MAGNITUDE_RE.lastIndex = 0
   while ((match = ORDER_OF_MAGNITUDE_RE.exec(remaining)) !== null) {
-    occurrences++
     concepts.add('order_of_magnitude')
     const rawCount = match[1]?.toLowerCase()
     if (rawCount) {
@@ -1221,11 +1230,9 @@ function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]
     }
   }
 
-  // A set cannot bind several amounts to their objects or preserve repetitions.
-  // Use the source wording for these, coordinated targets and unknown counts.
-  const coordinated = occurrences > 0 && /\b(?:and|or|but|while|whereas)\b|[,&]/iu.test(remaining)
-  const ambiguous = occurrences > 1 || coordinated || unparsedCount
-  return { concepts, boundClause: ambiguous ? capitalizeLead(normalized.replace(/\s+/gu, ' ').trim()) : null }
+  // Relative amounts can also be written as percentages or measured units.
+  const relative = /\b(?:relative\s+to|compared\s+(?:to|with|against)|in\s+(?:relation|proportion)\s+to|in\s+comparison\s+(?:to|with)|versus|vs)\b/iu.test(normalized)
+  return { concepts, boundClause: concepts.size > 0 || unparsedCount || relative ? orderedMagnitudeClause(normalized) : null }
 }
 
 function magnitudeConceptsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
@@ -1628,7 +1635,10 @@ function parseProposition(rawClause: string): ParsedProposition | null {
     const matchedWordLower = match[0]!.toLowerCase()
     const nextPredWord = rawPredicate.split(/\s+/u)[1]?.replace(/^[^a-z]+|[^a-z]+$/giu, '') ?? ''
     if (!TRUE_AUXILIARIES.has(matchedWordLower) && nextPredWord.length > 0 && SINGLE_FINITE_VERB_RE.test(nextPredWord)) {
-      continue
+      // In a quantified change, the following noun can also be a verb (e.g.
+      // "increases signal amplitude"). Keep the same subject with or without "the".
+      if (SEMANTIC_POLARITY_MAP.get(matchedWordLower)?.axis !== 'magnitude_change'
+        || collectMagnitudeEvidence(rawPredicate).boundClause === null) continue
     }
 
     const subjectTokens = extractContentTokens(rawSubject)
@@ -1761,8 +1771,9 @@ async function findEntailingSourceClause(
 
       const normClause = normalizeComparable(clause)
       let entailed = false
-      if (normOpt.length > 0 && normOpt === normClause) {
-        // Exact normalized source-proposition fast path: verbatim subject + predicate + relational operator fidelity.
+      if (optMagnitude.boundClause !== null || (normOpt.length > 0 && normOpt === normClause)) {
+        // Ordered quantities have already matched the full clause, including
+        // the reference. Never fall through to unordered coverage for them.
         entailed = true
       }
       else {
@@ -1771,6 +1782,7 @@ async function findEntailingSourceClause(
 
         const clauseProp = parseProposition(clause)
         if (optProp && clauseProp) {
+          if (explicitOpposites(optProp, clauseProp)) continue
           const subjOptInClause = tokenCoverage(optProp.subjectTokens, clauseProp.subjectTokens)
           const subjClauseInOpt = tokenCoverage(clauseProp.subjectTokens, optProp.subjectTokens)
           const predOptInClause = tokenCoverage(optProp.predicateTokens, clauseProp.predicateTokens)
@@ -1900,8 +1912,189 @@ function hasGrammaticalOptionSymmetry(options: readonly LearnDeliveredOption[]):
   return true
 }
 
+// Attribution is a distinct task. The accepted blueprint's contract has to
+// request it explicitly. An operation label alone cannot change a factual key.
+function permitsSourceMatching(objective: Doc<'learnObjectives'>, family: Doc<'learnMeasurementFamilies'>) {
+  const contract = objective.assessmentContract
+  return !!contract && typeof contract !== 'string' && contract.kind === 'machine_checkable'
+    && contract.instructions === 'Match observations to the subjects identified in the assigned sources.'
+    && family.equivalenceDescriptor.operation === 'Match observations to subjects'
+}
+
+function matchingExercise(target: ParsedProposition, assignments: readonly ParsedProposition[], topic: string, revision: number) {
+  const subjects = assignments.map(prop => formatSubjectForPrompt(prop.subject)).sort()
+  return {
+    prompt: 'Which observation do the assigned sources explicitly pair with ' + formatSubjectForPrompt(target.subject) + '?',
+    declaredStimulus: topic + ' (series r' + revision + '). Use each subject once in this matching exercise — ' + subjects.join(' / ') + '.',
+  }
+}
+
+function factualExerciseMatches(input: KeyedValidationInput, clause: EvidenceClause | undefined) {
+  const { family, objective, member } = input
+  const frame = PROMPT_FRAMES.find(candidate => candidate.formLabel === member.formLabel)
+  if (!family || !objective || !frame || !clause || objective._id !== family.objectiveId
+    || member.responseSpec.version !== KEYED_MEASUREMENT_RESPONSE_VERSION) return false
+  const subject = formatSubjectForPrompt(clause.subject)
+  const topic = cleanText(objective.title || family.equivalenceDescriptor.contentCoverage || 'the target objective', 96)
+  return member.prompt === frame.prompt(topic, subject)
+    && member.declaredStimulus === frame.stimulus(topic, subject, `series r${family.revision}`)
+}
+
+interface EvidenceClause extends ParsedProposition {
+  readonly excerptId: Doc<'learnSourceExcerpts'>['_id']
+  readonly rawClause: string
+}
+
+// Do not use candidate filtering (deduplication, giveaway checks, truncation,
+// grammatical compatibility) to prove that no other assignment is possible.
+function readEvidenceClauses(excerpts: readonly Doc<'learnSourceExcerpts'>[], matching: boolean) {
+  const clauses: EvidenceClause[] = []
+  const unparsed: string[][] = []
+  for (const excerpt of excerpts) {
+    if (!excerpt.excerpt?.trim() || excerpt.evidencePurgedAt !== undefined || excerpt.rightsStatus !== 'permitted') return null
+    const text = excerpt.excerpt.normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '').replace(/\s+/gu, ' ').trim()
+    for (const part of text.split(/(?<=[.!?])\s+|;\s*/u)) {
+      const rawClause = part.replace(/[.!?;]+$/u, '').trim()
+      const prop = parseProposition(rawClause)
+      if (rawClause.length > 220 || clauses.length + unparsed.length >= 128 || /\?$/u.test(part)) return null
+      if (!prop) {
+        if (matching) return null
+        unparsed.push(extractContentTokens(rawClause))
+        continue
+      }
+      clauses.push({ ...prop, rawClause, excerptId: excerpt._id })
+    }
+  }
+  return { clauses, unparsed }
+}
+
+// A close alternative is a reason to withhold an observation, never proof of
+// a pairing. Compare predicates before any subject or candidate is discarded.
+function couldShareObservation(left: ParsedProposition, right: ParsedProposition) {
+  const a = left.predicateTokens
+  const b = right.predicateTokens
+  return tokenCoverage(a, right.allTokens).ratio >= 0.6
+    || tokenCoverage(b, left.allTokens).ratio >= 0.6
+    || tokenJaccard(a, b) >= 0.45
+}
+
+function namedSubject(subject: string) {
+  // A joint attribution (or an unresolved reference) cannot assign a
+  // predicate exclusively to one of the subjects named in the question.
+  return !/\b(?:and|or|both|either|neither|nor|this|that|these|those|it|they|former|latter|unknown|unidentified|unspecified|another)\b|[&/]/iu.test(subject)
+}
+
+function uniqueAssignments(clauses: readonly EvidenceClause[]) {
+  return clauses.filter(clause =>
+    namedSubject(clause.subject)
+    && !/\b(?:perhaps|possibly|uncertain|unclear|might|allegedly|reportedly|apparently|maybe)\b/iu.test(clause.rawClause)
+    && !clauses.some(other => other !== clause && couldShareObservation(clause, other)),
+  )
+}
+
+// Positive counterevidence requires an explicit opposite for the same subject,
+// object and conditions. This deliberately small grammar preserves every other
+// word, number, comparison sign and unit. Unsupported constructions abstain.
+function factualPolarity(prop: ParsedProposition) {
+  if (!namedSubject(prop.subject) || prop.negated
+    || /\b(?:and|or|but|unless|if|might|may|can|could|possibly|sometimes|often|rarely)\b/iu.test(prop.predicate)) return null
+  const match = /^(increases?|raises?|reduces?|decreases?|lowers?|remains? (?:in)?active) (.+)$/u.exec(prop.predicate)
+  if (!match) return null
+  const state = match[1]!.startsWith('remain')
+  return {
+    subject: prop.subject, state, argument: match[2]!,
+    positive: /^(?:increase|raise)/u.test(match[1]!) || match[1]!.endsWith(' active'),
+  }
+}
+
+function explicitOpposites(left: ParsedProposition, right: ParsedProposition) {
+  const a = factualPolarity(left)
+  const b = factualPolarity(right)
+  return !!a && !!b && a.subject === b.subject && a.argument === b.argument && a.state === b.state && a.positive !== b.positive
+}
+
+function hasFactualCounterevidence(
+  option: ParsedProposition, cited: ReadonlySet<string>, evidence: NonNullable<ReturnType<typeof readEvidenceClauses>>,
+) {
+  if (!factualPolarity(option) || evidence.unparsed.some(tokens =>
+    tokenCoverage(option.subjectTokens, tokens).ratio >= 0.6 || tokenCoverage(option.predicateTokens, tokens).ratio >= 0.6,
+  )) return false
+  let proved = false
+  for (const clause of evidence.clauses) {
+    if (explicitOpposites(option, clause)) {
+      if (cited.has(clause.excerptId)) proved = true
+    }
+    else if (couldShareObservation(option, clause)
+      && tokenCoverage(option.subjectTokens, clause.allTokens).ratio >= 0.6) {
+      return false
+    }
+  }
+  return proved
+}
+
+async function matchingClaim(
+  form: string, prompt: string, stimulus: string, choices: readonly string[], supports: KeyedAdapterClaim['supports'],
+) {
+  const digest = await canonicalDigest({ form, prompt, stimulus, choices, pins: supports.map(pin => pin.supportDigest) })
+  return 'Source matching exercise ' + digest
+}
+
+// Only invert a simple symbolic comparison after directed-comparison and
+// quantity checks. Preserve the rest of the observation in its original order.
+function matchingObservation(text: string) {
+  const ordered = orderedMagnitudeClause(text.replace(/[.!?;]+$/u, '').trim())
+  return ordered.replace(/\b([\w.]+)\s*([<>])\s*([\w.]+)\b/gu,
+    (_, lhs: string, op: string, rhs: string) => op === '>' ? rhs + ' < ' + lhs : lhs + ' < ' + rhs)
+}
+
+async function verifySourceExercise(
+  input: KeyedValidationInput, clauses: readonly EvidenceClause[], match: EntailingClauseMatch,
+  acceptedId: string, options: readonly LearnDeliveredOption[],
+) {
+  const { member, family, objective } = input
+  if (!family || !objective || objective._id !== family.objectiveId
+    || !permitsSourceMatching(objective, family) || input.generatorVersion !== KEYED_MEASUREMENT_GENERATOR_VERSION
+    || !isKeyedMember(member) || member.responseSpec.maxSelections !== 1 || member.privateScoring.acceptedSets.length !== 1
+    || options.length !== KEYED_OPTIONS_PER_FORM) return false
+  const stimulus = member.claims.find(c => c.part === 'stimulus' && c.order === 0)
+  const key = member.claims.filter(c => c.part === 'key').flatMap(c => c.supports)
+  if (!stimulus || stimulus.supports.length !== KEYED_OPTIONS_PER_FORM
+    || key.length !== 1 || key[0]!.sourceExcerptId !== match.excerptId) return false
+  const required = new Set(stimulus.supports.map(pin => pin.sourceExcerptId))
+  if (!required.delete(match.excerptId)) return false
+
+  const unique = uniqueAssignments(clauses)
+  const cited = clauses.filter(clause => clause.excerptId === match.excerptId)[match.clauseIndex]
+  if (!cited || !unique.includes(cited) || await canonicalDigest(normalizeComparable(cited.rawClause)) !== match.clauseDigest) return false
+  const original = renderDeclarativeOption(cited.subject, cited.predicate)
+  const assignments = [cited]
+  const choices: string[] = []
+  for (const option of options) {
+    if (option.optionId === acceptedId) {
+      if (matchingObservation(option.text) !== matchingObservation(original)) return false
+      choices.push(original)
+      continue
+    }
+    // Reconstruct from every clause, independently of the generator's selected
+    // candidates. A witness counts only if it produces this exact observation.
+    const witnesses = unique.filter(row => {
+      const predicate = inflectPredicateForNumber(row.predicate, cited.subjectNumber, cited.predicateFrame)
+      return predicate && renderDeclarativeOption(cited.subject, predicate) === option.text
+    })
+    const witness = witnesses[0]
+    if (witnesses.length !== 1 || !witness || !required.delete(witness.excerptId)
+      || assignments.some(row => tokenJaccard(row.subjectTokens, witness.subjectTokens) >= 0.6)) return false
+    assignments.push(witness)
+    choices.push(option.text)
+  }
+  const topic = cleanText(objective.title || family.equivalenceDescriptor.contentCoverage || 'the target objective', 96)
+  const expected = matchingExercise(cited, assignments, topic, family.revision)
+  return required.size === 0 && expected.prompt === member.prompt && expected.declaredStimulus === member.declaredStimulus
+    && stimulus.claim === await matchingClaim(member.formLabel, expected.prompt, expected.declaredStimulus, choices, stimulus.supports)
+}
+
 async function buildSignedSupportPin(
-  prop: GroundedSourceProposition,
+  prop: VerifiedKeyedSourceExcerpt,
 ): Promise<KeyedAdapterClaim['supports'][number]> {
   const excerptDigest = await canonicalDigest(prop.excerpt.excerpt)
   const locatorDigest = await canonicalDigest(prop.excerpt.locator)
@@ -1985,12 +2178,13 @@ export async function generateKeyedMeasurementFamily(input: {
       || entry.excerpt.evidencePurgedAt !== undefined
       || !entry.excerpt.excerpt?.trim()
       || !entry.excerpt.locator?.trim()
+      || entry.excerpt.sourceSnapshotId !== entry.source._id
     ) {
-      continue
+      return null
     }
     usableExcerpts.push(entry)
   }
-  if (usableExcerpts.length === 0) {
+  if (usableExcerpts.length === 0 || usableExcerpts.length > itemLimits.sources) {
     return null
   }
 
@@ -1999,12 +2193,18 @@ export async function generateKeyedMeasurementFamily(input: {
   // own unique proposition plus 3 cross-paired neutral distractors without repeating clauses:
   // >= 4 propositions for 2 forms, >= 5 propositions for 3 forms.
   const requiredPropositions = formCount + 2
-  const distinctPropositions = await extractDistinctGroundedPropositions(usableExcerpts)
+  const matching = permitsSourceMatching(objective, family)
+  const allLiveExcerpts = usableExcerpts.map(entry => entry.excerpt)
+  const evidence = readEvidenceClauses(allLiveExcerpts, matching)
+  if (!evidence) return null
+  const unique = matching ? uniqueAssignments(evidence.clauses) : []
+  const distinctPropositions = (await extractDistinctGroundedPropositions(usableExcerpts)).filter(prop =>
+    !matching || unique.some(row => row.excerptId === prop.excerpt._id && row.rawClause === prop.rawClause),
+  )
   if (distinctPropositions.length < requiredPropositions) {
     return null
   }
 
-  const allLiveExcerpts = usableExcerpts.map(entry => entry.excerpt)
   const topic = cleanText(objective.title || family.equivalenceDescriptor.contentCoverage || 'the target objective', 96)
   const revTag = `series r${family.revision}`
   const selectedFrames = PROMPT_FRAMES.slice(0, formCount)
@@ -2058,7 +2258,13 @@ export async function generateKeyedMeasurementFamily(input: {
       const normDistractor = normalizeComparable(distractorText)
       if (!normDistractor || seenOptionNorms.has(normDistractor)) continue
       if (detectKeyedOptionGiveawayCue(distractorText) !== null) continue
-      // Verify the cross-paired distractor is NOT entailed by ANY verified excerpt in the corpus.
+      if (matching) {
+        if (targetProp.excerpt._id === sibling.excerpt._id
+          || selectedDistractors.some(other => other.prop.excerpt._id === sibling.excerpt._id)) continue
+      }
+      else if (!hasFactualCounterevidence(parsedDistractor, new Set([targetProp.excerpt._id]), evidence)) continue
+      // A positive assignment or contradiction is necessary, but conflicting
+      // support anywhere in the live objective still vetoes the alternative.
       if (await findEntailingSourceClause(distractorText, allLiveExcerpts) !== null) continue
       seenOptionNorms.add(normDistractor)
       selectedDistractors.push({ text: distractorText, prop: sibling })
@@ -2097,8 +2303,9 @@ export async function generateKeyedMeasurementFamily(input: {
 
     const correctCandidateId = deliveredOptions[acceptedSlotIndex]!.optionId
     const subjectPhrase = formatSubjectForPrompt(targetProp.subject)
-    const prompt = frame.prompt(topic, subjectPhrase)
-    const declaredStimulus = frame.stimulus(topic, subjectPhrase, revTag)
+    const { prompt, declaredStimulus } = matching
+      ? matchingExercise(targetProp, [targetProp, ...selectedDistractors.map(d => d.prop)], topic, family.revision)
+      : { prompt: frame.prompt(topic, subjectPhrase), declaredStimulus: frame.stimulus(topic, subjectPhrase, revTag) }
     if (
       detectKeyedOptionGiveawayCue(prompt) !== null
       || detectKeyedOptionGiveawayCue(declaredStimulus) !== null
@@ -2124,7 +2331,7 @@ export async function generateKeyedMeasurementFamily(input: {
 
     const responseSpec = {
       kind: 'keyed' as const,
-      version: KEYED_MEASUREMENT_RESPONSE_VERSION,
+      version: matching ? SOURCE_MATCHING_VERSION : KEYED_MEASUREMENT_RESPONSE_VERSION,
       maxSelections: 1,
     }
     const privateScoring = {
@@ -2177,7 +2384,9 @@ export async function generateKeyedMeasurementFamily(input: {
         {
           order: 0,
           part: 'stimulus',
-          claim: `Form ${frame.formLabel} stimulus frames ${subjectPhrase} at locator ${targetProp.excerpt.locator}.`,
+          claim: matching
+            ? await matchingClaim(frame.formLabel, prompt, declaredStimulus, deliveredOptions.map(opt => opt.text), stimulusSupports)
+            : `Form ${frame.formLabel} stimulus frames ${subjectPhrase} at locator ${targetProp.excerpt.locator}.`,
           revision: 1,
           supports: stimulusSupports,
         },
@@ -2203,6 +2412,20 @@ export async function generateKeyedMeasurementFamily(input: {
     return null
   }
 
+  // The family is the unit of validation and delivery. Pin even the excerpts
+  // no form used as a choice so their change or withdrawal invalidates it.
+  const pinned = new Set(members.flatMap(m => m.claims.flatMap(c => c.supports.map(pin => pin.sourceExcerptId))))
+  const remainder = usableExcerpts.filter(entry => !pinned.has(entry.excerpt._id))
+  const first = members[0]!
+  const claims = [...first.claims]
+  if (remainder.length + claims.reduce((sum, c) => sum + c.supports.length, 0) > itemLimits.evidenceRows) return null
+  for (let i = 0; i < remainder.length; i += itemLimits.supportsPerClaim) {
+    claims.push({
+      order: claims.length, part: 'stimulus', revision: 1, claim: `Assigned evidence group ${claims.length - 2}.`,
+      supports: await Promise.all(remainder.slice(i, i + itemLimits.supportsPerClaim).map(buildSignedSupportPin)),
+    })
+  }
+  members[0] = { ...first, claims }
   return {
     generatorVersion: KEYED_MEASUREMENT_GENERATOR_VERSION,
     members,
@@ -2360,17 +2583,32 @@ export async function verifyKeyedSourceKey(
   const keyCitedExcerpts = [...keyCitedExcerptsById.values()]
   if (keyCitedExcerpts.length === 0) return reject
 
-  // Independent textual entailment check (ignoring self-declared support.entailment tags):
-  // - Every accepted option MUST be factually entailed by the cited live excerpt text.
-  // - Every distractor option MUST NOT be entailed by any loaded live excerpt text.
+  const matching = member.responseSpec.version === SOURCE_MATCHING_VERSION
+  const evidence = readEvidenceClauses(excerpts, matching)
+  if (!evidence) return reject
+  if (matching && allAcceptedIds.size !== 1) return reject
+  if (input.generatorVersion === KEYED_MEASUREMENT_GENERATOR_VERSION
+    && (!input.objective || !input.family || matching !== permitsSourceMatching(input.objective, input.family)
+      || deliveredOptions.length !== KEYED_OPTIONS_PER_FORM)) return reject
+  const citedIds = new Set(keyCitedExcerptsById.keys())
   for (const option of deliveredOptions) {
     if (allAcceptedIds.has(option.optionId)) {
       const match = await findEntailingSourceClause(option.text, keyCitedExcerpts)
       if (!match) return reject
+      if (matching && !await verifySourceExercise(input, evidence.clauses, match, option.optionId, deliveredOptions)) return reject
+      if (!matching && (input.generatorVersion === KEYED_MEASUREMENT_GENERATOR_VERSION
+        || input.generatorVersion === LEGACY_FACTUAL_GENERATOR_VERSION)) {
+        const cited = evidence.clauses.filter(row => row.excerptId === match.excerptId)[match.clauseIndex]
+        if (!factualExerciseMatches(input, cited)) return reject
+      }
     }
     else {
       const distractorEntailed = await findEntailingSourceClause(option.text, excerpts)
       if (distractorEntailed !== null) return reject
+      if (!matching) {
+        const proposition = parseProposition(option.text)
+        if (!proposition || !hasFactualCounterevidence(proposition, citedIds, evidence)) return reject
+      }
     }
   }
 
