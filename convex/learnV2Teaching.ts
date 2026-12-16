@@ -1,4 +1,4 @@
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { action, internalAction, type MutationCtx, type QueryCtx } from './_generated/server'
 import { internal } from './_generated/api'
 import { internalMutation, internalQuery, mutation, pilotInternalMutation, pilotInternalQuery, query } from './lib/pilotSpaceFunctions'
@@ -2726,6 +2726,20 @@ export const listHub = query({
   },
 })
 
+const teachingPausedDestinationValidator = v.object({
+  href: v.string(),
+  topicLabel: v.optional(v.union(v.string(), v.null())),
+})
+const teachingPausedValidator = v.object({
+  status: v.literal('paused'),
+  reason: v.union(v.literal('test_open'), v.literal('disclosure_unknown')),
+  checkDestination: v.optional(teachingPausedDestinationValidator),
+})
+const teachingCalibrationRecoveryUnavailableValidator = v.object({
+  status: v.literal('unavailable'),
+  recovery: v.literal('calibration_state'),
+})
+
 export const getMission = query({
   args: {
     contract: learnTeachingContractValidator,
@@ -2733,6 +2747,8 @@ export const getMission = query({
   },
   returns: v.union(
     unavailableValidator,
+    teachingCalibrationRecoveryUnavailableValidator,
+    teachingPausedValidator,
     v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, mission: journeyValidator }),
   ),
   handler: async (ctx, { contract, learningVoidId }) => {
@@ -2740,7 +2756,7 @@ export const getMission = query({
     const access = await learnV2Root(ctx)
     if (!access) return unavailableResult
     const [
-      { readJourneyMission, treatmentJourneyCohort },
+      { inspectOwnedJourneyVoidForTreatment, readJourneyMission, treatmentJourneyCohort },
       { createVersionedTeachingTxGuard },
       { withLearnReadBudget },
       { createResponsePrivacyReadContext },
@@ -2749,6 +2765,7 @@ export const getMission = query({
       { isCurrentTeachingReadScope, teachingReadScope },
       { unavailableScope },
       { privacyDigest },
+      { resolveOpenCheckDestinationForOwner },
       { LearnTeachingScopeError },
     ] = await Promise.all([
       import('./learnV2Journey'),
@@ -2760,14 +2777,16 @@ export const getMission = query({
       import('./lib/learnV2TeachingReadScope'),
       import('./lib/learnV2TeachingReads'),
       import('./lib/learnV2ResponsePrivacy'),
+      import('./lib/learnV2OpenCheckDestination'),
       import('../shared/learn-v2-errors'),
     ])
     const guard = createVersionedTeachingTxGuard(contract)
     const cohort = treatmentJourneyCohort(guard)
     const hasMissionContent = (value: Infer<typeof journeyValidator> | null) => Boolean(value?.sources.items.some(row => row.excerpt))
-    const mission = await withLearnReadBudget(ctx, async (scoped) => {
+    return await withLearnReadBudget(ctx, async (scoped) => {
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-        return await readJourneyMission(scoped, learningVoidId, cohort)
+        const mission = await readJourneyMission(scoped, learningVoidId, cohort)
+        return mission ? { status: 'available' as const, contract, mission } : unavailableResult
       }
       const privacyCtx = createResponsePrivacyReadContext(scoped, access.userId).ctx
       const readMetadataFallback = async () => {
@@ -2775,10 +2794,10 @@ export const getMission = query({
         return fallback && !hasMissionContent(fallback) ? fallback : null
       }
       const verifiedMetadata = await readMetadataFallback()
-      if (verifiedMetadata) return verifiedMetadata
+      if (verifiedMetadata) return { status: 'available' as const, contract, mission: verifiedMetadata }
 
       const normalizedId = typeof learningVoidId === 'string' ? privacyCtx.db.normalizeId('learningVoids', learningVoidId) : null
-      if (!normalizedId) return null
+      if (!normalizedId) return unavailableResult
 
       const resolveScope = () => teachingReadScope(privacyCtx, access.userId, [{ kind: 'learning_void', id: normalizedId }]).catch(unavailableScope)
       const contextual = await hasOpenLearnHelp(privacyCtx, access.userId)
@@ -2799,7 +2818,22 @@ export const getMission = query({
         : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
 
       if (admission.status === 'denied') {
-        return await readMetadataFallback()
+        const fallback = await readMetadataFallback()
+        if (fallback) return { status: 'available' as const, contract, mission: fallback }
+        if (admission.reasonCode === 'test_open' || admission.reasonCode === 'disclosure_unknown') {
+          const ownership = await inspectOwnedJourneyVoidForTreatment(privacyCtx, access.userId, normalizedId, cohort)
+          if (ownership.owned) {
+            const checkDestination = admission.reasonCode === 'test_open'
+              ? await resolveOpenCheckDestinationForOwner(privacyCtx, access.userId)
+              : null
+            return {
+              status: 'paused' as const,
+              reason: admission.reasonCode,
+              ...(checkDestination ? { checkDestination } : {}),
+            }
+          }
+        }
+        return unavailableResult
       }
 
       const redactTeachingContent = admission.status !== 'ordinary'
@@ -2809,23 +2843,33 @@ export const getMission = query({
       }
       catch (error) {
         if (error instanceof LearnTeachingScopeError) {
-          return await readMetadataFallback()
+          const fallback = await readMetadataFallback()
+          if (fallback) return { status: 'available' as const, contract, mission: fallback }
+          const ownership = await inspectOwnedJourneyVoidForTreatment(privacyCtx, access.userId, normalizedId, cohort)
+          return ownership.calibrationRecoverable
+            ? { status: 'unavailable' as const, recovery: 'calibration_state' as const }
+            : unavailableResult
         }
         throw error
       }
-      if (!value) return null
+      if (!value) return unavailableResult
       if (redactTeachingContent && hasMissionContent(value)) {
-        return await readMetadataFallback()
+        const fallback = await readMetadataFallback()
+        return fallback ? { status: 'available' as const, contract, mission: fallback } : unavailableResult
       }
       if (hasMissionContent(value)) {
         if (!contextual) scope = await resolveScope()
         if (!isCurrentTeachingReadScope(scope)) {
-          return await readMetadataFallback()
+          const fallback = await readMetadataFallback()
+          if (fallback) return { status: 'available' as const, contract, mission: fallback }
+          const ownership = await inspectOwnedJourneyVoidForTreatment(privacyCtx, access.userId, normalizedId, cohort)
+          return ownership.calibrationRecoverable
+            ? { status: 'unavailable' as const, recovery: 'calibration_state' as const }
+            : unavailableResult
         }
       }
-      return value
-    }, null)
-    return mission ? { status: 'available' as const, contract, mission } : unavailableResult
+      return { status: 'available' as const, contract, mission: value }
+    }, unavailableResult)
   },
 })
 
@@ -2836,6 +2880,7 @@ export const getCalibrationState = query({
   },
   returns: v.union(
     unavailableValidator,
+    teachingPausedValidator,
     v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, calibrationState: journeyCalibrationStateValidator }),
   ),
   handler: async (ctx, { contract, learningVoidId }) => {
@@ -2846,13 +2891,43 @@ export const getCalibrationState = query({
       import('./learnV2Journey'),
       import('./lib/learnV2TeachingSlice4Guards'),
     ])
-    const calibrationState = await readJourneyCalibrationState(
-      ctx,
-      learningVoidId,
-      treatmentJourneyCohort(createVersionedTeachingTxGuard(contract)),
-      { admissionEndpointName: 'learnV2Teaching.getCalibrationState', denyAsNull: true },
-    )
-    return calibrationState ? { status: 'available' as const, contract, calibrationState } : unavailableResult
+    try {
+      const calibrationState = await readJourneyCalibrationState(
+        ctx,
+        learningVoidId,
+        treatmentJourneyCohort(createVersionedTeachingTxGuard(contract)),
+        { admissionEndpointName: 'learnV2Teaching.getCalibrationState' },
+      )
+      return calibrationState ? { status: 'available' as const, contract, calibrationState } : unavailableResult
+    }
+    catch (error) {
+      if (error instanceof ConvexError && error.data && typeof error.data === 'object') {
+        const data = error.data as {
+          admission?: { status?: unknown; reasonCode?: unknown }
+          checkDestination?: { href?: unknown; topicLabel?: unknown } | null
+        }
+        if (data.admission?.status === 'denied') {
+          if (data.admission.reasonCode === 'test_open' || data.admission.reasonCode === 'disclosure_unknown') {
+            const reason: 'test_open' | 'disclosure_unknown' = data.admission.reasonCode === 'test_open' ? 'test_open' : 'disclosure_unknown'
+            const dest = reason === 'test_open' && data.checkDestination && typeof data.checkDestination.href === 'string'
+              ? {
+                  href: data.checkDestination.href,
+                  ...(typeof data.checkDestination.topicLabel === 'string' || data.checkDestination.topicLabel === null
+                    ? { topicLabel: data.checkDestination.topicLabel }
+                    : {}),
+                }
+              : null
+            return {
+              status: 'paused' as const,
+              reason,
+              ...(dest ? { checkDestination: dest } : {}),
+            }
+          }
+          return unavailableResult
+        }
+      }
+      throw error
+    }
   },
 })
 
