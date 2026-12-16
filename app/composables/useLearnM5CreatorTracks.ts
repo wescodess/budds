@@ -55,8 +55,8 @@ const isValidDiscipline = (v: unknown): v is CreatorTrackDiscipline => typeof v 
 const safeNormUrl = (u: string): string => { try { return normalizeCanonicalSourceUrl(u).toLowerCase() } catch { return u.trim().toLowerCase() } }
 export const computeCreatorTrackFingerprint = (value: unknown): string => { try { return `ctfp_${sha256CreatorTrackHex(canonicalizeCreatorTrackJson(value)).slice(0, 32)}` } catch { return `ctfp_${sha256CreatorTrackHex(String(value)).slice(0, 32)}` } }
 type ParsedIdentity = { readonly ok: true; readonly identity: CreatorTrackIdentity | null; readonly explicit: boolean; readonly key: string } | { readonly ok: false; readonly key: '__invalid__' }
-const parseIdentity = (raw: unknown): ParsedIdentity => {
-  if (raw === undefined) return { ok: true, identity: null, explicit: false, key: '__omitted__' }
+const parseIdentity = (raw: unknown, treatUndefinedAsSignedOut = false): ParsedIdentity => {
+  if (raw === undefined) return treatUndefinedAsSignedOut ? { ok: true, identity: null, explicit: true, key: '__signed_out__' } : { ok: true, identity: null, explicit: false, key: '__omitted__' }
   if (raw === null) return { ok: true, identity: null, explicit: true, key: '__null__' }
   if (typeof raw !== 'object') return { ok: false, key: '__invalid__' }
   const r = raw as Record<string, unknown>
@@ -141,12 +141,14 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   let validatedRevisionsById = new Map<string, PublishedCreatorTrackRevision>(); let localPublishedRevisions: PublishedCreatorTrackRevision[] = []
   let localEnrolledIds = new Set<string>(); let localDraftOverride: CreatorTrackDraft | null = null
   let replacementDraftActive = false; let lastExternalDraftFp = ''; let lastIdentityKey = ''; let draftCounter = 0
+  const hadExplicitIdentity = ref(false)
 
   const readRawNowMs = (): unknown => toValue(options.nowMs)
   const resolveAuthoritativeNowMs = (): number | null => { const r = readRawNowMs(); return typeof r === 'number' && Number.isSafeInteger(r) && r >= 0 ? r : null }
   const resolveDraftNowMs = (): number | null => { const a = resolveAuthoritativeNowMs(); return a !== null ? a : readRawNowMs() === undefined ? Date.now() : null }
-  const readRawIdentity = (): unknown => (options.creatorIdentity ? toValue(options.creatorIdentity) : undefined)
-  const resolveIdentity = (): CreatorTrackIdentity | null => { const p = parseIdentity(readRawIdentity()); return !p.ok ? null : p.explicit ? p.identity : DEFAULT_IDENTITY }
+  const readRawIdentity = (): unknown => toValue(options.creatorIdentity)
+  const readParsedIdentity = (): ParsedIdentity => parseIdentity(readRawIdentity(), hadExplicitIdentity.value)
+  const resolveIdentity = (): CreatorTrackIdentity | null => { const p = readParsedIdentity(); return !p.ok ? null : p.explicit ? p.identity : DEFAULT_IDENTITY }
   const currentAuthority = (): CanonicalWithdrawalAuthority => resolveAuthority(toValue(options.withdrawalAuthority), toValue(options.withdrawnCanonicalUrls))
   function clearContentRefs(wipeCatalog: boolean): void {
     if (wipeCatalog) { projectedCatalog.value = []; enrolledTrackIds.value = []; selectedTrackId.value = null; validatedRevisionsById = new Map(); localPublishedRevisions = []; localEnrolledIds = new Set(); replacementDraftActive = false }
@@ -170,10 +172,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const caps = resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)
     capabilities.value = caps
     if (!enabled || !caps.openTrackSchema) {
-      clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; lifecycle.value = 'disabled'
+      clearContentRefs(true); clearAlertRefs(); lastIdentityKey = ''; lastExternalDraftFp = ''; hadExplicitIdentity.value = false; lifecycle.value = 'disabled'
       commitEpoch(computeCreatorTrackFingerprint({ state: 'disabled', enabled, checkingAccess, mode: activeMode.value, caps })); return
     }
-    const parsedId = parseIdentity(readRawIdentity())
+    const parsedId = readParsedIdentity()
+    if (!parsedId.ok || parsedId.explicit) hadExplicitIdentity.value = true
     if (lastIdentityKey !== '' && parsedId.key !== lastIdentityKey) { clearContentRefs(true); disciplineFilter.value = 'all'; lastExternalDraftFp = '' }
     lastIdentityKey = parsedId.key
     const authority = currentAuthority()
@@ -291,7 +294,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   watch([
     () => Boolean(toValue(options.enabled)), () => Boolean(toValue(options.checkingAccess)), () => activeMode.value,
     () => computeCreatorTrackFingerprint(resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)),
-    () => (toValue(options.enabled) ? parseIdentity(readRawIdentity()).key : '__disabled__'),
+    () => (toValue(options.enabled) ? readParsedIdentity().key : '__disabled__'),
     () => fpOrTag(() => toValue(options.publishedRevisions)), () => fpOrTag(() => toValue(options.draft)),
     () => (toValue(options.enabled) ? computeCreatorTrackFingerprint(currentAuthority()) : '__disabled__'),
     () => fpOrTag(options.enrolledTrackIds ? () => toValue(options.enrolledTrackIds) : undefined),
@@ -401,7 +404,7 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     const nowMs = resolveAuthoritativeNowMs()
     if (nowMs === null) { if (!gatedActionsDisabled.value && canForkAndPublish.value && lifecycle.value === 'ready') actionError.value = 'Authoritative timestamp (nowMs) is required to publish an immutable revision.'; return null }
     if (publishDisabled.value || !workingDraft.value) return null
-    const draft = workingDraft.value; const parsedId = parseIdentity(readRawIdentity())
+    const draft = workingDraft.value; const parsedId = readParsedIdentity()
     if (!parsedId.ok || (parsedId.explicit && (!parsedId.identity || draft.ownerWorkspaceRef !== parsedId.identity.workspaceRef))) return null
     const revNum = nextRevisionNumber.value; const authority = currentAuthority()
     const parentRevision = draft.forkLineage ? validatedRevisionsById.get(draft.forkLineage.parentTrackId) : undefined

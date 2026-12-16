@@ -1195,4 +1195,80 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     expect(paidWrapper.get('[data-testid="creator-track-enroll-cta"]').text()).toContain('Enroll (Paid)')
     expect(paidWrapper.get('[data-testid="creator-track-enroll-cta"]').text()).not.toContain('Free')
   })
+
+  it('Stage 0 Delta regression: fails closed on direct literal creatorIdentity: null/falsy and on ws_a -> undefined sign-out transitions', () => {
+    const alphaDraft = buildDraft({ ownerWorkspaceRef: CREATOR_A.workspaceRef })
+
+    // 1. Direct composable call with literal creatorIdentity: null MUST reject external draft & block fork/publish
+    const nullLiteralCtrl = useLearnM5CreatorTracks({
+      enabled: true,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
+      withdrawalAuthority: EMPTY_AUTH,
+      draft: alphaDraft,
+      creatorIdentity: null,
+      nowMs: NOW_MS,
+    })
+    expect(nullLiteralCtrl.lifecycle.value).toBe('unavailable')
+    expect(nullLiteralCtrl.unavailableReason.value).toBe('disclosure_rejected')
+    expect(nullLiteralCtrl.workingDraft.value).toBeNull()
+    expect(nullLiteralCtrl.canForkAndPublish.value).toBe(false)
+
+    // 2. Direct composable call with falsy malformed creatorIdentity: '' MUST fail closed (invalid_envelope)
+    const emptyLiteralCtrl = useLearnM5CreatorTracks({
+      enabled: true,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
+      withdrawalAuthority: EMPTY_AUTH,
+      draft: null,
+      creatorIdentity: '' as unknown as CreatorTrackIdentity,
+      nowMs: NOW_MS,
+    })
+    expect(emptyLiteralCtrl.lifecycle.value).toBe('unavailable')
+    expect(emptyLiteralCtrl.unavailableReason.value).toBe('invalid_envelope')
+    expect(emptyLiteralCtrl.canForkAndPublish.value).toBe(false)
+
+    // 3. Reactive ws_a -> undefined sign-out with stale external alphaDraft MUST fail closed (disclosure_rejected, zero fallback to DEFAULT_IDENTITY)
+    const idRef = ref<CreatorTrackIdentity | null | undefined>(CREATOR_A)
+    const draftRef = ref<CreatorTrackDraft | null>(alphaDraft)
+    const signOutCtrl = useLearnM5CreatorTracks({
+      enabled: true,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
+      withdrawalAuthority: EMPTY_AUTH,
+      draft: draftRef,
+      creatorIdentity: idRef,
+      initialMode: 'authoring',
+      nowMs: NOW_MS,
+    })
+    expect(signOutCtrl.lifecycle.value).toBe('ready')
+    expect(signOutCtrl.canForkAndPublish.value).toBe(true)
+
+    idRef.value = undefined
+    expect(signOutCtrl.lifecycle.value).toBe('unavailable')
+    expect(signOutCtrl.unavailableReason.value).toBe('disclosure_rejected')
+    expect(signOutCtrl.workingDraft.value).toBeNull()
+    expect(signOutCtrl.canForkAndPublish.value).toBe(false)
+
+    // Even once draft clears to null, signed-out undefined identity MUST stay non-forkable/non-publishable (no DEFAULT_IDENTITY fallback)
+    draftRef.value = null
+    expect(signOutCtrl.canForkAndPublish.value).toBe(false)
+    expect(signOutCtrl.publishWorkingDraft()).toBeNull()
+
+    // 4. Reactive undefined -> ws_b transition wipes local state and rejects mismatched alphaDraft
+    const omittedIdRef = ref<CreatorTrackIdentity | null | undefined>(undefined)
+    const omittedDraftRef = ref<CreatorTrackDraft | null>(null)
+    const upgradeCtrl = useLearnM5CreatorTracks({
+      enabled: true,
+      capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
+      withdrawalAuthority: EMPTY_AUTH,
+      draft: omittedDraftRef,
+      creatorIdentity: omittedIdRef,
+      nowMs: NOW_MS,
+    })
+    upgradeCtrl.startBlankDraft()
+    expect(upgradeCtrl.workingDraft.value).not.toBeNull()
+    omittedIdRef.value = CREATOR_B
+    expect(upgradeCtrl.workingDraft.value).toBeNull()
+    omittedDraftRef.value = alphaDraft
+    expect(upgradeCtrl.lifecycle.value).toBe('unavailable')
+    expect(upgradeCtrl.unavailableReason.value).toBe('disclosure_rejected')
+  })
 })
