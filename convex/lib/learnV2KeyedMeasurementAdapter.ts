@@ -1984,12 +1984,37 @@ function namedSubject(subject: string) {
   return !/\b(?:and|or|both|either|neither|nor|this|that|these|those|it|they|former|latter|unknown|unidentified|unspecified|another)\b|[&/]/iu.test(subject)
 }
 
+// Compare the observation itself as well as the whole predicate. A different
+// verb or modal can hide a shared object in a short observation. Containment
+// is a reason to abstain here, never evidence that a factual claim is true.
+function observationTerms(clause: ParsedProposition) {
+  const verb = stemToken(clause.mainLexicalVerb)
+  const lead = stemToken(clause.leadFiniteVerb)
+  return clause.predicateTokens.filter(token => token !== verb && token !== lead)
+}
+
 function uniqueAssignments(clauses: readonly EvidenceClause[]) {
-  return clauses.filter(clause =>
-    namedSubject(clause.subject)
+  // Both generation and independent reconstruction use all evidence, including
+  // uncertain clauses and clauses which cannot themselves supply an option.
+  const observations = clauses.map(clause => ({
+    clause, wording: matchingObservation(clause.predicate), terms: observationTerms(clause),
+  }))
+  return observations.filter(({ clause, wording, terms }) =>
+    terms.length > 0 && namedSubject(clause.subject)
     && !/\b(?:perhaps|possibly|uncertain|unclear|might|allegedly|reportedly|apparently|maybe)\b/iu.test(clause.rawClause)
-    && !clauses.some(other => other !== clause && couldShareObservation(clause, other)),
-  )
+    && !observations.some(other => {
+      if (other.clause === clause) return false
+      if (other.wording === wording || couldShareObservation(clause, other.clause)) return true
+      const covered = tokenCoverage(terms, other.terms).ratio === 1
+      const covers = tokenCoverage(other.terms, terms).ratio === 1
+      // A shared object may be incidental context in a longer observation
+      // ("at high temperatures"). Require a related verb for partial overlaps.
+      return (covered && covers) || ((covered || covers) && (
+        verbsMatchLemma(clause.mainLexicalVerb, other.clause.mainLexicalVerb)
+        || verbsSharePolarity(clause.mainLexicalVerb, other.clause.mainLexicalVerb)
+      ))
+    }),
+  ).map(({ clause }) => clause)
 }
 
 // Positive counterevidence requires an explicit opposite for the same subject,

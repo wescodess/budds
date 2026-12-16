@@ -2759,6 +2759,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       readonly expectNoItems?: boolean
       readonly legacy?: boolean
       readonly scoreWrong?: boolean
+      readonly scoreMatching?: { text: string, expected: 0 | 100 }
       readonly change?: 'prompt' | 'stimulus' | 'evidence' | 'swap' | 'version'
       readonly sources?: ReadonlyArray<{ readonly externalKey: string, readonly url: string, readonly locator: string, readonly excerpt: string }>
       readonly matchOriginalSubstring: string
@@ -2830,7 +2831,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       }
       const begun = await t.mutation(commands.beginFamilyGeneration, {
         tokenIdentifier: userId, studySessionId, expectedSessionRevision: 1,
-        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: input.scoreWrong ? 3 : 2, equivalenceVersion: 'equivalence.v1',
+        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: input.scoreWrong || input.scoreMatching ? 3 : 2, equivalenceVersion: 'equivalence.v1',
         equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `m4-p1a-${input.suffix}`,
       })
       if (!begun.leaseToken) throw new Error(`Expected active lease for ${input.suffix}`)
@@ -2903,42 +2904,44 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       })
 
       const validated = await t.mutation(commands.validateFamily, { ...leaseArgs, expectedRevision: staged.revision })
-      if (input.scoreWrong) {
-        if (validated.status !== 'validated' || !('revision' in validated)) throw new Error('Expected factual validation')
+      if (input.scoreWrong || input.scoreMatching) {
+        if (validated.status !== 'validated' || !('revision' in validated)) throw new Error('Expected keyed validation')
         expect(await t.mutation(commands.publishFamily, { ...leaseArgs, expectedRevision: validated.revision }))
           .toMatchObject({ status: 'published' })
+        const allocation = vi.spyOn(Math, 'random').mockReturnValue(0)
         const enrolled = await owner.mutation(measurement.enrollProspect, {
           studySessionId, familyId: begun.familyId, entryPoint: 'today',
         })
+        allocation.mockRestore()
         expect(enrolled).toMatchObject({ status: 'admitted' })
-        if (!enrolled.assignmentId) throw new Error('Expected factual assignment')
+        if (!enrolled.assignmentId) throw new Error('Expected keyed assignment')
         const opportunity = await t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
           .withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
             q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique())
-        if (!opportunity) throw new Error('Missing factual opportunity')
+        if (!opportunity) throw new Error('Missing keyed opportunity')
         const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: opportunity._id }
         expect(await owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
           ...reference, expectedRevision: opportunity.revision, idempotencyKey: 'factual-grant-001',
         })).toMatchObject({ status: 'granted' })
         const delivered = await owner.query(api.learnV2Assessments.getAssessment, reference)
-        if (delivered.status !== 'delivered') throw new Error('Missing factual question')
+        if (delivered.status !== 'delivered') throw new Error('Missing keyed question')
         expect(delivered.deliveredOptions).toHaveLength(4)
-        expect(delivered.prompt).not.toContain('assigned sources')
-        // Choose a statement explicitly contradicted for this subject in the
-        // fixture. Do not consult scoring metadata to pick the answer.
-        const wrong = delivered.deliveredOptions?.find(opt => opt.text.includes('reduces nitrogen uptake'))
-        if (!wrong) throw new Error('Missing contradicted choice')
+        // Select by the visible observation, never the private key.
+        if (input.scoreMatching) expect(delivered.prompt).toContain('explicitly pair with the treatment?')
+        else expect(delivered.prompt).not.toContain('assigned sources')
+        const selected = delivered.deliveredOptions?.find(opt => opt.text.includes(input.scoreMatching?.text ?? 'reduces nitrogen uptake'))
+        if (!selected) throw new Error('Missing expected choice')
         const submission = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
           submission: {
             version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'factual-submit-001',
             response: { target: { assessmentOpportunityId: opportunity._id }, expectedRevision: 2,
-              payload: { kind: 'keyed', keys: [wrong.optionId] } },
+              payload: { kind: 'keyed', keys: [selected.optionId] } },
           },
         })
-        if (submission.kind !== 'accepted') throw new Error('Expected sealed factual submission')
+        if (submission.kind !== 'accepted') throw new Error('Expected sealed keyed submission')
         expect(await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
           version: LEARN_V2_PUBLIC_API_VERSION, submissionId: submission.submissionId, idempotencyKey: 'factual-score-001',
-        })).toMatchObject({ status: 'scored', result: { scorePercent: 0 } })
+        })).toMatchObject({ status: 'scored', result: { scorePercent: input.scoreMatching?.expected ?? 0 } })
       }
       return validated
     }
@@ -3077,6 +3080,43 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       expect(await validateAmplifierClaim(`${suffix}-changed`, original, changed), suffix)
         .toMatchObject({ status: 'quarantined' })
     }
+  })
+
+  function shortObservations(first: string, second: string) {
+    const { baseSources, validateChoices } = registeredValidationFixture()
+    const text = [
+      first, second,
+      'Soil bacteria convert organic residues into available nitrogen compounds.',
+      'A rare mutation limits enzyme production at high temperatures.',
+      'Acidic solutions neutralize excess carbonate in the test mixture.',
+    ]
+    return { validateChoices, sources: baseSources.map((src, index) => ({ ...src, excerpt: text[index]! })) }
+  }
+
+  test.each([
+    ['pressure', 'The treatment raises the pressure.', 'The supplement increases the pressure.'],
+    ['reverse', 'The treatment increases the pressure.', 'The supplement raises the pressure.'],
+    ['reduction', 'The treatment reduces the pressure.', 'The supplement lowers the pressure.'],
+    ['uncertain', 'The treatment raises the pressure.', 'The supplement might increase the pressure.'],
+  ])('short observations with competing evidence cannot fill four places (%s)', async (suffix, first, second) => {
+    const { validateChoices, sources } = shortObservations(first, second)
+    expect(await validateChoices({
+      suffix: 'short-' + suffix, sources, expectNoItems: true, matchOriginalSubstring: '',
+    })).toMatchObject({ status: 'quarantined' })
+  })
+
+  test('short distinct observations retain all four choices and their grades', async () => {
+    const { validateChoices, sources } = shortObservations('The treatment raises the pressure.', 'The supplement increases the temperature.')
+    for (const [text, expected] of [['raises the pressure', 100], ['increases the temperature', 0]] as const) {
+      expect(await validateChoices({
+        suffix: 'short-control-' + expected, sources, matchOriginalSubstring: 'raises the pressure',
+        scoreMatching: { text, expected },
+      })).toMatchObject({ status: 'validated' })
+    }
+    expect(await validateChoices({
+      suffix: 'short-injected', sources, matchOriginalSubstring: 'raises the pressure',
+      replacementDistractor: 'The treatment increases the pressure.',
+    })).toMatchObject({ status: 'quarantined' })
   })
 
   test('M4 Exit P1-A regression: only unique source assignments can supply alternatives', async () => {
