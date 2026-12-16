@@ -1249,6 +1249,14 @@ describe('5. Ungraded output, Learn Standard #20 isolation, ADR-0009 provenance 
       expect(serialized).not.toContain('Computer Science')
       expect(assertWasmSandboxStandard20Clean(suppressed)).toBeUndefined()
     }
+
+    // RFC 3986 path/query case sensitivity: withdrawing a different-cased path or query must NOT suppress /chapters/group-by or ?v=2&lang=en
+    const caseMismatchedPath = projectSafeWasmLabTemplate(t0Template, ['https://open-sql.example.org/chapters/Group-By'])
+    expect(caseMismatchedPath.availability).toBe('available')
+    expect(caseMismatchedPath.executable).toBe(true)
+    const caseMismatchedQuery = projectSafeWasmLabTemplate(t0Template, ['https://open-sql.example.org/datasets/courses?V=2&lang=en'])
+    expect(caseMismatchedQuery.availability).toBe('available')
+    expect(caseMismatchedQuery.executable).toBe(true)
   })
 
   test('Stage 0 regressions: rejects non-ASCII CSP whitespace, port :0, non-loopback cross-port with allowLoopbackDev, backtick/split-field #20 literals, and accepts legal 200x24 tables', () => {

@@ -188,6 +188,7 @@ describe('M4-07A module purity, default-off capabilities, and ladder alignment',
     for (const sample of samples) {
       expect(normalizePhaseFCanonicalUrl(sample)).toBe(normalizeMicroLabCanonicalUrl(sample))
     }
+    expect(normalizePhaseFCanonicalUrl('not-a-valid-url/Path')).toBe('not-a-valid-url/Path')
 
     expect(isValidPhaseFSourceHttpsUrl('https://open-math.example.org/algebra')).toBe(true)
     expect(isValidPhaseFSourceHttpsUrl('http://open-math.example.org/algebra')).toBe(false)

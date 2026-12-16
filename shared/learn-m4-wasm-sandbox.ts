@@ -2081,8 +2081,7 @@ function normalizeWasmCanonicalUrlForMatching(rawUrl: string): {
     }
   }
   catch {
-    const lower = trimmed.toLowerCase()
-    return { normalizedWithSortedQuery: lower, querylessPathUrl: null, hasQuery: false }
+    return { normalizedWithSortedQuery: trimmed, querylessPathUrl: null, hasQuery: false }
   }
 }
 
@@ -2244,7 +2243,7 @@ export function projectSafeWasmLabTemplate(
       const matched = normalizeWasmCanonicalUrlForMatching(trimmed)
       normalizedWithdrawn.add(normalizeMicroLabCanonicalUrl(trimmed))
       normalizedWithdrawn.add(matched.normalizedWithSortedQuery)
-      normalizedWithdrawn.add(trimmed.toLowerCase())
+      normalizedWithdrawn.add(trimmed)
       if (!matched.hasQuery && matched.querylessPathUrl !== null) {
         normalizedWithdrawnQueryless.add(matched.querylessPathUrl)
       }
@@ -2257,7 +2256,7 @@ export function projectSafeWasmLabTemplate(
     const depMatched = normalizeWasmCanonicalUrlForMatching(dep.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
       || normalizedWithdrawn.has(depMatched.normalizedWithSortedQuery)
-      || normalizedWithdrawn.has(dep.canonicalUrl.trim().toLowerCase())
+      || normalizedWithdrawn.has(dep.canonicalUrl.trim())
       || (depMatched.querylessPathUrl !== null && normalizedWithdrawnQueryless.has(depMatched.querylessPathUrl))
     if (isWithdrawn) {
       withdrawnSourceCount += 1

@@ -379,31 +379,25 @@ export function normalizeCanonicalSourceUrl(rawUrl: string): string {
 interface ParsedUrlMatchForms {
   readonly exactNormalized: string
   readonly sortedQuery: string
-  readonly sortedQueryLower: string
   readonly querylessPath: string | null
-  readonly querylessPathLower: string | null
   readonly hasQuery: boolean
-  readonly rawLower: string
+  readonly rawTrimmed: string
 }
 
 function parseUrlMatchForms(rawUrl: string): ParsedUrlMatchForms {
   const trimmed = rawUrl.trim()
-  const rawLower = trimmed.toLowerCase()
   const exactNormalized = normalizeCanonicalSourceUrl(trimmed)
   try {
     const parsed = new URL(trimmed)
     const normalizedPath = parsed.pathname.replace(/\/+$/u, '') || '/'
     const querylessPath = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}`
-    const querylessPathLower = querylessPath.toLowerCase()
     if (!parsed.search) {
       return {
         exactNormalized,
         sortedQuery: querylessPath,
-        sortedQueryLower: querylessPathLower,
         querylessPath,
-        querylessPathLower,
         hasQuery: false,
-        rawLower,
+        rawTrimmed: trimmed,
       }
     }
     const sortedParams = new URLSearchParams(parsed.searchParams)
@@ -413,22 +407,18 @@ function parseUrlMatchForms(rawUrl: string): ParsedUrlMatchForms {
     return {
       exactNormalized,
       sortedQuery,
-      sortedQueryLower: sortedQuery.toLowerCase(),
       querylessPath,
-      querylessPathLower,
       hasQuery: serializedQuery.length > 0,
-      rawLower,
+      rawTrimmed: trimmed,
     }
   }
   catch {
     return {
       exactNormalized,
-      sortedQuery: rawLower,
-      sortedQueryLower: rawLower,
+      sortedQuery: trimmed,
       querylessPath: null,
-      querylessPathLower: null,
       hasQuery: false,
-      rawLower,
+      rawTrimmed: trimmed,
     }
   }
 }
@@ -451,13 +441,10 @@ export function buildWithdrawnCanonicalUrlIndex(
       if (!trimmed) continue
       const forms = parseUrlMatchForms(trimmed)
       exactMatches.add(forms.exactNormalized)
-      exactMatches.add(forms.exactNormalized.toLowerCase())
       exactMatches.add(forms.sortedQuery)
-      exactMatches.add(forms.sortedQueryLower)
-      exactMatches.add(forms.rawLower)
+      exactMatches.add(forms.rawTrimmed)
       if (!forms.hasQuery && forms.querylessPath !== null) {
         querylessPathMatches.add(forms.querylessPath)
-        querylessPathMatches.add(forms.querylessPathLower!)
       }
     }
   }
@@ -484,12 +471,9 @@ export function isCanonicalSourceUrlWithdrawn(
 
   const forms = parseUrlMatchForms(candidateUrl)
   return index.exactMatches.has(forms.exactNormalized)
-    || index.exactMatches.has(forms.exactNormalized.toLowerCase())
     || index.exactMatches.has(forms.sortedQuery)
-    || index.exactMatches.has(forms.sortedQueryLower)
-    || index.exactMatches.has(forms.rawLower)
+    || index.exactMatches.has(forms.rawTrimmed)
     || (forms.querylessPath !== null && index.querylessPathMatches.has(forms.querylessPath))
-    || (forms.querylessPathLower !== null && index.querylessPathMatches.has(forms.querylessPathLower))
 }
 
 export function countWithdrawnSourceDependencies(
@@ -503,13 +487,13 @@ export function countWithdrawnSourceDependencies(
   const matchedNormalizedUrls = new Set<string>()
   for (const dep of sourceDependencies) {
     if (isCanonicalSourceUrlWithdrawn(dep.canonicalUrl, index)) {
-      matchedNormalizedUrls.add(normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase())
+      matchedNormalizedUrls.add(normalizeCanonicalSourceUrl(dep.canonicalUrl))
     }
   }
   if (extraCandidateUrls) {
     for (const candidate of extraCandidateUrls) {
       if (isCanonicalSourceUrlWithdrawn(candidate, index)) {
-        matchedNormalizedUrls.add(normalizeCanonicalSourceUrl(candidate).toLowerCase())
+        matchedNormalizedUrls.add(normalizeCanonicalSourceUrl(candidate))
       }
     }
   }
@@ -558,7 +542,7 @@ function validateProvenanceAndSourceDependencies(
   const seenNormalizedUrls = new Set<string>()
   for (let i = 0; i < envelope.sourceDependencies.length; i++) {
     const dep = envelope.sourceDependencies[i]!
-    const normalized = normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase()
+    const normalized = normalizeCanonicalSourceUrl(dep.canonicalUrl)
     if (seenNormalizedUrls.has(normalized)) {
       ctx.addIssue({
         code: 'custom',
@@ -1051,7 +1035,7 @@ export const audioMilestoneLectureSchema = z.object({
 
   const maxSeconds = lecture.targetDurationMinutes * 60
   const declaredSourceUrls = new Set(
-    lecture.sourceDependencies.map(dep => normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase()),
+    lecture.sourceDependencies.map(dep => normalizeCanonicalSourceUrl(dep.canonicalUrl)),
   )
 
   for (let i = 0; i < lecture.transcriptSegments.length; i++) {
@@ -1079,7 +1063,7 @@ export const audioMilestoneLectureSchema = z.object({
     }
     if (segment.citedSourceUrls) {
       for (let j = 0; j < segment.citedSourceUrls.length; j++) {
-        const cited = normalizeCanonicalSourceUrl(segment.citedSourceUrls[j]!).toLowerCase()
+        const cited = normalizeCanonicalSourceUrl(segment.citedSourceUrls[j]!)
         if (!declaredSourceUrls.has(cited)) {
           ctx.addIssue({
             code: 'custom',

@@ -2245,4 +2245,1034 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
       }
     }
   })
+
+  test('M4 Exit Finding #1 regression: preserves case-sensitive URL path and query across live reads, drill projection, and off-mode export', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const lowerPathUrl = 'https://oer.example.org/books/intro'
+    const upperPathUrl = 'https://oer.example.org/books/Intro'
+    const upperQueryUrl = 'https://oer.example.org/books/query?Ref=A'
+    const lowerQueryUrl = 'https://oer.example.org/books/query?ref=a'
+
+    // Upsert paired lectures, drills, and concept lab cache entries differing ONLY in path case or query case
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-path-lower', title: 'Lower Path Intro', sourceUrl: lowerPathUrl })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-path-upper', title: 'Upper Path Intro', sourceUrl: upperPathUrl })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-path-lower', sourceUrl: lowerPathUrl })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-path-upper', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: upperPathUrl })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({ conceptSlug: 'query-upper', sourceUrl: upperQueryUrl, digestChar: 'c' })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({ conceptSlug: 'query-lower', sourceUrl: lowerQueryUrl, digestChar: 'd' })),
+    })).toMatchObject({ ok: true })
+
+    // Withdraw ONLY /books/Intro via canonical path withdrawal, and withdraw ONLY ?Ref=A via Void source snapshot withdrawal
+    // (leaving /books/intro and ?ref=a clear!)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [upperPathUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+      const qUpperId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'ext-query-upper',
+        canonicalUrl: upperQueryUrl,
+        publicLocator: upperQueryUrl,
+        tombstonedAt: BASE_TIME + 2_000,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        sourceIdentityId: qUpperId,
+        revision: 1,
+        status: 'unavailable',
+        effectiveStatus: 'unavailable',
+        rightsStatus: 'prohibited',
+        contentHash: 'sha256:query-upper-withdrawn',
+        publicLocator: upperQueryUrl,
+        privateLocator: upperQueryUrl,
+        createdAt: BASE_TIME,
+      })
+    })
+
+    // Live reads & drill projection suppress ONLY the withdrawn case variant while preserving the clear case sibling
+    const state = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(state!.audioLectures.find(l => l.lectureId === 'lec-path-upper')).toMatchObject({ availability: 'source_withdrawn_suppressed', audioUrl: null })
+    expect(state!.audioLectures.find(l => l.lectureId === 'lec-path-lower')).toMatchObject({ availability: 'available', title: 'Lower Path Intro' })
+    expect(state!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-path-lower'])
+    expect(state!.maintenanceDrillQueue.excludedReasons).toEqual(expect.arrayContaining([
+      { cardId: 'card-path-upper', conceptId: 'cond-indep', reason: 'source_withdrawn_suppressed' },
+    ]))
+    expect(state!.conceptLabCacheEntries.find(e => e.conceptSlug === 'query-upper')).toMatchObject({ availability: 'source_withdrawn_suppressed', cacheHitValid: false })
+    expect(state!.conceptLabCacheEntries.find(e => e.conceptSlug === 'query-lower')).toMatchObject({ availability: 'available', cacheHitValid: true })
+
+    // Off-mode owner export suppresses /books/Intro and ?Ref=A while keeping /books/intro and ?ref=a available!
+    m4Flags.enabled = false
+    const authId = await authorizeExport(asA)
+    const expArtifacts = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MultimodalArtifacts', authorizationId: authId, paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const artifactAvail = new Map((expArtifacts.page as Array<Record<string, unknown>>).map(r => [String(r.artifactKey), r.availability]))
+    expect(artifactAvail.get('lec-path-upper')).toBe('source_withdrawn_suppressed')
+    expect(artifactAvail.get('lec-path-lower')).toBe('available')
+
+    const expDrills = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MaintenanceDrillStates', authorizationId: authId, paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const drillAvail = new Map((expDrills.page as Array<Record<string, unknown>>).map(r => [String(r.cardId), r.availability]))
+    expect(drillAvail.get('card-path-upper')).toBe('source_withdrawn_suppressed')
+    expect(drillAvail.get('card-path-lower')).toBe('available')
+
+    const expCaches = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4ConceptLabCache', authorizationId: authId, paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const cacheAvail = new Map((expCaches.page as Array<Record<string, unknown>>).map(r => [String(r.conceptSlug), r.availability]))
+    expect(cacheAvail.get('query-upper')).toBe('source_withdrawn_suppressed')
+    expect(cacheAvail.get('query-lower')).toBe('available')
+
+    // Reverse direction on a fresh Void: withdrawing /books/alpha suppresses /books/alpha without suppressing /books/Alpha
+    m4Flags.enabled = true
+    const t2 = convexTest(schema, modules)
+    const seeded2 = await seedStudioOwner(t2, USER_A, { planTier: 'studio' })
+    const asA2 = t2.withIdentity(USER_A)
+    const lowerAlpha = 'https://oer.example.org/books/alpha'
+    const upperAlpha = 'https://oer.example.org/books/Alpha'
+    expect(await asA2.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded2.learningVoidId, objectiveId: seeded2.objIndependent, artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-alpha-lower', sourceUrl: lowerAlpha })),
+    })).toMatchObject({ ok: true })
+    expect(await asA2.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded2.learningVoidId, objectiveId: seeded2.objRetained, artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-alpha-upper', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: upperAlpha })),
+    })).toMatchObject({ ok: true })
+    await t2.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [lowerAlpha], reason: 'noarchive', now: BASE_TIME + 3_000 })
+    })
+    const state2 = await asA2.query(api.learnM4MultimodalStudio.getMultimodalStudioState, { learningVoidId: seeded2.learningVoidId })
+    expect(state2!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-alpha-upper'])
+    expect(state2!.maintenanceDrillQueue.excludedReasons).toEqual(expect.arrayContaining([
+      { cardId: 'card-alpha-lower', conceptId: 'base-rate-dominance', reason: 'source_withdrawn_suppressed' },
+    ]))
+  })
+
+  test('M4 Exit Finding #2 regression: off-mode rollback dataExport suppresses Multimodal Studio drills via legacy sourceSnapshotIdsJson, ladder source_excerpt, and .take(N+1) overflow', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Upsert two maintenance drills backed by unaffected SOURCE_B (direct URLs stay clean!)
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-rollback-legacy', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-rollback-excerpt', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+
+    const legacyUrl = 'https://oer.example.org/rollback/legacy-basis-only'
+    const excerptUrl = 'https://oer.example.org/rollback/ladder-excerpt-only'
+
+    const { legacySnapId, excerptSnapId } = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseTemplate = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id: _rId, _creationTime: _rCt, ...respRest } = responseTemplate
+      if (!('contextPins' in respRest) || respRest.contextPins.kind !== 'session') throw new Error('expected session response')
+      const subId = await ctx.db.insert('learnResponses', {
+        ...respRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+      })
+      const legacyIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-rollback-legacy', canonicalUrl: legacyUrl, publicLocator: legacyUrl,
+      })
+      const legacySnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: legacyIdentityId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        contentHash: 'sha256:rollback-legacy-digest', publicLocator: legacyUrl, privateLocator: legacyUrl, createdAt: BASE_TIME,
+      })
+      const attemptId = await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier, blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.objIndependent,
+        kind: 'independent_application', attemptedAt: BASE_TIME - 5_000, idempotencyKey: 'att-rollback-legacy-1',
+        serverScorePercent: 92, response: 'Legacy attempt referencing snapshot only via sourceSnapshotIdsJson.',
+        usedHint: false, usedReveal: false, allEssentialCriteriaMet: true, masteryStateBefore: 'guided', masteryStateAfter: 'independent',
+        sourceSnapshotIdsJson: JSON.stringify([legacySnapId]),
+      })
+      await ctx.db.patch(seeded.ladderIndependentId, {
+        independentBasis: [{
+          attemptId, submissionId: subId, caseId: m.rows.learnAssessmentCases,
+          acceptedAtUtcMs: BASE_TIME - 5_000, scoreCommittedAtUtcMs: BASE_TIME - 4_000, sequence: 1,
+        }],
+      })
+
+      const excerptIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-rollback-excerpt', canonicalUrl: excerptUrl, publicLocator: excerptUrl,
+      })
+      const excerptSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: excerptIdentityId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        contentHash: 'sha256:rollback-excerpt-digest', publicLocator: excerptUrl, privateLocator: excerptUrl, createdAt: BASE_TIME,
+      })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier, sourceSnapshotId: excerptSnapId, locator: 'sec-2.1', rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier, ladderRecordId: seeded.ladderRetainedId, learningVoidId: seeded.learningVoidId,
+        dependencyKind: 'source_excerpt', sourceExcerptId: excerptId, pinnedRevision: 1, createdAt: BASE_TIME - 4_000,
+      })
+      return { legacySnapId, excerptSnapId }
+    })
+
+    // Sanity check before withdrawal: both drills available in live Studio AND off-mode dataExport
+    const liveBefore = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, { learningVoidId: seeded.learningVoidId })
+    expect(liveBefore!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()).toEqual(['card-rollback-excerpt', 'card-rollback-legacy'])
+
+    // Withdraw ONLY the legacy attempt snapshot URL and the ladder excerpt snapshot URL (direct SOURCE_B remains clear!)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [legacyUrl, excerptUrl], reason: 'noarchive', now: BASE_TIME + 5_000 })
+    })
+
+    // Live Studio suppresses BOTH drills
+    const liveAfter = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, { learningVoidId: seeded.learningVoidId })
+    expect(liveAfter!.maintenanceDrillQueue.selectedCards).toEqual([])
+    expect(liveAfter!.maintenanceDrillQueue.excludedReasons).toEqual(expect.arrayContaining([
+      { cardId: 'card-rollback-legacy', conceptId: 'base-rate-dominance', reason: 'source_withdrawn_suppressed' },
+      { cardId: 'card-rollback-excerpt', conceptId: 'cond-indep', reason: 'source_withdrawn_suppressed' },
+    ]))
+
+    // Off-mode rollback dataExport MUST ALSO suppress BOTH drills!
+    m4Flags.enabled = false
+    const authId = await authorizeExport(asA)
+    const exported = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MaintenanceDrillStates', authorizationId: authId, paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const availByCard = new Map((exported.page as Array<Record<string, unknown>>).map(r => [String(r.cardId), r.availability]))
+    expect(availByCard.get('card-rollback-legacy')).toBe('source_withdrawn_suppressed')
+    expect(availByCard.get('card-rollback-excerpt')).toBe('source_withdrawn_suppressed')
+
+    // Overflow fail-closed test: > 32 learnMasteryLadderDependencies on a clean objective suppresses BOTH live Studio AND off-mode export!
+    const tOverflow = convexTest(schema, modules)
+    const seededOv = await seedStudioOwner(tOverflow, USER_A, { planTier: 'studio' })
+    const asOv = tOverflow.withIdentity(USER_A)
+    m4Flags.enabled = true
+    expect(await asOv.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seededOv.learningVoidId, objectiveId: seededOv.objIndependent, artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-dep-overflow', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+    await tOverflow.run(async (ctx) => {
+      const cleanId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seededOv.learningVoidId, origin: 'folder_document', externalKey: 'ov-doc',
+      })
+      const cleanSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seededOv.learningVoidId, sourceIdentityId: cleanId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: BASE_TIME,
+      })
+      for (let i = 0; i < 33; i++) {
+        await ctx.db.insert('learnMasteryLadderDependencies', {
+          userId: USER_A.tokenIdentifier, ladderRecordId: seededOv.ladderIndependentId, learningVoidId: seededOv.learningVoidId,
+          dependencyKind: 'source_snapshot', sourceSnapshotId: cleanSnap, pinnedRevision: 1, createdAt: BASE_TIME + i,
+        })
+      }
+    })
+    const ovLive = await asOv.query(api.learnM4MultimodalStudio.getMultimodalStudioState, { learningVoidId: seededOv.learningVoidId })
+    expect(ovLive!.maintenanceDrillQueue.selectedCards).toEqual([])
+    m4Flags.enabled = false
+    const ovAuth = await authorizeExport(asOv)
+    const ovExport = await asOv.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MaintenanceDrillStates', authorizationId: ovAuth, paginationOpts: { cursor: null, numItems: 10 },
+    })
+    expect((ovExport.page[0] as Record<string, unknown>).availability).toBe('source_withdrawn_suppressed')
+    expect(legacySnapId).toBeTruthy()
+    expect(excerptSnapId).toBeTruthy()
+  })
+
+  test('M4 Exit Finding #3 regression: enforces stored Learn #20 comparison (rubric, held-out items/blocks, CJK, symbol-only, split-field) at admission and projection', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const heldOutLatin = 'Derive the posterior odds ratio for rare clinical screenings with asymmetric false alarms'
+    const heldOutCjk = '评估奇异值分解误差上界条件'
+    const heldOutSymbols = '⊕⊗≡≠⇒'
+    const splitHalfA = 'Compute Lagrange multiplier stability'
+    const splitHalfB = 'along constrained parabolic manifolds'
+    const heldOutSplitFull = `${splitHalfA} ${splitHalfB}`
+
+    // Seed stored objective rubric + held-out sessionContent block + held-out measurement item & scoring spec
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objIndependent, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: heldOutLatin,
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'cjk_bound', description: heldOutCjk, weightPercent: 50 },
+            { key: 'symbol_seq', description: heldOutSymbols, weightPercent: 50 },
+          ],
+        },
+      })
+      const planId = await ctx.db.insert('studyPlans', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, revision: 1, createdAt: BASE_TIME,
+      })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, studyPlanId: planId,
+        revision: 1, recordRevision: 1, blueprintRevisionId: seeded.blueprintRevisionId, blueprintRecordRevision: 1,
+        status: 'active', timezone: 'UTC', createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: USER_A.tokenIdentifier, studyPlanRevisionId: planRevId, primaryObjectiveId: seeded.objIndependent,
+        status: 'ready', revision: 1, scheduledStartAt: BASE_TIME,
+      })
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId: USER_A.tokenIdentifier, studySessionId: sessionId, blueprintRevisionId: seeded.blueprintRevisionId,
+        revision: 1, status: 'published', createdAt: BASE_TIME,
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_A.tokenIdentifier, sessionContentId: contentId, order: 0,
+        kind: 'independent_application',
+        content: heldOutSplitFull,
+      })
+    })
+
+    // 1. Admission rejects stored rubric / punctuation-normalized echo, CJK echo, symbol-only echo, and split-field display-order echo!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({
+        lectureId: 'lec-echo-latin',
+        title: 'Derive the posterior odds ratio, for rare clinical screenings — with asymmetric false alarms!',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({
+        lectureId: 'lec-echo-cjk',
+        title: `关于 ${heldOutCjk} 的复习`,
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({
+        lectureId: 'lec-echo-symbol',
+        title: `Operator trace ${heldOutSymbols} review`,
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // Split-field display-order concatenation across conceptLabel + explanation on maintenance drill MUST be rejected at admission!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      conceptLabel: splitHalfA,
+      explanation: splitHalfB,
+      payloadJson: JSON.stringify({
+        ...buildDrillCardPayload({ cardId: 'card-split-echo', sourceUrl: SOURCE_B }),
+        prompt: splitHalfB,
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2. Clean artifacts admit successfully, then post-admission stored held-out item suppresses ONLY the echoing artifact at projection & rating!
+    const cleanDrill = await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      conceptLabel: 'Vector projection',
+      explanation: 'Verify orthogonality via inner product.',
+      payloadJson: JSON.stringify({
+        ...buildDrillCardPayload({ cardId: 'card-post-admit-echo', sourceUrl: SOURCE_B }),
+        prompt: 'Explain why orthogonal projections minimize Euclidean residual norm.',
+      }),
+    })
+    expect(cleanDrill).toMatchObject({ ok: true })
+    const cleanUntouchedDrill = await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-still-clean', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })
+    expect(cleanUntouchedDrill).toMatchObject({ ok: true })
+
+    // Post-admission: a held-out assessment item is later stored matching the split display order of card-post-admit-echo
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const itemTpl = (await ctx.db.get(m.rows.learnMeasurementItems))!
+      const { _id: _iId, _creationTime: _iCt, ...itemRest } = itemTpl
+      await ctx.db.insert('learnMeasurementItems', {
+        ...itemRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        prompt: 'Vector projection Explain why orthogonal projections minimize Euclidean residual norm.',
+      })
+    })
+
+    // Projection suppresses card-post-admit-echo while keeping card-still-clean available!
+    const projectedState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, { learningVoidId: seeded.learningVoidId })
+    expect(projectedState!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-still-clean'])
+    expect(projectedState!.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['card-still-clean'])
+    expect(JSON.stringify(projectedState)).not.toContain('Euclidean residual norm')
+
+    // Rating the now-echoing drill fails closed with standard20_isolation_suppressed!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-admit-echo',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+  })
+
+  test('Stage 0 Tier 1 #1 & Tier 2 #3 regression: catches stored #20 rubric/prompt/ordered-spec echoes in sourceDependencies attribution and license at admission and read projection', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    const heldOutAttributionEcho = 'Verify marginal likelihood convergence under non-stationary prior shifts'
+    const heldOutOrderedStep = 'Sort spectral eigenvalues before computing truncated pseudoinverse'
+    const postAdmitAttributionText = 'OpenStax Editorial Team — Bayesian Calibration Monograph'
+    const postAdmitLicenseText = 'Custom Academic Attribution License Revision Seven'
+
+    // Seed stored objective rubric + ordered scoring spec expected sequence
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objIndependent, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: heldOutAttributionEcho,
+          passingScorePercent: 80,
+          criteria: [{ key: 'conv', description: heldOutAttributionEcho, weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['Normalize baseline vector', heldOutOrderedStep],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Ordered solution reference.',
+      })
+    })
+
+    // 1. Admission MUST reject stored #20 rubric echo in sourceDependencies[].attribution
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-attr-echo', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: 'CC-BY-4.0',
+          attribution: heldOutAttributionEcho,
+        }],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2. Admission MUST reject stored ordered scoring spec expected string in sourceDependencies[].license
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-lic-ordered-echo', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: heldOutOrderedStep,
+          attribution: 'Clean Attribution Name',
+        }],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 3. Admit clean lectures first, then add stored #20 rubric & ordered spec matching their attribution/license post-admission
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-post-attr', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: 'CC-BY-4.0',
+          attribution: postAdmitAttributionText,
+        }],
+      }),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-post-lic', sourceUrl: SOURCE_B }),
+        sourceDependencies: [{
+          canonicalUrl: SOURCE_B,
+          license: postAdmitLicenseText,
+          attribution: 'OpenStax Clean Author',
+        }],
+      }),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify(buildAudioLecturePayload({ lectureId: 'lec-post-clean', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+
+    // Post-admission: store held-out rubric matching postAdmitAttributionText AND ordered spec matching postAdmitLicenseText
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objRetained, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: postAdmitAttributionText,
+          passingScorePercent: 80,
+          criteria: [{ key: 'attr_match', description: postAdmitAttributionText, weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: [postAdmitLicenseText],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Post-admission ordered solution.',
+      })
+    })
+
+    // Read projection MUST suppress BOTH echoing lectures while keeping the clean lecture available!
+    const projected = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(projected!.audioLectures.map(l => l.lectureId)).toEqual(['lec-post-clean'])
+    const serialized = JSON.stringify(projected)
+    expect(serialized).not.toContain(postAdmitAttributionText)
+    expect(serialized).not.toContain(postAdmitLicenseText)
+  })
+
+  test('Stage 0 Tier 1 #3 regression: recordOralTeachBackFeedback fails closed on parent prompt objective-ladder withdrawal and dependency overflow', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Persist a T2 (zero direct sourceDependencies) oral prompt bound to seeded.objIndependent
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify({
+        ...buildOralPromptPayload({ promptId: 'speak-ladder-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: true })
+
+    // Attach a source excerpt dependency ONLY on objIndependent's mastery ladder and withdraw its URL
+    const ladderOnlyUrl = 'https://oer.example.org/oral-ladder/excerpt-only'
+    await t.run(async (ctx) => {
+      const id = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-oral-ladder-only', canonicalUrl: ladderOnlyUrl, publicLocator: ladderOnlyUrl,
+      })
+      const snap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: id,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        publicLocator: ladderOnlyUrl, privateLocator: ladderOnlyUrl, createdAt: BASE_TIME,
+      })
+      const excerpt = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier, sourceSnapshotId: snap, locator: 'oral:sec-1', rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier, ladderRecordId: seeded.ladderIndependentId, learningVoidId: seeded.learningVoidId,
+        dependencyKind: 'source_excerpt', sourceExcerptId: excerpt, pinnedRevision: 1, createdAt: BASE_TIME,
+      })
+      await withdrawObservedPublicAccess(ctx, { urls: [ladderOnlyUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+    })
+
+    // Recording oral feedback MUST fail closed with source_withdrawn_suppressed and persist zero feedback rows!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-ladder-blocked', promptId: 'speak-ladder-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+
+    // Also test > 32 learnMasteryLadderDependencies overflow on a separate objective prompt
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify({
+        ...buildOralPromptPayload({ promptId: 'speak-overflow-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: true })
+    await t.run(async (ctx) => {
+      const cleanId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'folder_document', externalKey: 'oral-ov-doc',
+      })
+      const cleanSnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: cleanId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: BASE_TIME,
+      })
+      for (let i = 0; i < 33; i++) {
+        await ctx.db.insert('learnMasteryLadderDependencies', {
+          userId: USER_A.tokenIdentifier, ladderRecordId: seeded.ladderRetainedId, learningVoidId: seeded.learningVoidId,
+          dependencyKind: 'source_snapshot', sourceSnapshotId: cleanSnap, pinnedRevision: 1, createdAt: BASE_TIME + i,
+        })
+      }
+    })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-overflow-blocked', promptId: 'speak-overflow-prompt', sourceUrl: SOURCE_B }),
+        provenanceTier: 'T2',
+        rightsDependent: false,
+        sourceDependencies: [],
+      }),
+    })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+
+    const feedbackRows = await t.run(async ctx =>
+      (await ctx.db.query('learnM4MultimodalArtifacts').collect()).filter(r => r.artifactKind === 'oral_teach_back_feedback'),
+    )
+    expect(feedbackRows).toHaveLength(0)
+  })
+
+  test('Astra P1 #2 regression: stored #20 guard scans visible fallback conceptId/conceptIds/conceptSlug labels and complete short-token ordered answer sequences at admission and read projection', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed stored objective rubric criterion "Normalize baseline vector" AND ordered scoring spec
+    // with 4 short tokens (< 12 chars each!): ['prophase', 'metaphase', 'anaphase', 'telophase'].
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objIndependent, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: 'Apply unit-norm scaling before computing covariance.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'norm_vec', description: 'Normalize baseline vector', weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['prophase', 'metaphase', 'anaphase', 'telophase'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Complete mitotic phase progression.',
+      })
+    })
+
+    // 1a. Admission rejects stored rubric criterion placed in fallback conceptId (with conceptLabel omitted)!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-concept-id-echo',
+        conceptId: 'normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 1b. Admission rejects concept-prefixed conceptId ("concept-normalize-baseline-vector") & audio conceptIds!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-concept-prefix-echo',
+        conceptId: 'concept-normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'audio_milestone_lecture',
+      payloadJson: JSON.stringify({
+        ...buildAudioLecturePayload({ lectureId: 'lec-concept-ids-echo', sourceUrl: SOURCE_B }),
+        conceptIds: ['normalize-baseline-vector'],
+      }),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertConceptLabCacheEntry, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(buildConceptLabCachePayload({
+        conceptSlug: 'normalize-baseline-vector',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2a. Admission rejects complete short-token ordered answer sequence in drill explanation (both prose & arrow forms)!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First prophase, then metaphase, anaphase, and telophase.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-ordered-prose-echo',
+        conceptId: 'mitotic-spindle-review',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'prophase -> metaphase -> anaphase -> telophase',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-ordered-arrow-echo',
+        conceptId: 'mitotic-spindle-arrow',
+        sourceUrl: SOURCE_B,
+      })),
+    })).rejects.toThrow(/Standard #20/)
+
+    // 2b. Single-phase conceptual teaching note does NOT false-positive!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'During prophase, chromatin condenses into visible sister chromatids.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-single-phase-ok',
+        conceptId: 'chromatin-condensation',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // 3. Post-admission read projection & rating suppression for BOTH fallback conceptId AND short-token ordered sequence!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      // conceptLabel deliberately omitted — relies on formatConceptIdAsLabel(conceptId)!
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-concept-id',
+        conceptId: 'orthogonal-residual-projection',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First glycol, then pyruvate, acetyl, and citrate complete the pathway.',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-ordered-seq',
+        conceptId: 'metabolic-pathway-check',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-clean-control',
+        conceptId: 'cond-indep',
+        masteryRung: 'retained',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // Post-admission: store rubric criterion matching 'orthogonal-residual-projection' AND
+    // short-token ordered scoring spec ['glycol', 'pyruvate', 'acetyl', 'citrate']!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objRetained, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'machine_checkable',
+          responseFormat: 'short_text',
+          instructions: 'Verify least-squares residual geometry.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'ortho_proj', description: 'Orthogonal residual projection', weightPercent: 100 }],
+        },
+      })
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['glycol', 'pyruvate', 'acetyl', 'citrate'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Metabolic intermediate order.',
+      })
+    })
+
+    const stateAfter = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(stateAfter!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()).toEqual([
+      'card-clean-control',
+      'card-single-phase-ok',
+    ])
+    const serialized = JSON.stringify(stateAfter)
+    expect(serialized).not.toContain('orthogonal-residual-projection')
+    expect(serialized).not.toContain('card-post-concept-id')
+    expect(serialized).not.toContain('card-post-ordered-seq')
+    expect(serialized).not.toContain('pyruvate')
+
+    // Rating either post-admission echoing drill fails closed with standard20_isolation_suppressed!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-concept-id',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-ordered-seq',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+  })
+
+  test('F2 P1 regression: catches short-entry ordered answer sequences in sequenced prose ("First Na, then Cl") across admission, projection, and rating without false positives on non-sequenced mentions', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // 1. Seed stored ordered scoring spec with short two-letter entries: expected: ['Na', 'Cl'].
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['Na', 'Cl'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Ionic migration order.',
+      })
+    })
+
+    // 1a. Admission MUST reject Astra's exact counterexample "First Na, then Cl" plus arrow/step/causal forms!
+    for (const [cardId, prose] of [
+      ['card-short-order-prose', 'First Na, then Cl'],
+      ['card-short-order-lead-later', 'First Na, and only later Cl.'],
+      ['card-short-order-bridge', 'In the assay, Na, then Cl enters the chamber.'],
+      ['card-short-order-arrow', 'Sequence trace: Na -> Cl'],
+      ['card-short-order-numbered', 'Step 1: Na, Step 2: Cl'],
+      ['card-short-order-causal', 'Channel activation leads Na followed by Cl across the pore.'],
+    ] as const) {
+      await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: seeded.learningVoidId,
+        objectiveId: seeded.objIndependent,
+        artifactKind: 'maintenance_drill_card',
+        explanation: prose,
+        payloadJson: JSON.stringify(buildDrillCardPayload({
+          cardId,
+          conceptId: 'ionic-transport-order',
+          sourceUrl: SOURCE_B,
+        })),
+      })).rejects.toThrow(/Standard #20/)
+    }
+
+    // 1b. Negative controls: non-sequenced prose mentioning Na and Cl separately MUST admit cleanly!
+    for (const [cardId, prose] of [
+      ['card-short-neg-both', 'Both Na and Cl ions regulate extracellular osmolarity in plasma.'],
+      ['card-short-neg-intro', 'First, remember that Na and Cl form crystalline ionic bonds.'],
+      ['card-short-neg-ratio', 'Compare the ratio of Na to Cl across extracellular compartments.'],
+      ['card-short-neg-wide', 'Na is measured in millimoles per liter, whereas Cl is tracked independently in serum.'],
+    ] as const) {
+      expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: seeded.learningVoidId,
+        objectiveId: seeded.objIndependent,
+        artifactKind: 'maintenance_drill_card',
+        explanation: prose,
+        payloadJson: JSON.stringify(buildDrillCardPayload({
+          cardId,
+          conceptId: 'electrolyte-osmolarity',
+          sourceUrl: SOURCE_B,
+        })),
+      })).toMatchObject({ ok: true })
+    }
+
+    // 2. Post-admission flow: admit a drill with "First K, then Br" BEFORE expected: ['K', 'Br'] exists,
+    //    then store ['K', 'Br'] and verify BOTH getMultimodalStudioState projection AND
+    //    recordMaintenanceDrillRating fail closed while negative controls remain active!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First K, then Br',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-short-order',
+        conceptId: 'halide-migration-review',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // Also test direct stored row containing "First Na, then Cl" (simulating pre-existing stored drill).
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['K', 'Br'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Halide migration order.',
+      })
+      const existing = await ctx.db.query('learnM4MaintenanceDrillStates')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId_and_cardId', q =>
+          q.eq('userId', USER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objIndependent)
+            .eq('cardId', 'card-short-neg-wide'))
+        .unique()
+      if (!existing) throw new Error('Expected negative control drill row')
+      const { _id: _dId, _creationTime: _dCt, ...drillRest } = existing
+      await ctx.db.insert('learnM4MaintenanceDrillStates', {
+        ...drillRest,
+        cardId: 'card-stored-na-cl-prose',
+        conceptId: 'stored-na-cl-review',
+        prompt: 'First Na, then Cl',
+        explanation: 'First Na, then Cl',
+      })
+    })
+
+    // Projection MUST suppress BOTH stored short-order prose drills while preserving all 4 negative controls!
+    const projectedState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(projectedState).not.toBeNull()
+    const projectedCardIds = projectedState!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()
+    expect(projectedCardIds).toEqual([
+      'card-short-neg-both',
+      'card-short-neg-intro',
+      'card-short-neg-ratio',
+      'card-short-neg-wide',
+    ])
+    const serialized = JSON.stringify(projectedState)
+    expect(serialized).not.toContain('card-post-short-order')
+    expect(serialized).not.toContain('card-stored-na-cl-prose')
+    expect(serialized).not.toContain('First Na, then Cl')
+    expect(serialized).not.toContain('First K, then Br')
+
+    // Rating MUST fail closed on BOTH stored short-order prose drills and SUCCEED on a negative control!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-stored-na-cl-prose',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-short-order',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-short-neg-both',
+      quality: 4,
+    })).toMatchObject({ ok: true, cardId: 'card-short-neg-both' })
+  })
 })

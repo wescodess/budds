@@ -3,13 +3,21 @@ import { convexTest } from 'convex-test'
 import { anyApi, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import schema from './schema'
 import {
   MEASUREMENT_HARNESS_VERSION,
   measurementDigest,
   measurementItemAdapters,
 } from './lib/learnV2MeasurementItems'
+import {
+  compareKeyedMeasurementFamily,
+  detectKeyedOptionGiveawayCue,
+  generateKeyedMeasurementFamily,
+  runKeyedMeasurementHarness,
+  verifyKeyedFamilyEquivalence,
+  verifyKeyedSourceKey,
+} from './lib/learnV2KeyedMeasurementAdapter'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { measurementPromptMatches } from './lib/learnV2MeasurementChecks'
@@ -25,6 +33,7 @@ import {
 } from '../shared/learn-v2-responses'
 import { measurementPromptDigestPayload, type LearnDeliveredOption } from '../shared/learn-v2-measurement'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { commitVerifiedPublicAccess, withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 
 const policy = vi.hoisted(() => ({
   enrollment: true,
@@ -33,12 +42,26 @@ const policy = vi.hoisted(() => ({
   protocol: null as unknown,
 }))
 
+const phaseFFlags = vi.hoisted(() => ({
+  enabled: false,
+  actualHasPhaseF: true,
+}))
+
 const commands = (anyApi as unknown as ApiFromModules<{
   learnV2MeasurementItems: typeof import('./learnV2MeasurementItems')
 }>).learnV2MeasurementItems
 const measurement = (anyApi as unknown as ApiFromModules<{
   learnV2Measurement: typeof import('./learnV2Measurement')
 }>).learnV2Measurement
+
+vi.mock('../shared/learn-m4-phase-f-planner', async (original) => {
+  const value = await original<typeof import('../shared/learn-m4-phase-f-planner')>()
+  phaseFFlags.actualHasPhaseF = value.HAS_M4_PHASE_F_CAPABILITIES
+  return {
+    ...value,
+    get HAS_M4_PHASE_F_CAPABILITIES() { return phaseFFlags.enabled },
+  }
+})
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
@@ -454,6 +477,7 @@ beforeEach(() => {
   policy.responses = true
   policy.scoring = true
   policy.protocol = makeProtocol()
+  phaseFFlags.enabled = false
 })
 
 afterEach(() => {
@@ -1013,5 +1037,1528 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       status: 'unavailable',
     })
     expect(item.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
+  })
+
+  test('M4 Exit Finding #4 + Astra P1 #1/#3/#4 regression: production keyed adapter builds neutral symmetric distinct-clause forms with ZERO stubs, fails closed on thin/withdrawn sources, and gates getToday learningVoidId strictly on Phase F', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    // Real production default for HAS_M4_PHASE_F_CAPABILITIES must remain literal false.
+    expect(phaseFFlags.actualHasPhaseF).toBe(false)
+    // Assert ZERO test mocks on measurementItemAdapters!
+    expect(vi.isMockFunction(measurementItemAdapters.generate)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.sourceKey)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.harness)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.equivalence)).toBe(false)
+
+    const userId = OWNER.tokenIdentifier
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+
+    const now = Date.now()
+    const richSources = [
+      {
+        externalKey: 'prod-enzyme-v2-1',
+        url: 'https://enzyme-notes.example.invalid/production-keyed-v2/sec-1',
+        locator: 'bio:sec-4.1',
+        excerpt: 'Within the active thermal range, warming raises collision frequency between substrate and catalytic residues.',
+      },
+      {
+        externalKey: 'prod-enzyme-v2-2',
+        url: 'https://enzyme-notes.example.invalid/production-keyed-v2/sec-2',
+        locator: 'bio:sec-4.2',
+        excerpt: 'Above the upper thermal limit, non-covalent active-site bonds unfold into inactive conformations.',
+      },
+      {
+        externalKey: 'prod-enzyme-v2-3',
+        url: 'https://enzyme-notes.example.invalid/production-keyed-v2/sec-3',
+        locator: 'bio:sec-4.3',
+        excerpt: 'Competitive inhibitors bind directly to the active site and raise apparent Km without changing Vmax.',
+      },
+      {
+        externalKey: 'prod-enzyme-v2-4',
+        url: 'https://enzyme-notes.example.invalid/production-keyed-v2/sec-4',
+        locator: 'bio:sec-4.4',
+        excerpt: 'Allosteric effectors bind at regulatory sites and shift the enzyme between tense and relaxed states.',
+      },
+      {
+        externalKey: 'prod-enzyme-v2-5',
+        url: 'https://enzyme-notes.example.invalid/production-keyed-v2/sec-5',
+        locator: 'bio:sec-4.5',
+        excerpt: 'Buffer solutions resist rapid pH shifts by neutralizing added strong acids or bases.',
+      },
+    ] as const
+    const sourceUrl = richSources[0].url
+
+    const graph = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Production Keyed Notes', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Enzyme Kinetics Production', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId, order: 0, title: 'Thermal enzyme kinetics', depth: 'working', assessmentContract: RUBRIC,
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1, blueprintRevisionId, blueprintRecordRevision: 1,
+        status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
+      })
+      const sourceSnapshotIds: Id<'learnSourceSnapshots'>[] = []
+      const sourceExcerptIds: Id<'learnSourceExcerpts'>[] = []
+      for (const entry of richSources) {
+        const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
+        })
+        const sourceContentHash = await measurementDigest(entry.excerpt)
+        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId, learningVoidId, blueprintRevisionId, sourceIdentityId, revision: 1, recordRevision: 1,
+          status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+          privateLocator: entry.url, contentHash: sourceContentHash, sourceRevision: 'source.v1', createdAt: now,
+        })
+        const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+          userId, sourceSnapshotId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
+        })
+        await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
+        sourceSnapshotIds.push(sourceSnapshotId)
+        sourceExcerptIds.push(excerptId)
+      }
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
+        instrumentationEpoch: 'synthetic.m4-06b-epoch.v1', historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1',
+        measurementCapability: { enabled: true },
+      })
+      return {
+        learningVoidId, blueprintRevisionId, objectiveId, studyPlanId, studyPlanRevisionId, studySessionId,
+        sourceSnapshotId: sourceSnapshotIds[0]!, sourceExcerptId: sourceExcerptIds[0]!, sourceExcerptIds,
+      }
+    })
+
+    const descriptor = {
+      operation: 'Select thermal mechanism',
+      contentCoverage: 'Thermal enzyme kinetics',
+      transferDemand: 'Novel temperature pairing',
+      responseModality: 'keyed',
+      scoreScale: 'percent_0_100',
+      criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+      thresholdVersion: 'threshold.v1',
+      rationale: 'Production source-grounded keyed forms.',
+      difficultyPrior: 'Provisional.',
+    }
+
+    // 1. Provision -> Generate -> Validate (live_validated!) -> Publish with ZERO adapter stubs!
+    const begun = await t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'm4-prod.keyed-family.v2', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'm4-prod-keyed-gen-002',
+    })
+    if (!begun.leaseToken) throw new Error('Expected active lease')
+    const leaseArgs = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
+    const staged = await t.mutation(commands.generateFamilyCandidates, leaseArgs)
+    expect(staged).toMatchObject({ status: 'quarantined', revision: 2 })
+    if (!('revision' in staged)) throw new Error('Expected revision on staged')
+    const validated = await t.mutation(commands.validateFamily, { ...leaseArgs, expectedRevision: staged.revision })
+    expect(validated).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+    if (!('revision' in validated)) throw new Error('Expected revision on validated')
+    const published = await t.mutation(commands.publishFamily, { ...leaseArgs, expectedRevision: validated.revision })
+    expect(published).toMatchObject({ status: 'published', familyId: begun.familyId, evidenceStatus: 'validated_inventory' })
+
+    // 1b. P1 #1 & P1 #4 inspection across ALL 3 delivered forms (A, B, C) and EVERY option label:
+    //     zero verification/correctness/contradiction cue words, neutral declarative symmetry,
+    //     4 comparable options per form, and distinct underlying source excerpts per form!
+    const familyItems = await t.run(async (ctx) => {
+      const items = await ctx.db.query('learnMeasurementItems')
+        .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+          q.eq('userId', userId).eq('familyId', begun.familyId))
+        .take(7)
+      return await Promise.all(items.map(async (item) => {
+        const spec = (await ctx.db.get(item.scoringSpecId!))!
+        const claims = await ctx.db.query('learnMeasurementClaims')
+          .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id))
+          .take(8)
+        const supports = await ctx.db.query('learnMeasurementSupports')
+          .withIndex('by_userId_and_itemId', q => q.eq('userId', userId).eq('itemId', item._id))
+          .take(16)
+        return { item, spec, claims, supports }
+      }))
+    })
+    expect(familyItems).toHaveLength(3)
+    const bannedGiveawayWordRe = /\b(?:verified|consistent\s+with|supported\s+by|revers(?:e|es|ing)|contradict(?:s|ing)?|negat(?:e|es|ing)|discard(?:s|ing)?|correct|incorrect|distractor|study\s+notes|documented\s+in)\b/iu
+    const seenCitedExcerpts = new Set<string>()
+    const seenAcceptedTexts = new Set<string>()
+    for (const { item, spec, claims, supports } of familyItems) {
+      expect(item.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3', 'srv_opt_4'])
+      expect(detectKeyedOptionGiveawayCue(item.prompt!)).toBeNull()
+      expect(bannedGiveawayWordRe.test(item.prompt!)).toBe(false)
+      if (item.declaredStimulus) {
+        expect(detectKeyedOptionGiveawayCue(item.declaredStimulus)).toBeNull()
+        expect(bannedGiveawayWordRe.test(item.declaredStimulus)).toBe(false)
+      }
+      const optionTexts = item.deliveredOptions!.map(o => o.text)
+      for (const text of optionTexts) {
+        expect(detectKeyedOptionGiveawayCue(text)).toBeNull()
+        expect(bannedGiveawayWordRe.test(text)).toBe(false)
+        expect(text.endsWith('.')).toBe(true)
+      }
+      // Every option in a form shares the same neutral declarative subject prefix
+      const firstTwoWords = optionTexts.map(text => text.split(/\s+/u).slice(0, 2).join(' '))
+      expect(new Set(firstTwoWords).size).toBe(1)
+
+      if (!spec.payload || spec.payload.kind !== 'keyed') throw new Error('Expected keyed spec')
+      const acceptedId = spec.payload.acceptedSets[0]![0]!
+      const acceptedOpt = item.deliveredOptions!.find(o => o.optionId === acceptedId)!
+      expect(seenAcceptedTexts.has(acceptedOpt.text)).toBe(false)
+      seenAcceptedTexts.add(acceptedOpt.text)
+
+      // F3 support contract: key & solution claims pin strictly 1 unique target excerpt (distinct
+      // across forms), while stimulus claim persists BOTH the target excerpt AND all 3 distinct
+      // sibling distractor excerpts (4 unique excerpts total per form).
+      const claimPartById = new Map(claims.map(claim => [String(claim._id), claim.part]))
+      const keyExcerptIds = new Set(
+        supports.filter(s => claimPartById.get(String(s.claimId)) === 'key').map(s => String(s.sourceExcerptId)),
+      )
+      const solutionExcerptIds = new Set(
+        supports.filter(s => claimPartById.get(String(s.claimId)) === 'solution').map(s => String(s.sourceExcerptId)),
+      )
+      const stimulusSupports = supports.filter(s => claimPartById.get(String(s.claimId)) === 'stimulus')
+      const stimulusExcerptIds = new Set(stimulusSupports.map(s => String(s.sourceExcerptId)))
+
+      expect(keyExcerptIds.size).toBe(1)
+      const citedExcerptId = [...keyExcerptIds][0]!
+      expect(solutionExcerptIds).toEqual(keyExcerptIds)
+      expect(stimulusSupports).toHaveLength(4)
+      expect(stimulusExcerptIds.size).toBe(4)
+      expect(stimulusExcerptIds.has(citedExcerptId)).toBe(true)
+      expect(seenCitedExcerpts.has(citedExcerptId)).toBe(false)
+      seenCitedExcerpts.add(citedExcerptId)
+    }
+
+    // 2. Enroll -> Grant -> Fetch via getAssessment -> Score via scoreMasterySubmission (100% end-to-end!)
+    const enrolled = await owner.mutation(measurement.enrollProspect, {
+      studySessionId: graph.studySessionId, familyId: begun.familyId, entryPoint: 'today',
+    })
+    expect(enrolled).toMatchObject({ status: 'admitted' })
+    if (!enrolled.assignmentId) throw new Error('Expected admitted assignmentId')
+
+    const opportunity = await t.run(ctx =>
+      ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+          q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined))
+        .unique(),
+    )
+    if (!opportunity || opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected cold opportunity')
+    const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: opportunity._id }
+    const granted = await owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      ...reference, expectedRevision: opportunity.revision, idempotencyKey: 'm4-prod-grant-001',
+    })
+    expect(granted).toMatchObject({ status: 'granted', phase: 'test_open' })
+
+    // 3. Seed published session content & verify P1 #3:
+    //    KEEP LEARN_MEASUREMENT_CAPABILITIES.responses === true (real production default!).
+    //    - When HAS_M4_PHASE_F_CAPABILITIES is false: getToday MUST omit learningVoidId on BOTH ready branches!
+    //    - When HAS_M4_PHASE_F_CAPABILITIES is true: getToday projects learningVoidId!
+    await t.run(async (ctx) => {
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId, studySessionId: graph.studySessionId, studyPlanRevisionId: graph.studyPlanRevisionId,
+        blueprintRevisionId: graph.blueprintRevisionId, objectiveId: graph.objectiveId,
+        revision: 1, status: 'published', createdAt: now,
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId, sessionContentId: contentId, order: 0, claim: 'Thermal activity depends on non-covalent structure.',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId, sessionContentClaimId: claimId, sourceExcerptId: graph.sourceExcerptId, sourceSnapshotId: graph.sourceSnapshotId,
+        entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available', verifierVersion: 'v1', confidence: 0.95,
+      })
+      await ctx.db.patch(graph.studySessionId, { status: 'ready' })
+    })
+
+    // Default off-mode with LEARN_MEASUREMENT_CAPABILITIES.responses === true (production default!):
+    expect(policy.responses).toBe(true)
+    phaseFFlags.enabled = false
+    const todayPhaseFOffWithMeasurement = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayPhaseFOffWithMeasurement).toMatchObject({
+      status: 'ready',
+      sessionId: graph.studySessionId,
+      plan: { blueprintRevisionId: graph.blueprintRevisionId },
+      objective: { id: graph.objectiveId },
+    })
+    expect('learningVoidId' in (todayPhaseFOffWithMeasurement as Record<string, unknown>)).toBe(false)
+
+    // Phase F enabled: getToday projects learningVoidId!
+    phaseFFlags.enabled = true
+    const todayPhaseFOn = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayPhaseFOn).toMatchObject({
+      status: 'ready',
+      learningVoidId: graph.learningVoidId,
+      sessionId: graph.studySessionId,
+      plan: { blueprintRevisionId: graph.blueprintRevisionId },
+      objective: { id: graph.objectiveId },
+    })
+    phaseFFlags.enabled = false
+
+    // Ordinary non-enrolled session with LEARN_MEASUREMENT_CAPABILITIES.responses === true AND Phase F === false:
+    // getToday returns ready and MUST omit learningVoidId!
+    const tOff = convexTest(schema, modules)
+    const ownerOff = tOff.withIdentity(OWNER)
+    await ownerOff.mutation(api.users.upsertUser, {})
+    await tOff.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    const offSessionId = await tOff.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Off Parity Notes', documentCount: 0 })
+      const voidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Off Parity Void', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+      })
+      const bpId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const bpRevId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, learningVoidId: voidId, blueprintId: bpId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(voidId, { activeBlueprintRevisionId: bpRevId })
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId: bpRevId, order: 0, title: 'Off parity objective', depth: 'working', assessmentContract: RUBRIC,
+      })
+      const planId = await ctx.db.insert('studyPlans', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId, learningVoidId: voidId, studyPlanId: planId, revision: 1, recordRevision: 1, blueprintRevisionId: bpRevId, blueprintRecordRevision: 1,
+        status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(planId, { activeRevisionId: planRevId })
+      const sessId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId: planRevId, primaryObjectiveId: objId, status: 'ready', revision: 1, scheduledStartAt: now,
+      })
+      const docHash = await measurementDigest(richSources[0].excerpt)
+      const docId = await ctx.db.insert('documents', {
+        userId, folderId, filename: 'off-parity-notes.md', fileSize: richSources[0].excerpt.length, status: 'success',
+        contentHash: docHash, sourceRevision: 'source.v1',
+      })
+      const srcId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId: voidId, origin: 'folder_document', externalKey: 'off-src-v1', folderDocumentId: docId,
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId: voidId, blueprintRevisionId: bpRevId, sourceIdentityId: srcId, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        folderId, contentHash: docHash, sourceRevision: 'source.v1', createdAt: now,
+      })
+      const exId = await ctx.db.insert('learnSourceExcerpts', {
+        userId, sourceSnapshotId: snapId, locator: 'bio:sec-4.1', excerpt: richSources[0].excerpt, rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: objId, sourceSnapshotId: snapId, coverage: 'strong' })
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId, studySessionId: sessId, studyPlanRevisionId: planRevId, blueprintRevisionId: bpRevId, objectiveId: objId,
+        revision: 1, status: 'published', publicSourceAuditStatus: 'folder_only', createdAt: now,
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId, sessionContentId: contentId, order: 0, claim: 'Thermal activity depends on non-covalent structure.',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId, sessionContentClaimId: claimId, sourceExcerptId: exId, sourceSnapshotId: snapId,
+        entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available', verifierVersion: 'v1', confidence: 0.95,
+      })
+      return sessId
+    })
+    expect(policy.responses).toBe(true)
+    const todayOff = await ownerOff.query(api.learnV2Today.getToday, {})
+    if (todayOff.status !== 'ready') throw new Error(`Expected todayOff ready, got: ${JSON.stringify(todayOff)}`)
+    expect(todayOff).toMatchObject({ status: 'ready', sessionId: offSessionId })
+    expect('learningVoidId' in (todayOff as Record<string, unknown>)).toBe(false)
+
+    // And when Phase F flips ON, the ordinary ready branch projects learningVoidId!
+    phaseFFlags.enabled = true
+    const todayOrdinaryOn = await ownerOff.query(api.learnV2Today.getToday, {})
+    expect(todayOrdinaryOn).toMatchObject({ status: 'ready', sessionId: offSessionId })
+    expect(typeof (todayOrdinaryOn as Record<string, unknown>).learningVoidId).toBe('string')
+    phaseFFlags.enabled = false
+
+    // 4. Read server-issued srv_opt_* options from getAssessment, verify zero giveaway cues, submit accepted key, score 100%!
+    const delivered = await owner.query(api.learnV2Assessments.getAssessment, reference)
+    expect(delivered).toMatchObject({ status: 'delivered', phase: 'test_open' })
+    if (delivered.status !== 'delivered') throw new Error('Expected delivered assessment')
+    expect(delivered.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3', 'srv_opt_4'])
+    for (const opt of delivered.deliveredOptions ?? []) {
+      expect(detectKeyedOptionGiveawayCue(opt.text)).toBeNull()
+      expect(bannedGiveawayWordRe.test(opt.text)).toBe(false)
+    }
+    const spec = (await t.run(ctx => ctx.db.get(opportunity.assessmentPins.kind === 'measurement'
+      ? opportunity.assessmentPins.itemPins.scoringSpecId
+      : ('' as Id<'learnMeasurementScoringSpecs'>))))!
+    if (!spec.payload || spec.payload.kind !== 'keyed') throw new Error('Expected keyed scoring spec')
+    const correctKey = spec.payload.acceptedSets[0]![0]!
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'm4-prod-submit-001',
+        response: {
+          target: { assessmentOpportunityId: opportunity._id },
+          expectedRevision: 2,
+          payload: { kind: 'keyed', keys: [correctKey] },
+        },
+      },
+    })
+    expect(accepted).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+    if (accepted.kind !== 'accepted') throw new Error('Expected accepted submission')
+    const scored = await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: LEARN_V2_PUBLIC_API_VERSION, submissionId: accepted.submissionId, idempotencyKey: 'm4-prod-score-001',
+    })
+    expect(scored).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
+
+    // 5. Fail-closed test A: thin/single-clause T0 source MUST stay quarantined with zero admitted items (NO modulo reuse!).
+    const tThin = convexTest(schema, modules)
+    const ownerThin = tThin.withIdentity(OWNER)
+    await ownerThin.mutation(api.users.upsertUser, {})
+    await tThin.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    const thinSessionId = await tThin.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Thin Source Notes', documentCount: 0 })
+      const voidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Thin Enzyme Void', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+      })
+      const bpId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const bpRevId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, learningVoidId: voidId, blueprintId: bpId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(voidId, { activeBlueprintRevisionId: bpRevId })
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId: bpRevId, order: 0, title: 'Single clause topic', depth: 'working', assessmentContract: RUBRIC,
+      })
+      const planId = await ctx.db.insert('studyPlans', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId, learningVoidId: voidId, studyPlanId: planId, revision: 1, recordRevision: 1, blueprintRevisionId: bpRevId, blueprintRecordRevision: 1,
+        status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(planId, { activeRevisionId: planRevId })
+      const sessId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId: planRevId, primaryObjectiveId: objId, status: 'planned', revision: 1, scheduledStartAt: now,
+      })
+      const singleClause = richSources[0].excerpt
+      const singleUrl = 'https://enzyme-notes.example.invalid/thin-single-clause'
+      const srcId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId: voidId, origin: 'user_url', externalKey: 'thin-src-v1', canonicalUrl: singleUrl,
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId: voidId, blueprintRevisionId: bpRevId, sourceIdentityId: srcId, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        privateLocator: singleUrl, contentHash: await measurementDigest(singleClause), sourceRevision: 'source.v1', createdAt: now,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId, sourceSnapshotId: snapId, locator: 'bio:sec-1.1', excerpt: singleClause, rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: objId, sourceSnapshotId: snapId, coverage: 'strong' })
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
+        instrumentationEpoch: 'synthetic.m4-06b-epoch.v1', historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1',
+        measurementCapability: { enabled: true },
+      })
+      return sessId
+    })
+    const begunThin = await tThin.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: thinSessionId, expectedSessionRevision: 1,
+      familyKey: 'm4-prod.keyed-thin.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'm4-prod-keyed-thin-001',
+    })
+    if (!begunThin.leaseToken) throw new Error('Expected lease for thin source test')
+    const thinStage = await tThin.mutation(commands.generateFamilyCandidates, {
+      tokenIdentifier: userId, jobId: begunThin.jobId, leaseToken: begunThin.leaseToken, expectedRevision: begunThin.revision,
+    })
+    expect(thinStage).toMatchObject({ status: 'quarantined', reasonCode: 'validation_unavailable' })
+    const thinItems = await tThin.run(ctx => ctx.db.query('learnMeasurementItems').collect())
+    expect(thinItems).toHaveLength(0)
+
+    // 6. Fail-closed test B: withdrawing the T0 source blocks production generation (quarantined, never published!)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [sourceUrl], reason: 'noarchive', now: now + 10_000 })
+      await ctx.db.patch(graph.studySessionId, { status: 'planned' })
+    })
+    const begunWithdrawn = await t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'm4-prod.keyed-withdrawn.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'm4-prod-keyed-withdrawn-001',
+    })
+    if (!begunWithdrawn.leaseToken) throw new Error('Expected lease')
+    const rejectedStage = await t.mutation(commands.generateFamilyCandidates, {
+      tokenIdentifier: userId, jobId: begunWithdrawn.jobId, leaseToken: begunWithdrawn.leaseToken, expectedRevision: begunWithdrawn.revision,
+    })
+    expect(rejectedStage).toMatchObject({ status: 'quarantined', reasonCode: 'validation_unavailable' })
+  })
+
+  test('Astra P1 #1 & P1 #4 regression: independent sourceKey/harness/equivalence verifier binds live excerpts, verifies sourceKeyDigest, and rejects synthetic digests, unsupported claims, giveaway wording, and duplicate-clause forms', async () => {
+    const now = Date.now()
+    const excerpt1Text = 'Within the active thermal range, warming raises collision frequency; above the upper thermal limit, non-covalent active-site bonds unfold.'
+    const excerpt2Text = 'Competitive inhibitors bind directly to the active site and raise apparent Km without changing Vmax.'
+    const locator1 = 'bio:sec-4.2'
+    const locator2 = 'bio:sec-4.3'
+    const contentHash1 = await measurementDigest(excerpt1Text)
+    const contentHash2 = await measurementDigest(excerpt2Text)
+    const excerptDigest1 = await measurementDigest(excerpt1Text)
+    const locatorDigest1 = await measurementDigest(locator1)
+
+    const liveSource1 = {
+      _id: 'snap_live_1' as Id<'learnSourceSnapshots'>,
+      _creationTime: now,
+      userId: OWNER.tokenIdentifier,
+      learningVoidId: 'void_1' as Id<'learningVoids'>,
+      sourceIdentityId: 'ident_1' as Id<'learnSourceIdentities'>,
+      revision: 1,
+      recordRevision: 1,
+      status: 'user_accepted' as const,
+      effectiveStatus: 'user_accepted' as const,
+      rightsStatus: 'permitted' as const,
+      conflictStatus: 'clear' as const,
+      contentHash: contentHash1,
+      sourceRevision: 'source.v1',
+      createdAt: now,
+    } as Doc<'learnSourceSnapshots'>
+    const liveExcerpt1 = {
+      _id: 'ex_live_1' as Id<'learnSourceExcerpts'>,
+      _creationTime: now,
+      userId: OWNER.tokenIdentifier,
+      sourceSnapshotId: liveSource1._id,
+      locator: locator1,
+      excerpt: excerpt1Text,
+      rightsStatus: 'permitted' as const,
+    } as Doc<'learnSourceExcerpts'>
+    const liveSource2 = {
+      ...liveSource1,
+      _id: 'snap_live_2' as Id<'learnSourceSnapshots'>,
+      contentHash: contentHash2,
+    } as Doc<'learnSourceSnapshots'>
+    const liveExcerpt2 = {
+      ...liveExcerpt1,
+      _id: 'ex_live_2' as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: liveSource2._id,
+      locator: locator2,
+      excerpt: excerpt2Text,
+    } as Doc<'learnSourceExcerpts'>
+
+    const pinBase1 = {
+      sourceSnapshotId: liveSource1._id,
+      sourceSnapshotRevision: 1,
+      sourceRecordRevision: 1,
+      sourceContentHash: contentHash1,
+      sourceRevision: 'source.v1',
+      sourceExcerptId: liveExcerpt1._id,
+      excerptDigest: excerptDigest1,
+      locatorDigest: locatorDigest1,
+      supportRevision: 1,
+      rightsStatus: 'permitted' as const,
+      accessStatus: 'available' as const,
+      conflictStatus: 'none' as const,
+      entailment: 'entailed' as const,
+      verifierVersion: 'verifier.v1',
+      verifierModel: 'deterministic',
+    }
+    const support1 = { ...pinBase1, supportDigest: await measurementDigest(pinBase1) }
+
+    const buildClaims = (sup: typeof support1) => (['stimulus', 'key', 'solution'] as const).map((part, order) => ({
+      order,
+      part,
+      claim: `${part} bound to thermal enzyme assay.`,
+      revision: 1,
+      supports: [sup],
+    }))
+
+    const buildDigests = async (member: {
+      prompt: string
+      declaredStimulus: string | null
+      responseSpec: { kind: 'keyed', version: string, maxSelections: number }
+      deliveredOptions: LearnDeliveredOption[]
+      privateScoring: { kind: 'keyed', acceptedSets: string[][], normalizationVersion: string }
+      referenceSolution: string
+      derivation: string
+      scoringBinding: typeof DETERMINISTIC_BINDING
+      claims: ReturnType<typeof buildClaims>
+    }) => {
+      const itemDigest = await measurementDigest(measurementPromptDigestPayload({
+        prompt: member.prompt,
+        declaredStimulus: member.declaredStimulus,
+        responseSpec: member.responseSpec,
+        deliveredOptions: member.deliveredOptions,
+      }))
+      const scoringDigest = await measurementDigest({
+        payload: member.privateScoring,
+        referenceSolution: member.referenceSolution,
+        derivation: member.derivation,
+        scoringBinding: member.scoringBinding,
+      })
+      const claimManifest = await Promise.all(member.claims.map(async claim => ({
+        ...claim,
+        claimDigest: await measurementDigest(claim.claim),
+      })))
+      const sourceKeyDigest = await measurementDigest(claimManifest)
+      return { itemDigest, scoringDigest, sourceKeyDigest }
+    }
+
+    // 1. Valid multi-select keyed item backed by REAL canonical liveSource1 + liveExcerpt1 + real sourceKeyDigest passes!
+    const multiSelectMember = {
+      formLabel: 'A' as const,
+      reserve: false,
+      prompt: 'Select BOTH thermal regimes observed in the enzyme stability assay.',
+      declaredStimulus: 'Evaluate two thermal regimes for enzyme stability.',
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 2 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency increases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1', 'srv_opt_2']],
+        normalizationVersion: 'normalize.v1',
+      },
+      referenceSolution: 'Select both thermal outcomes (slot 1 and slot 2).',
+      derivation: 'Mapped to the thermal enzyme assay clauses.',
+      scoringBinding: DETERMINISTIC_BINDING,
+      claims: buildClaims(support1),
+    }
+    const validDigests = await buildDigests(multiSelectMember)
+    const validSourceKey = await verifyKeyedSourceKey({
+      member: multiSelectMember,
+      ...validDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })
+    expect(validSourceKey).toMatchObject({ decision: 'pass', coverage: 'complete' })
+    const validHarness = await runKeyedMeasurementHarness({
+      member: multiSelectMember,
+      ...validDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })
+    expect(validHarness).not.toBeNull()
+    expect(validHarness?.checks).toEqual({
+      sourceKeyProof: true,
+      wrong: true,
+      partial: true,
+      injection: true,
+      scorer: true,
+    })
+
+    // 2. Synthetic / tampered sourceKeyDigest MUST reject fail-closed!
+    const syntheticDigest = await measurementDigest({
+      itemDigest: validDigests.itemDigest,
+      scoringDigest: validDigests.scoringDigest,
+      coveredParts: ['stimulus', 'key', 'solution'],
+    })
+    expect(await verifyKeyedSourceKey({
+      member: multiSelectMember,
+      itemDigest: validDigests.itemDigest,
+      scoringDigest: validDigests.scoringDigest,
+      sourceKeyDigest: syntheticDigest,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: multiSelectMember,
+      itemDigest: validDigests.itemDigest,
+      scoringDigest: validDigests.scoringDigest,
+      sourceKeyDigest: syntheticDigest,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toBeNull()
+
+    // 3. Missing live excerpts or sources MUST reject fail-closed (never self-certify)!
+    expect(await verifyKeyedSourceKey({
+      member: multiSelectMember,
+      ...validDigests,
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: multiSelectMember,
+      ...validDigests,
+      excerpts: [liveExcerpt1],
+    })).toBeNull()
+
+    // 4. Unsupported accepted option claiming entailment: 'entailed' MUST reject fail-closed!
+    const unsupportedAcceptedMember = {
+      ...multiSelectMember,
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+        { optionId: 'srv_opt_2', text: 'Magnetic fields convert soluble enzymes into crystalline quartz lattices.' },
+        { optionId: 'srv_opt_3', text: 'Atmospheric nitrogen permanently cross-links ribosomal RNA strands.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1']],
+        normalizationVersion: 'normalize.v1',
+      },
+    }
+    const unsupportedDigests = await buildDigests(unsupportedAcceptedMember)
+    expect(await verifyKeyedSourceKey({
+      member: unsupportedAcceptedMember,
+      ...unsupportedDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+
+    // 4b. Entailed distractor (a distractor option that IS factually entailed by the live excerpt!) MUST reject fail-closed!
+    const entailedDistractorMember = {
+      ...multiSelectMember,
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency increases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1']],
+        normalizationVersion: 'normalize.v1',
+      },
+    }
+    const entailedDistractorDigests = await buildDigests(entailedDistractorMember)
+    expect(await verifyKeyedSourceKey({
+      member: entailedDistractorMember,
+      ...entailedDistractorDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+
+    // 5. Giveaway wording cue ("It follows the verified relationship" / "reverses the verified relationship") MUST reject fail-closed!
+    const giveawayMember = {
+      ...multiSelectMember,
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'It follows the verified relationship: warming raises collision frequency within the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'It reverses the verified relationship, claiming the opposite outcome occurs whenever warming happens.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1']],
+        normalizationVersion: 'normalize.v1',
+      },
+    }
+    const giveawayDigests = await buildDigests(giveawayMember)
+    expect(await verifyKeyedSourceKey({
+      member: giveawayMember,
+      ...giveawayDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: giveawayMember,
+      ...giveawayDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toBeNull()
+
+    // 6. Duplicate-clause forms (two forms repeating the SAME underlying source clause) MUST fail closed in BOTH
+    //    verifyKeyedFamilyEquivalence AND compareKeyedMeasurementFamily!
+    const duplicateFormA = {
+      ...multiSelectMember,
+      formLabel: 'A' as const,
+      prompt: 'In enzyme kinetics, which statement describes warming within the active thermal range?',
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Within the active thermal range, warming raises collision frequency.' },
+        { optionId: 'srv_opt_2', text: 'Within the active thermal range, warming crystallizes covalent peptide bonds.' },
+        { optionId: 'srv_opt_3', text: 'Within the active thermal range, warming neutralizes strong mineral acids.' },
+      ],
+      privateScoring: { kind: 'keyed' as const, acceptedSets: [['srv_opt_1']], normalizationVersion: 'normalize.v1' },
+    }
+    const duplicateFormB = {
+      ...duplicateFormA,
+      formLabel: 'B' as const,
+      prompt: 'In thermal kinetics, which outcome characterizes warming within the active thermal range?',
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency increases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+        { optionId: 'srv_opt_3', text: 'Magnetic fields convert soluble enzymes into crystalline quartz lattices.' },
+      ],
+    }
+    const fakeFamily = {
+      _id: 'fam_dup' as Id<'learnMeasurementFamilies'>,
+      coreFormCount: 2,
+      equivalenceDescriptor: { responseModality: 'keyed' },
+    } as Doc<'learnMeasurementFamilies'>
+    expect(await verifyKeyedFamilyEquivalence({
+      family: fakeFamily,
+      members: [duplicateFormA, duplicateFormB],
+      excerpts: [liveExcerpt1, liveExcerpt2],
+      sources: [liveSource1, liveSource2],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await compareKeyedMeasurementFamily({
+      purpose: 'measurement',
+      content: [duplicateFormA, duplicateFormB],
+      sources: [liveExcerpt1, liveExcerpt2],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+
+    // 7. F4 P1 regression: opposite-direction verb reversal ("decreases" vs source "raises"),
+    //    unverified verb swaps ("reverses", "halves", "eliminates", "fluctuates"), and boundary
+    //    reversal ("below" vs source "above") MUST reject even with authentic recomputed digests!
+    const reversedVerbMember = {
+      ...multiSelectMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency decreases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const reversedVerbDigests = await buildDigests(reversedVerbMember)
+    expect(await verifyKeyedSourceKey({
+      member: reversedVerbMember,
+      ...reversedVerbDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: reversedVerbMember,
+      ...reversedVerbDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toBeNull()
+
+    for (const swappedVerb of ['doubles', 'multiplies', 'maximizes', 'reverses', 'halves', 'eliminates', 'fluctuates']) {
+      const swappedMember = {
+        ...multiSelectMember,
+        deliveredOptions: [
+          { optionId: 'srv_opt_1', text: `Collision frequency ${swappedVerb} with warming inside the active thermal range.` },
+          { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+          { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+        ],
+      }
+      const swappedDigests = await buildDigests(swappedMember)
+      expect(await verifyKeyedSourceKey({
+        member: swappedMember,
+        ...swappedDigests,
+        excerpts: [liveExcerpt1],
+        sources: [liveSource1],
+      })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+      expect(await runKeyedMeasurementHarness({
+        member: swappedMember,
+        ...swappedDigests,
+        excerpts: [liveExcerpt1],
+        sources: [liveSource1],
+      })).toBeNull()
+    }
+
+    const reversedBoundMember = {
+      ...multiSelectMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Collision frequency increases with warming inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold below the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const reversedBoundDigests = await buildDigests(reversedBoundMember)
+    expect(await verifyKeyedSourceKey({
+      member: reversedBoundMember,
+      ...reversedBoundDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+
+    // Stage 0 D2 regression: contracted negation ("doesn't") MUST reject even with authentic recomputed digests!
+    const contractedNegMember = {
+      ...multiSelectMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Warming doesn\'t raise collision frequency inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Non-covalent active-site bonds unfold above the upper thermal threshold.' },
+        { optionId: 'srv_opt_3', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const contractedNegDigests = await buildDigests(contractedNegMember)
+    expect(await verifyKeyedSourceKey({
+      member: contractedNegMember,
+      ...contractedNegDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: contractedNegMember,
+      ...contractedNegDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toBeNull()
+
+    // Cycle 2 F4 symbolic relational operator regression: pH > 7 vs pH < 7 MUST reject even in exact-normalized fast path!
+    const phExcerptText = 'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.'
+    const phContentHash = await measurementDigest(phExcerptText)
+    const phExcerptDigest = await measurementDigest(phExcerptText)
+    const phSource = {
+      ...liveSource1,
+      _id: 'snap_live_ph' as Id<'learnSourceSnapshots'>,
+      contentHash: phContentHash,
+    } as Doc<'learnSourceSnapshots'>
+    const phExcerpt = {
+      ...liveExcerpt1,
+      _id: 'ex_live_ph' as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: phSource._id,
+      excerpt: phExcerptText,
+    } as Doc<'learnSourceExcerpts'>
+    const phPinBase = {
+      ...pinBase1,
+      sourceSnapshotId: phSource._id,
+      sourceContentHash: phContentHash,
+      sourceExcerptId: phExcerpt._id,
+      excerptDigest: phExcerptDigest,
+    }
+    const phSupport = { ...phPinBase, supportDigest: await measurementDigest(phPinBase) }
+    const phFlippedMember = {
+      ...multiSelectMember,
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The enzyme remains active at pH < 7 inside alkaline cytosolic buffers.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1']],
+        normalizationVersion: 'normalize.v1',
+      },
+      claims: buildClaims(phSupport),
+    }
+    const phFlippedDigests = await buildDigests(phFlippedMember)
+    expect(await verifyKeyedSourceKey({
+      member: phFlippedMember,
+      ...phFlippedDigests,
+      excerpts: [phExcerpt],
+      sources: [phSource],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    const phMatchingMember = {
+      ...phFlippedMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const phMatchingDigests = await buildDigests(phMatchingMember)
+    expect(await verifyKeyedSourceKey({
+      member: phMatchingMember,
+      ...phMatchingDigests,
+      excerpts: [phExcerpt],
+      sources: [phSource],
+    })).toMatchObject({ decision: 'pass', coverage: 'complete' })
+
+    // Positive control: original "increases" paraphrase still passes!
+    expect(await verifyKeyedSourceKey({
+      member: multiSelectMember,
+      ...validDigests,
+      excerpts: [liveExcerpt1],
+      sources: [liveSource1],
+    })).toMatchObject({ decision: 'pass', coverage: 'complete' })
+  })
+
+  test('Stage 0 Cycle 1 grammatical agreement regression: -zes/caches pluralization, singular does/has classification, and plural base verbs', async () => {
+    const clauses = [
+      'The folded enzyme does not unfold at moderate room temperature.',
+      'The selective catalyst has tight binding affinity for phosphorylated intermediates.',
+      'A phosphatase complex catalyzes rapid hydrolysis of terminal phosphate groups.',
+      'The anchoring subunit attaches regulatory domains to intracellular membranes.',
+      'An edge proxy caches immutable response headers across regional nodes.',
+      'Membrane channels carry sodium ions across polarized axonal membranes.',
+      'Allosteric effectors modify catalytic turnover without occupying active pockets.',
+    ]
+    const sources = clauses.map((text, idx) => ({
+      _id: `snap_gram_${idx}` as Id<'learnSourceSnapshots'>,
+      sourceKind: 'public_oer',
+      canonicalUrl: `https://oer.example.org/bio/gram-${idx}`,
+      status: 'user_accepted',
+      effectiveStatus: 'user_accepted',
+      rightsStatus: 'permitted',
+      conflictStatus: 'clear',
+      contentHash: `sha256:${`gram_s_${idx}_`.padEnd(64, 'a').slice(0, 64)}`,
+      sourceRevision: 1,
+      evidenceStatus: 'available',
+    }) as unknown as Doc<'learnSourceSnapshots'>)
+    const excerpts = clauses.map((text, idx) => ({
+      _id: `exc_gram_${idx}` as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: sources[idx]!._id,
+      excerpt: text,
+      locator: `Section ${idx + 1}`,
+      rightsStatus: 'permitted',
+      evidenceStatus: 'available',
+    }) as unknown as Doc<'learnSourceExcerpts'>)
+
+    const family = {
+      _id: 'fam_gram' as Id<'learnMeasurementFamilies'>,
+      coreFormCount: 3,
+      blueprintRecordRevision: 1,
+      assessmentContractVersion: 'contract.v1',
+      depth: 'functional',
+      equivalenceDescriptor: {
+        responseModality: 'keyed',
+        criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+        thresholdVersion: 'threshold.v1',
+      },
+    } as unknown as Doc<'learnMeasurementFamilies'>
+
+    const generated = await generateKeyedMeasurementFamily({
+      family,
+      sources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: {
+          _id: 'obj_gram' as Id<'learnObjectives'>,
+          title: 'Biochemical Catalysis',
+          assessmentContract: { version: 'contract.v1', masteryRubric: { version: 'rubric.v1', criteria: [] } },
+        } as unknown as Doc<'learnObjectives'>,
+        excerpts: sources.map((source, idx) => ({ source, excerpt: excerpts[idx]! })),
+      },
+    })
+
+    expect(generated).not.toBeNull()
+    expect(generated!.members.length).toBe(3)
+
+    const allOptionTexts = generated!.members.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
+    for (const text of allOptionTexts) {
+      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|attache|detache|neutraliz|oxidiz)\b/iu)
+      expect(detectKeyedOptionGiveawayCue(text)).toBeNull()
+    }
+
+    // Singular "does" / "has" subjects must keep singular verb agreement on all cross-paired distractors.
+    const singularMembers = generated!.members.filter(m =>
+      (m.deliveredOptions ?? []).length > 0
+      && (m.deliveredOptions ?? []).every(o =>
+        o.text.startsWith('The folded enzyme ') || o.text.startsWith('The selective catalyst '),
+      ),
+    )
+    expect(singularMembers.length).toBeGreaterThanOrEqual(1)
+    for (const m of singularMembers) {
+      for (const opt of m.deliveredOptions ?? []) {
+        expect(opt.text).not.toMatch(/^(?:The folded enzyme|The selective catalyst) (?:carry|catalyze|attach|cache|modify)\b/u)
+      }
+    }
+
+    // Plural-first ordering puts catalyzes/attaches/caches immediately after the two plural subjects so
+    // form 0 pairs modify/catalyze/attach and form 1 pairs catalyze/attach/cache (all 3 exercised).
+    const pluralOrderedSources = [sources[5]!, sources[6]!, sources[2]!, sources[3]!, sources[4]!, sources[0]!, sources[1]!]
+    const pluralFirst = await generateKeyedMeasurementFamily({
+      family,
+      sources: pluralOrderedSources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: {
+          _id: 'obj_gram' as Id<'learnObjectives'>,
+          title: 'Biochemical Catalysis',
+          assessmentContract: { version: 'contract.v1', masteryRubric: { version: 'rubric.v1', criteria: [] } },
+        } as unknown as Doc<'learnObjectives'>,
+        excerpts: pluralOrderedSources.map(source => ({
+          source,
+          excerpt: excerpts.find(e => e.sourceSnapshotId === source._id)!,
+        })),
+      },
+    })
+    expect(pluralFirst).not.toBeNull()
+    const pluralSubjects = ['Membrane channels ', 'Allosteric effectors ']
+    const pluralMembers = pluralFirst!.members.filter(m =>
+      (m.deliveredOptions ?? []).some(o => pluralSubjects.some(p => o.text.startsWith(p))),
+    )
+    expect(pluralMembers.length).toBe(2)
+    const pluralOptionTexts = pluralMembers.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
+    expect(pluralOptionTexts.some(t => /\bcatalyze\b/u.test(t))).toBe(true)
+    expect(pluralOptionTexts.some(t => /\battach\b/u.test(t))).toBe(true)
+    expect(pluralOptionTexts.some(t => /\bcache\b/u.test(t))).toBe(true)
+    for (const text of pluralOptionTexts) {
+      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|attache|detache)\b/iu)
+      expect(text).not.toMatch(/^(?:Membrane channels|Allosteric effectors) (?:does|has|caches|catalyzes|attaches)\b/u)
+    }
+  })
+
+  test('F1 P1 regression: modal/invariant targets NEVER cross-pair with non-modal singular/plural predicates, skip cleanly when non-modal pool suffices, and cross-pair symmetrically when all propositions are modal', async () => {
+    const buildFixtures = async (clauses: readonly string[], prefix: string, coreFormCount: 2 | 3) => {
+      const sources = await Promise.all(clauses.map(async (text, idx) => ({
+        _id: `snap_${prefix}_${idx}` as Id<'learnSourceSnapshots'>,
+        sourceKind: 'public_oer',
+        canonicalUrl: `https://oer.example.org/bio/${prefix}-${idx}`,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        conflictStatus: 'clear',
+        contentHash: await measurementDigest(text),
+        sourceRevision: 'source.v1',
+        evidenceStatus: 'available',
+      }) as unknown as Doc<'learnSourceSnapshots'>))
+      const excerpts = clauses.map((text, idx) => ({
+        _id: `exc_${prefix}_${idx}` as Id<'learnSourceExcerpts'>,
+        sourceSnapshotId: sources[idx]!._id,
+        excerpt: text,
+        locator: `Section ${prefix}-${idx + 1}`,
+        rightsStatus: 'permitted',
+        evidenceStatus: 'available',
+      }) as unknown as Doc<'learnSourceExcerpts'>)
+      const family = {
+        _id: `fam_${prefix}` as Id<'learnMeasurementFamilies'>,
+        familyKey: `fam.${prefix}.v1`,
+        revision: 1,
+        coreFormCount,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'contract.v1',
+        depth: 'working',
+        equivalenceDescriptor: {
+          responseModality: 'keyed',
+          criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+          thresholdVersion: 'threshold.v1',
+        },
+      } as unknown as Doc<'learnMeasurementFamilies'>
+      const objective = {
+        _id: `obj_${prefix}` as Id<'learnObjectives'>,
+        title: 'Biochemical Catalysis',
+        assessmentContract: RUBRIC,
+      } as unknown as Doc<'learnObjectives'>
+      return { sources, excerpts, family, objective }
+    }
+
+    // Case 1 (Astra exact counterexample): 1 singular-modal target + 3 plural non-modal siblings.
+    // MUST fail closed cleanly and NEVER emit ungrammatical "The selective catalyst carry sodium ions".
+    const modalPlusThreePlural = [
+      'The selective catalyst can increase reaction speed across physiological thermal windows.',
+      'Membrane channels carry sodium ions across polarized axonal membranes.',
+      'Allosteric effectors modify catalytic turnover without occupying active pockets.',
+      'Buffer solutions resist rapid pH shifts by neutralizing added strong acids or bases.',
+    ]
+    const fInsufficient = await buildFixtures(modalPlusThreePlural, 'f1_insuff', 2)
+    const insufficientGen = await generateKeyedMeasurementFamily({
+      family: fInsufficient.family,
+      sources: fInsufficient.sources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: fInsufficient.objective,
+        excerpts: fInsufficient.sources.map((source, idx) => ({ source, excerpt: fInsufficient.excerpts[idx]! })),
+      },
+    })
+    expect(insufficientGen).toBeNull()
+
+    // Stage 0 D1 regression: "shall" and "cannot" are also classified as modal/invariant and MUST fail closed!
+    for (const extraModal of ['shall', 'cannot'] as const) {
+      const extraModalPool = [
+        `The selective catalyst ${extraModal} increase reaction speed across physiological thermal windows.`,
+        ...modalPlusThreePlural.slice(1),
+      ]
+      const fExtraModal = await buildFixtures(extraModalPool, `f1_${extraModal}`, 2)
+      expect(await generateKeyedMeasurementFamily({
+        family: fExtraModal.family,
+        sources: fExtraModal.sources,
+        keyedContext: {
+          sourceWithdrawn: false,
+          excerptOverflow: false,
+          protocolMismatch: false,
+          scoringBinding: null,
+          objective: fExtraModal.objective,
+          excerpts: fExtraModal.sources.map((source, idx) => ({ source, excerpt: fExtraModal.excerpts[idx]! })),
+        },
+      })).toBeNull()
+    }
+
+    // Case 2: 1 modal proposition + 5 non-modal propositions -> skips modal target and emits 3
+    // valid symmetric non-modal forms with zero modal giveaways and exact verb agreement.
+    const modalPlusFiveNonModal = [
+      ...modalPlusThreePlural,
+      'A phosphatase complex catalyzes rapid hydrolysis of terminal phosphate groups.',
+      'The anchoring subunit attaches regulatory domains to intracellular membranes.',
+    ]
+    const fSkipModal = await buildFixtures(modalPlusFiveNonModal, 'f1_skip', 3)
+    const skippedModalGen = await generateKeyedMeasurementFamily({
+      family: fSkipModal.family,
+      sources: fSkipModal.sources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: fSkipModal.objective,
+        excerpts: fSkipModal.sources.map((source, idx) => ({ source, excerpt: fSkipModal.excerpts[idx]! })),
+      },
+    })
+    expect(skippedModalGen).not.toBeNull()
+    expect(skippedModalGen!.members).toHaveLength(3)
+    for (const member of skippedModalGen!.members) {
+      const texts = (member.deliveredOptions ?? []).map(o => o.text)
+      expect(texts).toHaveLength(4)
+      for (const text of texts) {
+        expect(text).not.toMatch(/^The selective catalyst\b/u)
+        expect(text).not.toMatch(/\b(?:can|may|must|should|will|would|could|might)\b/iu)
+        expect(text).not.toMatch(/^(?:The selective catalyst|A phosphatase complex|The anchoring subunit) (?:carry|modify|resist)\b/u)
+      }
+    }
+
+    // Case 3: 5 modal propositions -> cross-pair symmetrically (all 4 options per form modal)
+    // and verify every generated form passes sourceKey verification & family equivalence.
+    const allModalClauses = [
+      'The selective catalyst can increase reaction speed across physiological thermal windows.',
+      'Membrane channels may carry sodium ions across polarized axonal membranes.',
+      'Allosteric effectors must modify catalytic turnover without occupying active pockets.',
+      'Buffer solutions should resist rapid pH shifts by neutralizing added strong acids or bases.',
+      'A phosphatase complex will catalyze rapid hydrolysis of terminal phosphate groups.',
+    ]
+    const fAllModal = await buildFixtures(allModalClauses, 'f1_modal', 3)
+    const allModalGen = await generateKeyedMeasurementFamily({
+      family: fAllModal.family,
+      sources: fAllModal.sources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: fAllModal.objective,
+        excerpts: fAllModal.sources.map((source, idx) => ({ source, excerpt: fAllModal.excerpts[idx]! })),
+      },
+    })
+    expect(allModalGen).not.toBeNull()
+    expect(allModalGen!.members).toHaveLength(3)
+    for (const member of allModalGen!.members) {
+      const texts = (member.deliveredOptions ?? []).map(o => o.text)
+      expect(texts).toHaveLength(4)
+      for (const text of texts) {
+        expect(text).toMatch(/\b(?:can|may|must|should|will|would|could|might)\b/iu)
+      }
+    }
+
+    // Case 4: Verifier itself rejects an asymmetric modal-vs-non-modal ungrammatical option set
+    // even with authentic recomputed digests.
+    const modalSource = fInsufficient.sources[0]!
+    const modalExcerpt = fInsufficient.excerpts[0]!
+    const pinBase = {
+      sourceSnapshotId: modalSource._id,
+      sourceSnapshotRevision: 1,
+      sourceRecordRevision: 1,
+      sourceContentHash: modalSource.contentHash!,
+      sourceRevision: 'source.v1',
+      sourceExcerptId: modalExcerpt._id,
+      excerptDigest: await measurementDigest(modalExcerpt.excerpt),
+      locatorDigest: await measurementDigest(modalExcerpt.locator),
+      supportRevision: 1,
+      rightsStatus: 'permitted' as const,
+      accessStatus: 'available' as const,
+      conflictStatus: 'none' as const,
+      entailment: 'entailed' as const,
+      verifierVersion: 'verifier.v1',
+      verifierModel: 'deterministic',
+    }
+    const modalSupport = { ...pinBase, supportDigest: await measurementDigest(pinBase) }
+    const asymmetricMember = {
+      formLabel: 'A' as const,
+      reserve: false,
+      prompt: 'In catalysis, which statement describes the selective catalyst?',
+      declaredStimulus: 'Consider the selective catalyst in catalysis (series r1).',
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The selective catalyst can increase reaction speed across physiological thermal windows.' },
+        { optionId: 'srv_opt_2', text: 'The selective catalyst carry sodium ions across polarized axonal membranes.' },
+        { optionId: 'srv_opt_3', text: 'The selective catalyst modify catalytic turnover without occupying active pockets.' },
+        { optionId: 'srv_opt_4', text: 'The selective catalyst resist rapid pH shifts by neutralizing added strong acids or bases.' },
+      ],
+      privateScoring: { kind: 'keyed' as const, acceptedSets: [['srv_opt_1']], normalizationVersion: 'normalize.v1' },
+      referenceSolution: 'Key slot 1.',
+      derivation: 'Derived from modal clause.',
+      scoringBinding: DETERMINISTIC_BINDING,
+      claims: (['stimulus', 'key', 'solution'] as const).map((part, order) => ({
+        order,
+        part,
+        claim: `${part} bound to modal catalysis.`,
+        revision: 1,
+        supports: [modalSupport],
+      })),
+    }
+    const asymItemDigest = await measurementDigest(measurementPromptDigestPayload({
+      prompt: asymmetricMember.prompt,
+      declaredStimulus: asymmetricMember.declaredStimulus,
+      responseSpec: asymmetricMember.responseSpec,
+      deliveredOptions: asymmetricMember.deliveredOptions,
+    }))
+    const asymScoringDigest = await measurementDigest({
+      payload: asymmetricMember.privateScoring,
+      referenceSolution: asymmetricMember.referenceSolution,
+      derivation: asymmetricMember.derivation,
+      scoringBinding: asymmetricMember.scoringBinding,
+    })
+    const asymClaimManifest = await Promise.all(asymmetricMember.claims.map(async c => ({
+      ...c,
+      claimDigest: await measurementDigest(c.claim),
+    })))
+    const asymSourceKeyDigest = await measurementDigest(asymClaimManifest)
+    expect(await verifyKeyedSourceKey({
+      member: asymmetricMember,
+      itemDigest: asymItemDigest,
+      scoringDigest: asymScoringDigest,
+      sourceKeyDigest: asymSourceKeyDigest,
+      excerpts: fInsufficient.excerpts,
+      sources: fInsufficient.sources,
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+  })
+
+  test('F3 P1 regression: withdrawing a distractor-only source fails closed after staging (validation/publication) AND after publication (enrollment/delivery)', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    expect(vi.isMockFunction(measurementItemAdapters.generate)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.sourceKey)).toBe(false)
+
+    const userId = OWNER.tokenIdentifier
+    const now = Date.now()
+    const fiveSources = [
+      {
+        externalKey: 'f3-distractor-1',
+        url: 'https://enzyme-notes.example.invalid/f3-lifecycle/sec-1',
+        locator: 'f3:sec-1',
+        excerpt: 'Within the active thermal range, warming raises collision frequency between substrate and catalytic residues.',
+      },
+      {
+        externalKey: 'f3-distractor-2',
+        url: 'https://enzyme-notes.example.invalid/f3-lifecycle/sec-2',
+        locator: 'f3:sec-2',
+        excerpt: 'Above the upper thermal limit, non-covalent active-site bonds unfold into inactive conformations.',
+      },
+      {
+        externalKey: 'f3-distractor-3',
+        url: 'https://enzyme-notes.example.invalid/f3-lifecycle/sec-3',
+        locator: 'f3:sec-3',
+        excerpt: 'Competitive inhibitors bind directly to the active site and raise apparent Km without changing Vmax.',
+      },
+      {
+        externalKey: 'f3-distractor-4',
+        url: 'https://enzyme-notes.example.invalid/f3-lifecycle/sec-4',
+        locator: 'f3:sec-4',
+        excerpt: 'Allosteric effectors bind at regulatory sites and shift the enzyme between tense and relaxed states.',
+      },
+      {
+        externalKey: 'f3-distractor-5',
+        url: 'https://enzyme-notes.example.invalid/f3-lifecycle/sec-5',
+        locator: 'f3:sec-5',
+        excerpt: 'Buffer solutions resist rapid pH shifts by neutralizing added strong acids or bases.',
+      },
+    ] as const
+    const distractorOnlyUrl = fiveSources[3].url
+
+    const seedFiveSourceWorld = async () => {
+      const t = convexTest(schema, modules)
+      const owner = t.withIdentity(OWNER)
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+      const graph = await t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId, name: 'F3 Distractor Notes', documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', {
+          userId, folderId, title: 'F3 Distractor Lifecycle', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+        })
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+        })
+        await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+        const objectiveId = await ctx.db.insert('learnObjectives', {
+          userId, blueprintRevisionId, order: 0, title: 'Enzyme Kinetics Lifecycle', depth: 'working', assessmentContract: RUBRIC,
+        })
+        const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+          userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1, blueprintRevisionId, blueprintRecordRevision: 1,
+          status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+        })
+        await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+        const studySessionId = await ctx.db.insert('studySessions', {
+          userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
+        })
+        const snapshotIds: Id<'learnSourceSnapshots'>[] = []
+        const excerptIds: Id<'learnSourceExcerpts'>[] = []
+        for (const entry of fiveSources) {
+          const contentHash = await measurementDigest(entry.excerpt)
+          const committed = await commitVerifiedPublicAccess(ctx, {
+            submitted: entry.url,
+            fetched: entry.url,
+            hash: contentHash,
+            rightsProvenance: 'link_license',
+            license: 'CC-BY-4.0',
+            now,
+            mode: 'admit',
+          })
+          if (committed.kind !== 'ok') {
+            throw new Error(`commitVerifiedPublicAccess failed: ${committed.kind}`)
+          }
+          const identityId = await ctx.db.insert('learnSourceIdentities', {
+            userId, learningVoidId, origin: 'user_url', externalKey: entry.externalKey, canonicalUrl: entry.url,
+          })
+          const snapId = await ctx.db.insert('learnSourceSnapshots', {
+            userId, learningVoidId, blueprintRevisionId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+            status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+            privateLocator: entry.url, contentHash, sourceRevision: 'source.v1',
+            publicAccess: committed.publicAccess,
+            publicRightsKey: committed.primaryRightsKey,
+            publicRightsRevision: committed.primaryRightsRevision,
+            createdAt: now,
+          })
+          const exId = await ctx.db.insert('learnSourceExcerpts', {
+            userId, sourceSnapshotId: snapId, locator: entry.locator, excerpt: entry.excerpt, rightsStatus: 'permitted',
+          })
+          await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: snapId, coverage: 'strong' })
+          snapshotIds.push(snapId)
+          excerptIds.push(exId)
+        }
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
+          instrumentationEpoch: 'synthetic.m4-06b-epoch.v1', historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1',
+          measurementCapability: { enabled: true },
+        })
+        return { learningVoidId, blueprintRevisionId, objectiveId, studySessionId, snapshotIds, excerptIds }
+      })
+      const descriptor = {
+        operation: 'Select thermal mechanism',
+        contentCoverage: 'Thermal enzyme kinetics',
+        transferDemand: 'Novel temperature pairing',
+        responseModality: 'keyed',
+        scoreScale: 'percent_0_100',
+        criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+        thresholdVersion: 'threshold.v1',
+        rationale: 'F3 distractor dependency lifecycle fixture.',
+        difficultyPrior: 'Provisional.',
+      }
+      return { t, owner, graph, descriptor }
+    }
+
+    // Case A: Withdraw distractor-only source (4th source) AFTER staging -> validation fails closed!
+    const worldA = await seedFiveSourceWorld()
+    const begunA = await worldA.t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: worldA.graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'f3-distractor-post-stage.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(worldA.descriptor), idempotencyKey: 'f3-post-stage-001',
+    })
+    if (!begunA.leaseToken) throw new Error('Expected active lease for Case A')
+    const leaseA = { tokenIdentifier: userId, jobId: begunA.jobId, leaseToken: begunA.leaseToken, expectedRevision: begunA.revision }
+    const stagedA = await worldA.t.mutation(commands.generateFamilyCandidates, leaseA)
+    expect(stagedA).toMatchObject({ status: 'quarantined', revision: 2 })
+    if (!('revision' in stagedA)) throw new Error('Expected staged revision in Case A')
+
+    // Confirm 4th source is strictly distractor-only (absent from all key claims, present in stimulus claims).
+    const distractorOnlyExcerptIdA = String(worldA.graph.excerptIds[3]!)
+    const supportAuditA = await worldA.t.run(async (ctx) => {
+      const claims = await ctx.db.query('learnMeasurementClaims').collect()
+      const supports = await ctx.db.query('learnMeasurementSupports').collect()
+      const partByClaim = new Map(claims.map(c => [String(c._id), c.part]))
+      const inKey = supports.some(s => partByClaim.get(String(s.claimId)) === 'key' && String(s.sourceExcerptId) === distractorOnlyExcerptIdA)
+      const inStimulus = supports.some(s => partByClaim.get(String(s.claimId)) === 'stimulus' && String(s.sourceExcerptId) === distractorOnlyExcerptIdA)
+      return { inKey, inStimulus }
+    })
+    expect(supportAuditA).toEqual({ inKey: false, inStimulus: true })
+
+    // Canonically withdraw distractor-only source 4 after staging -> validateFamily MUST fail closed!
+    await worldA.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [distractorOnlyUrl], reason: 'noarchive', now: now + 5_000 })
+    })
+    const validatedA = await worldA.t.mutation(commands.validateFamily, { ...leaseA, expectedRevision: stagedA.revision })
+    expect(validatedA).toMatchObject({ status: 'quarantined', reasonCode: 'evidence_unavailable' })
+    const familyAfterA = await worldA.t.run(ctx => ctx.db.get(begunA.familyId))
+    expect(familyAfterA).toMatchObject({ status: 'quarantined', reasonCode: 'evidence_unavailable' })
+
+    // Case A2: Withdraw distractor-only source AFTER validation (before publication) -> publishFamily fails closed!
+    const worldA2 = await seedFiveSourceWorld()
+    const begunA2 = await worldA2.t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: worldA2.graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'f3-distractor-post-validate.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(worldA2.descriptor), idempotencyKey: 'f3-post-validate-001',
+    })
+    if (!begunA2.leaseToken) throw new Error('Expected active lease for Case A2')
+    const leaseA2 = { tokenIdentifier: userId, jobId: begunA2.jobId, leaseToken: begunA2.leaseToken, expectedRevision: begunA2.revision }
+    const stagedA2 = await worldA2.t.mutation(commands.generateFamilyCandidates, leaseA2)
+    if (!('revision' in stagedA2)) throw new Error('Expected staged revision in Case A2')
+    const validatedA2 = await worldA2.t.mutation(commands.validateFamily, { ...leaseA2, expectedRevision: stagedA2.revision })
+    expect(validatedA2).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+    if (!('revision' in validatedA2)) throw new Error('Expected validated revision in Case A2')
+
+    await worldA2.t.run(async (ctx) => {
+      await ctx.db.patch(worldA2.graph.snapshotIds[3]!, { rightsStatus: 'prohibited' })
+    })
+    const publishedA2 = await worldA2.t.mutation(commands.publishFamily, { ...leaseA2, expectedRevision: validatedA2.revision })
+    expect(publishedA2).toMatchObject({ status: 'quarantined', reasonCode: 'evidence_unavailable' })
+
+    // Case B: Publish cleanly, enroll + grant cold opportunity, then withdraw distractor-only source
+    // AFTER publication -> delivery AND fresh enrollment MUST fail closed with evidence_unavailable!
+    const worldB = await seedFiveSourceWorld()
+    const begunB = await worldB.t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: worldB.graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'f3-distractor-post-publish.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(worldB.descriptor), idempotencyKey: 'f3-post-publish-001',
+    })
+    if (!begunB.leaseToken) throw new Error('Expected active lease for Case B')
+    const leaseB = { tokenIdentifier: userId, jobId: begunB.jobId, leaseToken: begunB.leaseToken, expectedRevision: begunB.revision }
+    const stagedB = await worldB.t.mutation(commands.generateFamilyCandidates, leaseB)
+    if (!('revision' in stagedB)) throw new Error('Expected staged revision in Case B')
+    const validatedB = await worldB.t.mutation(commands.validateFamily, { ...leaseB, expectedRevision: stagedB.revision })
+    if (!('revision' in validatedB)) throw new Error('Expected validated revision in Case B')
+    const publishedB = await worldB.t.mutation(commands.publishFamily, { ...leaseB, expectedRevision: validatedB.revision })
+    expect(publishedB).toMatchObject({ status: 'published', familyId: begunB.familyId, evidenceStatus: 'validated_inventory' })
+
+    const enrolledB = await worldB.owner.mutation(measurement.enrollProspect, {
+      studySessionId: worldB.graph.studySessionId, familyId: begunB.familyId, entryPoint: 'today',
+    })
+    expect(enrolledB).toMatchObject({ status: 'admitted' })
+    if (!enrolledB.assignmentId) throw new Error('Expected admitted assignmentId in Case B')
+    const oppB = await worldB.t.run(ctx =>
+      ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+          q.eq('userId', userId).eq('assignmentId', enrolledB.assignmentId!).eq('horizonDays', undefined))
+        .unique(),
+    )
+    if (!oppB) throw new Error('Expected cold opportunity in Case B')
+    const refB = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: oppB._id }
+    expect(await worldB.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      ...refB, expectedRevision: oppB.revision, idempotencyKey: 'm4_06b_f3_grant_cold_0001',
+    })).toMatchObject({ status: 'granted', phase: 'test_open' })
+    expect(await worldB.owner.query(api.learnV2Assessments.getAssessment, refB)).toMatchObject({
+      status: 'delivered',
+      phase: 'test_open',
+    })
+
+    // Now canonically withdraw distractor-only source 4 AFTER publication!
+    await worldB.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [distractorOnlyUrl], reason: 'noarchive', now: now + 10_000 })
+    })
+
+    // Family loading, delivery projection, and delivery mutation ALL fail closed on worldB!
+    await expect(worldB.t.query(commands.getValidatedFamily, {
+      tokenIdentifier: userId, familyId: begunB.familyId,
+    })).rejects.toThrow(/evidence_unavailable/)
+    expect(await worldB.owner.query(api.learnV2Assessments.getAssessment, refB)).toMatchObject({
+      status: 'unavailable',
+      reasonCodes: ['evidence_unavailable'],
+    })
+    const deliveryAfterWithdraw = await worldB.owner.mutation(api.learnV2Assessments.getAssessmentDelivery, {
+      ...refB, idempotencyKey: 'm4_06b_f3_delivery_after_0001',
+    })
+    expect(deliveryAfterWithdraw.value).toMatchObject({
+      status: 'unavailable',
+      reasonCodes: ['evidence_unavailable'],
+    })
+
+    // Case B2: Fresh enrollment on a published family whose distractor-only source is withdrawn
+    // AFTER publication (before enrollment) MUST fail closed with evidence_unavailable!
+    const worldC = await seedFiveSourceWorld()
+    const begunC = await worldC.t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: worldC.graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'f3-distractor-post-publish-enroll.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(worldC.descriptor), idempotencyKey: 'f3-post-publish-enroll-001',
+    })
+    if (!begunC.leaseToken) throw new Error('Expected active lease for Case B2')
+    const leaseC = { tokenIdentifier: userId, jobId: begunC.jobId, leaseToken: begunC.leaseToken, expectedRevision: begunC.revision }
+    const stagedC = await worldC.t.mutation(commands.generateFamilyCandidates, leaseC)
+    if (!('revision' in stagedC)) throw new Error('Expected staged revision in Case B2')
+    const validatedC = await worldC.t.mutation(commands.validateFamily, { ...leaseC, expectedRevision: stagedC.revision })
+    if (!('revision' in validatedC)) throw new Error('Expected validated revision in Case B2')
+    const publishedC = await worldC.t.mutation(commands.publishFamily, { ...leaseC, expectedRevision: validatedC.revision })
+    expect(publishedC).toMatchObject({ status: 'published', familyId: begunC.familyId, evidenceStatus: 'validated_inventory' })
+
+    await worldC.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [distractorOnlyUrl], reason: 'noarchive', now: now + 15_000 })
+    })
+    const enrollAfterWithdraw = await worldC.owner.mutation(measurement.enrollProspect, {
+      studySessionId: worldC.graph.studySessionId, familyId: begunC.familyId, entryPoint: 'today',
+    })
+    expect(enrollAfterWithdraw.status).toBe('not_admitted')
+    expect(enrollAfterWithdraw.reasonCodes).toContain('evidence_unavailable')
   })
 })

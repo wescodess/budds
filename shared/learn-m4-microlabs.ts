@@ -246,7 +246,7 @@ export function normalizeMicroLabCanonicalUrl(rawUrl: string): string {
     return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${normalizedPath}${parsed.search}`
   }
   catch {
-    return trimmed.toLowerCase()
+    return trimmed
   }
 }
 
@@ -273,8 +273,7 @@ function normalizeMicroLabCanonicalUrlForMatching(rawUrl: string): {
     }
   }
   catch {
-    const lower = trimmed.toLowerCase()
-    return { normalizedWithSortedQuery: lower, querylessPathUrl: null, hasQuery: false }
+    return { normalizedWithSortedQuery: trimmed, querylessPathUrl: null, hasQuery: false }
   }
 }
 
@@ -2233,7 +2232,7 @@ export function projectPublicMicroLabTemplate(
       const matched = normalizeMicroLabCanonicalUrlForMatching(trimmed)
       normalizedWithdrawn.add(normalizeMicroLabCanonicalUrl(trimmed))
       normalizedWithdrawn.add(matched.normalizedWithSortedQuery)
-      normalizedWithdrawn.add(trimmed.toLowerCase())
+      normalizedWithdrawn.add(trimmed)
       if (!matched.hasQuery && matched.querylessPathUrl !== null) {
         normalizedWithdrawnQueryless.add(matched.querylessPathUrl)
       }
@@ -2246,7 +2245,7 @@ export function projectPublicMicroLabTemplate(
     const depMatched = normalizeMicroLabCanonicalUrlForMatching(dep.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
       || normalizedWithdrawn.has(depMatched.normalizedWithSortedQuery)
-      || normalizedWithdrawn.has(dep.canonicalUrl.trim().toLowerCase())
+      || normalizedWithdrawn.has(dep.canonicalUrl.trim())
       || (depMatched.querylessPathUrl !== null && normalizedWithdrawnQueryless.has(depMatched.querylessPathUrl))
     if (isWithdrawn) {
       withdrawnSourceCount += 1
