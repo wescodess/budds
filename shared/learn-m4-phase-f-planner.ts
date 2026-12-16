@@ -305,7 +305,7 @@ function countWithdrawnSourceDependencies(
     const matched = normalizePhaseFCanonicalUrlForMatching(trimmed)
     normalizedWithdrawn.add(normalizePhaseFCanonicalUrl(trimmed))
     normalizedWithdrawn.add(matched.normalizedWithSortedQuery)
-    normalizedWithdrawn.add(trimmed.toLowerCase())
+    normalizedWithdrawn.add(trimmed)
     if (!matched.hasQuery && matched.querylessPathUrl !== null) {
       normalizedWithdrawnQueryless.add(matched.querylessPathUrl)
     }
@@ -319,7 +319,7 @@ function countWithdrawnSourceDependencies(
     const depMatched = normalizePhaseFCanonicalUrlForMatching(dep.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
       || normalizedWithdrawn.has(depMatched.normalizedWithSortedQuery)
-      || normalizedWithdrawn.has(dep.canonicalUrl.trim().toLowerCase())
+      || normalizedWithdrawn.has(dep.canonicalUrl.trim())
       || (depMatched.querylessPathUrl !== null && normalizedWithdrawnQueryless.has(depMatched.querylessPathUrl))
     if (isWithdrawn) {
       withdrawnCount += 1

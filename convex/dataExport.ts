@@ -280,10 +280,8 @@ export const getUserDataPage = pilotQuery({
           sourceWithdrawn: await isMultimodalRowSourceWithdrawnForExportInTx(
             ctx,
             userId,
-            row.learningVoidId,
-            row.sourceCanonicalUrls,
-            row.rightsDependent,
-            row.sourceAuthorityPins,
+            collection,
+            row,
           ),
         }))),
       }

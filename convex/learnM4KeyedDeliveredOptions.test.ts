@@ -25,6 +25,7 @@ import {
 } from '../shared/learn-v2-responses'
 import { measurementPromptDigestPayload, type LearnDeliveredOption } from '../shared/learn-v2-measurement'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { withdrawObservedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 
 const policy = vi.hoisted(() => ({
   enrollment: true,
@@ -1013,5 +1014,256 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       status: 'unavailable',
     })
     expect(item.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
+  })
+
+  test('M4 Exit Finding #4 regression: production keyed adapter provisions/validates/publishes with ZERO test stubs, fails closed on bad sources, and getToday projects learningVoidId compatible with Phase F Today bridge', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    // Assert ZERO test mocks on measurementItemAdapters!
+    expect(vi.isMockFunction(measurementItemAdapters.generate)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.sourceKey)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.harness)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
+    expect(vi.isMockFunction(measurementItemAdapters.equivalence)).toBe(false)
+
+    const userId = OWNER.tokenIdentifier
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+
+    const now = Date.now()
+    const sourceUrl = 'https://enzyme-notes.example.invalid/production-keyed-v1'
+    const excerptText = 'Within the active thermal range, warming raises collision frequency; above the upper thermal limit, non-covalent active-site bonds unfold.'
+
+    const graph = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Production Keyed Notes', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Enzyme Kinetics Production', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId, order: 0, title: 'Thermal enzyme kinetics', depth: 'working', assessmentContract: RUBRIC,
+      })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+        userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1, blueprintRevisionId, blueprintRecordRevision: 1,
+        status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
+      })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId, origin: 'user_url', externalKey: 'prod-enzyme-v1', canonicalUrl: sourceUrl,
+      })
+      const sourceContentHash = await measurementDigest(excerptText)
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId, blueprintRevisionId, sourceIdentityId, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        privateLocator: sourceUrl, contentHash: sourceContentHash, sourceRevision: 'source.v1', createdAt: now,
+      })
+      const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId, sourceSnapshotId, locator: 'bio:sec-4.2', excerpt: excerptText, rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, catalogRevision: 1,
+        instrumentationEpoch: 'synthetic.m4-06b-epoch.v1', historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1',
+        measurementCapability: { enabled: true },
+      })
+      return { learningVoidId, blueprintRevisionId, objectiveId, studyPlanId, studyPlanRevisionId, studySessionId, sourceIdentityId, sourceSnapshotId, sourceExcerptId }
+    })
+
+    const descriptor = {
+      operation: 'Select thermal mechanism',
+      contentCoverage: 'Thermal enzyme kinetics',
+      transferDemand: 'Novel temperature pairing',
+      responseModality: 'keyed',
+      scoreScale: 'percent_0_100',
+      criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+      thresholdVersion: 'threshold.v1',
+      rationale: 'Production source-grounded keyed forms.',
+      difficultyPrior: 'Provisional.',
+    }
+
+    // 1. Provision -> Generate -> Validate (live_validated!) -> Publish with ZERO adapter stubs!
+    const begun = await t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'm4-prod.keyed-family.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'm4-prod-keyed-gen-001',
+    })
+    if (!begun.leaseToken) throw new Error('Expected active lease')
+    const leaseArgs = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
+    const staged = await t.mutation(commands.generateFamilyCandidates, leaseArgs)
+    expect(staged).toMatchObject({ status: 'quarantined', revision: 2 })
+    if (!('revision' in staged)) throw new Error('Expected revision on staged')
+    const validated = await t.mutation(commands.validateFamily, { ...leaseArgs, expectedRevision: staged.revision })
+    expect(validated).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+    if (!('revision' in validated)) throw new Error('Expected revision on validated')
+    const published = await t.mutation(commands.publishFamily, { ...leaseArgs, expectedRevision: validated.revision })
+    expect(published).toMatchObject({ status: 'published', familyId: begun.familyId, evidenceStatus: 'validated_inventory' })
+
+    // 2. Enroll -> Grant -> Fetch via getAssessment -> Score via scoreMasterySubmission (100% end-to-end!)
+    const enrolled = await owner.mutation(measurement.enrollProspect, {
+      studySessionId: graph.studySessionId, familyId: begun.familyId, entryPoint: 'today',
+    })
+    expect(enrolled).toMatchObject({ status: 'admitted' })
+    if (!enrolled.assignmentId) throw new Error('Expected admitted assignmentId')
+
+    const opportunity = await t.run(ctx =>
+      ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+          q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined))
+        .unique(),
+    )
+    if (!opportunity || opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected cold opportunity')
+    const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: opportunity._id }
+    const granted = await owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      ...reference, expectedRevision: opportunity.revision, idempotencyKey: 'm4-prod-grant-001',
+    })
+    expect(granted).toMatchObject({ status: 'granted', phase: 'test_open' })
+
+    // 3. Seed published session content & verify api.learnV2Today.getToday projects learningVoidId when enabled, AND omits it when off!
+    await t.run(async (ctx) => {
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId, studySessionId: graph.studySessionId, studyPlanRevisionId: graph.studyPlanRevisionId,
+        blueprintRevisionId: graph.blueprintRevisionId, objectiveId: graph.objectiveId,
+        revision: 1, status: 'published', createdAt: now,
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId, sessionContentId: contentId, order: 0, claim: 'Thermal activity depends on non-covalent structure.',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId, sessionContentClaimId: claimId, sourceExcerptId: graph.sourceExcerptId, sourceSnapshotId: graph.sourceSnapshotId,
+        entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available', verifierVersion: 'v1', confidence: 0.95,
+      })
+      await ctx.db.patch(graph.studySessionId, { status: 'ready' })
+    })
+
+    const todayEnabled = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayEnabled).toMatchObject({
+      status: 'ready',
+      learningVoidId: graph.learningVoidId,
+      sessionId: graph.studySessionId,
+      plan: { blueprintRevisionId: graph.blueprintRevisionId },
+      objective: { id: graph.objectiveId },
+    })
+
+    // Off-mode parity on an ordinary session with zero measurement enrollment: getToday returns ready and omits learningVoidId!
+    policy.enrollment = false
+    policy.responses = false
+    policy.scoring = false
+    const tOff = convexTest(schema, modules)
+    const ownerOff = tOff.withIdentity(OWNER)
+    await ownerOff.mutation(api.users.upsertUser, {})
+    await tOff.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    const offSessionId = await tOff.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Off Parity Notes', documentCount: 0 })
+      const voidId = await ctx.db.insert('learningVoids', {
+        userId, folderId, title: 'Off Parity Void', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now,
+      })
+      const bpId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const bpRevId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId, learningVoidId: voidId, blueprintId: bpId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(voidId, { activeBlueprintRevisionId: bpRevId })
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId: bpRevId, order: 0, title: 'Off parity objective', depth: 'working', assessmentContract: RUBRIC,
+      })
+      const planId = await ctx.db.insert('studyPlans', { userId, learningVoidId: voidId, revision: 1, createdAt: now })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId, learningVoidId: voidId, studyPlanId: planId, revision: 1, recordRevision: 1, blueprintRevisionId: bpRevId, blueprintRecordRevision: 1,
+        status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now,
+      })
+      await ctx.db.patch(planId, { activeRevisionId: planRevId })
+      const sessId = await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId: planRevId, primaryObjectiveId: objId, status: 'ready', revision: 1, scheduledStartAt: now,
+      })
+      const docHash = await measurementDigest(excerptText)
+      const docId = await ctx.db.insert('documents', {
+        userId, folderId, filename: 'off-parity-notes.md', fileSize: excerptText.length, status: 'success',
+        contentHash: docHash, sourceRevision: 'source.v1',
+      })
+      const srcId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId: voidId, origin: 'folder_document', externalKey: 'off-src-v1', folderDocumentId: docId,
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId: voidId, blueprintRevisionId: bpRevId, sourceIdentityId: srcId, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        folderId, contentHash: docHash, sourceRevision: 'source.v1', createdAt: now,
+      })
+      const exId = await ctx.db.insert('learnSourceExcerpts', {
+        userId, sourceSnapshotId: snapId, locator: 'bio:sec-4.2', excerpt: excerptText, rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: objId, sourceSnapshotId: snapId, coverage: 'strong' })
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId, studySessionId: sessId, studyPlanRevisionId: planRevId, blueprintRevisionId: bpRevId, objectiveId: objId,
+        revision: 1, status: 'published', publicSourceAuditStatus: 'folder_only', createdAt: now,
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId, sessionContentId: contentId, order: 0, claim: 'Thermal activity depends on non-covalent structure.',
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId, sessionContentClaimId: claimId, sourceExcerptId: exId, sourceSnapshotId: snapId,
+        entailment: 'entailed', conflictStatus: 'clear', evidenceStatus: 'evidence_available', verifierVersion: 'v1', confidence: 0.95,
+      })
+      return sessId
+    })
+    const todayOff = await ownerOff.query(api.learnV2Today.getToday, {})
+    if (todayOff.status !== 'ready') throw new Error(`Expected todayOff ready, got: ${JSON.stringify(todayOff)}`)
+    expect(todayOff).toMatchObject({ status: 'ready', sessionId: offSessionId })
+    expect('learningVoidId' in (todayOff as Record<string, unknown>)).toBe(false)
+    policy.enrollment = true
+    policy.responses = true
+    policy.scoring = true
+
+    // 4. Read server-issued srv_opt_* options from getAssessment, submit correct key, score deterministically to 100%!
+    const delivered = await owner.query(api.learnV2Assessments.getAssessment, reference)
+    expect(delivered).toMatchObject({ status: 'delivered', phase: 'test_open' })
+    if (delivered.status !== 'delivered') throw new Error('Expected delivered assessment')
+    expect(delivered.deliveredOptions?.map(o => o.optionId)).toEqual(['srv_opt_1', 'srv_opt_2', 'srv_opt_3'])
+    const spec = (await t.run(ctx => ctx.db.get(opportunity.assessmentPins.kind === 'measurement'
+      ? opportunity.assessmentPins.itemPins.scoringSpecId
+      : ('' as Id<'learnMeasurementScoringSpecs'>))))!
+    if (!spec.payload || spec.payload.kind !== 'keyed') throw new Error('Expected keyed scoring spec')
+    const correctKey = spec.payload.acceptedSets[0]![0]!
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 'm4-prod-submit-001',
+        response: {
+          target: { assessmentOpportunityId: opportunity._id },
+          expectedRevision: 2,
+          payload: { kind: 'keyed', keys: [correctKey] },
+        },
+      },
+    })
+    expect(accepted).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+    if (accepted.kind !== 'accepted') throw new Error('Expected accepted submission')
+    const scored = await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: LEARN_V2_PUBLIC_API_VERSION, submissionId: accepted.submissionId, idempotencyKey: 'm4-prod-score-001',
+    })
+    expect(scored).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
+
+    // 5. Fail-closed test: withdrawing the T0 source blocks production generation (quarantined, never published!)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [sourceUrl], reason: 'noarchive', now: now + 10_000 })
+      await ctx.db.patch(graph.studySessionId, { status: 'planned' })
+    })
+    const begunWithdrawn = await t.mutation(commands.beginFamilyGeneration, {
+      tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1,
+      familyKey: 'm4-prod.keyed-withdrawn.v1', revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+      equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: 'm4-prod-keyed-withdrawn-001',
+    })
+    if (!begunWithdrawn.leaseToken) throw new Error('Expected lease')
+    const rejectedStage = await t.mutation(commands.generateFamilyCandidates, {
+      tokenIdentifier: userId, jobId: begunWithdrawn.jobId, leaseToken: begunWithdrawn.leaseToken, expectedRevision: begunWithdrawn.revision,
+    })
+    expect(rejectedStage).toMatchObject({ status: 'quarantined', reasonCode: 'validation_unavailable' })
   })
 })

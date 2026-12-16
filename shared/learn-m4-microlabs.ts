@@ -2233,7 +2233,7 @@ export function projectPublicMicroLabTemplate(
       const matched = normalizeMicroLabCanonicalUrlForMatching(trimmed)
       normalizedWithdrawn.add(normalizeMicroLabCanonicalUrl(trimmed))
       normalizedWithdrawn.add(matched.normalizedWithSortedQuery)
-      normalizedWithdrawn.add(trimmed.toLowerCase())
+      normalizedWithdrawn.add(trimmed)
       if (!matched.hasQuery && matched.querylessPathUrl !== null) {
         normalizedWithdrawnQueryless.add(matched.querylessPathUrl)
       }
@@ -2246,7 +2246,7 @@ export function projectPublicMicroLabTemplate(
     const depMatched = normalizeMicroLabCanonicalUrlForMatching(dep.canonicalUrl)
     const isWithdrawn = normalizedWithdrawn.has(normalized)
       || normalizedWithdrawn.has(depMatched.normalizedWithSortedQuery)
-      || normalizedWithdrawn.has(dep.canonicalUrl.trim().toLowerCase())
+      || normalizedWithdrawn.has(dep.canonicalUrl.trim())
       || (depMatched.querylessPathUrl !== null && normalizedWithdrawnQueryless.has(depMatched.querylessPathUrl))
     if (isWithdrawn) {
       withdrawnSourceCount += 1

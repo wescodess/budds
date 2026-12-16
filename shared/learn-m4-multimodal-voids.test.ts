@@ -423,9 +423,9 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
     }))).toThrow(/Standard #20/)
   })
 
-  test('enforces canonical rights-withdrawal fail-closed suppression across URL variants', () => {
+  test('enforces canonical rights-withdrawal fail-closed suppression across URL variants while preserving path and query case', () => {
     const urlVariants = [
-      'HTTPS://OER.EXAMPLE.ORG/guides/linear-algebra/eigenvalues?a=1&b=2',
+      'HTTPS://OER.EXAMPLE.ORG/guides/Linear-Algebra/Eigenvalues?a=1&b=2',
       'https://oer.example.org:443/guides/Linear-Algebra/Eigenvalues/?b=2&a=1#section-3',
       'https://oer.example.org/guides/Linear-Algebra/Eigenvalues/',
       'https://oer.example.org/guides/Linear-Algebra/Eigenvalues#top',
@@ -453,6 +453,18 @@ describe('Modality 1 — Audio Milestone Lectures (audio_milestone_lecture)', ()
       expect(serialized).not.toContain('Welcome back')
       expect(detectMultimodalForbiddenDisclosureKeys(suppressed)).toEqual([])
     }
+
+    // Distinct path or query case MUST NOT collide under RFC 3986 matching.
+    const distinctPathCase = projectPublicMilestoneLecture(
+      buildValidAudioLecture(),
+      ['https://oer.example.org/guides/linear-algebra/eigenvalues?a=1&b=2'],
+    )
+    expect(distinctPathCase.availability).toBe('available')
+    const distinctQueryCase = projectPublicMilestoneLecture(
+      buildValidAudioLecture(),
+      ['https://oer.example.org/guides/Linear-Algebra/Eigenvalues?A=1&b=2'],
+    )
+    expect(distinctQueryCase.availability).toBe('available')
   })
 
   test('evaluateAudioMilestoneQuota gates Studio vs Free/Harness Pro + media packs fail-closed', () => {
@@ -698,7 +710,7 @@ describe('Modality 2 — Oral Teach-Back & Speaking Protocol (oral_teach_back / 
 
   test('fails closed on rights-withdrawal across URL variants for both prompt and feedback', () => {
     const withdrawnVariants = [
-      'HTTPS://STATS-OER.EXAMPLE.ORG:443/chapters/bayes-rule/?rev=2&lang=en#top',
+      'HTTPS://STATS-OER.EXAMPLE.ORG:443/chapters/Bayes-Rule/?rev=2&lang=en#top',
       'https://stats-oer.example.org/chapters/Bayes-Rule/',
     ]
     const promptTitleWithSourceUrlAndExcerpt = 'Excerpt-7c4d from https://stats-oer.example.org/chapters/Bayes-Rule?lang=en&rev=2'
@@ -727,6 +739,9 @@ describe('Modality 2 — Oral Teach-Back & Speaking Protocol (oral_teach_back / 
       expect(JSON.stringify(suppressedFeedback)).not.toContain('stats-oer.example.org')
       expect(JSON.stringify(suppressedFeedback)).not.toContain('false alarms')
     }
+    // Distinct path case must NOT collide with /chapters/Bayes-Rule.
+    expect(projectPublicOralTeachBackPrompt(buildValidOralPrompt(), ['https://stats-oer.example.org/chapters/bayes-rule/']).availability).toBe('available')
+    expect(projectPublicOralTeachBackFeedback(buildValidOralFeedback(), ['https://stats-oer.example.org/chapters/bayes-rule/']).availability).toBe('available')
   })
 })
 
@@ -784,7 +799,13 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
       masteryRung: 'retained',
       evidenceAvailability: 'available',
       sourceDependencies: [sampleSourceDep('https://algorithms-oer.example.org/graphs/BFS?a=1&b=2')],
-    }, ['https://algorithms-oer.example.org:443/graphs/bfs/'])).toBe(false)
+    }, ['HTTPS://ALGORITHMS-OER.EXAMPLE.ORG:443/graphs/BFS/'])).toBe(false)
+    // Distinct path case (/graphs/bfs vs /graphs/BFS) must not suppress.
+    expect(isConceptEligibleForMaintenanceDrill({
+      masteryRung: 'retained',
+      evidenceAvailability: 'available',
+      sourceDependencies: [sampleSourceDep('https://algorithms-oer.example.org/graphs/BFS?a=1&b=2')],
+    }, ['https://algorithms-oer.example.org:443/graphs/bfs/'])).toBe(true)
     // Malformed source dependency URLs fail closed even on unvalidated direct calls.
     expect(isConceptEligibleForMaintenanceDrill({
       masteryRung: 'retained',
@@ -872,7 +893,7 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
     const queue = selectMaintenanceDrillQueue(candidates, {
       nowMs: NOW_MS,
       maxDurationSeconds: 300,
-      withdrawnCanonicalUrls: ['HTTPS://ALGORITHMS-OER.EXAMPLE.ORG:443/graphs/bfs/#sec'],
+      withdrawnCanonicalUrls: ['HTTPS://ALGORITHMS-OER.EXAMPLE.ORG:443/graphs/BFS/#sec'],
     })
 
     expect(queue.awardsMastery).toBe(false)
@@ -899,11 +920,17 @@ describe('Modality 3 — Maintenance Drills (maintenance_drill)', () => {
     expect(() => projectPublicMaintenanceDrillCard(buildValidDrillCard({ masteryRung: 'provisional' }))).toThrow(LearnInputValidationError)
     const suppressedCard = projectPublicMaintenanceDrillCard(buildValidDrillCard(), {
       nowMs: NOW_MS,
-      withdrawnCanonicalUrls: ['https://algorithms-oer.example.org/graphs/BFS'],
+      withdrawnCanonicalUrls: ['HTTPS://ALGORITHMS-OER.EXAMPLE.ORG/graphs/BFS'],
     })
     expect(suppressedCard.availability).toBe('source_withdrawn_suppressed')
     expect(suppressedCard.prompt).toBeNull()
     expect(suppressedCard.sourceDependencies).toEqual([])
+
+    const caseDistinctCard = projectPublicMaintenanceDrillCard(buildValidDrillCard(), {
+      nowMs: NOW_MS,
+      withdrawnCanonicalUrls: ['https://algorithms-oer.example.org/graphs/bfs'],
+    })
+    expect(caseDistinctCard.availability).toBe('available')
 
     // evidenceAvailability: 'source_withdrawn_suppressed' fails closed in single-card projection and classifies accurately in queue selection.
     const suppressedByEvidence = projectPublicMaintenanceDrillCard(
@@ -1102,7 +1129,7 @@ describe('Modality 4 — Active-Viewing Video Protocol (active_viewing_video)', 
 
   test('fails closed on rights-withdrawal across URL variants (sourceDependencies and videoUrl)', () => {
     const withdrawnVariants = [
-      'HTTPS://SQL-OER.EXAMPLE.ORG:443/joins/left-outer/?b=2&a=1#anchor',
+      'HTTPS://SQL-OER.EXAMPLE.ORG:443/joins/Left-Outer/?b=2&a=1#anchor',
       'https://sql-oer.example.org/joins/Left-Outer/',
       'https://media-oer.example.org:443/videos/sql-left-join?lang=en&res=1080p',
     ]
@@ -1133,6 +1160,7 @@ describe('Modality 4 — Active-Viewing Video Protocol (active_viewing_video)', 
       expect(serialized).not.toContain('left outer join preserves')
       expect(serialized).not.toContain('Text-only walkthrough')
     }
+    expect(projectPublicActiveViewingLesson(buildValidVideoLesson(), ['https://sql-oer.example.org/joins/left-outer/']).availability).toBe('available')
   })
 })
 
@@ -1293,10 +1321,10 @@ describe('Surface 5 — Concept-Level Tier 2 Micro-Lab Cache Contract (concept_l
 
   test('invalidates and suppresses cached concept micro-lab on read across withdrawn URL variants', () => {
     const withdrawnVariants = [
-      'HTTPS://ALGORITHMS-OER.EXAMPLE.ORG/graphs/bfs?a=1&b=2',
+      'HTTPS://ALGORITHMS-OER.EXAMPLE.ORG/graphs/BFS?a=1&b=2',
       'https://algorithms-oer.example.org:443/graphs/BFS/?b=2&a=1#chapter-1',
       'https://algorithms-oer.example.org/graphs/BFS/',
-      'https://algorithms-oer.example.org/graphs/bfs#top',
+      'https://algorithms-oer.example.org/graphs/BFS#top',
     ]
 
     for (const withdrawn of withdrawnVariants) {
@@ -1313,5 +1341,6 @@ describe('Surface 5 — Concept-Level Tier 2 Micro-Lab Cache Contract (concept_l
       expect(serialized).not.toContain('Initialize the FIFO queue')
       expect(detectMultimodalForbiddenDisclosureKeys(suppressed)).toEqual([])
     }
+    expect(projectCachedConceptMicroLab(buildValidCacheEntry({ tier: 'T0' }), ['https://algorithms-oer.example.org/graphs/bfs']).availability).toBe('available')
   })
 })

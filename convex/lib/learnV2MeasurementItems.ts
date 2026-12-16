@@ -37,6 +37,15 @@ import { hasRevokedPilotEvidence, readSeparationChecks, readSeparationSource, re
 import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
+import {
+  compareKeyedMeasurementFamily,
+  generateKeyedMeasurementFamily,
+  runKeyedMeasurementHarness,
+  verifyKeyedFamilyEquivalence,
+  verifyKeyedSourceKey,
+  type KeyedMeasurementGenerationContext,
+  type VerifiedKeyedSourceExcerpt,
+} from './learnV2KeyedMeasurementAdapter'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
@@ -88,7 +97,12 @@ type ValidationInput = { member: Member, itemDigest: string, scoringDigest: stri
 // Adapters are code-owned. Missing validation never admits inventory.
 export const measurementItemAdapters: {
   version: string
-  generate: (input: { job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>, sources: Doc<'learnSourceSnapshots'>[] }) => Promise<unknown>
+  generate: (input: {
+    job: Doc<'learnJobs'>
+    family: Doc<'learnMeasurementFamilies'>
+    sources: Doc<'learnSourceSnapshots'>[]
+    keyedContext?: KeyedMeasurementGenerationContext
+  }) => Promise<unknown>
   sourceKey: (input: ValidationInput) => Promise<Decision & { coveredParts: Member['claims'][number]['part'][] }>
   harness: (input: ValidationInput) => Promise<MeasurementHarnessArtifact | null>
   compare: (input: { purpose: 'measurement' | 'instructional', content: object, corpus: Case[], sources: Doc<'learnSourceExcerpts'>[], corpusDigest: string,
@@ -96,11 +110,45 @@ export const measurementItemAdapters: {
   equivalence: (input: { family: Doc<'learnMeasurementFamilies'>, members: Member[] }) => Promise<Decision>
 } = {
   version: MEASUREMENT_PUBLICATION_VERSION,
-  async generate() { return null },
-  async sourceKey() { return { decision: 'unknown', coverage: 'unknown', coveredParts: [] } },
-  async harness() { return null },
-  async compare({ separation }) { return compareLearnSeparation(separation) },
-  async equivalence() { return { decision: 'unknown', coverage: 'unknown' } },
+  async generate(input) {
+    if (input.family.pilotSpaceId !== undefined || input.family.equivalenceDescriptor.responseModality !== 'keyed') {
+      return null
+    }
+    return await generateKeyedMeasurementFamily({
+      family: input.family,
+      sources: input.sources,
+      keyedContext: input.keyedContext,
+    })
+  },
+  async sourceKey(input) {
+    if (input.member.responseSpec.kind !== 'keyed' || input.member.privateScoring.kind !== 'keyed') {
+      return { decision: 'unknown', coverage: 'unknown', coveredParts: [] }
+    }
+    return await verifyKeyedSourceKey(input)
+  },
+  async harness(input) {
+    if (input.member.responseSpec.kind !== 'keyed' || input.member.privateScoring.kind !== 'keyed') {
+      return null
+    }
+    return await runKeyedMeasurementHarness(input)
+  },
+  async compare(input) {
+    if (input.separation !== undefined) {
+      return compareLearnSeparation(input.separation)
+    }
+    const keyedDecision = compareKeyedMeasurementFamily({
+      purpose: input.purpose,
+      content: input.content,
+      sources: input.sources,
+    })
+    return keyedDecision ?? compareLearnSeparation(input.separation)
+  },
+  async equivalence(input) {
+    if (input.family.equivalenceDescriptor.responseModality !== 'keyed') {
+      return { decision: 'unknown', coverage: 'unknown' }
+    }
+    return verifyKeyedFamilyEquivalence(input)
+  },
 }
 
 export function measurementCanonical(value: unknown): string {
@@ -320,8 +368,71 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
     || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.evidencePurgedAt !== undefined || source.rightsStatus !== 'permitted' || source.conflictStatus !== 'clear')) fail('unmeasurable_no_t0')
   const inPilot = family.pilotSpaceId !== undefined
+  let keyedContext: KeyedMeasurementGenerationContext | undefined
+  if (!inPilot && family.equivalenceDescriptor.responseModality === 'keyed') {
+    const validSources = sources as Doc<'learnSourceSnapshots'>[]
+    const verifiedExcerpts: VerifiedKeyedSourceExcerpt[] = []
+    let sourceWithdrawn = false
+    let excerptOverflow = false
+    const maxExcerptsPerSource = 32
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i]!
+      const source = validSources[i]!
+      if (link.coverage === 'gap') continue
+      const identity = await ctx.db.get(source.sourceIdentityId)
+      const latest = await ctx.db.query('learnSourceSnapshots').withIndex('by_userId_and_sourceIdentityId_and_revision', q =>
+        q.eq('userId', job.userId).eq('sourceIdentityId', source.sourceIdentityId)).order('desc').first()
+      if (!identity || identity.userId !== job.userId || identity.learningVoidId !== family.learningVoidId
+        || hasStoredPilotScope(identity) || identity.tombstonedAt !== undefined || latest?._id !== source._id) {
+        sourceWithdrawn = true
+        break
+      }
+      if (identity.origin === 'folder_document') {
+        const document = identity.folderDocumentId && await ctx.db.get(identity.folderDocumentId)
+        if (!document || document.userId !== job.userId || document.status !== 'success'
+          || document.contentHash !== source.contentHash || document.sourceRevision !== source.sourceRevision) {
+          sourceWithdrawn = true
+          break
+        }
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck: true })) {
+        sourceWithdrawn = true
+        break
+      }
+      const rows = await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', job.userId).eq('sourceSnapshotId', source._id))
+        .take(maxExcerptsPerSource + 1)
+      if (rows.length > maxExcerptsPerSource) {
+        excerptOverflow = true
+        break
+      }
+      for (const excerpt of rows) {
+        if (excerpt.evidencePurgedAt !== undefined || excerpt.rightsStatus !== 'permitted' || !excerpt.excerpt?.trim() || !excerpt.locator?.trim()) continue
+        verifiedExcerpts.push({ source, excerpt })
+      }
+    }
+    const objective = await ctx.db.get(family.objectiveId)
+    const protocolBinding = getFrozenLearnMeasurementProtocol()?.scoringBinding ?? null
+    const protocolMismatch = protocolBinding !== null && (
+      protocolBinding.kind !== 'deterministic'
+      || protocolBinding.thresholdVersion !== family.equivalenceDescriptor.thresholdVersion
+    )
+    keyedContext = {
+      excerpts: verifiedExcerpts,
+      sourceWithdrawn,
+      excerptOverflow,
+      objective,
+      scoringBinding: protocolBinding && !protocolMismatch ? protocolBinding : null,
+      protocolMismatch,
+    }
+  }
   const candidate = inPilot ? await equalGroupsFamilyRenderer.render(ctx, family, links)
-    : await measurementItemAdapters.generate({ job, family, sources: sources as Doc<'learnSourceSnapshots'>[] })
+    : await measurementItemAdapters.generate({
+      job,
+      family,
+      sources: sources as Doc<'learnSourceSnapshots'>[],
+      ...(keyedContext !== undefined ? { keyedContext } : {}),
+    })
   const generated = parseLearnContract(generationSchema, candidate, MAX_BYTES)
   const pilotSpaceId = await measurementPilotSpace(ctx, family, isEqualGroupsRenderer(generated.generatorVersion))
   if (pilotSpaceId) ctx = await withPilotMembership(ctx, job.userId, pilotSpaceId)
