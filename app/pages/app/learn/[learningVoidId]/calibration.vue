@@ -169,9 +169,12 @@ watch(
   { flush: 'sync' },
 )
 watch(
-  isPausedReadFailure,
-  (paused) => {
-    if (paused) {
+  [isPausedReadFailure, checkingAccess],
+  ([paused, checking]) => {
+    if (paused || checking) {
+      contextGeneration += 1
+      submitGeneration += 1
+      inFlightObjectiveId = null
       inFlightAcceptScope = null
       acceptedPlanConfirmation.value = null
     }
@@ -309,7 +312,7 @@ async function acceptFallbackPlan() {
   inFlightAcceptScope = { voidId: confirmedVoidId, blueprintId: confirmedBlueprintId }
   try {
     await journey.acceptPlanPreviewReceipt(activePreview)
-    if (disposed || currentContext !== contextGeneration || current !== submitGeneration || !allowed.value || isPausedReadFailure.value) return
+    if (disposed || currentContext !== contextGeneration || current !== submitGeneration || !allowed.value || checkingAccess.value || isPausedReadFailure.value) return
     planPreviewReceipt.value = null
     acceptedPlanConfirmation.value = {
       voidId: confirmedVoidId,

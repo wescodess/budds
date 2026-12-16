@@ -581,6 +581,9 @@ export const enrollInStarterTrack = mutation({
       }
       const receipt = existingReceipts[0]
       if (receipt) {
+        if (hasStoredPilotScope(receipt)) {
+          throw new LearnAccessError('Learning Void is unavailable')
+        }
         const priorDecision = resolveExistingTeaching({
           rawRefs: [receipt.teachingExecutionRef],
           registration: teachingScope.registration,
@@ -614,6 +617,14 @@ export const enrollInStarterTrack = mutation({
           && (!existingBlueprint || existingBlueprint.userId !== userId || existingBlueprint.learningVoidId !== existingVoid._id)
         ) {
           throw new Error('Blueprint revision not found')
+        }
+        if (
+          hasStoredPilotScope(receipt)
+          || hasStoredPilotScope(existingVoid)
+          || hasStoredPilotScope(liveFolder)
+          || (existingBlueprint && hasStoredPilotScope(existingBlueprint))
+        ) {
+          throw new LearnAccessError('Learning Void is unavailable')
         }
         const replayDecision = resolveExistingTeaching({
           rawRefs: [

@@ -2597,7 +2597,7 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
       }),
     ).rejects.toThrow(/Learning Void is unavailable/i)
 
-    // Pilot-scoped receipt/void must also fail closed on replay
+    // Pilot-scoped receipt/void must also fail closed on replay (both treatment and ordinary/baseline callers)
     const pilotKey = 'pilot-scoped-replay-key'
     const treatmentEnrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
       slug: 'cs-foundations',
@@ -2611,6 +2611,44 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
       asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
         slug: 'cs-foundations',
         idempotencyKey: pilotKey,
+      }),
+    ).rejects.toThrow(/Learning Void is unavailable/i)
+
+    // Ordinary/baseline caller replaying an unstamped pilot-scoped void or receipt MUST ALSO fail closed
+    await tCross.run(async (ctx) => {
+      await ctx.db.patch(crossUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'baseline',
+          epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+          digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+          boundAt: BASE_TIME + 2_000,
+        },
+      })
+      await ctx.db.patch(baselineEnrolled.learningVoidId!, { pilotScoped: true })
+    })
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: 'cross-cohort-shared-key',
+      }),
+    ).rejects.toThrow(/Learning Void is unavailable/i)
+
+    await tCross.run(async (ctx) => {
+      await ctx.db.patch(baselineEnrolled.learningVoidId!, { pilotScoped: undefined })
+      const receipts = await ctx.db
+        .query('learnLifecycleReceipts')
+        .withIndex('by_userId_and_idempotencyKey', q =>
+          q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('idempotencyKey', 'cross-cohort-shared-key'))
+        .collect()
+      for (const r of receipts) {
+        await ctx.db.patch(r._id, { pilotScoped: true })
+      }
+    })
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: 'cross-cohort-shared-key',
       }),
     ).rejects.toThrow(/Learning Void is unavailable/i)
   })

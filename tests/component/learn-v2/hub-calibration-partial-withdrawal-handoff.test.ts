@@ -542,16 +542,7 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     expect(calOrderA.text()).toContain('3 surviving cold attempts recorded.')
     expect([...activeListeners].filter(listener => listener.name === 'learnV2Teaching:getCalibrationState')).toHaveLength(0)
 
-    // Pending access hides accepted confirmation
-    checkingAccess.value = true
-    await nextTick()
-    expect(calOrderA.text()).toContain('Checking learning access')
-    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
-    checkingAccess.value = false
-    await nextTick()
-    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
-
-    // test_open (`paused`) immediately hides accepted confirmation and renders LearnOpenCheckNotice
+    // test_open (`paused`) immediately wipes accepted confirmation and renders LearnOpenCheckNotice
     pushQueryUpdate('learnV2Teaching:getMission', {
       kind: 'value',
       value: { status: 'paused', reason: 'test_open', checkDestination: { href: '/app/learn/void_cs/today', topicLabel: 'Core check' } },
@@ -561,6 +552,72 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     expect(calOrderA.find('[data-testid="learn-v2-calibration-read-paused"]').exists()).toBe(true)
     expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
     calOrderA.unmount()
+
+    // Case 1b: checkingAccess false -> true -> false synchronously wipes confirmation and does NOT resurrect it
+    const calCheckingWipe = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+    await vi.waitFor(() => expect(calCheckingWipe.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    await calCheckingWipe.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+    await flushPromises()
+    await nextTick()
+    expect(calCheckingWipe.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    checkingAccess.value = true
+    await nextTick()
+    expect(calCheckingWipe.text()).toContain('Checking learning access')
+    expect(calCheckingWipe.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    queryResolver = () => ({ kind: 'value', value: { status: 'unavailable' } })
+    checkingAccess.value = false
+    await flushPromises()
+    await nextTick()
+    expect(calCheckingWipe.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    expect(calCheckingWipe.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(true)
+    calCheckingWipe.unmount()
+
+    // Restore Order B query resolver
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: makeFeasibleState() } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+
+    // Case 1c: checkingAccess flipping true while acceptPlanPreview is in flight discards post-await confirmation write
+    let resolveInFlightCheck!: (value: unknown) => void
+    mutationResolver = () => new Promise((resolve) => {
+      resolveInFlightCheck = resolve
+    })
+    const calInFlightCheck = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+    await vi.waitFor(() => expect(calInFlightCheck.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    const inFlightClick = calInFlightCheck.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await nextTick()
+    checkingAccess.value = true
+    await nextTick()
+    pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+    resolveInFlightCheck({
+      status: 'ok',
+      contract: CONTRACT,
+      receipt: { _id: 'plan_rev_t', status: 'accepted', revision: 1, recordRevision: 2 },
+    })
+    await inFlightClick
+    await flushPromises()
+    checkingAccess.value = false
+    await flushPromises()
+    await nextTick()
+    expect(calInFlightCheck.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    expect(calInFlightCheck.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(true)
+    calInFlightCheck.unmount()
+
+    // Restore Order B query resolver
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: makeFeasibleState() } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
 
     // Case 2: Order B — getMission emits plain `{ status: 'unavailable' }` BEFORE acceptPlanPreview promise resolves
     let resolveAccept!: (value: unknown) => void
