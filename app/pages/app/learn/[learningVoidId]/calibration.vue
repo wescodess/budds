@@ -96,20 +96,18 @@ const planAccepted = ref(false)
 const editingFallbackPlan = ref(false)
 const calibrationCompleted = computed(() => Boolean(
   activeRecord.value?.calibration?.completed
-  || ['plan_review', 'scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value)
   || (localCompletedScopeKey.value && localCompletedScopeKey.value === activeScopeKey.value),
 ))
-const calibrationPhaseActive = computed(() => !activeLifecycleStatus.value || activeLifecycleStatus.value === 'calibration')
 const canBuildFallbackPlan = computed(() => !mission.value && calibrationCompleted.value && (!activeLifecycleStatus.value || activeLifecycleStatus.value === 'plan_review'))
 const planAlreadyScheduled = computed(() => planAccepted.value || ['scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value))
 const remainingCalibratableObjectives = computed(() => calibratableObjectives.value.filter(item => !attemptedIds.value.has(item.id)))
 const achievableUniqueCount = computed(() => attemptCount.value + remainingCalibratableObjectives.value.length)
 const objective = computed(() => {
-  if (calibrationCompleted.value || !calibrationPhaseActive.value) return null
+  if (calibrationCompleted.value) return null
   if (!mission.value && achievableUniqueCount.value < 3) return null
   return remainingCalibratableObjectives.value[0] ?? null
 })
-const canFinish = computed(() => !calibrationCompleted.value && calibrationPhaseActive.value && attemptCount.value >= 3 && attemptCount.value <= 7)
+const canFinish = computed(() => !calibrationCompleted.value && attemptCount.value >= 3 && attemptCount.value <= 7)
 
 watch(
   () => objective.value?.id ?? '',
