@@ -84,8 +84,12 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/u
 const KEY_ID_RE = /^[a-z0-9][a-z0-9._-]{3,63}$/u
 const PUBLIC_ALLOWED_KEYS: ReadonlySet<string> = new Set(PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS)
 const VALID_VERIFIER_STATUSES = new Set<CompetenceVerificationStatus>(['verified', 'revoked', 'expired', 'unavailable', 'invalid'])
-const REVOKED_VERIFIER_REASONS = new Set<string>(['revoked', 'backing_source_withdrawn', 'prior_revocation_requires_reissuance', 'key_revoked'])
-const VALID_NON_VERIFIED_REASONS = new Set<Exclude<CompetenceVerificationReason, 'verified'>>(['malformed_envelope', 'revoked', 'prior_revocation_requires_reissuance', 'owner_deleted', 'withdrawal_authority_unavailable', 'backing_source_withdrawn', 'key_unknown', 'key_revoked', 'key_retired_for_issuance', 'invalid_signature', 'policy_violation', 'invalid_claim', 'credential_expired', 'credential_not_yet_valid', 'phase_e_ladder_not_ready', 'missing_backing_sources'])
+const NON_VERIFIED_STATUS_REASONS: Record<Exclude<CompetenceVerificationStatus, 'verified'>, ReadonlySet<string>> = Object.freeze({
+  revoked: new Set(['revoked', 'prior_revocation_requires_reissuance', 'backing_source_withdrawn', 'key_revoked']),
+  expired: new Set(['credential_expired']),
+  unavailable: new Set(['owner_deleted', 'withdrawal_authority_unavailable', 'phase_e_ladder_not_ready', 'missing_backing_sources']),
+  invalid: new Set(['malformed_envelope', 'key_unknown', 'key_retired_for_issuance', 'invalid_claim', 'invalid_signature', 'policy_violation', 'credential_not_yet_valid']),
+})
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 const EMPTY_STATE: CapstoneProjectedState = Object.freeze({
   lifecycle: 'disabled', unavailableReason: null, unavailableMessage: null, withdrawnSourceCount: 0, backingSourceWithdrawn: false, ownerRevoked: false, linkConsentActive: false, defensePassed: false, defenseScoredAuthoritative: false,
@@ -179,7 +183,7 @@ function parsePublicVerifier(raw: unknown, nowMs: number, heldOut: readonly stri
   const verifiedAt = isValidUtcMs(rec.verifiedAt) ? rec.verifiedAt : nowMs
   if (status !== 'verified' || !verified) {
     const r = typeof rec.reason === 'string' ? rec.reason : ''
-    const validPair = status !== 'verified' && VALID_NON_VERIFIED_REASONS.has(r as Exclude<CompetenceVerificationReason, 'verified'>) && (status === 'revoked' ? REVOKED_VERIFIER_REASONS.has(r) : (r !== 'revoked' && (status !== 'expired' || r === 'credential_expired')))
+    const validPair = !verified && status !== 'verified' && NON_VERIFIED_STATUS_REASONS[status as Exclude<CompetenceVerificationStatus, 'verified'>].has(r)
     if (!validPair) return { ok: false, reason: 'invalid_envelope', projection: null }
     return { ok: true, projection: failClosedVerifier(status as Exclude<CompetenceVerificationStatus, 'verified'>, r as Exclude<CompetenceVerificationReason, 'verified'>, Boolean(rec.reissuanceRequired), credRef, verifiedAt) }
   }
@@ -352,7 +356,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
       const vReason = vProj && vProj.reason !== 'verified' ? vProj.reason : null
       const explicitOwnerRevoked = (rawRevocation === 'revoked' && (!vReason || vReason === 'revoked')) || (vProj?.status === 'revoked' && vReason === 'revoked')
       const revokedReason: Exclude<CompetenceVerificationReason, 'verified'> = vReason === 'owner_deleted' ? 'owner_deleted' : (rawPrevRevoked ? 'prior_revocation_requires_reissuance' : (vReason ?? (rawRevocation === 'revoked' ? 'revoked' : 'policy_violation')))
-      const revokedStatus = REVOKED_VERIFIER_REASONS.has(revokedReason) ? 'revoked' : 'unavailable'
+      const revokedStatus = NON_VERIFIED_STATUS_REASONS.revoked.has(revokedReason) ? 'revoked' : 'unavailable'
       if (!(explicitOwnerRevoked && rawLifecycleState === 'capstone_awarded' && revokedReason === 'revoked' && Boolean(eligibility?.eligible) && caps.verifiableCompetenceLinks && !checking)) return applyRedacted({ ownerRevoked: true, publicVerifier: failClosedVerifier(revokedStatus, revokedReason, true, null, nowMs) })
       nextLifecycle = 'revoked_withdrawn'; publicVerifier = failClosedVerifier('revoked', 'revoked', true, verifierRes.projection?.credentialRef ?? null, nowMs)
     }

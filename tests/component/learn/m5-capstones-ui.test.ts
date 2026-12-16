@@ -1296,6 +1296,8 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-verdict-unavailable"]').exists()).toBe(true)
       expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-failed"]').exists()).toBe(false)
       expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-passed"]').exists()).toBe(false)
+      expect(nonAuthScoredWrapper.get('[data-testid="capstone-boundary-pill"]').text()).toContain('Defense verdict unavailable · Standard #20')
+      expect(nonAuthScoredWrapper.get('[data-testid="capstone-boundary-pill"]').html()).not.toContain('bg-destructive')
       expect(nonAuthScoredWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
 
       // 5. Missing sealedDefense when lifecycleState is defense_scored also renders verdict-unavailable (NEVER final failure!) and keeps Begin disabled
@@ -1308,6 +1310,8 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(missingVerdictWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
       expect(missingVerdictWrapper.get('[data-testid="capstone-defense-verdict-unavailable"]').text()).toContain('Defense verdict unavailable')
       expect(missingVerdictWrapper.find('[data-testid="capstone-defense-failed"]').exists()).toBe(false)
+      expect(missingVerdictWrapper.get('[data-testid="capstone-boundary-pill"]').text()).toContain('Defense verdict unavailable · Standard #20')
+      expect(missingVerdictWrapper.get('[data-testid="capstone-boundary-pill"]').html()).not.toContain('bg-destructive')
       expect(missingVerdictWrapper.get('[data-stage-id="scored"]').attributes('data-stage-status')).toBe('pending')
       expect(missingVerdictWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
     })
@@ -1368,6 +1372,43 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(revokedOmittedReasonWrapper.vm.controller.state.value.deliverable).toBeNull()
       expect(revokedOmittedReasonWrapper.vm.controller.canReissueLink.value).toBe(false)
       expect(revokedOmittedReasonWrapper.vm.controller.requestReissueLink()).toBe(false)
+
+      // 4. Contradictory { status: 'revoked', verified: true, reason: 'revoked' } MUST fail closed (never authorize reissue)
+      const contradictoryRevokedWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'revoked',
+          verified: true,
+          reason: 'revoked',
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      expect(contradictoryRevokedWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(contradictoryRevokedWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(contradictoryRevokedWrapper.vm.controller.canReissueLink.value).toBe(false)
+      expect(contradictoryRevokedWrapper.vm.controller.requestReissueLink()).toBe(false)
+
+      // 5. Cross-status mismatched { status: 'invalid', verified: false, reason: 'owner_deleted' } MUST fail closed
+      const crossStatusOwnerDeletedWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'invalid',
+          verified: false,
+          reason: 'owner_deleted',
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      expect(crossStatusOwnerDeletedWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(crossStatusOwnerDeletedWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(crossStatusOwnerDeletedWrapper.vm.controller.canReissueLink.value).toBe(false)
     })
 
     it('keeps copiedLink false and skips onCopyLink when clipboard write rejects or is unavailable', async () => {

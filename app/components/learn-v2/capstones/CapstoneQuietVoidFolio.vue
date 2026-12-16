@@ -103,8 +103,8 @@ defineExpose({ controller })
           </span>
           <span class="inline-flex items-center rounded-sm border border-border bg-background px-2.5 py-1 font-mono text-[11.5px] text-muted-foreground">{{ controller.modeLabel }}</span>
           <span v-if="controller.lifecycle.value !== 'empty_unstarted'" data-testid="capstone-boundary-pill" class="inline-flex max-w-full items-center gap-1.5 rounded-sm border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-muted-foreground">
-            <span :class="`size-[7px] shrink-0 rounded-full ${controller.isRedacted.value || (controller.lifecycle.value === 'defense_scored' && !controller.isDefensePassed.value) ? 'bg-destructive' : (controller.isDefensePassed.value ? 'bg-green-700 dark:bg-green-400' : 'bg-[var(--learn-attention)]')}`" aria-hidden="true" />
-            <span>{{ st.backingSourceWithdrawn ? 'Backing source withdrawn · Fail-closed' : (controller.isRedacted.value ? 'Verification closed · Fail-closed' : (controller.isDefensePassed.value ? 'Defense passed · Standard #20' : (controller.lifecycle.value === 'defense_scored' ? 'Defense not passed · Standard #20' : 'Bridge check · awardsMastery: false'))) }}</span>
+            <span :class="`size-[7px] shrink-0 rounded-full ${controller.isRedacted.value || (controller.lifecycle.value === 'defense_scored' && !controller.isDefensePassed.value && controller.isDefenseScoredAuthoritative.value) ? 'bg-destructive' : (controller.isDefensePassed.value ? 'bg-green-700 dark:bg-green-400' : 'bg-[var(--learn-attention)]')}`" aria-hidden="true" />
+            <span>{{ st.backingSourceWithdrawn ? 'Backing source withdrawn · Fail-closed' : (controller.isRedacted.value ? 'Verification closed · Fail-closed' : (controller.isDefensePassed.value ? 'Defense passed · Standard #20' : (controller.lifecycle.value === 'defense_scored' ? (controller.isDefenseScoredAuthoritative.value ? 'Defense not passed · Standard #20' : 'Defense verdict unavailable · Standard #20') : 'Bridge check · awardsMastery: false'))) }}</span>
           </span>
         </div>
       </div>
