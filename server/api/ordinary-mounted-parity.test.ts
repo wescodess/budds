@@ -72,6 +72,7 @@ const optionalMountedRoutes = import.meta.glob<{ default: (event: H3Event) => Pr
   './learn/m3/byok/credentials/revoke.post.ts',
   './learn/m3/byok/openrouter/callback.post.ts',
   './learn/m3/byok/openrouter/start.post.ts',
+  './learn/v2/competence/verify.get.ts',
   './mcp/oauth/authorize.get.ts',
   './mcp/oauth/authorize.post.ts',
   './mcp/oauth/register.post.ts',
@@ -421,5 +422,29 @@ test(`${ORDINARY_PARITY_TEST} mounted M3 Convex Billing bridge fails closed with
     })
     expect(reply.status).toBe(404)
     return { status: reply.status, body: await reply.json() }
+  })
+})
+
+test(`${ORDINARY_PARITY_TEST} mounted m5.competenceVerify fails closed with zero reads and writes while M5 capstones are off`, async () => {
+  const loader = optionalMountedRoutes['./learn/v2/competence/verify.get.ts']
+  if (recordingOrdinaryParity && !loader) {
+    recordOrdinaryParityCase('mounted:m5.competenceVerify', null)
+    recordOrdinaryParityCase('effects:mounted:m5.competenceVerify', null)
+    return
+  }
+  if (!loader) throw new Error('Missing mounted route ./learn/v2/competence/verify.get.ts')
+  const handler = (await loader()).default
+  const fixture = setup()
+  await compare('m5.competenceVerify', fixture, async () => {
+    try {
+      await handler({ context: {} } as H3Event)
+      throw new Error('Expected disabled M5 competence verify route to fail closed with 404')
+    }
+    catch (error) {
+      const err = error as { statusCode?: number, message?: string }
+      const outcome = { statusCode: err.statusCode, message: err.message }
+      expect(outcome).toEqual({ statusCode: 404, message: 'Not found' })
+      return outcome
+    }
   })
 })

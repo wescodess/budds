@@ -135,6 +135,7 @@ export default defineSchema({
     hasM3BillingRecords: v.optional(v.boolean()),
     hasLearnM4MultimodalRecords: v.optional(v.boolean()),
     hasLearnM4PhaseFRecords: v.optional(v.boolean()),
+    hasM5CapstoneRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3701,4 +3702,101 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
     .index('by_userId_and_learningVoidId_and_exposureKey', ['userId', 'learningVoidId', 'exposureKey'])
     .index('by_userId_and_assignmentKey', ['userId', 'assignmentKey']),
+
+  // Milestone M5-01B Applied Capstones, Sealed Defense Bridge & Ed25519 Verifiable Competence Links (strictly additive).
+  learnM5CapstoneArtifacts: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    milestoneId: v.id('learnMilestones'), objectiveId: v.id('learnObjectives'),
+    storageVersion: v.literal('learn-v2.m5-capstones-storage.v1'), contractVersion: v.literal('learn-v2.m5-capstones.v1'),
+    capstoneId: v.string(), ownerKey: v.string(), mode: v.literal('apply'),
+    lifecycleState: v.union(v.literal('artifact_attached'), v.literal('local_outcome_recorded'), v.literal('defense_pending'), v.literal('defense_scored'), v.literal('capstone_awarded')),
+    kind: v.union(v.literal('github_repo'), v.literal('essay_writeup'), v.literal('case_study'), v.literal('incident_writeup'), v.literal('local_lab_run')),
+    title: v.string(), summary: v.string(), artifactUrl: v.optional(v.string()),
+    revisionPinKind: v.union(v.literal('git_commit_sha'), v.literal('content_sha256'), v.literal('snapshot_revision')),
+    artifactRevision: v.string(), deliverableSha256: v.string(), attachedAtMs: v.number(),
+    writeupMeta: v.optional(v.object({ filename: v.string(), wordCountLabel: v.string(), updatedAtLabel: v.string(), excerpt: v.string() })),
+    approvedTestManifestDigest: v.optional(v.string()), assessmentRevision: v.number(),
+    defenseHandoffOpenedAtMs: v.optional(v.number()), defenseSubmissionId: v.optional(v.id('learnResponses')),
+    defenseAttemptId: v.optional(v.id('masteryAttempts')), defenseCaseId: v.optional(v.id('learnAssessmentCases')),
+    capstoneAwardId: v.optional(v.id('learnM5CapstoneAwards')),
+    rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_learningVoidId_and_capstoneId', ['userId', 'learningVoidId', 'capstoneId'])
+    .index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']),
+
+  learnM5CapstoneLocalReceipts: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    capstoneArtifactId: v.id('learnM5CapstoneArtifacts'), objectiveId: v.id('learnObjectives'),
+    storageVersion: v.literal('learn-v2.m5-capstones-storage.v1'), contractVersion: v.literal('learn-v2.m5-capstones.v1'),
+    lane: v.literal('budds_bridge'), capstoneId: v.string(), ownerKey: v.string(),
+    artifactRevision: v.string(), approvedTestManifestDigest: v.string(), assessmentRevision: v.number(), idempotencyKey: v.string(),
+    runner: v.union(v.literal('python'), v.literal('javascript'), v.literal('typescript'), v.literal('sql'), v.literal('git')),
+    passedCount: v.number(), failedCount: v.number(), allLocalTestsPassed: v.boolean(), stdoutSha256: v.string(),
+    diffStats: v.object({ filesChanged: v.number(), insertions: v.number(), deletions: v.number() }),
+    executedAtMs: v.number(), signedAtMs: v.number(), expiresAtMs: v.number(), bridgeSignature: v.string(),
+    workstationLabel: v.optional(v.string()), bridgeVersion: v.optional(v.string()), commandLabel: v.optional(v.string()),
+    awardsMastery: v.literal(false), createdAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_capstoneArtifactId_and_idempotencyKey', ['userId', 'capstoneArtifactId', 'idempotencyKey'])
+    .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId']),
+
+  learnM5CapstoneAwards: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    milestoneId: v.id('learnMilestones'), objectiveId: v.id('learnObjectives'), capstoneArtifactId: v.id('learnM5CapstoneArtifacts'),
+    storageVersion: v.literal('learn-v2.m5-capstones-storage.v1'), contractVersion: v.literal('learn-v2.m5-capstones.v1'),
+    capstoneId: v.string(), ownerKey: v.string(), capabilityLabel: v.string(), milestoneTitle: v.string(),
+    artifactRevision: v.string(), deliverableSha256: v.string(),
+    defenseSubmissionId: v.id('learnResponses'), defenseAttemptId: v.id('masteryAttempts'), defenseCaseId: v.id('learnAssessmentCases'),
+    defenseSealedAtMs: v.number(), defenseScoredAtMs: v.number(), defenseScorePercent: v.number(), rubricCommitHash: v.string(),
+    prerequisiteObjectiveIds: v.array(v.id('learnObjectives')), sourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    evidenceCommitmentDigest: v.string(), awardedAtMs: v.number(), rightsDependent: v.boolean(),
+    revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId']),
+
+  // Server-controlled Ed25519 key registry (strictly excluded from learner data exports & pilot scopes).
+  learnM5CompetenceSigningKeys: defineTable({
+    keyId: v.string(), algorithm: v.literal('Ed25519'),
+    status: v.union(v.literal('active'), v.literal('retired'), v.literal('revoked')),
+    publicKeySpkiBase64Url: v.string(),
+    publicKeyJwk: v.object({ kty: v.literal('OKP'), crv: v.literal('Ed25519'), x: v.string() }),
+    wrappedPrivateKeyPkcs8Base64Url: v.optional(v.string()), wrappedPrivateKeyNonceBase64Url: v.optional(v.string()),
+    keyWrapVersion: v.optional(v.literal('ed25519-wrap-v1')),
+    activatedAtMs: v.number(), retiredAtMs: v.optional(v.number()), revokedAtMs: v.optional(v.number()),
+    createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_keyId', ['keyId'])
+    .index('by_status', ['status']),
+
+  learnM5CompetenceLinks: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    milestoneId: v.id('learnMilestones'), objectiveId: v.id('learnObjectives'),
+    capstoneArtifactId: v.id('learnM5CapstoneArtifacts'), capstoneAwardId: v.id('learnM5CapstoneAwards'),
+    storageVersion: v.literal('learn-v2.m5-capstones-storage.v1'), schemaVersion: v.literal('budds.competence.v1'),
+    policyVersion: v.literal('learn-v2.m5-capstones.v1'), credentialRef: v.string(), keyId: v.string(),
+    capabilityLabel: v.string(), milestoneTitle: v.string(), evidenceCommitmentDigest: v.string(), signedEnvelopeJson: v.string(),
+    learnerConsentRecordedAtMs: v.number(), awardedAtMs: v.number(), issuedAtMs: v.number(), expiresAtMs: v.number(),
+    revocationState: v.union(v.literal('active'), v.literal('revoked')), previouslyRevokedOrWithdrawn: v.boolean(),
+    revokedAtMs: v.optional(v.number()), revocationReason: v.optional(v.string()),
+    defenseSubmissionId: v.id('learnResponses'), defenseAttemptId: v.id('masteryAttempts'),
+    prerequisiteObjectiveIds: v.array(v.id('learnObjectives')), sourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    rightsDependent: v.boolean(), revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId'])
+    .index('by_userId_and_credentialRef', ['userId', 'credentialRef'])
+    .index('by_credentialRef', ['credentialRef']),
 })

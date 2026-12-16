@@ -20,6 +20,7 @@ import { drainM3HarnessForAccountDeletion } from './learnM3HarnessFoundation'
 import { drainM3BillingForAccountDeletion } from './learnM3Billing'
 import { drainLearnM4MultimodalForAccountDeletion } from './learnM4MultimodalStudio'
 import { deleteOwnerLearnM4PhaseFRecordsBatchInTx } from './learnM4PhaseFPlanner'
+import { drainLearnM5CapstonesForAccountDeletion } from './learnM5Capstones'
 import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
@@ -961,6 +962,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasLearnM4PhaseFRecords === true) {
     const drainedM4PhaseF = await deleteOwnerLearnM4PhaseFRecordsBatchInTx(ctx, job.userId, DELETE_BATCH_SIZE)
     if (drainedM4PhaseF > 0) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasM5CapstoneRecords === true) {
+    const drainedM5Capstones = await drainLearnM5CapstonesForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
+    if (drainedM5Capstones > 0) {
       await continuePhase(ctx, job)
       return
     }

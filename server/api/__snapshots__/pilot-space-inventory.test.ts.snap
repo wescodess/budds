@@ -567,6 +567,19 @@ learnM4PhaseFPlanner
   getPhaseFPlannerState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
   recordDeliveredExposure [shared guard]: assignmentKey -> identifier or key, blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, exposureKey -> identifier or key, learningVoidId -> learningVoids
 
+learnM5Capstones
+  attachCapstoneDeliverable [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids, milestoneId -> learnMilestones, objectiveId -> learnObjectives
+  awardCapstoneFromSealedDefense [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts, defenseAttemptId -> masteryAttempts, defenseSubmissionId -> learnResponses
+  getCapstoneWorkspaceState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids
+  issueCompetenceLink [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
+  listOwnerCompetenceLinks [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts, learningVoidId -> learningVoids
+  openSealedDefenseHandoff [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
+  recordBridgeLocalReceipt [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
+  revokeCompetenceLink [shared guard]
+  revokeCompetenceSigningKey [shared guard]: keyId -> identifier or key
+  rotateCompetenceSigningKey [shared guard]: keyId -> identifier or key
+  verifyCompetenceLink [shared guard]
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
@@ -1642,6 +1655,42 @@ learnM4PhaseFNextMoveDecisions [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives
+learnM5CapstoneArtifacts [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  capstoneAwardId -> learnM5CapstoneAwards
+  defenseAttemptId -> masteryAttempts
+  defenseCaseId -> learnAssessmentCases
+  defenseSubmissionId -> learnResponses
+  learningVoidId -> learningVoids
+  milestoneId -> learnMilestones
+  objectiveId -> learnObjectives
+learnM5CapstoneAwards [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  capstoneArtifactId -> learnM5CapstoneArtifacts
+  defenseAttemptId -> masteryAttempts
+  defenseCaseId -> learnAssessmentCases
+  defenseSubmissionId -> learnResponses
+  learningVoidId -> learningVoids
+  milestoneId -> learnMilestones
+  objectiveId -> learnObjectives
+  prerequisiteObjectiveIds -> learnObjectives
+  sourceSnapshotIds -> learnSourceSnapshots
+learnM5CapstoneLocalReceipts [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  capstoneArtifactId -> learnM5CapstoneArtifacts
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+learnM5CompetenceLinks [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  capstoneArtifactId -> learnM5CapstoneArtifacts
+  capstoneAwardId -> learnM5CapstoneAwards
+  defenseAttemptId -> masteryAttempts
+  defenseSubmissionId -> learnResponses
+  learningVoidId -> learningVoids
+  milestoneId -> learnMilestones
+  objectiveId -> learnObjectives
+  prerequisiteObjectiveIds -> learnObjectives
+  sourceSnapshotIds -> learnSourceSnapshots
 learnMasteryLadderAuditSlots [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   firstCheckOpportunityId -> learnAssessmentOpportunities
