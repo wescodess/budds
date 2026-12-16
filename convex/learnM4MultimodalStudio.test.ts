@@ -25,6 +25,7 @@ import {
   LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
 } from '../shared/learn-v2-mastery-ladder'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 
 const m4Flags = vi.hoisted(() => ({
   enabled: false,
@@ -1071,5 +1072,404 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
     await expect(ghost.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
       learningVoidId: seeded.learningVoidId,
     })).rejects.toThrow(/Learn V2 access denied|owner user record/i)
+  })
+
+  test('fails closed across learnResponseEvidenceLinks, source_excerpt, purged folder_document snapshots, and legacy sourceSnapshotIdsJson (P1 #1)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed two clean maintenance drill cards backed by unaffected SOURCE_B on objIndependent & objRetained
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-link-withdrawn', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-excerpt-purged', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+
+    // 1. Wire objIndependent's Phase E independentBasis ONLY via learnResponseEvidenceLinks -> public snapshot of SOURCE_A
+    //    (ZERO learnMasteryLadderDependencies, ZERO invalidation sweep yet!)
+    const { folderSnapId, legacyAttemptId, webSnapId } = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseTemplate = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id: _respId, _creationTime: _respCreated, ...respRest } = responseTemplate
+      if (!('contextPins' in respRest) || respRest.contextPins.kind !== 'session') {
+        throw new Error('Expected session-scoped response fixture')
+      }
+      const submissionId = await ctx.db.insert('learnResponses', {
+        ...respRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+      })
+      const webIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'ext-source-a',
+        canonicalUrl: SOURCE_A,
+        publicLocator: SOURCE_A,
+      })
+      const webSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        sourceIdentityId: webIdentityId,
+        learningVoidId: seeded.learningVoidId,
+        revision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        contentHash: 'sha256:source-a-live-digest',
+        publicLocator: SOURCE_A,
+        privateLocator: SOURCE_A,
+        createdAt: BASE_TIME,
+      })
+      const attemptIndId = await ctx.db.insert('masteryAttempts', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        submissionId,
+        kind: 'independent_application',
+        attemptedAt: BASE_TIME - 10_000,
+        idempotencyKey: 'att-ind-evidence-link',
+        serverScorePercent: 92,
+        response: 'Prior odds times likelihood ratio.',
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        masteryStateBefore: 'guided',
+        masteryStateAfter: 'independent',
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        submissionId,
+        aggregate: { learningVoidId: seeded.learningVoidId },
+        evidenceStatus: 'available',
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: webSnapId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'sha256:manifest-m4-p1-1',
+        },
+        createdAt: BASE_TIME - 10_000,
+      })
+      await ctx.db.patch(seeded.ladderIndependentId, {
+        independentBasis: [{
+          attemptId: attemptIndId,
+          submissionId,
+          caseId: m.rows.learnAssessmentCases,
+          acceptedAtUtcMs: BASE_TIME - 10_000,
+          scoreCommittedAtUtcMs: BASE_TIME - 9_000,
+          sequence: 1,
+        }],
+      })
+
+      // 2. Wire objRetained's learnMasteryLadderDependencies via source_excerpt -> folder_document snapshot
+      const folderIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: seeded.learningVoidId,
+        origin: 'folder_document',
+        externalKey: 'folder-doc-1',
+        privateLocator: 'r2://private/notes.pdf',
+      })
+      const folderSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier,
+        sourceIdentityId: folderIdentityId,
+        learningVoidId: seeded.learningVoidId,
+        revision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        createdAt: BASE_TIME,
+      })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier,
+        sourceSnapshotId: folderSnapId,
+        locator: 'page:4',
+        rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier,
+        ladderRecordId: seeded.ladderRetainedId,
+        learningVoidId: seeded.learningVoidId,
+        dependencyKind: 'source_excerpt',
+        sourceExcerptId: excerptId,
+        pinnedRevision: 1,
+        createdAt: BASE_TIME - 10_000,
+      })
+
+      // Also create a legacy attempt (no evidence links) on objUnseen? Use a separate objective later for legacy pin check.
+      const legacyAttemptId = attemptIndId
+      return { folderSnapId, legacyAttemptId, webSnapId }
+    })
+
+    // Sanity check: while both sources are live, both drill cards are selectable and ratable
+    const stateBefore = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(stateBefore!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()).toEqual(['card-excerpt-purged', 'card-link-withdrawn'])
+
+    // Withdraw SOURCE_A canonically (NO invalidation sweep on learnResponseEvidenceLinks or ladderRecord!)
+    // AND purge the folder_document snapshot locally (evidencePurgedAt set, NOT a web source!)
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_A], reason: 'noarchive', now: BASE_TIME + 5_000 })
+      await ctx.db.patch(folderSnapId, { evidencePurgedAt: BASE_TIME + 5_000, status: 'unavailable', effectiveStatus: 'unavailable' })
+    })
+
+    // ALL THREE surfaces must fail closed immediately for BOTH objectives!
+    const stateAfter = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(stateAfter!.maintenanceDrillQueue.selectedCards).toEqual([])
+    expect(stateAfter!.maintenanceDrillQueue.excludedReasons).toEqual(expect.arrayContaining([
+      { cardId: 'card-link-withdrawn', conceptId: 'base-rate-dominance', reason: 'source_withdrawn_suppressed' },
+      { cardId: 'card-excerpt-purged', conceptId: 'cond-indep', reason: 'source_withdrawn_suppressed' },
+    ]))
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-link-new', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-excerpt-new', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-link-withdrawn',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objRetained,
+      cardId: 'card-excerpt-purged',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 3. Remove learnResponseEvidenceLinks and verify legacy masteryAttempts.sourceSnapshotIdsJson STILL fails closed!
+    await t.run(async (ctx) => {
+      const links = await ctx.db.query('learnResponseEvidenceLinks').take(10)
+      for (const link of links) await ctx.db.delete(link._id)
+      await ctx.db.patch(legacyAttemptId, { sourceSnapshotIdsJson: JSON.stringify([String(webSnapId)]) })
+    })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-link-withdrawn',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+  })
+
+  test('propagates parent T0 oral_teach_back_prompt withdrawal into T2 child oral_teach_back_feedback on read AND owner export (P1 #2)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Create a T0 prompt backed by SOURCE_A and attach a T2 feedback (provenanceTier: 'T2', rightsDependent: false, sourceDependencies: [])
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: 'speak-prompt-t0', sourceUrl: SOURCE_A })),
+    })).toMatchObject({ ok: true })
+
+    const t2Feedback = {
+      ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-t2', promptId: 'speak-prompt-t0' }),
+      provenanceTier: 'T2' as const,
+      rightsDependent: false,
+      sourceDependencies: [],
+      transcriptExcerpt: 'Sensitive learner spoken explanation citing base rates.',
+      conceptCoverageNotes: ['Covered prior odds clearly without prompt cues.'],
+      followUpPrompt: 'How does prevalence alter posterior odds when sensitivity drops?',
+    }
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      payloadJson: JSON.stringify(t2Feedback),
+    })).toMatchObject({ ok: true })
+
+    // Verify stored feedback row inherited parent's sourceCanonicalUrls and rightsDependent: true
+    const storedBefore = await t.run(ctx =>
+      ctx.db.query('learnM4MultimodalArtifacts')
+        .withIndex('by_userId_and_learningVoidId_and_artifactKind_and_artifactKey', q =>
+          q.eq('userId', USER_A.tokenIdentifier).eq('learningVoidId', seeded.learningVoidId).eq('artifactKind', 'oral_teach_back_feedback').eq('artifactKey', 'speak-fb-t2'),
+        )
+        .unique(),
+    )
+    expect(storedBefore?.sourceCanonicalUrls).toContain(SOURCE_A)
+    expect(storedBefore?.rightsDependent).toBe(true)
+
+    // Withdraw SOURCE_A canonically
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_A], reason: 'noarchive', now: BASE_TIME + 5_000 })
+    })
+
+    // (a) Read projection suppresses T2 feedback with zero transcriptExcerpt / conceptCoverageNotes / followUpPrompt leakage
+    const state = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(state!.oralTeachBackPrompt).toMatchObject({ availability: 'source_withdrawn_suppressed', prompt: null })
+    expect(state!.oralTeachBackFeedback).toMatchObject({
+      feedbackId: 'speak-fb-t2',
+      availability: 'source_withdrawn_suppressed',
+      intelligibilityBand: null,
+      organizationBand: null,
+      conceptCoverageNotes: [],
+      followUpPrompt: null,
+      transcriptExcerpt: null,
+      sourceDependencies: [],
+    })
+    const serialized = JSON.stringify(state)
+    expect(serialized).not.toContain('Sensitive learner spoken explanation')
+    expect(serialized).not.toContain('Covered prior odds clearly')
+    expect(serialized).not.toContain('How does prevalence alter posterior odds')
+
+    // (b) Owner dataExport marks the T2 feedback row source_withdrawn_suppressed even post-rollback!
+    m4Flags.enabled = false
+    const authorizationId = await authorizeExport(asA)
+    const exported = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4MultimodalArtifacts',
+      authorizationId,
+      paginationOpts: { cursor: null, numItems: 10 },
+    })
+    const exportedFeedback = exported.page.find((row: Record<string, unknown>) => row.artifactKind === 'oral_teach_back_feedback')
+    expect(exportedFeedback).toMatchObject({
+      artifactKind: 'oral_teach_back_feedback',
+      artifactKey: 'speak-fb-t2',
+      availability: 'source_withdrawn_suppressed',
+      rightsDependent: true,
+    })
+  })
+
+  test('enforces revision-scoped maintenance drill cardId uniqueness across objectives while keeping getMultimodalStudioState healthy (P1 #3)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-unique-1', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true, artifactKey: 'card-unique-1', revision: 1 })
+
+    // Re-upserting the SAME cardId on the SAME objective updates cleanly
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-unique-1', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true, artifactKey: 'card-unique-1', revision: 2 })
+
+    // Inserting the SAME cardId on a DIFFERENT objective in the same blueprintRevisionId MUST reject fail-closed!
+    await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objRetained,
+      artifactKind: 'maintenance_drill_card',
+      payloadJson: JSON.stringify(buildDrillCardPayload({ cardId: 'card-unique-1', conceptId: 'cond-indep', masteryRung: 'retained', sourceUrl: SOURCE_B })),
+    })).rejects.toThrow(/Duplicate maintenance drill cardId in this blueprint revision/i)
+
+    // Query remains completely healthy
+    const state = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(state!.maintenanceDrillQueue.selectedCards.map(c => c.cardId)).toEqual(['card-unique-1'])
+  })
+
+  test('updates existing oral_teach_back_feedback cleanly across blueprint revisions R1 -> R2 without cross-revision leakage (P2 #4)', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // Seed prompt + feedback on R1
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: 'speak-prompt-r1', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-shared', promptId: 'speak-prompt-r1', sourceUrl: SOURCE_B }),
+        transcriptExcerpt: 'Revision one oral explanation.',
+      }),
+    })).toMatchObject({ ok: true, revision: 1 })
+
+    // Create blueprint revision R2 and make it active
+    const rev2Id = await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.blueprintRevisionId, { status: 'superseded' })
+      const nextRevId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: USER_A.tokenIdentifier,
+        blueprintId: seeded.blueprintId,
+        learningVoidId: seeded.learningVoidId,
+        revision: 2,
+        recordRevision: 1,
+        status: 'active',
+        sourcePolicy: 'folder_plus_web',
+        createdAt: BASE_TIME + 1_000,
+        updatedAt: BASE_TIME + 1_000,
+      })
+      await ctx.db.patch(seeded.learningVoidId, { activeBlueprintRevisionId: nextRevId })
+      return nextRevId
+    })
+
+    // Seed R2 prompt and update the same feedbackId on R2
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: rev2Id,
+      artifactKind: 'oral_teach_back_prompt',
+      payloadJson: JSON.stringify(buildOralPromptPayload({ promptId: 'speak-prompt-r2', sourceUrl: SOURCE_B })),
+    })).toMatchObject({ ok: true })
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordOralTeachBackFeedback, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: rev2Id,
+      payloadJson: JSON.stringify({
+        ...buildOralFeedbackPayload({ feedbackId: 'speak-fb-shared', promptId: 'speak-prompt-r2', sourceUrl: SOURCE_B }),
+        transcriptExcerpt: 'Revision two updated oral explanation.',
+      }),
+    })).toMatchObject({ ok: true, revision: 2 })
+
+    // R2 sees the updated feedback cleanly
+    const stateR2 = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: rev2Id,
+    })
+    expect(stateR2!.oralTeachBackFeedback).toMatchObject({
+      feedbackId: 'speak-fb-shared',
+      promptId: 'speak-prompt-r2',
+      availability: 'available',
+      transcriptExcerpt: 'Revision two updated oral explanation.',
+    })
+
+    // R1 no longer sees or leaks R2's updated feedback
+    const stateR1 = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+    })
+    expect(stateR1!.oralTeachBackFeedback).toBeNull()
+    expect(stateR1!.oralTeachBackFeedbackHistory).toEqual([])
   })
 })
