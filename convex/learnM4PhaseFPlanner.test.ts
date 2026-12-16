@@ -1596,11 +1596,11 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
       learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 'ladder-only-idem-1', snapshotJson: snapJson,
     })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
 
-    // 5. Point-of-use advance MUST suppress
+    // 5. Point-of-use advance MUST suppress (and redact replay to null)
     expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
       learningVoidId: seeded.learningVoidId, decisionKey: frozen.decisionKey,
       targetWorkState: 'admitted', originalActivityPinId: 'act-ladder-blocked',
-    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed', replay: null })
 
     // 6. Linked delivered exposure replay MUST fail closed, and new linked exposure MUST persist as withdrawn_suppressed
     expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
@@ -1618,7 +1618,7 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
     const state = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, { learningVoidId: seeded.learningVoidId })
     expect(state?.withdrawnSourceDetected).toBe(true)
     expect(state?.decisions.find(d => d.decisionKey === frozen.decisionKey)).toMatchObject({
-      availability: 'source_withdrawn_suppressed', plannedMove: null, reasonCode: 'source_withdrawn_suppressed', decision: null,
+      availability: 'source_withdrawn_suppressed', plannedMove: null, reasonCode: 'source_withdrawn_suppressed', decision: null, replay: null,
     })
     expect(state?.deliveredExposures.find(e => e.exposureKey === 'exp-ladder-only-1')).toMatchObject({
       availability: 'source_withdrawn_suppressed', exposureStatus: 'withdrawn_suppressed', deliveredMove: null, exposure: null,

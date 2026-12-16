@@ -265,8 +265,8 @@ async function evaluateStoredDecisionLiveInTx(ctx: ReadCtx, userId: string, lear
   const ladderSuppressed = (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, row.blueprintRevisionId, row.objectiveId, undefined, undefined, ladderCache)).suppressed
   const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || ladderSuppressed || (row.rightsDependent && rowUrls.length === 0)
   const effectiveWithdrawn = isSuppressed ? new Set([...rowWithdrawn, ...rowUrls]) : rowWithdrawn
-  let replay: PhaseFReplayResult | null
-  try { replay = replayPhaseFNextMoveDecision(parsed.snapshotRaw, parsed.decisionRaw, { withdrawnCanonicalUrls: effectiveWithdrawn }) } catch { replay = null }
+  let replay: PhaseFReplayResult | null = null
+  if (!isSuppressed) { try { replay = replayPhaseFNextMoveDecision(parsed.snapshotRaw, parsed.decisionRaw, { withdrawnCanonicalUrls: effectiveWithdrawn }) } catch { replay = null } }
   return { isSuppressed, effectiveWithdrawn, replay }
 }
 async function resolveLiveDecisionAuthorityAndEvidenceInTx(
@@ -359,7 +359,7 @@ export const getPhaseFPlannerState = query({
         return {
           decisionId: row._id, decisionKey: row.decisionKey, objectiveId: row.objectiveId, policyVersion: row.policyVersion, snapshotDigest: row.snapshotDigest, workState: row.workState,
           plannedMove: withheld ? null : (row.plannedMove as PhaseFNextMove), reasonCode: effectiveSuppressed ? 'source_withdrawn_suppressed' : isSuperseded ? 'decision_superseded' : (withheld ? (row.invalidatedReason ?? replayFailReason ?? pointOfUse?.reasonCode ?? 'evidence_unavailable') : row.reasonCode),
-          availability, decision: withheld ? null : parsed.decision, pointOfUse, replay,
+          availability, decision: withheld ? null : parsed.decision, pointOfUse, replay: effectiveSuppressed ? null : replay,
           originalActivityPinId: withheld ? null : (row.originalActivityPinId ?? null), originalSubmissionPinId: withheld ? null : (row.originalSubmissionPinId ?? null),
           ...(row.replacesDecisionKey !== undefined ? { replacesDecisionKey: row.replacesDecisionKey } : {}), ...(row.supersededByDecisionKey !== undefined ? { supersededByDecisionKey: row.supersededByDecisionKey } : {}),
           awardsMastery: false as const, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
