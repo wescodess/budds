@@ -4,6 +4,15 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { seedMeasurementStorage, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
+import { MAX_PORTFOLIO_SUBJECTS } from '../shared/learn-m3-billing'
+import {
+  LEARN_TEACHING_CONTRACTS,
+  LEARN_TEACHING_MEMBERSHIP_VERSION,
+} from './lib/learnV2TeachingEpochContract'
+import {
+  M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+  M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+} from './lib/learnV2TeachingEpochRegistry'
 
 const modules = import.meta.glob('./**/*.ts')
 vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
@@ -204,5 +213,104 @@ describe('Learn V2 public journey read model', () => {
     })
     await expect(setupResult.asOwner.query(api.learnV2Journey.getMission, { learningVoidId: setupResult.learningVoid._id }))
       .resolves.toMatchObject({ generation: { status: 'running', attempts: 1, terminalReason: null, updatedAt: 11 } })
+  })
+
+  test.each([
+    { cohort: 'ordinary' as const, responses: true },
+    { cohort: 'ordinary' as const, responses: false },
+    { cohort: 'treatment' as const, responses: true },
+  ])('Hub accepts 33 and 64 paid-portfolio voids (with isolated pilot voids alongside) and fails closed on 65 ($cohort, responses=$responses)', async ({ cohort, responses }) => {
+    expect(MAX_PORTFOLIO_SUBJECTS).toBe(64)
+    measurementPolicy.enabled = responses
+    process.env.LEARN_V2_ENABLED = 'true'
+    const [contract] = LEARN_TEACHING_CONTRACTS
+    const treatmentRef = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+      digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+    }
+    const t = convexTest(schema, modules)
+    const asOwner = t.withIdentity(owner)
+    await asOwner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: owner.tokenIdentifier, enabled: true })
+    if (cohort === 'treatment') {
+      await t.run(async (ctx) => {
+        const userRow = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', owner.tokenIdentifier)).unique())!
+        await ctx.db.patch(userRow._id, {
+          learnTeachingMembership: {
+            version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+            arm: 'treatment',
+            epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+            digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+            boundAt: 1_800_000_000_000,
+          },
+        })
+      })
+    }
+    const folderId = await asOwner.mutation(api.folders.createFolder, { name: 'Paid portfolio folder' })
+
+    const seedVoids = async (startIndex: number, count: number) => {
+      await t.run(async (ctx) => {
+        for (let i = 0; i < count; i++) {
+          const index = startIndex + i
+          await ctx.db.insert('learningVoids', {
+            userId: owner.tokenIdentifier,
+            folderId,
+            title: `Portfolio Subject ${index + 1}`,
+            status: 'draft',
+            revision: 1,
+            ...(cohort === 'treatment' ? { teachingExecutionRef: treatmentRef } : {}),
+            createdAt: 1_800_000_000_000 + index,
+            updatedAt: 1_800_000_000_000 + index,
+          })
+        }
+      })
+    }
+
+    const queryHub = async () => {
+      if (cohort === 'treatment') {
+        const res = await asOwner.query(api.learnV2Teaching.listHub, { contract })
+        if (res.status !== 'available') throw new Error('Expected treatment hub available')
+        return res.hub
+      }
+      return await asOwner.query(api.learnV2Journey.listHub, {})
+    }
+
+    // 1. 33 voids succeed cleanly (previously failed at legacy MAX_VOIDS = 32)
+    await seedVoids(0, 33)
+    const hub33 = await queryHub()
+    expect(hub33.items).toHaveLength(33)
+    expect(hub33).not.toHaveProperty('status', 'unavailable')
+
+    // 2. 64 non-pilot voids + 2 pilot-scoped voids alongside succeed cleanly with strict pilot isolation
+    await seedVoids(33, 31)
+    const pilotIds = await t.run(async (ctx) => {
+      const ids = []
+      for (let i = 0; i < 2; i++) {
+        ids.push(await ctx.db.insert('learningVoids', {
+          userId: owner.tokenIdentifier,
+          pilotScoped: true,
+          folderId,
+          title: `Pilot Space ${i + 1}`,
+          status: 'draft',
+          revision: 1,
+          ...(cohort === 'treatment' ? { teachingExecutionRef: treatmentRef } : {}),
+          createdAt: 1_800_000_100_000 + i,
+          updatedAt: 1_800_000_100_000 + i,
+        }))
+      }
+      return ids
+    })
+    const hub64 = await queryHub()
+    expect(hub64.items).toHaveLength(64)
+    expect(hub64).not.toHaveProperty('status', 'unavailable')
+    for (const pilotId of pilotIds) {
+      expect(hub64.items.some(item => item._id === pilotId)).toBe(false)
+    }
+
+    // 3. 65th non-pilot void still fails closed cleanly at `MAX_VOIDS + 1`
+    await seedVoids(64, 1)
+    await expect(queryHub()).rejects.toThrow('Learn V2 Learning Void list exceeds its bounded contract')
   })
 })

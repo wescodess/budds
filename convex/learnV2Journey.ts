@@ -66,7 +66,9 @@ import {
   type nextActionValidator,
 } from './lib/learnV2JourneyValidators'
 
-const MAX_VOIDS = 32
+// Align with the 64-subject paid portfolio ceiling (`MAX_PORTFOLIO_SUBJECTS`)
+// while keeping Hub and current-mission scans strictly bounded at `MAX_VOIDS + 1`.
+const MAX_VOIDS = 64
 const MAX_SOURCES = 64
 const MAX_MILESTONES = 8
 const MAX_OBJECTIVES = 16
