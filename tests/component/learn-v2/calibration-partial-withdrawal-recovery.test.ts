@@ -376,6 +376,10 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
         return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] } }
       }
       if (name === 'learnV2Teaching:acceptPlanPreview') {
+        pushQueryUpdate('learnV2Teaching:getMission', {
+          kind: 'value',
+          value: { status: 'unavailable' },
+        })
         pushQueryUpdate('learnV2Teaching:getCalibrationState', {
           kind: 'value',
           value: {
@@ -451,6 +455,8 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       },
     })
     expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('3 surviving cold attempts recorded.')
     wrapper.unmount()
   })
 
@@ -726,6 +732,8 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       },
     })
     expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('3 surviving cold attempts recorded.')
     wrapper.unmount()
 
     // Pre-calibration status (`map_review`) must never falsely render Calibration complete or expose submit/complete
@@ -897,11 +905,15 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       }
       return { kind: 'value', value: { status: 'unavailable' } }
     }
-    mutationResolver = async () => ({ status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t_hydrated', status: 'accepted', revision: 1, recordRevision: 2 } })
+    mutationResolver = async () => {
+      pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+      return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t_hydrated', status: 'accepted', revision: 1, recordRevision: 2 } }
+    }
     const treatmentRemount = await mountCalibrationPage()
     await vi.waitFor(() => expect(treatmentRemount.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
     await treatmentRemount.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
     await flushPromises()
+    await nextTick()
     expect(mutationCalls[0]).toMatchObject({
       name: 'learnV2Teaching:acceptPlanPreview',
       args: {
@@ -912,6 +924,7 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       },
     })
     expect(treatmentRemount.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(treatmentRemount.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
     treatmentRemount.unmount()
   })
 })

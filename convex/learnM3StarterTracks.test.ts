@@ -26,6 +26,15 @@ import {
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { encodeM3ExternalId } from './learnM3McpTools'
+import {
+  LEARN_TEACHING_CONTRACTS,
+  LEARN_TEACHING_EXECUTION_REF_VERSION,
+  LEARN_TEACHING_MEMBERSHIP_VERSION,
+} from './lib/learnV2TeachingEpochContract'
+import {
+  M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+  M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+} from './lib/learnV2TeachingEpochRegistry'
 import schema from './schema'
 
 const starterTrackTestFlags = vi.hoisted(() => ({
@@ -2193,5 +2202,416 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
       await ctx.db.patch(enrolled.learningVoidId!, { status: 'archived' })
     })
     expect(await asLearner.query(api.learnV2Journey.getCalibrationState, { learningVoidId: enrolled.learningVoidId })).toBeNull()
+  })
+
+  test('enrolls an approved treatment learner into CS Foundations with stamped teachingExecutionRef and completes listHub -> getMission -> acceptBlueprintMap -> partial withdrawal -> getCalibrationState -> calibration -> plan preview -> plan acceptance end-to-end (P1 B4)', async () => {
+    expect(LEARN_MEASUREMENT_CAPABILITIES.responses).toBe(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    vi.stubEnv('LEARN_V2_CALIBRATION_MODEL', 'mock-calibration')
+    const [contract] = LEARN_TEACHING_CONTRACTS
+    const t = convexTest(schema, modules)
+    const ownerUserId = await seedStarterLearner(t)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ownerUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+          digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+          boundAt: BASE_TIME,
+        },
+      })
+    })
+    const asTreatment = t.withIdentity(STARTER_LEARNER)
+
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'cs-foundations')!
+    const survivingExcerpt = 'Algorithms, data structures, recursion, and complexity analysis.'
+    const withdrawnExcerpt = 'Discrete mathematics induction and graph theory proofs.'
+    await seedVerifiedStarterSource(t, csTrack.sources[0]!, {
+      digest: '9a'.repeat(32),
+      excerpt: survivingExcerpt,
+    })
+    await seedVerifiedStarterSource(t, csTrack.sources[1]!, {
+      digest: '9b'.repeat(32),
+      excerpt: withdrawnExcerpt,
+    })
+
+    // 1. Enroll via real registered `enrollInStarterTrack`
+    const enrolled = await asTreatment.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cs-foundations-treatment-e2e',
+    })
+    if (!('enrolled' in enrolled) || !enrolled.enrolled) throw new Error('Expected treatment CS Foundations enrollment')
+    expect(enrolled.idempotentReplay).toBe(false)
+
+    // Verify canonical treatment stamp on every treatment-scoped row created during enrollment
+    const expectedRef = {
+      version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+      kind: 'treatment' as const,
+      epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+      digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+    }
+    const storedRows = await t.run(async (ctx) => {
+      const voidRow = await ctx.db.get(enrolled.learningVoidId!)
+      const blueprintRow = await ctx.db.get(enrolled.blueprintRevisionId!)
+      const receiptRow = await ctx.db.query('learnLifecycleReceipts')
+        .withIndex('by_userId_and_idempotencyKey', q =>
+          q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('idempotencyKey', 'cs-foundations-treatment-e2e'))
+        .unique()
+      const objectives = await ctx.db.query('learnObjectives')
+        .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+          q.eq('userId', STARTER_LEARNER.tokenIdentifier).eq('blueprintRevisionId', enrolled.blueprintRevisionId!))
+        .take(20)
+      return { voidRow, blueprintRow, receiptRow, objectives }
+    })
+    expect(storedRows.voidRow?.teachingExecutionRef).toEqual(expectedRef)
+    expect(storedRows.blueprintRow?.teachingExecutionRef).toEqual(expectedRef)
+    expect(storedRows.receiptRow?.teachingExecutionRef).toEqual(expectedRef)
+    expect(storedRows.objectives.length).toBeGreaterThanOrEqual(6)
+    expect(storedRows.objectives.every(obj =>
+      typeof obj.assessmentContract === 'object'
+      && obj.assessmentContract !== null
+      && obj.assessmentContract.version === 'learn-v2.assessment.v2',
+    )).toBe(true)
+
+    // Idempotent replay succeeds cleanly for the same treatment learner and does not create a duplicate void
+    const replayed = await asTreatment.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cs-foundations-treatment-e2e',
+    })
+    expect(replayed).toMatchObject({
+      enabled: true,
+      enrolled: true,
+      idempotentReplay: true,
+      learningVoidId: enrolled.learningVoidId,
+      blueprintRevisionId: enrolled.blueprintRevisionId,
+    })
+    expect(await t.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(1)
+
+    // 2. Visible in treatment `learnV2Teaching.listHub`, isolated from ordinary `learnV2Journey.listHub`
+    const treatmentHub = await asTreatment.query(api.learnV2Teaching.listHub, { contract })
+    expect(treatmentHub).toMatchObject({
+      status: 'available',
+      contract,
+      hub: {
+        items: [{
+          _id: enrolled.learningVoidId,
+          title: csTrack.title,
+          status: 'map_review',
+          nextAction: 'map_review',
+        }],
+      },
+    })
+    const ordinaryHub = await asTreatment.query(api.learnV2Journey.listHub, {})
+    expect(ordinaryHub).toEqual({ items: [] })
+
+    // 3. Opens cleanly in treatment `learnV2Teaching.getMission`, isolated from ordinary `learnV2Journey.getMission`
+    const missionBeforeAccept = await asTreatment.query(api.learnV2Teaching.getMission, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionBeforeAccept).toMatchObject({
+      status: 'available',
+      contract,
+      mission: {
+        learningVoid: { _id: enrolled.learningVoidId, status: 'map_review', revision: 1 },
+        currentBlueprint: { _id: enrolled.blueprintRevisionId, status: 'map_review', recordRevision: 1 },
+      },
+    })
+    expect(await asTreatment.query(api.learnV2Journey.getMission, { learningVoidId: enrolled.learningVoidId })).toBeNull()
+
+    // 4. Complete `learnV2Teaching.acceptBlueprintMap`
+    const acceptedMap = await asTreatment.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+      contract,
+      blueprintRevisionId: enrolled.blueprintRevisionId!,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'cs-foundations-treatment-accept-map',
+    })
+    expect(acceptedMap).toMatchObject({
+      status: 'ok',
+      contract,
+      blueprintRevision: {
+        _id: enrolled.blueprintRevisionId,
+        status: 'accepted',
+        revision: 1,
+        recordRevision: 2,
+      },
+    })
+    if (acceptedMap.status !== 'ok') throw new Error('Expected acceptBlueprintMap ok')
+
+    // 5. Withdraw `sources[1]` -> `learnV2Teaching.getMission` returns `{ status: 'unavailable', recovery: 'calibration_state' }`
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [csTrack.sources[1]!.canonicalUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 2_000,
+      })
+    })
+    const missionAfterWithdraw = await asTreatment.query(api.learnV2Teaching.getMission, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(missionAfterWithdraw).toEqual({
+      status: 'unavailable',
+      recovery: 'calibration_state',
+    })
+
+    // 6. Load `learnV2Teaching.getCalibrationState` -> verify surviving calibratable objectives & strict redaction
+    const calStateRes = await asTreatment.query(api.learnV2Teaching.getCalibrationState, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(calStateRes).toMatchObject({
+      status: 'available',
+      contract,
+      calibrationState: {
+        learningVoid: { _id: enrolled.learningVoidId, status: 'calibration', revision: 2 },
+        currentBlueprint: { _id: enrolled.blueprintRevisionId, status: 'accepted', recordRevision: acceptedMap.blueprintRevision.recordRevision },
+        calibration: { attempts: [], completed: false },
+      },
+    })
+    if (calStateRes.status !== 'available') throw new Error('Expected calibration state available')
+    const serializedCal = JSON.stringify(calStateRes)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedCal, 'cs-foundations', csTrack.sources[1]!.canonicalUrl)
+    expect(scanStarterTrackStandard20(calStateRes).ok).toBe(true)
+    expect(serializedCal).not.toContain(withdrawnExcerpt)
+    expect(serializedCal).not.toContain(survivingExcerpt)
+    const survivingObjectives = calStateRes.calibrationState.objectives.filter(obj => obj.calibratable)
+    expect(survivingObjectives.length).toBeGreaterThanOrEqual(3)
+
+    // 7. Complete 3 treatment `submitCalibrationAttempt` calls using ONLY pins from `getCalibrationState`
+    for (let i = 0; i < 3; i++) {
+      const target = survivingObjectives[i]!
+      const scored = await asTreatment.action(api.learnV2Teaching.submitCalibrationAttempt, {
+        contract,
+        blueprintRevisionId: calStateRes.calibrationState.currentBlueprint._id,
+        objectiveId: target._id,
+        expectedBlueprintRecordRevision: calStateRes.calibrationState.currentBlueprint.recordRevision,
+        expectedVoidRevision: calStateRes.calibrationState.learningVoid.revision,
+        idempotencyKey: `cs-foundations-treatment-cal-attempt-${i}`,
+        response: `Structured algorithmic analysis for ${target.title}.`,
+        confidence: 4,
+      })
+      expect(scored).toMatchObject({
+        status: 'ok',
+        contract,
+        attempt: { result: 'provisionally_known', replayed: false },
+      })
+    }
+
+    // 8. Complete treatment `completeCalibration`
+    const completedCal = await asTreatment.mutation(api.learnV2Teaching.completeCalibration, {
+      contract,
+      blueprintRevisionId: calStateRes.calibrationState.currentBlueprint._id,
+      expectedBlueprintRecordRevision: calStateRes.calibrationState.currentBlueprint.recordRevision,
+      expectedVoidRevision: calStateRes.calibrationState.learningVoid.revision,
+      idempotencyKey: 'cs-foundations-treatment-complete-cal',
+    })
+    expect(completedCal).toMatchObject({
+      status: 'ok',
+      contract,
+      learningVoid: { _id: enrolled.learningVoidId, status: 'plan_review', revision: 3 },
+    })
+
+    // Under `plan_review`, `getMission` continues to signal `recovery: 'calibration_state'`
+    expect(await asTreatment.query(api.learnV2Teaching.getMission, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })).toEqual({
+      status: 'unavailable',
+      recovery: 'calibration_state',
+    })
+
+    const calAfterComplete = await asTreatment.query(api.learnV2Teaching.getCalibrationState, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })
+    if (calAfterComplete.status !== 'available') throw new Error('Expected calibration state after complete')
+    expect(calAfterComplete.calibrationState.learningVoid.status).toBe('plan_review')
+    expect(calAfterComplete.calibrationState.calibration.completed).toBe(true)
+
+    // 9. Complete treatment `createPlanPreview` + `acceptPlanPreview`
+    const previewRes = await asTreatment.mutation(api.learnV2Teaching.createPlanPreview, {
+      contract,
+      learningVoidId: calAfterComplete.calibrationState.learningVoid._id,
+      blueprintRevisionId: calAfterComplete.calibrationState.currentBlueprint._id,
+      expectedVoidRevision: calAfterComplete.calibrationState.learningVoid.revision,
+      expectedBlueprintRecordRevision: calAfterComplete.calibrationState.currentBlueprint.recordRevision,
+      idempotencyKey: 'cs-foundations-treatment-plan-preview',
+      schedulingInput: {
+        version: 'learn-v2.schedule-input.v1',
+        timezone: 'America/Toronto',
+        startLocalDate: '2026-12-16',
+        targetLocalDate: null,
+        sessionMinutes: 60,
+        availability: [
+          { weekday: 1, start: '18:00', end: '20:00' },
+          { weekday: 3, start: '18:00', end: '20:00' },
+          { weekday: 6, start: '10:00', end: '12:00' },
+        ],
+        blackoutDates: [],
+        reviewIntervalsDays: [1, 3],
+        minRestMinutes: 720,
+      },
+    })
+    expect(previewRes).toMatchObject({
+      status: 'ok',
+      contract,
+      receipt: { status: 'draft', feasibility: 'feasible' },
+    })
+    if (previewRes.status !== 'ok') throw new Error('Expected treatment createPlanPreview ok')
+    if (!previewRes.receipt._id || previewRes.receipt.recordRevision === undefined) {
+      throw new Error('Expected plan preview receipt id and recordRevision')
+    }
+
+    const acceptedPlanRes = await asTreatment.mutation(api.learnV2Teaching.acceptPlanPreview, {
+      contract,
+      studyPlanRevisionId: previewRes.receipt._id as Id<'studyPlanRevisions'>,
+      expectedVoidRevision: calAfterComplete.calibrationState.learningVoid.revision,
+      expectedPlanRecordRevision: previewRes.receipt.recordRevision,
+      idempotencyKey: 'cs-foundations-treatment-plan-accept',
+    })
+    expect(acceptedPlanRes).toMatchObject({
+      status: 'ok',
+      contract,
+      receipt: { status: 'accepted' },
+    })
+
+    // Once scheduled, treatment `getMission` drops `recovery: 'calibration_state'` and returns plain `{ status: 'unavailable' }`
+    expect(await asTreatment.query(api.learnV2Teaching.getMission, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })).toEqual({ status: 'unavailable' })
+    const calAfterAccept = await asTreatment.query(api.learnV2Teaching.getCalibrationState, {
+      contract,
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(calAfterAccept).toMatchObject({
+      status: 'available',
+      contract,
+      calibrationState: {
+        learningVoid: { _id: enrolled.learningVoidId, status: 'scheduled' },
+        calibration: { completed: true },
+      },
+    })
+  })
+
+  test('fails closed on enrollInStarterTrack for corrupt membership, unapproved treatment epoch, and cross-cohort or pilot-scoped idempotency replay while keeping baseline/ordinary unstamped (P1 B4)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const [contract] = LEARN_TEACHING_CONTRACTS
+    const csTrack = FLAGSHIP_STARTER_TRACKS.find(item => item.slug === 'cs-foundations')!
+
+    // 1. Corrupt `learnTeachingMembership` fails closed with ZERO DB writes
+    const tCorrupt = convexTest(schema, modules)
+    const corruptUserId = await seedStarterLearner(tCorrupt)
+    await seedVerifiedStarterSource(tCorrupt, csTrack.sources[0]!, { digest: 'a1'.repeat(32), excerpt: 'Verified CS text.' })
+    await tCorrupt.run(async (ctx) => {
+      await ctx.db.patch(corruptUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+          digest: 'not-a-sha256-digest',
+          boundAt: BASE_TIME,
+        },
+      })
+    })
+    await expect(
+      tCorrupt.withIdentity(STARTER_LEARNER).mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: 'corrupt-membership-key',
+      }),
+    ).rejects.toThrow(/Teaching membership is invalid/i)
+    expect(await tCorrupt.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+
+    // 2. Unapproved treatment epoch fails closed with ZERO DB writes
+    const tUnapproved = convexTest(schema, modules)
+    const unapprovedUserId = await seedStarterLearner(tUnapproved)
+    await seedVerifiedStarterSource(tUnapproved, csTrack.sources[0]!, { digest: 'a2'.repeat(32), excerpt: 'Verified CS text.' })
+    await tUnapproved.run(async (ctx) => {
+      await ctx.db.patch(unapprovedUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: 'learn-v2.unapproved.epoch.99',
+          digest: `sha256:${'f'.repeat(64)}`,
+          boundAt: BASE_TIME,
+        },
+      })
+    })
+    await expect(
+      tUnapproved.withIdentity(STARTER_LEARNER).mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: 'unapproved-epoch-key',
+      }),
+    ).rejects.toThrow(/Starter track enrollment is unavailable/i)
+    expect(await tUnapproved.run(ctx => ctx.db.query('learningVoids').collect())).toHaveLength(0)
+
+    // 3. Explicit baseline account remains unstamped ordinary, and cross-cohort idempotency replay fails closed
+    const tCross = convexTest(schema, modules)
+    const crossUserId = await seedStarterLearner(tCross)
+    await seedVerifiedStarterSource(tCross, csTrack.sources[0]!, { digest: 'a3'.repeat(32), excerpt: 'Verified CS text.' })
+    await tCross.run(async (ctx) => {
+      await ctx.db.patch(crossUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'baseline',
+          epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+          digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+          boundAt: BASE_TIME,
+        },
+      })
+    })
+    const asLearner = tCross.withIdentity(STARTER_LEARNER)
+    const baselineEnrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: 'cross-cohort-shared-key',
+    })
+    if (!('enrolled' in baselineEnrolled) || !baselineEnrolled.enrolled) throw new Error('Expected baseline enrollment')
+    const baselineVoid = await tCross.run(ctx => ctx.db.get(baselineEnrolled.learningVoidId!))
+    expect(baselineVoid?.teachingExecutionRef).toBeUndefined()
+    expect(await asLearner.query(api.learnV2Journey.listHub, {})).toMatchObject({
+      items: [{ _id: baselineEnrolled.learningVoidId }],
+    })
+    expect(await asLearner.query(api.learnV2Teaching.listHub, { contract })).toEqual({ status: 'unavailable' })
+
+    // Rebinding account to treatment must refuse replaying the ordinary receipt (zero cross-cohort lineage mixing)
+    await tCross.run(async (ctx) => {
+      await ctx.db.patch(crossUserId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'treatment',
+          epochId: M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+          digest: M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+          boundAt: BASE_TIME + 1_000,
+        },
+      })
+    })
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: 'cross-cohort-shared-key',
+      }),
+    ).rejects.toThrow(/Learning Void is unavailable/i)
+
+    // Pilot-scoped receipt/void must also fail closed on replay
+    const pilotKey = 'pilot-scoped-replay-key'
+    const treatmentEnrolled = await asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+      slug: 'cs-foundations',
+      idempotencyKey: pilotKey,
+    })
+    if (!('enrolled' in treatmentEnrolled) || !treatmentEnrolled.enrolled) throw new Error('Expected treatment enrollment')
+    await tCross.run(async (ctx) => {
+      await ctx.db.patch(treatmentEnrolled.learningVoidId!, { pilotScoped: true })
+    })
+    await expect(
+      asLearner.mutation(api.learnM3StarterTracks.enrollInStarterTrack, {
+        slug: 'cs-foundations',
+        idempotencyKey: pilotKey,
+      }),
+    ).rejects.toThrow(/Learning Void is unavailable/i)
   })
 })

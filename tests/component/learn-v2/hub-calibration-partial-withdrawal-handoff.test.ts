@@ -357,7 +357,14 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
         return { kind: 'value', value: { status: 'available', contract: CONTRACT, hub: hubResponse() } }
       }
       if (name === 'learnV2Journey:getMission') return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
-      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getMission') {
+        return {
+          kind: 'value',
+          value: voidStatus === 'scheduled'
+            ? { status: 'unavailable' }
+            : { status: 'unavailable', recovery: 'calibration_state' },
+        }
+      }
       if (name === 'learnV2Journey:getCalibrationState') return { kind: 'value', value: calibrationResponse() }
       if (name === 'learnV2Teaching:getCalibrationState') {
         return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: calibrationResponse() } }
@@ -397,6 +404,9 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
         voidStatus = 'scheduled'
         voidRevision = 4
         const payload = calibrationResponse()
+        if (isTreatment) {
+          pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+        }
         pushQueryUpdate(
           isTreatment ? 'learnV2Teaching:getCalibrationState' : 'learnV2Journey:getCalibrationState',
           { kind: 'value', value: isTreatment ? { status: 'available', contract: CONTRACT, calibrationState: payload } : payload },
@@ -475,7 +485,149 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
       },
     })
     expect(cal2.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(cal2.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(cal2.text()).toContain('3 surviving cold attempts recorded.')
+    expect(cal2.get('[data-testid="learn-v2-calibration-back-to-hub"]').attributes('href')).toBe('/app/learn')
     cal2.unmount()
+  })
+
+  it('preserves treatment plan-accepted confirmation when getMission drops recovery before or after acceptPlanPreview resolves, and wipes immediately on paused (test_open), access loss, checkingAccess, or void route switch', async () => {
+    treatmentContract.value = CONTRACT
+    const makeFeasibleState = (voidId = 'void_cs', blueprintId = 'bp_cs') => ({
+      ...makeCalibrationState({
+        status: 'plan_review',
+        voidRevision: 3,
+        blueprintRecordRevision: 4,
+        completed: true,
+        attempts: COMPLETED_ATTEMPTS,
+        planPreview: {
+          _id: 'plan_rev_t',
+          status: 'draft',
+          revision: 1,
+          recordRevision: 1,
+          feasibility: 'feasible',
+          reasonCodes: [],
+          scheduleInput: PERSISTED_SCHEDULE_INPUT,
+        },
+      }),
+      learningVoid: { _id: voidId, status: 'plan_review', revision: 3 },
+      currentBlueprint: { _id: blueprintId, status: 'accepted', revision: 1, recordRevision: 4 },
+    })
+
+    // Case 1: Order A — mutation resolves first, THEN getMission emits plain `{ status: 'unavailable' }`
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: makeFeasibleState() } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    mutationResolver = async () => ({
+      status: 'ok',
+      contract: CONTRACT,
+      receipt: { _id: 'plan_rev_t', status: 'accepted', revision: 1, recordRevision: 2 },
+    })
+
+    const calOrderA = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+    await vi.waitFor(() => expect(calOrderA.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    await calOrderA.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    // Now Convex reactively updates getMission to plain `{ status: 'unavailable' }` (unsubscribing getCalibrationState)
+    pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+    await flushPromises()
+    await nextTick()
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(calOrderA.text()).toContain('3 surviving cold attempts recorded.')
+    expect([...activeListeners].filter(listener => listener.name === 'learnV2Teaching:getCalibrationState')).toHaveLength(0)
+
+    // Pending access hides accepted confirmation
+    checkingAccess.value = true
+    await nextTick()
+    expect(calOrderA.text()).toContain('Checking learning access')
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    checkingAccess.value = false
+    await nextTick()
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+
+    // test_open (`paused`) immediately hides accepted confirmation and renders LearnOpenCheckNotice
+    pushQueryUpdate('learnV2Teaching:getMission', {
+      kind: 'value',
+      value: { status: 'paused', reason: 'test_open', checkDestination: { href: '/app/learn/void_cs/today', topicLabel: 'Core check' } },
+    })
+    await flushPromises()
+    await nextTick()
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-read-paused"]').exists()).toBe(true)
+    expect(calOrderA.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    calOrderA.unmount()
+
+    // Case 2: Order B — getMission emits plain `{ status: 'unavailable' }` BEFORE acceptPlanPreview promise resolves
+    let resolveAccept!: (value: unknown) => void
+    mutationResolver = () => new Promise((resolve) => {
+      resolveAccept = resolve
+    })
+    const calOrderB = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+    await vi.waitFor(() => expect(calOrderB.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    const acceptClick = calOrderB.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await nextTick()
+    // Reactive push arrives before mutation promise settles
+    pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+    await flushPromises()
+    await nextTick()
+    resolveAccept({
+      status: 'ok',
+      contract: CONTRACT,
+      receipt: { _id: 'plan_rev_t', status: 'accepted', revision: 1, recordRevision: 2 },
+    })
+    await acceptClick
+    await flushPromises()
+    await nextTick()
+    expect(calOrderB.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(calOrderB.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(false)
+    expect(calOrderB.text()).toContain('3 surviving cold attempts recorded.')
+
+    // Access revocation wipes confirmation synchronously and regranting access does NOT resurrect it
+    allowed.value = false
+    await nextTick()
+    expect(calOrderB.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    expect(calOrderB.text()).toContain('This learning experience is not available for this account.')
+    queryResolver = () => ({ kind: 'value', value: { status: 'unavailable' } })
+    allowed.value = true
+    await flushPromises()
+    await nextTick()
+    expect(calOrderB.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    expect(calOrderB.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(true)
+    calOrderB.unmount()
+
+    // Case 3: Switching route learningVoidId immediately wipes accepted confirmation (no cross-void bleed)
+    queryResolver = (name) => {
+      if (routeState.params.learningVoidId === 'void_other') {
+        return { kind: 'value', value: { status: 'unavailable' } }
+      }
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable', recovery: 'calibration_state' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return { kind: 'value', value: { status: 'available', contract: CONTRACT, calibrationState: makeFeasibleState() } }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    mutationResolver = async () => {
+      pushQueryUpdate('learnV2Teaching:getMission', { kind: 'value', value: { status: 'unavailable' } })
+      return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t', status: 'accepted', revision: 1, recordRevision: 2 } }
+    }
+    const calRouteSwitch = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+    await vi.waitFor(() => expect(calRouteSwitch.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    await calRouteSwitch.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(calRouteSwitch.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+
+    routeState.params.learningVoidId = 'void_other'
+    await flushPromises()
+    await nextTick()
+    expect(calRouteSwitch.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(false)
+    expect(calRouteSwitch.find('[data-testid="learn-v2-calibration-unavailable"]').exists()).toBe(true)
+    calRouteSwitch.unmount()
   })
 
   it('preserves paused (test_open), transient retryable error, access revocation, pending access, and non-recoverable unavailable states without extra reads on healthy or missing voids', async () => {

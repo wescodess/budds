@@ -15,12 +15,14 @@ const completeButton = ref<{ $el?: HTMLElement } | HTMLElement | null>(null)
 let submitGeneration = 0
 let contextGeneration = 0
 let inFlightObjectiveId: string | null = null
+let inFlightAcceptScope: { readonly voidId: string, readonly blueprintId: string } | null = null
 let disposed = false
 onScopeDispose(() => {
   disposed = true
   contextGeneration += 1
   submitGeneration += 1
   inFlightObjectiveId = null
+  inFlightAcceptScope = null
 })
 
 const { allowed, checkingAccess, busy, error, mission, readFailure } = journey
@@ -32,8 +34,22 @@ const calibrationStatePending = computed(() => ('calibrationStatePending' in jou
 const calibrationStateError = computed(() => ('calibrationStateError' in journey ? toValue(journey.calibrationStateError) : null) ?? null)
 const calibrationStateFailure = computed(() => ('calibrationStateFailure' in journey ? toValue(journey.calibrationStateFailure) : null) ?? null)
 
-const hasCalibrationRecord = computed(() => Boolean(mission.value || calibrationState.value))
+type AcceptedPlanConfirmation = {
+  readonly voidId: string
+  readonly blueprintId: string
+  readonly attemptCount: number
+}
+const acceptedPlanConfirmation = ref<AcceptedPlanConfirmation | null>(null)
 const effectiveReadFailure = computed(() => calibrationFallbackActive.value ? calibrationStateFailure.value : readFailure.value)
+const isPausedReadFailure = computed(() => Boolean(effectiveReadFailure.value && !effectiveReadFailure.value.retryable))
+const hasAcceptedPlanConfirmation = computed(() => Boolean(
+  acceptedPlanConfirmation.value
+  && acceptedPlanConfirmation.value.voidId === id.value
+  && allowed.value
+  && !checkingAccess.value
+  && !isPausedReadFailure.value,
+))
+const hasCalibrationRecord = computed(() => Boolean(mission.value || calibrationState.value || hasAcceptedPlanConfirmation.value))
 const effectivePending = computed(() => calibrationFallbackActive.value ? calibrationStatePending.value : missionPending.value)
 const effectiveError = computed(() => {
   if (calibrationFallbackActive.value) {
@@ -46,7 +62,7 @@ const effectiveError = computed(() => {
 const deepLinkState = computed(() => resolveLearnDeepLinkState({
   pending: effectivePending.value,
   hasRecord: hasCalibrationRecord.value,
-  pauseDenied: Boolean(effectiveReadFailure.value && !effectiveReadFailure.value.retryable),
+  pauseDenied: isPausedReadFailure.value,
   error: effectiveError.value,
   invalidParam: isInvalidLearnDeepLinkParam(id.value),
 }))
@@ -61,7 +77,10 @@ const attemptedIds = computed(() => {
   const attempts = mission.value?.calibration?.attempts ?? calibrationState.value?.calibration?.attempts ?? []
   return new Set(attempts.map((attempt: { objectiveId: unknown }) => String(attempt.objectiveId)))
 })
-const attemptCount = computed(() => attemptedIds.value.size)
+const attemptCount = computed(() => {
+  if (mission.value || calibrationState.value) return attemptedIds.value.size
+  return hasAcceptedPlanConfirmation.value ? (acceptedPlanConfirmation.value?.attemptCount ?? 0) : 0
+})
 const calibratableObjectives = computed<Array<{ id: string, title: string, capability: string, coverage: string }>>(() => {
   if (mission.value) {
     return journey.objectives.value
@@ -121,14 +140,14 @@ const effectivePlanPreview = computed<PlanPreviewSummary | null>(() => {
   if (remote.revision === local.revision && remote.recordRevision >= local.recordRevision) return remote
   return local
 })
-const planAccepted = ref(false)
 const editingFallbackPlan = ref(false)
 const calibrationCompleted = computed(() => Boolean(
   activeRecord.value?.calibration?.completed
+  || hasAcceptedPlanConfirmation.value
   || (localCompletedScopeKey.value && localCompletedScopeKey.value === activeScopeKey.value),
 ))
 const canBuildFallbackPlan = computed(() => !mission.value && calibrationCompleted.value && (!activeLifecycleStatus.value || activeLifecycleStatus.value === 'plan_review'))
-const planAlreadyScheduled = computed(() => planAccepted.value || ['scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value))
+const planAlreadyScheduled = computed(() => hasAcceptedPlanConfirmation.value || ['scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value))
 const remainingCalibratableObjectives = computed(() => calibratableObjectives.value.filter(item => !attemptedIds.value.has(item.id)))
 const achievableUniqueCount = computed(() => attemptCount.value + remainingCalibratableObjectives.value.length)
 const objective = computed(() => {
@@ -150,16 +169,63 @@ watch(
   { flush: 'sync' },
 )
 watch(
-  [id, activeBlueprintId, allowed],
+  isPausedReadFailure,
+  (paused) => {
+    if (paused) {
+      inFlightAcceptScope = null
+      acceptedPlanConfirmation.value = null
+    }
+  },
+  { flush: 'sync' },
+)
+watch(
+  [id, allowed],
   () => {
     contextGeneration += 1
     submitGeneration += 1
     inFlightObjectiveId = null
+    inFlightAcceptScope = null
     response.value = ''
     confidence.value = 3
     localCompletedScopeKey.value = null
     planPreviewReceipt.value = null
-    planAccepted.value = false
+    acceptedPlanConfirmation.value = null
+    editingFallbackPlan.value = false
+  },
+  { flush: 'sync' },
+)
+watch(
+  activeBlueprintId,
+  (nextBlueprintId, prevBlueprintId) => {
+    // When treatment `acceptPlanPreview` transitions `plan_review -> scheduled` under
+    // continued partial withdrawal, `learnV2Teaching.getMission` drops `recovery: 'calibration_state'`
+    // and unsubscribes `getCalibrationState` (`activeBlueprintId` -> `''`). Preserve the
+    // server-confirmed acceptance view for the same void/blueprint while still wiping
+    // immediately on access loss, pause denial, route change, or blueprint switch.
+    const preservesAcceptedConfirmation = nextBlueprintId === ''
+      && Boolean(
+        (acceptedPlanConfirmation.value
+          && acceptedPlanConfirmation.value.voidId === id.value
+          && acceptedPlanConfirmation.value.blueprintId === prevBlueprintId)
+        || (inFlightAcceptScope
+          && inFlightAcceptScope.voidId === id.value
+          && inFlightAcceptScope.blueprintId === prevBlueprintId),
+      )
+    if (preservesAcceptedConfirmation) {
+      inFlightObjectiveId = null
+      response.value = ''
+      confidence.value = 3
+      return
+    }
+    contextGeneration += 1
+    submitGeneration += 1
+    inFlightObjectiveId = null
+    inFlightAcceptScope = null
+    response.value = ''
+    confidence.value = 3
+    localCompletedScopeKey.value = null
+    planPreviewReceipt.value = null
+    acceptedPlanConfirmation.value = null
     editingFallbackPlan.value = false
   },
   { flush: 'sync' },
@@ -209,13 +275,14 @@ async function finish() {
 }
 async function saveFallbackPlan(input: LearnScheduleInput) {
   if (!canBuildFallbackPlan.value || busy.value || checkingAccess.value) return
+  const currentContext = contextGeneration
   const current = ++submitGeneration
   try {
     const existingPreview = effectivePlanPreview.value
     const receipt = existingPreview
       ? await journey.editPlanPreviewReceipt(existingPreview, input, 'availability_changed')
       : await journey.createPlanPreview(input)
-    if (disposed || current !== submitGeneration || !receipt || typeof receipt !== 'object' || !('_id' in receipt)) return
+    if (disposed || currentContext !== contextGeneration || current !== submitGeneration || !receipt || typeof receipt !== 'object' || !('_id' in receipt)) return
     const record = receipt as { _id: unknown, status?: unknown, revision?: unknown, recordRevision?: unknown, feasibility?: unknown, reasonCodes?: unknown }
     planPreviewReceipt.value = {
       _id: String(record._id),
@@ -234,15 +301,32 @@ async function saveFallbackPlan(input: LearnScheduleInput) {
 async function acceptFallbackPlan() {
   const activePreview = effectivePlanPreview.value
   if (!activePreview || activePreview.feasibility !== 'feasible' || busy.value || checkingAccess.value) return
+  const confirmedVoidId = id.value
+  const confirmedBlueprintId = activeBlueprintId.value
+  const confirmedAttemptCount = attemptCount.value
+  const currentContext = contextGeneration
   const current = ++submitGeneration
+  inFlightAcceptScope = { voidId: confirmedVoidId, blueprintId: confirmedBlueprintId }
   try {
     await journey.acceptPlanPreviewReceipt(activePreview)
-    if (disposed || current !== submitGeneration) return
+    if (disposed || currentContext !== contextGeneration || current !== submitGeneration || !allowed.value || isPausedReadFailure.value) return
     planPreviewReceipt.value = null
-    planAccepted.value = true
+    acceptedPlanConfirmation.value = {
+      voidId: confirmedVoidId,
+      blueprintId: confirmedBlueprintId,
+      attemptCount: confirmedAttemptCount,
+    }
   }
   catch {
     // The journey composable retains the actionable error.
+  }
+  finally {
+    if (
+      inFlightAcceptScope?.voidId === confirmedVoidId
+      && inFlightAcceptScope.blueprintId === confirmedBlueprintId
+    ) {
+      inFlightAcceptScope = null
+    }
   }
 }
 function cancelFallbackPlan() {

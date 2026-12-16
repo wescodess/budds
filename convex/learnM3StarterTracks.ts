@@ -6,6 +6,8 @@ import {
   STARTER_TRACK_RIGHTS_POLICY_VERSION,
 } from '../shared/learn-m3-starter-tracks'
 import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
+import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../shared/learn-phase-e-capabilities'
+import { LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION } from '../shared/learn-v2-blueprint'
 import {
   isLearnM3StarterTrackEnrollmentEnabled,
   LEARN_M3_STARTER_TRACK_POLICY_VERSION,
@@ -31,8 +33,23 @@ import {
   type StoredRightsGrant,
 } from './lib/learnPhaseGSourceAuthority'
 import { requireLearnV2MutationAccess } from './lib/learnV2Access'
+import { resolveProspectiveBlueprintAssessmentContractVersion } from './lib/learnV2BlueprintAssessmentPolicy'
 import { defaultMapObjectiveContract } from './lib/learnV2MapEdit'
+import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
+import { LEARN_TEACHING_CONTRACTS } from './lib/learnV2TeachingEpochContract'
+import { getFrozenLearnTeachingEpoch } from './lib/learnV2TeachingEpochRegistry'
+import {
+  LEGACY_TEACHING_REGISTRATION,
+  observeRootTeachingAccount,
+  resolveExistingTeaching,
+  resolveRootTeaching,
+  sameTeachingExecutionRef,
+  toStoredLearnTeachingExecutionRef,
+  type LearnTeachingRegistrationMode,
+  type StoredLearnTeachingExecutionRef,
+} from './lib/learnV2TeachingExecution'
 import { mutation, query } from './lib/pilotSpaceFunctions'
 import { LearnAccessError, markOwnerHasM2DailyLoopRecords } from './learnM2DailyLoop'
 import { evaluateAuthoritativeSubjectEnrollmentInTx } from './learnM3Billing'
@@ -261,6 +278,54 @@ function normalizeOptionalIdempotencyKey(raw: string | undefined): string | unde
   return trimmed
 }
 
+function resolveStarterTrackTeachingExecution(owner: Doc<'users'>): {
+  readonly registration: LearnTeachingRegistrationMode
+  readonly teachingExecutionRef?: StoredLearnTeachingExecutionRef
+} {
+  const account = observeRootTeachingAccount(owner)
+  if (account === 'invalid') {
+    throw new LearnAccessError('Teaching membership is invalid')
+  }
+  let registration: LearnTeachingRegistrationMode = LEGACY_TEACHING_REGISTRATION
+  if (
+    isPhaseDTeachingRuntimeActive()
+    && account.kind === 'observed'
+    && account.membership?.arm === 'treatment'
+  ) {
+    const epoch = getFrozenLearnTeachingEpoch(
+      account.membership.ref.epochId,
+      account.membership.ref.digest,
+    )
+    const contract = epoch && epoch.arm === 'treatment'
+      ? LEARN_TEACHING_CONTRACTS.find(candidate => epoch.supportedContracts.includes(candidate))
+      : undefined
+    if (contract) {
+      registration = { kind: 'versioned', contract }
+    }
+  }
+  const decision = resolveRootTeaching({
+    operation: 'create_void',
+    owner,
+    registration,
+  })
+  if (registration.kind === 'versioned') {
+    if (decision.kind === 'treatment') {
+      return {
+        registration,
+        teachingExecutionRef: toStoredLearnTeachingExecutionRef(decision.ref),
+      }
+    }
+    if (decision.kind === 'dev') {
+      return { registration: LEGACY_TEACHING_REGISTRATION }
+    }
+    throw new LearnAccessError('Starter track enrollment is unavailable for this teaching cohort')
+  }
+  if (decision.kind !== 'dev') {
+    throw new LearnAccessError('Starter track enrollment is unavailable for this teaching cohort')
+  }
+  return { registration }
+}
+
 /**
  * Authenticated server-side curated starter-track enrollment mutation.
  *
@@ -321,6 +386,9 @@ export const enrollInStarterTrack = mutation({
     if (await hasAccountDeletionTombstone(ctx, userId)) {
       throw new LearnAccessError('Account deletion is active or completed')
     }
+    const teachingScope = resolveStarterTrackTeachingExecution(ownerRow)
+    const teachingExecutionRef = teachingScope.teachingExecutionRef
+    const teachingStamp = teachingExecutionRef ? { teachingExecutionRef } : {}
 
     // 4. Authoritative server-side manifest resolution (reject unknown/malformed slugs fail-closed).
     if (!isValidStarterTrackSlug(slug)) {
@@ -513,6 +581,20 @@ export const enrollInStarterTrack = mutation({
       }
       const receipt = existingReceipts[0]
       if (receipt) {
+        const priorDecision = resolveExistingTeaching({
+          rawRefs: [receipt.teachingExecutionRef],
+          registration: teachingScope.registration,
+          pilotAllows: !hasStoredPilotScope(receipt),
+        })
+        if (
+          teachingScope.registration.kind === 'legacy'
+            ? priorDecision.kind !== 'dev'
+            : (priorDecision.kind !== 'treatment'
+              || !teachingExecutionRef
+              || !sameTeachingExecutionRef(priorDecision.ref, teachingExecutionRef))
+        ) {
+          throw new LearnAccessError('Learning Void is unavailable')
+        }
         if (!(await matchesLegacyFingerprint(receipt.requestFingerprint, requestFingerprint))) {
           throw new Error('Idempotency key was already used for a different request')
         }
@@ -523,6 +605,36 @@ export const enrollInStarterTrack = mutation({
         const liveFolder = await getLiveFolder(ctx, userId, existingVoid.folderId)
         if (!liveFolder) {
           throw new Error('Learning Void folder not found')
+        }
+        const existingBlueprint = receipt.blueprintRevisionId
+          ? await ctx.db.get(receipt.blueprintRevisionId)
+          : null
+        if (
+          receipt.blueprintRevisionId
+          && (!existingBlueprint || existingBlueprint.userId !== userId || existingBlueprint.learningVoidId !== existingVoid._id)
+        ) {
+          throw new Error('Blueprint revision not found')
+        }
+        const replayDecision = resolveExistingTeaching({
+          rawRefs: [
+            receipt.teachingExecutionRef,
+            existingVoid.teachingExecutionRef,
+            ...(existingBlueprint ? [existingBlueprint.teachingExecutionRef] : []),
+          ],
+          registration: teachingScope.registration,
+          pilotAllows: !hasStoredPilotScope(receipt)
+            && !hasStoredPilotScope(existingVoid)
+            && !hasStoredPilotScope(liveFolder)
+            && (!existingBlueprint || !hasStoredPilotScope(existingBlueprint)),
+        })
+        if (
+          teachingScope.registration.kind === 'legacy'
+            ? replayDecision.kind !== 'dev'
+            : (replayDecision.kind !== 'treatment'
+              || !teachingExecutionRef
+              || !sameTeachingExecutionRef(replayDecision.ref, teachingExecutionRef))
+        ) {
+          throw new LearnAccessError('Learning Void is unavailable')
         }
         return {
           enabled: true as const,
@@ -622,6 +734,10 @@ export const enrollInStarterTrack = mutation({
       updatedAt: now,
     })
 
+    const assessmentContractVersion = resolveProspectiveBlueprintAssessmentContractVersion(
+      teachingExecutionRef ? [teachingExecutionRef] : [],
+    )
+
     const learningVoidId = await ctx.db.insert('learningVoids', {
       userId,
       folderId,
@@ -629,6 +745,7 @@ export const enrollInStarterTrack = mutation({
       status: 'map_review',
       revision: 1,
       ...(idempotencyKey ? { lastIdempotencyKey: idempotencyKey } : {}),
+      ...teachingStamp,
       createdAt: now,
       updatedAt: now,
     })
@@ -653,6 +770,10 @@ export const enrollInStarterTrack = mutation({
       desiredDepth: 'working',
       sourcePolicy: 'web_only',
       sessionMinutes: 25,
+      ...(assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        ? { generatorVersion: LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION }
+        : {}),
+      ...teachingStamp,
       createdAt: now,
       updatedAt: now,
     })
@@ -826,7 +947,7 @@ export const enrollInStarterTrack = mutation({
         depth: objective.depth,
         coverage: objectiveCoverage,
         ...(objectiveCoverage === 'gap' ? { gapReason: 'Pending live canonical source ingestion' } : {}),
-        assessmentContract: defaultMapObjectiveContract(),
+        assessmentContract: defaultMapObjectiveContract(assessmentContractVersion),
       })
       objectiveIdByKey.set(objective.key, objectiveId)
 
@@ -879,6 +1000,7 @@ export const enrollInStarterTrack = mutation({
         blueprintRevisionId,
         blueprintRevisionOrdinal: 1,
         blueprintRecordRevision: 1,
+        ...teachingStamp,
         createdAt: now,
       })
     }
