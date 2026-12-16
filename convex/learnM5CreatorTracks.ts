@@ -1,0 +1,1761 @@
+import { v } from 'convex/values'
+import type { Doc, Id } from './_generated/dataModel'
+import { mutation, query } from './lib/pilotSpaceFunctions'
+import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { LEARN_M5_CREATOR_TRACK_STORAGE_VERSION } from './lib/learnV2PersonalExportCollections'
+import {
+  LearnAccessError,
+  M5_CREATOR_TRACK_BOUNDED_LIMITS,
+  assertPublicProjectionClean,
+  assertValidIdempotencyKey,
+  assertValidSlug,
+  assertValidStableId,
+  buildCapabilitiesSnapshot,
+  buildDraftFromRow,
+  buildRevisionFromRow,
+  buildSourceAuthorityPinsFromLive,
+  cmpUpdatedDesc,
+  collectTrackHeldOutTextsInTx,
+  computeAssessmentRubricCommitHash,
+  computeCreatorSettlementSplit,
+  creatorTracksCommerceDisabled,
+  creatorTracksDisabled,
+  deriveCreatorIdentityFromUserRow,
+  drainLearnM5CreatorTracksForAccountDeletion,
+  evaluateCanonicalUrlsLiveInTx,
+  evaluateDraftLiveInTx,
+  evaluateRevisionRowsLiveInTx,
+  extractAllForkLineageUrls,
+  extractAllManifestUrls,
+  isCreatorTrackRowSourceWithdrawnForExportInTx,
+  isEntitlementTransitionAllowed,
+  markOwnerHasM5CreatorTrackRecords,
+  matchesCatalogSearchQuery,
+  normalizeUniqueCanonicalUrls,
+  parseHeldOutAssessmentItems,
+  projectLearnM5CreatorTrackRowForOwnerExport,
+  resolveCreatorOwnerRowInTx,
+  singleOrThrow,
+  toEntitlementDto,
+  validateExistingForkLineagePreserved,
+  verifyManifestLiveT0Admission,
+  type ConfigureCreatorTrackProductResult,
+  type CreatorTrackSourceAuthorityPin,
+  type CreatorTrackStudioStateResult,
+  type EnrollInPublishedTrackResult,
+  type ForkPublishedCreatorTrackResult,
+  type GetOwnerTrackAssessmentPackageResult,
+  type GetPublishedCreatorTrackResult,
+  type ListPublishedCreatorTracksResult,
+  type OwnerEnrollmentSummaryDto,
+  type PublishCreatorTrackDraftResult,
+  type RecordCreatorTrackPurchaseEntitlementResult,
+  type SaveCreatorTrackDraftResult,
+  type SuppressedTrackNoticeDto,
+  type TransitionCreatorTrackEntitlementResult,
+  type UpsertPrivateTrackAssessmentPackageResult,
+} from './lib/learnM5CreatorTracksHelpers'
+import { isSafeMicroLabText } from '../shared/learn-m4-microlabs'
+import {
+  BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+  CREATOR_TRACK_LIMITS,
+  CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE,
+  CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+  LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+  canonicalizeCreatorTrackJson,
+  creatorTrackManifestSchema,
+  deriveForkedTrackDraft,
+  detectCreatorTrackStandard20Violation,
+  evaluateCreatorTrackEnrollment,
+  isLearnM5OpenTrackSchemaEnabled,
+  isLearnM5PaidCreatorCommerceEnabled,
+  isLearnM5TrackForkAndPublishEnabled,
+  projectPublicCreatorTrack,
+  publishCreatorTrackDraft as buildPublishedCreatorTrackRevision,
+  sha256CreatorTrackHex,
+  type CanonicalWithdrawalAuthority,
+  type CreatorTrackDraft,
+  type CreatorTrackPurchaseEntitlement,
+  type PublicCreatorTrackProjection,
+  type PublishedCreatorTrackRevision,
+} from '../shared/learn-m5-creator-tracks'
+import { LearnInputValidationError } from '../shared/learn-v2-errors'
+
+export {
+  M5_CREATOR_TRACK_BOUNDED_LIMITS,
+  drainLearnM5CreatorTracksForAccountDeletion,
+  isCreatorTrackRowSourceWithdrawnForExportInTx,
+  markOwnerHasM5CreatorTrackRecords,
+  projectLearnM5CreatorTrackRowForOwnerExport,
+  type CreatorTrackSourceAuthorityPin,
+}
+
+const creatorTrackDisciplineValidator = v.union(
+  v.literal('computer_science'),
+  v.literal('software_engineering'),
+  v.literal('data_and_math'),
+  v.literal('economics'),
+  v.literal('communication_and_reasoning'),
+  v.literal('natural_sciences'),
+  v.literal('humanities_and_design'),
+)
+
+const creatorTrackAssessmentStatusValidator = v.union(
+  v.literal('draft'),
+  v.literal('authorized'),
+  v.literal('revoked'),
+)
+
+const creatorTrackProductStatusValidator = v.union(
+  v.literal('active'),
+  v.literal('paused'),
+  v.literal('archived'),
+)
+
+const creatorTrackEntitlementStatusValidator = v.union(
+  v.literal('active'),
+  v.literal('pending'),
+  v.literal('refunded'),
+  v.literal('revoked'),
+  v.literal('disputed'),
+  v.literal('cancelled'),
+)
+
+// ============================================================================
+// Queries — Open Track Directory, Studio State, Preview/Export & Owner #20 Pkg
+// ============================================================================
+
+export const getCreatorTrackStudioState = query({
+  args: {
+    discipline: v.optional(creatorTrackDisciplineValidator),
+    searchQuery: v.optional(v.string()),
+    selectedTrackId: v.optional(v.string()),
+    draftId: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<CreatorTrackStudioStateResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled()) return null
+    const userId = await requireLearnV2QueryAccess(ctx)
+    if (args.selectedTrackId !== undefined) assertValidStableId(args.selectedTrackId, 'selectedTrackId')
+    if (args.draftId !== undefined) assertValidStableId(args.draftId, 'draftId')
+    if (args.searchQuery !== undefined && (args.searchQuery.length > 120 || !isSafeMicroLabText(args.searchQuery))) {
+      throw new LearnInputValidationError('searchQuery is invalid')
+    }
+
+    return await withLearnReadBudget(ctx, async (budgetCtx): Promise<CreatorTrackStudioStateResult> => {
+      const ownerRow = await resolveCreatorOwnerRowInTx(budgetCtx, userId)
+      const creatorIdentity = await deriveCreatorIdentityFromUserRow(ownerRow)
+      const nowMs = Date.now()
+      const caps = buildCapabilitiesSnapshot()
+
+      const [latestRevisionsRaw, ownerDraftsRaw, ownerEnrollmentsRaw, ownerEntitlementsRaw] = await Promise.all([
+        args.discipline !== undefined
+          ? budgetCtx.db
+              .query('learnM5CreatorTrackRevisions')
+              .withIndex('by_isLatest_and_discipline_and_publishedAtMs', q =>
+                q.eq('isLatest', true).eq('discipline', args.discipline!))
+              .order('desc')
+              .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan + 1)
+          : budgetCtx.db
+              .query('learnM5CreatorTrackRevisions')
+              .withIndex('by_isLatest_and_publishedAtMs', q => q.eq('isLatest', true))
+              .order('desc')
+              .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan + 1),
+        budgetCtx.db
+          .query('learnM5CreatorTrackDrafts')
+          .withIndex('by_userId', q => q.eq('userId', userId))
+          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner + 1),
+        budgetCtx.db
+          .query('learnM5CreatorTrackEnrollments')
+          .withIndex('by_userId', q => q.eq('userId', userId))
+          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEnrollmentsPerOwner + 1),
+        budgetCtx.db
+          .query('learnM5CreatorTrackEntitlements')
+          .withIndex('by_userId', q => q.eq('userId', userId))
+          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1),
+      ])
+
+      const overflowedCollection =
+        latestRevisionsRaw.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan
+          ? 'catalog_revisions_overflow'
+          : ownerDraftsRaw.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner
+            ? 'owner_drafts_overflow'
+            : ownerEnrollmentsRaw.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEnrollmentsPerOwner
+              ? 'owner_enrollments_overflow'
+              : ownerEntitlementsRaw.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner
+                ? 'owner_entitlements_overflow'
+                : null
+
+      if (overflowedCollection !== null) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          capabilities: caps,
+          creatorIdentity,
+          withdrawalAuthority: { status: 'incomplete_overflow', reason: overflowedCollection },
+          publishedRevisions: [],
+          catalogProjections: [],
+          suppressedSelectedTrack: null,
+          activeDraft: null,
+          activeDraftRights: null,
+          activeDraftWithdrawal: null,
+          enrolledTrackIds: [],
+          enrollments: [],
+          purchaseEntitlements: {},
+          billingServiceAvailable: caps.paidCreatorCommerce,
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      // Include explicitly selectedTrackId if not already in the latest catalog slice.
+      const rowsToEvaluate: Doc<'learnM5CreatorTrackRevisions'>[] = [...latestRevisionsRaw]
+      if (args.selectedTrackId && !rowsToEvaluate.some(r => r.trackId === args.selectedTrackId)) {
+        const selectedRows = await budgetCtx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.selectedTrackId!))
+          .order('desc')
+          .take(1)
+        if (selectedRows[0]) rowsToEvaluate.push(selectedRows[0])
+      }
+      // Include enrolled revision docs so live withdrawal status is authoritative for every enrollment.
+      for (const enr of ownerEnrollmentsRaw) {
+        if (rowsToEvaluate.some(r => r._id === enr.revisionDocId || r.trackId === enr.trackId)) continue
+        const revDoc = await budgetCtx.db.get(enr.revisionDocId)
+        if (revDoc) rowsToEvaluate.push(revDoc)
+      }
+
+      const evalCatalog = await evaluateRevisionRowsLiveInTx(budgetCtx, rowsToEvaluate)
+      if (evalCatalog.overflow) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          capabilities: caps,
+          creatorIdentity,
+          withdrawalAuthority: { status: 'incomplete_overflow', reason: evalCatalog.overflowReason ?? 'authority_scan_overflow' },
+          publishedRevisions: [],
+          catalogProjections: [],
+          suppressedSelectedTrack: null,
+          activeDraft: null,
+          activeDraftRights: null,
+          activeDraftWithdrawal: null,
+          enrolledTrackIds: [],
+          enrollments: [],
+          purchaseEntitlements: {},
+          billingServiceAvailable: caps.paidCreatorCommerce,
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      // Never serialize withdrawn/suppressed track manifests or URLs over the wire (G-04 / Invariant #2).
+      const publishedRevisions: PublishedCreatorTrackRevision[] = []
+      const catalogProjections: PublicCreatorTrackProjection[] = []
+      for (const row of latestRevisionsRaw) {
+        const ev = evalCatalog.evaluatedByTrackId.get(row.trackId)
+        if (!ev || !ev.available || !ev.revision || !ev.projection) continue
+        if (!matchesCatalogSearchQuery(ev.projection, args.searchQuery)) continue
+        publishedRevisions.push(ev.revision)
+        catalogProjections.push(ev.projection)
+      }
+
+      let suppressedSelectedTrack: SuppressedTrackNoticeDto | null = null
+      if (args.selectedTrackId) {
+        const selectedEval = evalCatalog.evaluatedByTrackId.get(args.selectedTrackId)
+        if (selectedEval && selectedEval.suppressed) {
+          suppressedSelectedTrack = {
+            suppressed: true,
+            trackId: args.selectedTrackId,
+            withdrawnSourceCount: Math.max(1, selectedEval.withdrawnCount),
+            inheritedWithdrawalTriggered: selectedEval.inheritedWithdrawalTriggered,
+            suppressionTitle: CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE,
+            suppressionNotice: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE,
+          }
+        }
+      }
+
+      const sortedDrafts = [...ownerDraftsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.draftId, b.draftId))
+      const selectedDraftRow = args.draftId
+        ? (sortedDrafts.find(d => d.draftId === args.draftId) ?? null)
+        : (sortedDrafts[0] ?? null)
+
+      let activeDraft: CreatorTrackDraft | null = null
+      let activeDraftRights = null
+      let activeDraftWithdrawal = null
+      let authorityStatus: CanonicalWithdrawalAuthority = { status: 'complete', withdrawnCanonicalUrls: [] }
+
+      if (selectedDraftRow) {
+        const draftEval = await evaluateDraftLiveInTx(budgetCtx, selectedDraftRow)
+        if (draftEval.overflow) {
+          authorityStatus = { status: 'incomplete_overflow', reason: draftEval.overflowReason ?? 'draft_authority_overflow' }
+        }
+        else {
+          activeDraftWithdrawal = draftEval.withdrawal
+          activeDraftRights = draftEval.rights
+          // Never send withdrawn draft manifests/URLs over the wire; expose only scrubbed withdrawal state.
+          activeDraft = draftEval.withdrawal.withdrawn ? null : draftEval.draft
+        }
+      }
+
+      const enrollments: OwnerEnrollmentSummaryDto[] = []
+      const enrolledTrackIds: string[] = []
+      for (const enr of [...ownerEnrollmentsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.enrollmentId, b.enrollmentId))) {
+        const ev = evalCatalog.evaluatedByTrackId.get(enr.trackId)
+        const availability = !ev || ev.suppressed || !ev.available
+          ? ('source_withdrawn_suppressed' as const)
+          : ('available' as const)
+        const effectiveStatus = availability !== 'available' && enr.status === 'active'
+          ? ('paused_withdrawn' as const)
+          : enr.status
+        enrollments.push({
+          enrollmentId: enr.enrollmentId,
+          trackId: enr.trackId,
+          revisionId: availability === 'available' ? enr.revisionId : 'redacted-withdrawn',
+          revisionNumber: enr.revisionNumber,
+          pricingModel: enr.pricingModel,
+          status: effectiveStatus,
+          availability,
+          enrolledAtMs: enr.enrolledAtMs,
+        })
+        if (effectiveStatus === 'active' && availability === 'available') {
+          enrolledTrackIds.push(enr.trackId)
+        }
+      }
+
+      const purchaseEntitlements: Record<string, CreatorTrackPurchaseEntitlement> = {}
+      for (const ent of [...ownerEntitlementsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId))) {
+        if (!Object.hasOwn(purchaseEntitlements, ent.trackId) || ent.status === 'active') {
+          purchaseEntitlements[ent.trackId] = toEntitlementDto(ent)
+        }
+      }
+
+      return {
+        enabled: true,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+        capabilities: caps,
+        creatorIdentity,
+        withdrawalAuthority: authorityStatus,
+        publishedRevisions: authorityStatus.status === 'complete' ? publishedRevisions : [],
+        catalogProjections: authorityStatus.status === 'complete' ? catalogProjections : [],
+        suppressedSelectedTrack: authorityStatus.status === 'complete' ? suppressedSelectedTrack : null,
+        activeDraft: authorityStatus.status === 'complete' ? activeDraft : null,
+        activeDraftRights: authorityStatus.status === 'complete' ? activeDraftRights : null,
+        activeDraftWithdrawal: authorityStatus.status === 'complete' ? activeDraftWithdrawal : null,
+        enrolledTrackIds: authorityStatus.status === 'complete' ? enrolledTrackIds : [],
+        enrollments: authorityStatus.status === 'complete' ? enrollments : [],
+        purchaseEntitlements: authorityStatus.status === 'complete' ? purchaseEntitlements : {},
+        billingServiceAvailable: caps.paidCreatorCommerce,
+        evaluatedAtMs: nowMs,
+      }
+    }, null)
+  },
+})
+
+export const listPublishedCreatorTracks = query({
+  args: {
+    discipline: v.optional(creatorTrackDisciplineValidator),
+    searchQuery: v.optional(v.string()),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<ListPublishedCreatorTracksResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled()) return null
+    const userId = await requireLearnV2QueryAccess(ctx)
+    if (args.searchQuery !== undefined && (args.searchQuery.length > 120 || !isSafeMicroLabText(args.searchQuery))) {
+      throw new LearnInputValidationError('searchQuery is invalid')
+    }
+    const maxItems = args.limit === undefined
+      ? 24
+      : Math.max(1, Math.min(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan, Math.floor(args.limit)))
+
+    return await withLearnReadBudget(ctx, async (budgetCtx): Promise<ListPublishedCreatorTracksResult> => {
+      await resolveCreatorOwnerRowInTx(budgetCtx, userId)
+      const nowMs = Date.now()
+      const rows = args.discipline !== undefined
+        ? await budgetCtx.db
+            .query('learnM5CreatorTrackRevisions')
+            .withIndex('by_isLatest_and_discipline_and_publishedAtMs', q =>
+              q.eq('isLatest', true).eq('discipline', args.discipline!))
+            .order('desc')
+            .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan + 1)
+        : await budgetCtx.db
+            .query('learnM5CreatorTrackRevisions')
+            .withIndex('by_isLatest_and_publishedAtMs', q => q.eq('isLatest', true))
+            .order('desc')
+            .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan + 1)
+
+      if (rows.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          withdrawalAuthorityStatus: 'incomplete_overflow',
+          tracks: [],
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      const evalRes = await evaluateRevisionRowsLiveInTx(budgetCtx, rows)
+      if (evalRes.overflow) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          withdrawalAuthorityStatus: 'incomplete_overflow',
+          tracks: [],
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      // Only available, non-withdrawn tracks are returned in directory & search results (zero existence oracle / zero leak).
+      const tracks: PublicCreatorTrackProjection[] = []
+      for (const row of rows) {
+        const item = evalRes.evaluatedByTrackId.get(row.trackId)
+        if (!item || !item.available || !item.projection) continue
+        if (!matchesCatalogSearchQuery(item.projection, args.searchQuery)) continue
+        tracks.push(assertPublicProjectionClean(item.projection))
+        if (tracks.length >= maxItems) break
+      }
+
+      return {
+        enabled: true,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+        withdrawalAuthorityStatus: 'complete',
+        tracks,
+        evaluatedAtMs: nowMs,
+      }
+    }, null)
+  },
+})
+
+export const getPublishedCreatorTrack = query({
+  args: {
+    trackId: v.string(),
+    revisionNumber: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<GetPublishedCreatorTrackResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled()) return null
+    const userId = await requireLearnV2QueryAccess(ctx)
+    assertValidStableId(args.trackId, 'trackId')
+    if (args.revisionNumber !== undefined && (!Number.isSafeInteger(args.revisionNumber) || args.revisionNumber < 1 || args.revisionNumber > 10_000)) {
+      throw new LearnInputValidationError('revisionNumber must be an integer in 1..10000')
+    }
+
+    return await withLearnReadBudget(ctx, async (budgetCtx): Promise<GetPublishedCreatorTrackResult> => {
+      await resolveCreatorOwnerRowInTx(budgetCtx, userId)
+      const nowMs = Date.now()
+      const revRows = args.revisionNumber !== undefined
+        ? await budgetCtx.db
+            .query('learnM5CreatorTrackRevisions')
+            .withIndex('by_trackId_and_revisionNumber', q =>
+              q.eq('trackId', args.trackId).eq('revisionNumber', args.revisionNumber!))
+            .take(2)
+        : await budgetCtx.db
+            .query('learnM5CreatorTrackRevisions')
+            .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId))
+            .order('desc')
+            .take(1)
+
+      const revRow = args.revisionNumber !== undefined ? singleOrThrow(revRows, 'published track revision') : (revRows[0] ?? null)
+      if (!revRow) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          found: false,
+          projection: null,
+          exportJson: null,
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      const evalRes = await evaluateRevisionRowsLiveInTx(budgetCtx, [revRow])
+      if (evalRes.overflow) {
+        let revForUnavailable: PublishedCreatorTrackRevision | null
+        try { revForUnavailable = buildRevisionFromRow(revRow) }
+        catch { revForUnavailable = null }
+        const unavailableProjection = revForUnavailable
+          ? projectPublicCreatorTrack(revForUnavailable, {
+              withdrawalAuthority: { status: 'incomplete_overflow', reason: evalRes.overflowReason ?? 'overflow' },
+            })
+          : null
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          found: true,
+          projection: unavailableProjection,
+          exportJson: null,
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      const item = evalRes.evaluatedByTrackId.get(revRow.trackId)
+      if (!item || !item.projection) {
+        return {
+          enabled: true,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+          found: true,
+          projection: null,
+          exportJson: null,
+          evaluatedAtMs: nowMs,
+        }
+      }
+
+      const cleanProjection = assertPublicProjectionClean(item.projection)
+      const exportJson = item.available && item.revision ? canonicalizeCreatorTrackJson(item.revision) : null
+      return {
+        enabled: true,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+        found: true,
+        projection: cleanProjection,
+        exportJson,
+        evaluatedAtMs: nowMs,
+      }
+    }, null)
+  },
+})
+
+export const getOwnerTrackAssessmentPackage = query({
+  args: {
+    assessmentPackageId: v.string(),
+  },
+  handler: async (ctx, args): Promise<GetOwnerTrackAssessmentPackageResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled()) return null
+    const userId = await requireLearnV2QueryAccess(ctx)
+    assertValidStableId(args.assessmentPackageId, 'assessmentPackageId')
+
+    return await withLearnReadBudget(ctx, async (budgetCtx): Promise<GetOwnerTrackAssessmentPackageResult> => {
+      await resolveCreatorOwnerRowInTx(budgetCtx, userId)
+      const row = singleOrThrow(
+        await budgetCtx.db
+          .query('learnM5CreatorTrackAssessments')
+          .withIndex('by_userId_and_assessmentPackageId', q =>
+            q.eq('userId', userId).eq('assessmentPackageId', args.assessmentPackageId))
+          .take(2),
+        'owner assessment package',
+      )
+      if (!row || row.userId !== userId) return null
+      const items = parseHeldOutAssessmentItems(row.heldOutPromptsJson)
+      return {
+        enabled: true,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        assessmentPackageId: row.assessmentPackageId,
+        trackId: row.trackId,
+        revisionNumber: row.revisionNumber,
+        status: row.status,
+        heldOutItemCount: row.heldOutItemCount,
+        items,
+        rubricCommitHash: row.rubricCommitHash,
+        authorizedAtMs: row.authorizedAtMs,
+        updatedAt: row.updatedAt,
+      }
+    }, null)
+  },
+})
+
+// ============================================================================
+// Mutations — Draft Authoring, Bounded Forking & Immutable `budds.track.v1` Publish
+// ============================================================================
+
+export const saveCreatorTrackDraft = mutation({
+  args: {
+    draftId: v.string(),
+    trackId: v.string(),
+    manifestJson: v.string(),
+    privateAuthorNotes: v.optional(v.union(v.string(), v.null())),
+    basePublishedRevisionNumber: v.optional(v.union(v.number(), v.null())),
+  },
+  handler: async (ctx, args): Promise<SaveCreatorTrackDraftResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled() || !isLearnM5TrackForkAndPublishEnabled()) {
+      return creatorTracksDisabled()
+    }
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.draftId, 'draftId')
+    assertValidStableId(args.trackId, 'trackId')
+    if (args.privateAuthorNotes !== undefined && args.privateAuthorNotes !== null) {
+      const notes = args.privateAuthorNotes.trim()
+      if (notes.length < 1 || notes.length > 1_000 || !isSafeMicroLabText(notes)) {
+        throw new LearnInputValidationError('privateAuthorNotes must be 1..1000 safe characters or null')
+      }
+    }
+    if (args.basePublishedRevisionNumber !== undefined && args.basePublishedRevisionNumber !== null) {
+      if (!Number.isSafeInteger(args.basePublishedRevisionNumber) || args.basePublishedRevisionNumber < 1 || args.basePublishedRevisionNumber > 10_000) {
+        throw new LearnInputValidationError('basePublishedRevisionNumber must be an integer in 1..10000 or null')
+      }
+    }
+
+    let rawManifest: unknown
+    try {
+      rawManifest = JSON.parse(args.manifestJson)
+    }
+    catch {
+      throw new LearnInputValidationError('manifestJson must be valid JSON')
+    }
+    const parsedManifest = creatorTrackManifestSchema.safeParse(rawManifest)
+    if (!parsedManifest.success) {
+      throw new LearnInputValidationError(`Invalid track manifest: ${parsedManifest.error.issues[0]?.path.join('.') ?? ''}: ${parsedManifest.error.issues[0]?.message ?? 'invalid'}`)
+    }
+    const manifest = parsedManifest.data
+    if (manifest.trackId !== args.trackId) {
+      throw new LearnInputValidationError('manifest.trackId must match args.trackId')
+    }
+
+    const ownerRow = await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const identity = await deriveCreatorIdentityFromUserRow(ownerRow)
+    const nowMs = Date.now()
+
+    // Ensure the caller does not overwrite another author's published trackId.
+    const existingPublishedForTrack = await ctx.db
+      .query('learnM5CreatorTrackRevisions')
+      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId))
+      .order('desc')
+      .take(1)
+    if (existingPublishedForTrack[0] && existingPublishedForTrack[0].authorUserId !== userId) {
+      throw new LearnAccessError('Track ID belongs to another creator')
+    }
+
+    const existingDraft = singleOrThrow(
+      await ctx.db
+        .query('learnM5CreatorTrackDrafts')
+        .withIndex('by_userId_and_draftId', q => q.eq('userId', userId).eq('draftId', args.draftId))
+        .take(2),
+      'creator track draft',
+    )
+
+    if (!existingDraft) {
+      const ownerDrafts = await ctx.db
+        .query('learnM5CreatorTrackDrafts')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner + 1)
+      if (ownerDrafts.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner) {
+        return { ok: false, enabled: true, reason: 'draft_cap_exceeded', detail: 'Maximum private drafts per creator exceeded.' }
+      }
+    }
+    else if (existingDraft.trackId !== args.trackId) {
+      throw new LearnInputValidationError('Cannot change trackId on an existing draft')
+    }
+
+    // Preserve immutable fork lineage & inherited upstream source dependencies through subsequent edits!
+    let inheritedSourceCanonicalUrls: string[] = []
+    let ancestorTrackIds: string[] = []
+    if (existingDraft && existingDraft.forkLineageJson !== null) {
+      const preserved = validateExistingForkLineagePreserved(existingDraft.forkLineageJson, manifest)
+      if (!preserved.ok) {
+        throw new LearnInputValidationError(preserved.detail)
+      }
+      inheritedSourceCanonicalUrls = normalizeUniqueCanonicalUrls([
+        ...existingDraft.inheritedSourceCanonicalUrls,
+        ...extractAllForkLineageUrls(preserved.lineage),
+      ])
+      ancestorTrackIds = [...existingDraft.ancestorTrackIds]
+      if (existingDraft.parentRevisionDocId) {
+        const parentDoc = await ctx.db.get(existingDraft.parentRevisionDocId)
+        if (!parentDoc) {
+          return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+        }
+        const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentDoc])
+        if (parentEvalRes.overflow) {
+          return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: parentEvalRes.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
+        }
+        const parentEval = parentEvalRes.evaluatedByTrackId.get(parentDoc.trackId)
+        if (!parentEval || parentEval.suppressed || !parentEval.available) {
+          return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+        }
+      }
+    }
+
+    // Enforce Learn Standard #20 isolation against both static rules and stored held-out assessment packages!
+    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [args.trackId, ...ancestorTrackIds])
+    if (heldOut.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
+    }
+    const s20Violations = detectCreatorTrackStandard20Violation(
+      manifest,
+      heldOut.heldOutTexts.length > 0 ? { heldOutTexts: heldOut.heldOutTexts } : undefined,
+    )
+    if (s20Violations.length > 0) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'standard_20_violation',
+        detail: `Draft failed Learn Standard #20 isolation at ${s20Violations[0]!.path}: ${s20Violations[0]!.detail}`,
+      }
+    }
+
+    const directSourceCanonicalUrls = extractAllManifestUrls(manifest)
+    const liveUrls = await evaluateCanonicalUrlsLiveInTx(ctx, [...directSourceCanonicalUrls, ...inheritedSourceCanonicalUrls])
+    if (liveUrls.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: liveUrls.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
+    }
+    if (liveUrls.withdrawnUrls.size > 0) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+
+    const rightsVerification = verifyManifestLiveT0Admission(manifest, liveUrls.authorityByUrl, liveUrls.withdrawnUrls)
+    const pinnedUrls = [...directSourceCanonicalUrls, ...inheritedSourceCanonicalUrls].filter((url) => {
+      const live = liveUrls.authorityByUrl.get(url)
+      return Boolean(live && !live.denied && (live.hasLivePermittedOerAdmission || live.pathRightsRevision > 0 || live.representationRightsRevision > 0))
+    })
+    const sourceAuthorityPins = buildSourceAuthorityPinsFromLive(pinnedUrls, liveUrls.authorityByUrl)
+    const canonicalManifestJson = canonicalizeCreatorTrackJson(manifest)
+    const notes = args.privateAuthorNotes === undefined
+      ? (existingDraft?.privateAuthorNotes ?? null)
+      : (args.privateAuthorNotes === null ? null : args.privateAuthorNotes.trim())
+    const baseRevNum = existingPublishedForTrack[0]?.revisionNumber ?? null
+
+    let draftDocId: Id<'learnM5CreatorTrackDrafts'>
+    let nextRevision: number
+    if (existingDraft) {
+      nextRevision = existingDraft.revision + 1
+      await ctx.db.patch(existingDraft._id, {
+        privateAuthorNotes: notes,
+        basePublishedRevisionNumber: baseRevNum,
+        manifestJson: canonicalManifestJson,
+        directSourceCanonicalUrls,
+        inheritedSourceCanonicalUrls,
+        sourceAuthorityPins,
+        revision: nextRevision,
+        updatedAt: nowMs,
+      })
+      draftDocId = existingDraft._id
+    }
+    else {
+      nextRevision = 1
+      draftDocId = await ctx.db.insert('learnM5CreatorTrackDrafts', {
+        userId,
+        storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        draftId: args.draftId,
+        trackId: args.trackId,
+        ownerWorkspaceRef: identity.workspaceRef,
+        privateAuthorNotes: notes,
+        basePublishedRevisionNumber: baseRevNum,
+        manifestJson: canonicalManifestJson,
+        forkLineageJson: null,
+        directSourceCanonicalUrls,
+        inheritedSourceCanonicalUrls: [],
+        ancestorTrackIds: [],
+        sourceAuthorityPins,
+        revision: 1,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      })
+    }
+
+    const savedRow = await ctx.db.get(draftDocId)
+    if (!savedRow) throw new LearnAccessError('Saved draft could not be loaded')
+    return {
+      ok: true,
+      enabled: true,
+      draftDocId,
+      draft: buildDraftFromRow(savedRow),
+      rightsVerification,
+      revision: nextRevision,
+    }
+  },
+})
+
+export const forkPublishedCreatorTrack = mutation({
+  args: {
+    parentTrackId: v.string(),
+    parentRevisionNumber: v.optional(v.number()),
+    newDraftId: v.string(),
+    newTrackId: v.string(),
+    newSlug: v.string(),
+    newTitle: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<ForkPublishedCreatorTrackResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled() || !isLearnM5TrackForkAndPublishEnabled()) {
+      return creatorTracksDisabled()
+    }
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.parentTrackId, 'parentTrackId')
+    assertValidStableId(args.newDraftId, 'newDraftId')
+    assertValidStableId(args.newTrackId, 'newTrackId')
+    assertValidSlug(args.newSlug, 'newSlug')
+    if (args.newTitle !== undefined) {
+      const trimmed = args.newTitle.trim()
+      if (trimmed.length < 3 || trimmed.length > 120 || !isSafeMicroLabText(trimmed)) {
+        throw new LearnInputValidationError('newTitle must be 3..120 safe characters')
+      }
+    }
+    if (args.parentRevisionNumber !== undefined && (!Number.isSafeInteger(args.parentRevisionNumber) || args.parentRevisionNumber < 1 || args.parentRevisionNumber > 10_000)) {
+      throw new LearnInputValidationError('parentRevisionNumber must be an integer in 1..10000')
+    }
+
+    const ownerRow = await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const identity = await deriveCreatorIdentityFromUserRow(ownerRow)
+    const nowMs = Date.now()
+
+    const [ownerDrafts, existingTrackRevs, existingDraftForId] = await Promise.all([
+      ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId', q => q.eq('userId', userId)).take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner + 1),
+      ctx.db.query('learnM5CreatorTrackRevisions').withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.newTrackId)).take(1),
+      ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId_and_draftId', q => q.eq('userId', userId).eq('draftId', args.newDraftId)).take(1),
+    ])
+    if (ownerDrafts.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxDraftsPerOwner) {
+      return { ok: false, enabled: true, reason: 'draft_cap_exceeded', detail: 'Maximum private drafts per creator exceeded.' }
+    }
+    if (existingTrackRevs.length > 0 || existingDraftForId.length > 0 || args.newTrackId === args.parentTrackId) {
+      return { ok: false, enabled: true, reason: 'track_id_conflict', detail: 'Fork newTrackId or newDraftId is already in use.' }
+    }
+
+    const parentRows = args.parentRevisionNumber !== undefined
+      ? await ctx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_trackId_and_revisionNumber', q =>
+            q.eq('trackId', args.parentTrackId).eq('revisionNumber', args.parentRevisionNumber!))
+          .take(2)
+      : await ctx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.parentTrackId))
+          .order('desc')
+          .take(1)
+    const parentRow = args.parentRevisionNumber !== undefined ? singleOrThrow(parentRows, 'parent track revision') : (parentRows[0] ?? null)
+    if (!parentRow) {
+      return { ok: false, enabled: true, reason: 'parent_not_found', detail: 'Parent published revision was not found.' }
+    }
+
+    if (parentRow.forkDepth + 1 > CREATOR_TRACK_LIMITS.maxForkDepth) {
+      return { ok: false, enabled: true, reason: 'fork_depth_exceeded', detail: `Fork depth exceeds maximum (${CREATOR_TRACK_LIMITS.maxForkDepth}).` }
+    }
+
+    const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentRow])
+    if (evalRes.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
+    }
+    const parentEval = evalRes.evaluatedByTrackId.get(parentRow.trackId)
+    if (!parentEval || parentEval.suppressed) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+    if (!parentEval.available || !parentEval.revision) {
+      return { ok: false, enabled: true, reason: 'rights_unverified_hold', detail: 'Parent track revision is not eligible for T0 forking.' }
+    }
+
+    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [parentRow.trackId, ...parentRow.ancestorTrackIds])
+    if (heldOut.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
+    }
+
+    // Derive forked private draft strictly from public `budds.track.v1` revision — NEVER copying `#20` assessments!
+    const forkedDraft = deriveForkedTrackDraft(parentEval.revision, {
+      newDraftId: args.newDraftId,
+      newTrackId: args.newTrackId,
+      newSlug: args.newSlug,
+      ...(args.newTitle !== undefined ? { newTitle: args.newTitle.trim() } : {}),
+      newCreatorDisplayName: identity.displayName,
+      newCreatorHandle: identity.handle,
+      ownerWorkspaceRef: identity.workspaceRef,
+      updatedAtMs: nowMs,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      ...(heldOut.heldOutTexts.length > 0 ? { scanOptions: { heldOutTexts: heldOut.heldOutTexts } } : {}),
+    })
+
+    const directUrls = extractAllManifestUrls(forkedDraft.manifest)
+    const inheritedUrls = extractAllForkLineageUrls(forkedDraft.forkLineage)
+    const sourceAuthorityPins = buildSourceAuthorityPinsFromLive(
+      normalizeUniqueCanonicalUrls([...directUrls, ...inheritedUrls]),
+      evalRes.authorityByUrl,
+    )
+
+    const draftDocId = await ctx.db.insert('learnM5CreatorTrackDrafts', {
+      userId,
+      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      draftId: forkedDraft.draftId,
+      trackId: forkedDraft.trackId,
+      ownerWorkspaceRef: forkedDraft.ownerWorkspaceRef,
+      privateAuthorNotes: null,
+      basePublishedRevisionNumber: null,
+      manifestJson: canonicalizeCreatorTrackJson(forkedDraft.manifest),
+      forkLineageJson: forkedDraft.forkLineage ? canonicalizeCreatorTrackJson(forkedDraft.forkLineage) : null,
+      parentRevisionDocId: parentRow._id,
+      directSourceCanonicalUrls: directUrls,
+      inheritedSourceCanonicalUrls: inheritedUrls,
+      ancestorTrackIds: forkedDraft.forkLineage ? [...forkedDraft.forkLineage.ancestorTrackIds] : [],
+      sourceAuthorityPins,
+      revision: 1,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    return {
+      ok: true,
+      enabled: true,
+      draftDocId,
+      parentTrackId: parentRow.trackId,
+      parentRevisionId: parentRow.revisionId,
+      draft: forkedDraft,
+    }
+  },
+})
+
+export const publishCreatorTrackDraft = mutation({
+  args: {
+    draftId: v.string(),
+  },
+  handler: async (ctx, args): Promise<PublishCreatorTrackDraftResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled() || !isLearnM5TrackForkAndPublishEnabled()) {
+      return creatorTracksDisabled()
+    }
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.draftId, 'draftId')
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    const draftRow = singleOrThrow(
+      await ctx.db
+        .query('learnM5CreatorTrackDrafts')
+        .withIndex('by_userId_and_draftId', q => q.eq('userId', userId).eq('draftId', args.draftId))
+        .take(2),
+      'creator track draft',
+    )
+    if (!draftRow || draftRow.userId !== userId) {
+      return { ok: false, enabled: true, reason: 'draft_not_found', detail: 'Private track draft not found or access denied.' }
+    }
+
+    const priorRevs = await ctx.db
+      .query('learnM5CreatorTrackRevisions')
+      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', draftRow.trackId))
+      .order('desc')
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack + 1)
+    if (priorRevs.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack) {
+      return { ok: false, enabled: true, reason: 'revision_cap_exceeded', detail: 'Maximum published revisions per track exceeded.' }
+    }
+    if (priorRevs[0] && priorRevs[0].authorUserId !== userId) {
+      throw new LearnAccessError('Track ID belongs to another creator')
+    }
+
+    const draftEval = await evaluateDraftLiveInTx(ctx, draftRow)
+    if (draftEval.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: draftEval.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
+    }
+    if (draftEval.withdrawal.withdrawn || !draftEval.draft) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+    const draft = draftEval.draft
+
+    // Enforce live T0 OER admission / expressly authorized original work gate before publishing!
+    if (!draftEval.rights || !draftEval.rights.t0Eligible) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'rights_unverified_hold',
+        detail: draftEval.rights?.reasons.join('; ') || 'One or more sources failed live T0 OER rights verification.',
+        heldOutSourceAliases: draftEval.rights?.heldOutSourceAliases ?? [],
+      }
+    }
+
+    // Resolve authoritative parent published revision for forks (fail-closed if missing or withdrawn).
+    let parentRevision: PublishedCreatorTrackRevision | undefined
+    if (draft.forkLineage) {
+      const parentRow = draftRow.parentRevisionDocId
+        ? await ctx.db.get(draftRow.parentRevisionDocId)
+        : singleOrThrow(
+            await ctx.db
+              .query('learnM5CreatorTrackRevisions')
+              .withIndex('by_revisionId', q => q.eq('revisionId', draft.forkLineage!.parentRevisionId))
+              .take(2),
+            'parent track revision',
+          )
+      if (!parentRow || parentRow.revisionId !== draft.forkLineage.parentRevisionId) {
+        return { ok: false, enabled: true, reason: 'parent_revision_missing', detail: 'Authoritative parent published revision could not be found.' }
+      }
+      const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentRow])
+      if (parentEvalRes.overflow) {
+        return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: parentEvalRes.overflowReason ?? 'Parent withdrawal authority unavailable.' }
+      }
+      const parentEval = parentEvalRes.evaluatedByTrackId.get(parentRow.trackId)
+      if (!parentEval || parentEval.suppressed || !parentEval.available || !parentEval.revision) {
+        return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+      }
+      parentRevision = parentEval.revision
+    }
+
+    // Enforce Learn Standard #20 structural isolation including all held-out assessments on this track & ancestors!
+    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [draft.trackId, ...(draft.forkLineage?.ancestorTrackIds ?? [])])
+    if (heldOut.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
+    }
+    const scanOptions = heldOut.heldOutTexts.length > 0 ? { heldOutTexts: heldOut.heldOutTexts } : undefined
+    const s20Manifest = detectCreatorTrackStandard20Violation(draft.manifest, scanOptions)
+    const s20Lineage = draft.forkLineage ? detectCreatorTrackStandard20Violation(draft.forkLineage, scanOptions) : []
+    if (s20Manifest.length > 0 || s20Lineage.length > 0) {
+      const first = s20Manifest[0] ?? s20Lineage[0]!
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'standard_20_violation',
+        detail: `Publication blocked by Learn Standard #20 at ${first.path}: ${first.detail}`,
+      }
+    }
+
+    const nextRevisionNumber = (priorRevs[0]?.revisionNumber ?? 0) + 1
+    const revisionId = `rev-${draft.trackId}-v${nextRevisionNumber}`
+    const published = buildPublishedCreatorTrackRevision(draft, {
+      revisionId,
+      revisionNumber: nextRevisionNumber,
+      publishedAtMs: nowMs,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [...draftEval.withdrawnUrls] },
+      ...(parentRevision ? { parentPublishedRevision: parentRevision } : {}),
+      ...(scanOptions ? { scanOptions } : {}),
+    })
+
+    const allDependencyUrls = normalizeUniqueCanonicalUrls([
+      ...published.sourceDependencies.map(d => d.canonicalUrl),
+      ...extractAllManifestUrls(published.manifest),
+      ...extractAllForkLineageUrls(published.forkLineage),
+    ])
+    const finalLiveUrls = await evaluateCanonicalUrlsLiveInTx(ctx, allDependencyUrls)
+    if (finalLiveUrls.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: finalLiveUrls.overflowReason ?? 'Withdrawal authority unavailable.' }
+    }
+    if (finalLiveUrls.withdrawnUrls.size > 0) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+    const sourceAuthorityPins = buildSourceAuthorityPinsFromLive(allDependencyUrls, finalLiveUrls.authorityByUrl)
+
+    // Flip prior latest revision to isLatest: false so catalog index stays clean.
+    for (const prev of priorRevs) {
+      if (prev.isLatest) await ctx.db.patch(prev._id, { isLatest: false, updatedAt: nowMs })
+    }
+
+    const revisionDocId = await ctx.db.insert('learnM5CreatorTrackRevisions', {
+      authorUserId: userId,
+      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+      schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      revisionId: published.revisionId,
+      trackId: published.trackId,
+      slug: published.manifest.slug,
+      revisionNumber: published.revisionNumber,
+      isLatest: true,
+      discipline: published.manifest.discipline,
+      pricingModel: published.manifest.pricing.model,
+      status: 'published',
+      suppressedReason: null,
+      canonicalDigest: published.canonicalDigest,
+      revisionJson: canonicalizeCreatorTrackJson(published),
+      parentTrackId: published.forkLineage?.parentTrackId ?? null,
+      parentRevisionId: published.forkLineage?.parentRevisionId ?? null,
+      rootTrackId: published.forkLineage?.rootTrackId ?? published.trackId,
+      ancestorTrackIds: published.forkLineage ? [...published.forkLineage.ancestorTrackIds] : [],
+      forkDepth: published.forkLineage?.depth ?? 0,
+      dependencyCanonicalUrls: allDependencyUrls,
+      sourceAuthorityPins,
+      publishedAtMs: nowMs,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    await ctx.db.patch(draftRow._id, {
+      basePublishedRevisionNumber: nextRevisionNumber,
+      revision: draftRow.revision + 1,
+      updatedAt: nowMs,
+    })
+
+    const projection = assertPublicProjectionClean(
+      projectPublicCreatorTrack(published, {
+        withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+        ...(scanOptions ? { scanOptions } : {}),
+      }),
+      heldOut.heldOutTexts,
+    )
+
+    return {
+      ok: true,
+      enabled: true,
+      revisionDocId,
+      revision: published,
+      projection,
+    }
+  },
+})
+
+// ============================================================================
+// Mutations — Independently Authorized Learn Standard #20 Assessment Packages
+// ============================================================================
+
+export const upsertPrivateTrackAssessmentPackage = mutation({
+  args: {
+    assessmentPackageId: v.string(),
+    trackId: v.string(),
+    revisionNumber: v.number(),
+    status: creatorTrackAssessmentStatusValidator,
+    heldOutItemsJson: v.string(),
+  },
+  handler: async (ctx, args): Promise<UpsertPrivateTrackAssessmentPackageResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled() || !isLearnM5TrackForkAndPublishEnabled()) {
+      return creatorTracksDisabled()
+    }
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.assessmentPackageId, 'assessmentPackageId')
+    assertValidStableId(args.trackId, 'trackId')
+    if (!Number.isSafeInteger(args.revisionNumber) || args.revisionNumber < 1 || args.revisionNumber > 10_000) {
+      throw new LearnInputValidationError('revisionNumber must be an integer in 1..10000')
+    }
+    const items = parseHeldOutAssessmentItems(args.heldOutItemsJson)
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    // Caller must own a draft or published revision for `trackId`.
+    const [ownedDrafts, publishedRevs] = await Promise.all([
+      ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId)).take(1),
+      ctx.db.query('learnM5CreatorTrackRevisions').withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId)).order('desc').take(1),
+    ])
+    const ownsTrack = ownedDrafts.length > 0 || (publishedRevs[0] !== undefined && publishedRevs[0].authorUserId === userId)
+    if (!ownsTrack) {
+      return { ok: false, enabled: true, reason: 'track_not_owned', detail: 'Only the track owner can attach private #20 assessment packages.' }
+    }
+
+    const existing = singleOrThrow(
+      await ctx.db
+        .query('learnM5CreatorTrackAssessments')
+        .withIndex('by_userId_and_assessmentPackageId', q =>
+          q.eq('userId', userId).eq('assessmentPackageId', args.assessmentPackageId))
+        .take(2),
+      'assessment package',
+    )
+    if (!existing) {
+      const existingForTrack = await ctx.db
+        .query('learnM5CreatorTrackAssessments')
+        .withIndex('by_trackId', q => q.eq('trackId', args.trackId))
+        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack + 1)
+      if (existingForTrack.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack) {
+        return { ok: false, enabled: true, reason: 'assessment_cap_exceeded', detail: 'Maximum private assessment packages per track exceeded.' }
+      }
+    }
+    else if (existing.trackId !== args.trackId) {
+      throw new LearnInputValidationError('Cannot reassign assessmentPackageId to a different trackId')
+    }
+
+    const rubricCommitHash = computeAssessmentRubricCommitHash(args.assessmentPackageId, args.trackId, args.revisionNumber, items)
+    const canonicalItemsJson = canonicalizeCreatorTrackJson(items)
+    const authorizedAtMs = args.status === 'authorized' ? (existing?.authorizedAtMs ?? nowMs) : null
+
+    let assessmentDocId: Id<'learnM5CreatorTrackAssessments'>
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        revisionNumber: args.revisionNumber,
+        status: args.status,
+        heldOutItemCount: items.length,
+        heldOutPromptsJson: canonicalItemsJson,
+        rubricCommitHash,
+        authorizedAtMs,
+        updatedAt: nowMs,
+      })
+      assessmentDocId = existing._id
+    }
+    else {
+      assessmentDocId = await ctx.db.insert('learnM5CreatorTrackAssessments', {
+        userId,
+        storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        assessmentPackageId: args.assessmentPackageId,
+        trackId: args.trackId,
+        revisionNumber: args.revisionNumber,
+        status: args.status,
+        heldOutItemCount: items.length,
+        heldOutPromptsJson: canonicalItemsJson,
+        rubricCommitHash,
+        authorizedAtMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      })
+    }
+
+    return {
+      ok: true,
+      enabled: true,
+      assessmentDocId,
+      assessmentPackageId: args.assessmentPackageId,
+      trackId: args.trackId,
+      revisionNumber: args.revisionNumber,
+      status: args.status,
+      heldOutItemCount: items.length,
+      rubricCommitHash,
+      authorizedAtMs,
+    }
+  },
+})
+
+// ============================================================================
+// Mutations — Free Public Enrollment (Billing-Independent) & Paid Enrollment
+// ============================================================================
+
+export const enrollInPublishedTrack = mutation({
+  args: {
+    trackId: v.string(),
+    revisionNumber: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<EnrollInPublishedTrackResult> => {
+    if (!isLearnM5OpenTrackSchemaEnabled()) return creatorTracksDisabled()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.trackId, 'trackId')
+    if (args.revisionNumber !== undefined && (!Number.isSafeInteger(args.revisionNumber) || args.revisionNumber < 1 || args.revisionNumber > 10_000)) {
+      throw new LearnInputValidationError('revisionNumber must be an integer in 1..10000')
+    }
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    const revRows = args.revisionNumber !== undefined
+      ? await ctx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_trackId_and_revisionNumber', q =>
+            q.eq('trackId', args.trackId).eq('revisionNumber', args.revisionNumber!))
+          .take(2)
+      : await ctx.db
+          .query('learnM5CreatorTrackRevisions')
+          .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId))
+          .order('desc')
+          .take(1)
+    const revRow = args.revisionNumber !== undefined ? singleOrThrow(revRows, 'published track revision') : (revRows[0] ?? null)
+    if (!revRow) {
+      return { ok: false, enabled: true, reason: 'track_not_found', enrollment: null }
+    }
+
+    const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [revRow])
+    if (evalRes.overflow) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'withdrawal_authority_unavailable',
+        enrollment: {
+          eligible: false,
+          reason: 'withdrawal_authority_unavailable',
+          pricingModel: revRow.pricingModel,
+          availability: 'withdrawal_authority_unavailable',
+          billingRequired: revRow.pricingModel === 'paid',
+          entitlementId: null,
+        },
+      }
+    }
+    const item = evalRes.evaluatedByTrackId.get(revRow.trackId)
+    if (!item || item.suppressed || !item.available || !item.revision) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'source_withdrawn_suppressed',
+        enrollment: {
+          eligible: false,
+          reason: 'source_withdrawn_suppressed',
+          pricingModel: revRow.pricingModel,
+          availability: 'source_withdrawn_suppressed',
+          billingRequired: revRow.pricingModel === 'paid',
+          entitlementId: null,
+        },
+      }
+    }
+
+    // Free public tracks NEVER query billing or entitlements — 100% independent of paid commerce availability!
+    let purchaseEntitlement: CreatorTrackPurchaseEntitlement | undefined
+    const paidCommerceEnabled = isLearnM5PaidCreatorCommerceEnabled()
+    if (item.revision.manifest.pricing.model === 'paid') {
+      const ownerEntitlements = await ctx.db
+        .query('learnM5CreatorTrackEntitlements')
+        .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId))
+        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
+      if (ownerEntitlements.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
+        return { ok: false, enabled: true, reason: 'billing_unavailable', enrollment: null }
+      }
+      const best = [...ownerEntitlements].sort((a, b) => {
+        if (a.status === 'active' && b.status !== 'active') return -1
+        if (b.status === 'active' && a.status !== 'active') return 1
+        return cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId)
+      })[0]
+      if (best) purchaseEntitlement = toEntitlementDto(best)
+    }
+
+    const enrollmentResult = evaluateCreatorTrackEnrollment({
+      revision: item.revision,
+      nowMs,
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      openTrackSchemaEnabled: true,
+      paidCreatorCommerceEnabled: paidCommerceEnabled,
+      billingServiceAvailable: paidCommerceEnabled,
+      purchaseEntitlement,
+    })
+
+    if (!enrollmentResult.eligible) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: enrollmentResult.reason,
+        enrollment: enrollmentResult,
+      }
+    }
+
+    const existing = singleOrThrow(
+      await ctx.db
+        .query('learnM5CreatorTrackEnrollments')
+        .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId))
+        .take(2),
+      'track enrollment',
+    )
+
+    if (existing) {
+      if (existing.revisionId === revRow.revisionId && existing.status === 'active') {
+        return {
+          ok: true,
+          enabled: true,
+          enrollmentDocId: existing._id,
+          enrollmentId: existing.enrollmentId,
+          trackId: existing.trackId,
+          revisionId: existing.revisionId,
+          revisionNumber: existing.revisionNumber,
+          enrollment: enrollmentResult,
+          idempotentReplay: true,
+        }
+      }
+      await ctx.db.patch(existing._id, {
+        revisionId: revRow.revisionId,
+        revisionDocId: revRow._id,
+        revisionNumber: revRow.revisionNumber,
+        pricingModel: revRow.pricingModel,
+        entitlementId: enrollmentResult.entitlementId,
+        status: 'active',
+        updatedAt: nowMs,
+      })
+      return {
+        ok: true,
+        enabled: true,
+        enrollmentDocId: existing._id,
+        enrollmentId: existing.enrollmentId,
+        trackId: existing.trackId,
+        revisionId: revRow.revisionId,
+        revisionNumber: revRow.revisionNumber,
+        enrollment: enrollmentResult,
+        idempotentReplay: false,
+      }
+    }
+
+    const allOwnerEnrollments = await ctx.db
+      .query('learnM5CreatorTrackEnrollments')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEnrollmentsPerOwner + 1)
+    if (allOwnerEnrollments.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEnrollmentsPerOwner) {
+      return { ok: false, enabled: true, reason: 'enrollment_cap_exceeded', enrollment: null }
+    }
+
+    const enrollmentId = `enr-${sha256CreatorTrackHex(`${userId}:${revRow.trackId}:${revRow.revisionId}`).slice(0, 20)}`
+    const enrollmentDocId = await ctx.db.insert('learnM5CreatorTrackEnrollments', {
+      userId,
+      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      enrollmentId,
+      trackId: revRow.trackId,
+      revisionId: revRow.revisionId,
+      revisionDocId: revRow._id,
+      revisionNumber: revRow.revisionNumber,
+      pricingModel: revRow.pricingModel,
+      entitlementId: enrollmentResult.entitlementId,
+      status: 'active',
+      enrolledAtMs: nowMs,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    return {
+      ok: true,
+      enabled: true,
+      enrollmentDocId,
+      enrollmentId,
+      trackId: revRow.trackId,
+      revisionId: revRow.revisionId,
+      revisionNumber: revRow.revisionNumber,
+      enrollment: enrollmentResult,
+      idempotentReplay: false,
+    }
+  },
+})
+
+// ============================================================================
+// Mutations — Separate Creator Commerce, Entitlements & Settlement State Machine
+// ============================================================================
+
+export const configureCreatorTrackProduct = mutation({
+  args: {
+    productId: v.string(),
+    trackId: v.string(),
+    priceCents: v.number(),
+    status: creatorTrackProductStatusValidator,
+  },
+  handler: async (ctx, args): Promise<ConfigureCreatorTrackProductResult> => {
+    if (!isLearnM5PaidCreatorCommerceEnabled()) return creatorTracksCommerceDisabled()
+    if (!isLearnM5OpenTrackSchemaEnabled()) return creatorTracksDisabled()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.productId, 'productId')
+    assertValidStableId(args.trackId, 'trackId')
+    if (!Number.isSafeInteger(args.priceCents) || args.priceCents < CREATOR_TRACK_LIMITS.minPaidPriceCents || args.priceCents > CREATOR_TRACK_LIMITS.maxPaidPriceCents) {
+      throw new LearnInputValidationError(`priceCents must be an integer in ${CREATOR_TRACK_LIMITS.minPaidPriceCents}..${CREATOR_TRACK_LIMITS.maxPaidPriceCents}`)
+    }
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    const [ownedDrafts, latestRevs] = await Promise.all([
+      ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId)).take(1),
+      ctx.db.query('learnM5CreatorTrackRevisions').withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId)).order('desc').take(1),
+    ])
+    const ownsTrack = ownedDrafts.length > 0 || (latestRevs[0] !== undefined && latestRevs[0].authorUserId === userId)
+    if (!ownsTrack) {
+      return { ok: false, enabled: true, reason: 'track_not_owned', detail: 'Only the track creator can configure a paid commerce product.' }
+    }
+    if (latestRevs[0]) {
+      const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [latestRevs[0]])
+      if (evalRes.overflow) {
+        return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Withdrawal authority unavailable.' }
+      }
+      const item = evalRes.evaluatedByTrackId.get(args.trackId)
+      if (!item || item.suppressed || !item.available) {
+        return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+      }
+    }
+
+    const existing = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackProducts').withIndex('by_productId', q => q.eq('productId', args.productId)).take(2),
+      'creator track product',
+    )
+    if (existing && existing.userId !== userId) {
+      throw new LearnAccessError('Creator track product belongs to another creator')
+    }
+    if (existing && existing.trackId !== args.trackId) {
+      throw new LearnInputValidationError('Cannot reassign productId to a different trackId')
+    }
+
+    if (!existing) {
+      const ownerProducts = await ctx.db
+        .query('learnM5CreatorTrackProducts')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxProductsPerOwner + 1)
+      if (ownerProducts.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxProductsPerOwner) {
+        return { ok: false, enabled: true, reason: 'product_cap_exceeded', detail: 'Maximum commerce products per creator exceeded.' }
+      }
+      const productDocId = await ctx.db.insert('learnM5CreatorTrackProducts', {
+        userId,
+        storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        productId: args.productId,
+        trackId: args.trackId,
+        currency: 'USD',
+        priceCents: args.priceCents,
+        status: args.status,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      })
+      return { ok: true, enabled: true, productDocId, productId: args.productId, trackId: args.trackId, currency: 'USD', priceCents: args.priceCents, status: args.status }
+    }
+
+    await ctx.db.patch(existing._id, {
+      priceCents: args.priceCents,
+      status: args.status,
+      updatedAt: nowMs,
+    })
+    return { ok: true, enabled: true, productDocId: existing._id, productId: existing.productId, trackId: existing.trackId, currency: 'USD', priceCents: args.priceCents, status: args.status }
+  },
+})
+
+export const recordCreatorTrackPurchaseEntitlement = mutation({
+  args: {
+    productId: v.string(),
+    idempotencyKey: v.string(),
+    expiresAtMs: v.optional(v.union(v.number(), v.null())),
+  },
+  handler: async (ctx, args): Promise<RecordCreatorTrackPurchaseEntitlementResult> => {
+    if (!isLearnM5PaidCreatorCommerceEnabled()) return creatorTracksCommerceDisabled()
+    if (!isLearnM5OpenTrackSchemaEnabled()) return creatorTracksDisabled()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.productId, 'productId')
+    assertValidIdempotencyKey(args.idempotencyKey, 'idempotencyKey')
+    if (args.expiresAtMs !== undefined && args.expiresAtMs !== null && (!Number.isSafeInteger(args.expiresAtMs) || args.expiresAtMs < 0)) {
+      throw new LearnInputValidationError('expiresAtMs must be a non-negative safe integer or null')
+    }
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    // Deterministic idempotency check (blocks double-grant and cross-user idempotency collision/theft).
+    const existingByKey = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', args.idempotencyKey)).take(2),
+      'purchase entitlement idempotency key',
+    )
+    if (existingByKey) {
+      if (existingByKey.userId !== userId || existingByKey.productId !== args.productId) {
+        throw new LearnAccessError('Entitlement idempotency key belongs to a different buyer or product')
+      }
+      const existingSale = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${existingByKey.entitlementId}`)).take(2),
+        'sale settlement',
+      )
+      return {
+        ok: true,
+        enabled: true,
+        entitlementDocId: existingByKey._id,
+        entitlement: toEntitlementDto(existingByKey),
+        settlementId: existingSale?.settlementId ?? null,
+        idempotentReplay: true,
+      }
+    }
+
+    const product = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackProducts').withIndex('by_productId', q => q.eq('productId', args.productId)).take(2),
+      'creator track product',
+    )
+    if (!product) {
+      return { ok: false, enabled: true, reason: 'product_not_found', detail: 'Creator track product not found.' }
+    }
+    if (product.status !== 'active') {
+      return { ok: false, enabled: true, reason: 'product_inactive', detail: 'Creator track product is not active.' }
+    }
+
+    const latestRevs = await ctx.db
+      .query('learnM5CreatorTrackRevisions')
+      .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', product.trackId))
+      .order('desc')
+      .take(1)
+    const latestRev = latestRevs[0]
+    if (!latestRev || latestRev.pricingModel !== 'paid') {
+      return { ok: false, enabled: true, reason: 'track_not_paid', detail: 'Target published track is not configured for paid creator commerce.' }
+    }
+
+    const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [latestRev])
+    if (evalRes.overflow) {
+      return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Withdrawal authority unavailable.' }
+    }
+    const item = evalRes.evaluatedByTrackId.get(product.trackId)
+    if (!item || item.suppressed || !item.available) {
+      return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+    }
+
+    // Never double-grant an already active entitlement for the same (buyer, trackId).
+    const existingForTrack = await ctx.db
+      .query('learnM5CreatorTrackEntitlements')
+      .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', product.trackId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
+    if (existingForTrack.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
+      return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
+    }
+    const activeExisting = existingForTrack.find(e => e.status === 'active' && e.refundedAtMs === null && (e.expiresAtMs === null || e.expiresAtMs > nowMs))
+    if (activeExisting) {
+      const existingSale = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${activeExisting.entitlementId}`)).take(2),
+        'sale settlement',
+      )
+      return {
+        ok: true,
+        enabled: true,
+        entitlementDocId: activeExisting._id,
+        entitlement: toEntitlementDto(activeExisting),
+        settlementId: existingSale?.settlementId ?? null,
+        idempotentReplay: true,
+      }
+    }
+
+    const ownerEntitlements = await ctx.db
+      .query('learnM5CreatorTrackEntitlements')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner + 1)
+    if (ownerEntitlements.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
+      return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
+    }
+
+    const entitlementId = `ent-${sha256CreatorTrackHex(`${userId}:${product.productId}:${args.idempotencyKey}`).slice(0, 20)}`
+    const entitlementDocId = await ctx.db.insert('learnM5CreatorTrackEntitlements', {
+      userId,
+      creatorUserId: product.userId,
+      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      entitlementId,
+      productId: product.productId,
+      trackId: product.trackId,
+      idempotencyKey: args.idempotencyKey,
+      serverConfirmed: true,
+      status: 'active',
+      priceCents: product.priceCents,
+      currency: product.currency,
+      confirmedAtMs: nowMs,
+      refundedAtMs: null,
+      expiresAtMs: args.expiresAtMs ?? null,
+      revision: 1,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    const split = computeCreatorSettlementSplit(product.priceCents)
+    const settlementId = `stl-${sha256CreatorTrackHex(`sale:${entitlementId}`).slice(0, 20)}`
+    await ctx.db.insert('learnM5CreatorTrackSettlements', {
+      userId: product.userId,
+      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+      settlementId,
+      entitlementId,
+      productId: product.productId,
+      trackId: product.trackId,
+      idempotencyKey: `sale:${entitlementId}`,
+      entryKind: 'sale_credit',
+      grossCents: split.grossCents,
+      platformFeeCents: split.platformFeeCents,
+      creatorNetCents: split.creatorNetCents,
+      currency: product.currency,
+      status: 'settled',
+      recordedAtMs: nowMs,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    })
+
+    // Ensure creator's user row also has hasM5CreatorTrackRecords stamped for dataExport/accountDeletion parity.
+    const creatorRow = singleOrThrow(
+      await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', product.userId)).take(2),
+      'creator user',
+    )
+    if (creatorRow && creatorRow.hasM5CreatorTrackRecords !== true) {
+      await ctx.db.patch(creatorRow._id, { hasM5CreatorTrackRecords: true })
+    }
+
+    const inserted = await ctx.db.get(entitlementDocId)
+    if (!inserted) throw new LearnAccessError('Recorded entitlement could not be loaded')
+    return {
+      ok: true,
+      enabled: true,
+      entitlementDocId,
+      entitlement: toEntitlementDto(inserted),
+      settlementId,
+      idempotentReplay: false,
+    }
+  },
+})
+
+export const transitionCreatorTrackEntitlement = mutation({
+  args: {
+    entitlementId: v.string(),
+    nextStatus: creatorTrackEntitlementStatusValidator,
+    idempotencyKey: v.string(),
+  },
+  handler: async (ctx, args): Promise<TransitionCreatorTrackEntitlementResult> => {
+    if (!isLearnM5PaidCreatorCommerceEnabled()) return creatorTracksCommerceDisabled()
+    if (!isLearnM5OpenTrackSchemaEnabled()) return creatorTracksDisabled()
+    const userId = await requireLearnV2MutationAccess(ctx)
+    assertValidStableId(args.entitlementId, 'entitlementId')
+    assertValidIdempotencyKey(args.idempotencyKey, 'idempotencyKey')
+    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const nowMs = Date.now()
+
+    const entitlement = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_entitlementId', q => q.eq('entitlementId', args.entitlementId)).take(2),
+      'purchase entitlement',
+    )
+    if (!entitlement) {
+      return { ok: false, enabled: true, reason: 'entitlement_not_found', detail: 'Purchase entitlement not found.' }
+    }
+    const isBuyer = entitlement.userId === userId
+    const isCreator = entitlement.creatorUserId === userId
+    if (!isBuyer && !isCreator) {
+      throw new LearnAccessError('Entitlement access denied')
+    }
+    // Buyers cannot unilaterally mark their own pending entitlement active; only refund/cancel/dispute own purchase.
+    if (isBuyer && !isCreator && args.nextStatus === 'active') {
+      throw new LearnAccessError('Buyers cannot self-activate paid entitlements')
+    }
+
+    // Idempotent exact replay if already in target status.
+    if (entitlement.status === args.nextStatus) {
+      const existingSettlement = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `transition:${entitlement.entitlementId}:${args.nextStatus}`)).take(2),
+        'entitlement transition settlement',
+      )
+      return {
+        ok: true,
+        enabled: true,
+        entitlement: toEntitlementDto(entitlement),
+        settlementId: existingSettlement?.settlementId ?? null,
+        idempotentReplay: true,
+      }
+    }
+
+    if (!isEntitlementTransitionAllowed(entitlement.status, args.nextStatus)) {
+      return {
+        ok: false,
+        enabled: true,
+        reason: 'invalid_state_transition',
+        detail: `Transition "${entitlement.status}" -> "${args.nextStatus}" is prohibited.`,
+      }
+    }
+
+    const isRefundOrRevoke = args.nextStatus === 'refunded' || args.nextStatus === 'revoked'
+    const refundedAtMs = isRefundOrRevoke ? (entitlement.refundedAtMs ?? nowMs) : entitlement.refundedAtMs
+
+    await ctx.db.patch(entitlement._id, {
+      status: args.nextStatus,
+      refundedAtMs,
+      revision: entitlement.revision + 1,
+      updatedAt: nowMs,
+    })
+
+    // Immediately revoke paid track enrollment on refund/revocation/cancellation so post-refund access is blocked.
+    if (args.nextStatus === 'refunded' || args.nextStatus === 'revoked' || args.nextStatus === 'cancelled') {
+      const buyerEnrollment = singleOrThrow(
+        await ctx.db
+          .query('learnM5CreatorTrackEnrollments')
+          .withIndex('by_userId_and_trackId', q => q.eq('userId', entitlement.userId).eq('trackId', entitlement.trackId))
+          .take(2),
+        'buyer track enrollment',
+      )
+      if (buyerEnrollment && buyerEnrollment.pricingModel === 'paid' && buyerEnrollment.status === 'active') {
+        await ctx.db.patch(buyerEnrollment._id, { status: 'unenrolled', updatedAt: nowMs })
+      }
+    }
+
+    let settlementId: string | null = null
+    if (isRefundOrRevoke) {
+      const settlementKey = `transition:${entitlement.entitlementId}:${args.nextStatus}`
+      const existingSettlement = singleOrThrow(
+        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', settlementKey)).take(2),
+        'reversal settlement',
+      )
+      if (existingSettlement) {
+        settlementId = existingSettlement.settlementId
+      }
+      else {
+        const existingEntries = await ctx.db
+          .query('learnM5CreatorTrackSettlements')
+          .withIndex('by_entitlementId', q => q.eq('entitlementId', entitlement.entitlementId))
+          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement + 1)
+        if (existingEntries.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement) {
+          return { ok: false, enabled: true, reason: 'settlement_cap_exceeded', detail: 'Maximum settlement ledger entries per entitlement exceeded.' }
+        }
+        const split = computeCreatorSettlementSplit(entitlement.priceCents)
+        settlementId = `stl-${sha256CreatorTrackHex(settlementKey).slice(0, 20)}`
+        await ctx.db.insert('learnM5CreatorTrackSettlements', {
+          userId: entitlement.creatorUserId,
+          storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          settlementId,
+          entitlementId: entitlement.entitlementId,
+          productId: entitlement.productId,
+          trackId: entitlement.trackId,
+          idempotencyKey: settlementKey,
+          entryKind: args.nextStatus === 'refunded' ? 'refund_debit' : 'revocation_debit',
+          grossCents: -split.grossCents,
+          platformFeeCents: -split.platformFeeCents,
+          creatorNetCents: -split.creatorNetCents,
+          currency: entitlement.currency,
+          status: 'reversed',
+          recordedAtMs: nowMs,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        })
+      }
+    }
+
+    const updated = await ctx.db.get(entitlement._id)
+    if (!updated) throw new LearnAccessError('Updated entitlement could not be loaded')
+    return {
+      ok: true,
+      enabled: true,
+      entitlement: toEntitlementDto(updated),
+      settlementId,
+      idempotentReplay: false,
+    }
+  },
+})

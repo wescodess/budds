@@ -22,6 +22,7 @@ import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
 import { LEARN_M4_MULTIMODAL_POLICY_VERSION } from '../../shared/learn-m4-multimodal-capabilities'
 import { LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION } from '../../shared/learn-m4-phase-f-planner'
 import { LEARN_M5_CAPSTONE_CONTRACT_VERSION } from '../../shared/learn-m5-capstones'
+import { LEARN_M5_CREATOR_TRACK_POLICY_VERSION } from '../../shared/learn-m5-creator-tracks'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -255,6 +256,26 @@ const m5CompetenceLinksDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m5CreatorTracksDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+    reason: 'm5_creator_tracks_disabled',
+  },
+}
+
+const m5CreatorTracksCommerceDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+    reason: 'm5_paid_creator_commerce_disabled',
+  },
+}
+
 const m5CompetenceVerifyHttp404Outcome: Sample['outcome'] = {
   status: 404,
   headers: {
@@ -477,6 +498,18 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM5Capstones:recordBridgeLocalReceipt': m5BridgeLocalDisabledOutcome,
   'learnM5Capstones:revokeCompetenceLink': m5CompetenceLinksDisabledOutcome,
   'learnM5Capstones:verifyCompetenceLink': m4MultimodalQueryDisabledOutcome,
+  'learnM5CreatorTracks:configureCreatorTrackProduct': m5CreatorTracksCommerceDisabledOutcome,
+  'learnM5CreatorTracks:enrollInPublishedTrack': m5CreatorTracksDisabledOutcome,
+  'learnM5CreatorTracks:forkPublishedCreatorTrack': m5CreatorTracksDisabledOutcome,
+  'learnM5CreatorTracks:getCreatorTrackStudioState': m4MultimodalQueryDisabledOutcome,
+  'learnM5CreatorTracks:getOwnerTrackAssessmentPackage': m4MultimodalQueryDisabledOutcome,
+  'learnM5CreatorTracks:getPublishedCreatorTrack': m4MultimodalQueryDisabledOutcome,
+  'learnM5CreatorTracks:listPublishedCreatorTracks': m4MultimodalQueryDisabledOutcome,
+  'learnM5CreatorTracks:publishCreatorTrackDraft': m5CreatorTracksDisabledOutcome,
+  'learnM5CreatorTracks:recordCreatorTrackPurchaseEntitlement': m5CreatorTracksCommerceDisabledOutcome,
+  'learnM5CreatorTracks:saveCreatorTrackDraft': m5CreatorTracksDisabledOutcome,
+  'learnM5CreatorTracks:transitionCreatorTrackEntitlement': m5CreatorTracksCommerceDisabledOutcome,
+  'learnM5CreatorTracks:upsertPrivateTrackAssessmentPackage': m5CreatorTracksDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',
