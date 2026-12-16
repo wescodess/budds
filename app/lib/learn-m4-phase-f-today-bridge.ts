@@ -354,6 +354,7 @@ export function createLearnM4PhaseFTodayBridge(
   const recordedExposureKeys = new Set<string>()
   const scopedDecisionKeyByScope = new Map<string, string>()
   const verifiedPinnedDecisionKeyByScope = new Map<string, string>()
+  const scopedFreezeVersion = ref(0)
 
   // Strictly require `result.status === 'ready'`, exact `candidate.studySessionId === result.sessionId`,
   // and matching available `learningVoidId`. If a retained session A differs from live result B,
@@ -440,6 +441,7 @@ export function createLearnM4PhaseFTodayBridge(
     recordedExposureKeys.clear()
     scopedDecisionKeyByScope.clear()
     verifiedPinnedDecisionKeyByScope.clear()
+    scopedFreezeVersion.value = 0
   }
 
   // ---- 1. Lazy gated Phase F Planner construction (ZERO planner code when flag is false) ----
@@ -490,11 +492,24 @@ export function createLearnM4PhaseFTodayBridge(
     return scoped.find(decision => decision.originalActivityPinId === activityPinId) ?? null
   }
 
+  function resolveScopedDecisionKey(
+    sessionId: string | null,
+    voidId: string | null,
+    opportunityId: string | null,
+  ): string | null {
+    if (!sessionId || !voidId) return null
+    const freezeScopePin = opportunityId ?? 'session'
+    return scopedDecisionKeyByScope.get(`${sessionId}:${voidId}:${freezeScopePin}`) ?? null
+  }
+
   function findActiveDecision(
     planner: PhaseFPlannerController,
     objectiveId: string | null,
     activityPinId: string | null,
-    options?: { readonly allowSubmittedExactPin?: boolean },
+    options?: {
+      readonly allowSubmittedExactPin?: boolean
+      readonly scopedDecisionKey?: string | null
+    },
   ) {
     const available = planner.decisions.value.filter(
       decision => decision.availability === 'available' && !decision.supersededByDecisionKey,
@@ -510,8 +525,13 @@ export function createLearnM4PhaseFTodayBridge(
       )
       if (exactPin) return exactPin
     }
+    const confirmedDecisionKey = options?.scopedDecisionKey ?? null
+    if (!confirmedDecisionKey) return null
     return scoped.find(
-      decision => decision.originalActivityPinId === null && decision.workState === 'unstarted',
+      decision =>
+        decision.decisionKey === confirmedDecisionKey
+        && decision.originalActivityPinId === null
+        && decision.workState === 'unstarted',
     ) ?? null
   }
 
@@ -658,7 +678,14 @@ export function createLearnM4PhaseFTodayBridge(
       planner,
       currentObjectiveId.value,
       originScope.opportunityId,
-      { allowSubmittedExactPin: false },
+      {
+        allowSubmittedExactPin: false,
+        scopedDecisionKey: resolveScopedDecisionKey(
+          originScope.sessionId,
+          originScope.voidId,
+          originScope.opportunityId,
+        ),
+      },
     )
     if (
       activeDecision
@@ -723,7 +750,14 @@ export function createLearnM4PhaseFTodayBridge(
       planner,
       currentObjectiveId.value,
       originScope.opportunityId,
-      { allowSubmittedExactPin: false },
+      {
+        allowSubmittedExactPin: false,
+        scopedDecisionKey: resolveScopedDecisionKey(
+          originScope.sessionId,
+          originScope.voidId,
+          originScope.opportunityId,
+        ),
+      },
     )
     if (activeDecision && planner.canRunNextMoveActions.value) {
       const submitKey = `${originScope.sessionId}:${originScope.voidId}:${activeDecision.decisionKey}:${submissionId}`
@@ -820,6 +854,7 @@ export function createLearnM4PhaseFTodayBridge(
         () => authoritativeOpportunityId.value,
         () => admittedWork.value,
         () => submittedWork.value,
+        () => scopedFreezeVersion.value,
       ],
       ([canNextMove, canSeq, _decisions, _assignments, _bootstrapCandidates, objectiveId, sessionId, voidId, currentOppId, admitted, submitted]) => {
         if (disposed || !isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return
@@ -865,6 +900,7 @@ export function createLearnM4PhaseFTodayBridge(
 
         const activeDecision = findActiveDecision(planner, objectiveId, currentOppId, {
           allowSubmittedExactPin: true,
+          scopedDecisionKey: resolveScopedDecisionKey(sessionId, voidId, currentOppId),
         })
         if (
           canNextMove
@@ -893,8 +929,9 @@ export function createLearnM4PhaseFTodayBridge(
                 : {}),
             }).then((res) => {
               if (disposed || scopeGeneration !== capturedGeneration) return
-              if (res && res.ok === true && 'decisionKey' in res && typeof res.decisionKey === 'string' && currentOppId) {
-                scopedDecisionKeyByScope.set(`${sessionId}:${voidId}:${currentOppId}`, res.decisionKey)
+              if (res && res.ok === true && 'decisionKey' in res && typeof res.decisionKey === 'string') {
+                scopedDecisionKeyByScope.set(`${sessionId}:${voidId}:${freezeScopePin}`, res.decisionKey)
+                scopedFreezeVersion.value += 1
                 return
               }
               if (res && 'reason' in res && res.reason === 'stale_epoch_discarded') {
