@@ -20,6 +20,7 @@ import {
 } from '../../shared/learn-m3-capabilities'
 import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
 import { LEARN_M4_MULTIMODAL_POLICY_VERSION } from '../../shared/learn-m4-multimodal-capabilities'
+import { LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION } from '../../shared/learn-m4-phase-f-planner'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -200,6 +201,26 @@ const m4MultimodalMutationDisabledOutcome: Sample['outcome'] = {
 const m4MultimodalQueryDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: null,
+}
+
+const m4PhaseFNextMoveDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+    reason: 'phase_f_next_move_planner_disabled',
+  },
+}
+
+const m4PhaseFSequencingDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+    reason: 'phase_f_milestone_sequencing_disabled',
+  },
 }
 
 const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
@@ -396,6 +417,11 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM4MultimodalStudio:recordOralTeachBackFeedback': m4MultimodalMutationDisabledOutcome,
   'learnM4MultimodalStudio:upsertConceptLabCacheEntry': m4MultimodalMutationDisabledOutcome,
   'learnM4MultimodalStudio:upsertMultimodalArtifact': m4MultimodalMutationDisabledOutcome,
+  'learnM4PhaseFPlanner:assignMilestoneSequencing': m4PhaseFSequencingDisabledOutcome,
+  'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision': m4PhaseFNextMoveDisabledOutcome,
+  'learnM4PhaseFPlanner:freezeNextMoveDecision': m4PhaseFNextMoveDisabledOutcome,
+  'learnM4PhaseFPlanner:getPhaseFPlannerState': m4MultimodalQueryDisabledOutcome,
+  'learnM4PhaseFPlanner:recordDeliveredExposure': m4PhaseFSequencingDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

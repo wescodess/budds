@@ -134,6 +134,7 @@ export default defineSchema({
     hasM3HarnessRecords: v.optional(v.boolean()),
     hasM3BillingRecords: v.optional(v.boolean()),
     hasLearnM4MultimodalRecords: v.optional(v.boolean()),
+    hasLearnM4PhaseFRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3656,4 +3657,47 @@ export default defineSchema({
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
     .index('by_userId_and_learningVoidId_and_cacheKey', ['userId', 'learningVoidId', 'cacheKey']),
+
+  // Milestone M4-07B Phase F Next-Move Planner (ADR-0015) & Milestone-Bound Sequencing Experiment (ADR-0016) (strictly additive).
+  learnM4PhaseFNextMoveDecisions: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'),
+    decisionKey: v.string(), policyVersion: v.string(), teachingExecutionRef: teachingExecutionRefField, snapshotDigest: v.string(),
+    snapshotJson: v.string(), decisionJson: v.string(),
+    plannedMove: v.union(v.literal('guided_explanation'), v.literal('worked_example'), v.literal('interactive_microlab'), v.literal('independent_practice'), v.literal('spaced_retrieval_check'), v.literal('remediation_targeted'), v.literal('held_out_transfer_check')),
+    reasonCode: v.string(), workState: v.union(v.literal('unstarted'), v.literal('admitted'), v.literal('submitted')),
+    originalActivityPinId: v.optional(v.string()), originalSubmissionPinId: v.optional(v.string()), replacesDecisionKey: v.optional(v.string()),
+    rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    idempotencyKey: v.string(), awardsMastery: v.literal(false), revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_learningVoidId_and_decisionKey', ['userId', 'learningVoidId', 'decisionKey'])
+    .index('by_userId_and_learningVoidId_and_idempotencyKey', ['userId', 'learningVoidId', 'idempotencyKey']),
+
+  learnM4PhaseFMilestoneAssignments: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), milestoneId: v.id('learnMilestones'),
+    milestoneRevisionId: v.string(), analysisVersion: v.string(), assignmentKey: v.string(), arm: v.union(v.literal('fixed'), v.literal('adaptive')),
+    measurementObjectiveId: v.id('learnObjectives'), rootAssignmentKey: v.string(), parentMilestoneRevisionId: v.optional(v.string()),
+    assignmentJson: v.string(), rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    awardsMastery: v.literal(false), revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_milestoneRevisionId_and_analysisVersion', ['userId', 'milestoneRevisionId', 'analysisVersion'])
+    .index('by_userId_and_learningVoidId_and_assignmentKey', ['userId', 'learningVoidId', 'assignmentKey']),
+
+  learnM4PhaseFDeliveredExposures: defineTable({
+    userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    milestoneRevisionId: v.string(), assignmentKey: v.string(), decisionKey: v.optional(v.string()), exposureKey: v.string(),
+    exposureStatus: v.union(v.literal('delivered'), v.literal('partial'), v.literal('not_delivered'), v.literal('withdrawn_suppressed')),
+    exposureJson: v.string(), rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
+    sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
+    awardsMastery: v.literal(false), revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
+    .index('by_userId_and_learningVoidId_and_exposureKey', ['userId', 'learningVoidId', 'exposureKey'])
+    .index('by_userId_and_assignmentKey', ['userId', 'assignmentKey']),
 })
