@@ -146,7 +146,7 @@ export default definePilotRoute(async (event) => {
   if (!rate.allowed) {
     if (typeof setResponseHeader === 'function') setResponseHeader(event, 'Retry-After', rate.retryAfterSeconds)
     setResponseStatus(event, 429)
-    return { error: 'rate_limited', verified: false, status: 'unavailable' as const, verifiedAt: nowMs }
+    return buildGenericUnavailableProjection(nowMs)
   }
 
   const credentialRef = extractStrictCredentialRef(event)

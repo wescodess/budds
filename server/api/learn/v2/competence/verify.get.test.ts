@@ -1,13 +1,37 @@
 // @vitest-environment node
 import type { H3Event } from 'h3'
+import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { api, internal } from '../../../../../convex/_generated/api'
+import schema from '../../../../../convex/schema'
+import { seedMeasurementStorage } from '../../../../../tests/fixtures/learn-v2-measurement-storage'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+  LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+} from '../../../../../shared/learn-phase-e-capabilities'
 import {
   COMPETENCE_LINK_ISSUER,
   COMPETENCE_LINK_SCHEMA_VERSION,
+  COMPETENCE_LINK_VERIFY_PATH,
   LEARN_M5_CAPSTONE_CONTRACT_VERSION,
   PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS,
+  buildCompetenceVerificationUrl,
   type PublicCompetenceVerificationProjection,
 } from '../../../../../shared/learn-m5-capstones'
+
+const phaseGFlags = vi.hoisted(() => ({ enabled: false }))
+
+vi.mock('../../../../../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() { return phaseGFlags.enabled },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return Object.freeze({ ...actual.LEARN_PHASE_G_CAPABILITIES, sharedPublicSourceCache: phaseGFlags.enabled })
+    },
+  }
+})
 
 const m5Flags = vi.hoisted(() => ({
   appliedCapstones: false,
@@ -234,8 +258,280 @@ describe('GET /api/learn/v2/competence/verify', () => {
     expect(limitedCtx.getHeaders()['cache-control']).toBe('no-store')
     expect(Number(limitedCtx.getHeaders()['retry-after'])).toBeGreaterThanOrEqual(1)
     expect(JSON.stringify(limitedBody)).not.toContain(VALID_REF)
-    expect(limitedBody).toMatchObject({ error: 'rate_limited', verified: false, status: 'unavailable' })
+    expect(Object.keys(limitedBody).every(key => (PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS as readonly string[]).includes(key))).toBe(true)
+    expect('error' in limitedBody).toBe(false)
+    expect(limitedBody).toEqual({
+      schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+      issuer: COMPETENCE_LINK_ISSUER,
+      credentialRef: null,
+      status: 'unavailable',
+      verified: false,
+      reason: 'withdrawal_authority_unavailable',
+      reissuanceRequired: false,
+      verifiedAt: BASE_NOW_MS,
+    })
   })
+
+  test('E2E: exact opaqueUrl issued by api.learnM5Capstones.issueCompetenceLink resolves and verifies 200 OK through GET /api/learn/v2/competence/verify (Fix #5)', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.verifiableCompetenceLinks = true
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    vi.stubEnv('NUXT_PUBLIC_CONVEX_URL', 'https://ci-parity.convex.cloud')
+    vi.stubEnv('LEARN_M5_COMPETENCE_SIGNING_MASTER_KEY', 'm5-e2e-verify-master-key-0123456789abcdef')
+
+    const rawModules = import.meta.glob(['../../../../../convex/**/*.ts', '!../../../../../convex/**/*.test.ts'])
+    const modules = Object.fromEntries(
+      Object.entries(rawModules).map(([path, loader]) => [path.replace('../../../../../convex/', './'), loader]),
+    )
+    const t = convexTest(schema, modules)
+    const userId = 'https://auth.budds.test|e2e-verify-owner'
+    const owner = t.withIdentity({ tokenIdentifier: userId, name: 'E2E Owner', email: 'e2e@example.com' })
+    const SOURCE_URL = 'https://raft.github.io/raft.pdf'
+
+    phaseGFlags.enabled = true
+    try {
+      await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: SOURCE_URL,
+        publicLocator: SOURCE_URL,
+        title: 'Consensus Protocol Paper',
+        attribution: 'Open Systems Archive',
+        license: 'CC-BY-4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        rightsProvenance: 'html_license',
+        contentHash: 'e'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Replicated state machines preserve log matching across partitions.',
+        expectedRightsRevision: 0,
+      })
+    }
+    finally {
+      phaseGFlags.enabled = false
+    }
+
+    await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, {
+      keyId: 'budds-e2e-ed25519-v1',
+      nowMs: BASE_NOW_MS,
+    })
+
+    const seeded = await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: userId,
+        name: 'E2E Owner',
+        email: 'e2e@example.com',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_NOW_MS },
+      })
+      const m = await seedMeasurementStorage(ctx, userId)
+      const { learningVoidId, blueprintRevisionId, objectiveId } = m.scope
+      await ctx.db.patch(learningVoidId, {
+        title: 'Distributed Storage Systems',
+        activeBlueprintRevisionId: blueprintRevisionId,
+      })
+      const milestoneId = await ctx.db.insert('learnMilestones', {
+        userId,
+        blueprintRevisionId,
+        stableKey: 'ms-e2e-consensus',
+        order: 0,
+        title: 'Milestone 3 Consensus and Crash Recovery',
+      })
+      await ctx.db.patch(objectiveId, {
+        milestoneId,
+        stableKey: 'obj-e2e-raft',
+        title: 'Raft Consensus and WAL Durability',
+        capability: 'Applied Distributed Storage Raft Consensus and WAL Durability',
+      })
+      await ctx.db.insert('learnM5CompetenceApprovedLabels', {
+        labelKey: 'ms-e2e-consensus::obj-e2e-raft',
+        milestoneStableKey: 'ms-e2e-consensus',
+        objectiveStableKey: 'obj-e2e-raft',
+        capabilityLabel: 'Applied Distributed Storage Raft Consensus and WAL Durability',
+        milestoneTitle: 'Milestone 3 Consensus and Crash Recovery',
+        catalogSource: 'server_approved_catalog',
+        status: 'approved',
+        approvedAtMs: BASE_NOW_MS - 100_000,
+        createdAt: BASE_NOW_MS - 100_000,
+        updatedAt: BASE_NOW_MS - 100_000,
+      })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId,
+        learningVoidId,
+        origin: 'open_database',
+        externalKey: 'ext-e2e-raft',
+        canonicalUrl: SOURCE_URL,
+        publicLocator: SOURCE_URL,
+        title: 'Raft Consensus Paper',
+      })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId,
+        learningVoidId,
+        sourceIdentityId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        conflictStatus: 'clear',
+        rightsStatus: 'permitted',
+        contentHash: 'e'.repeat(64),
+        publicLocator: SOURCE_URL,
+        privateLocator: SOURCE_URL,
+        createdAt: BASE_NOW_MS - 60_000,
+        updatedAt: BASE_NOW_MS - 60_000,
+      })
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId,
+        scopeKey: `scope:${objectiveId}`,
+        learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung: 'retained',
+        liveReadiness: true,
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 1,
+        recordRevision: 1,
+        lastDecisionSequence: 1,
+        independentBasis: [],
+        retainedBasis: [],
+        createdAt: BASE_NOW_MS - 60_000,
+        updatedAt: BASE_NOW_MS - 10_000,
+      })
+      const templateOpp = (await ctx.db.get(m.rows.learnAssessmentOpportunities))!
+      const { _id: _oId, _creationTime: _oCt, submissionId: _s, deliveryGrantId: _g, authoritativeAttemptId: _a, ...oppRest } = templateOpp
+      const defenseOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...oppRest,
+        phase: 'ready',
+        createdAt: BASE_NOW_MS - 1_000,
+      })
+      return { learningVoidId, blueprintRevisionId, milestoneId, objectiveId, sourceSnapshotId, defenseOpportunityId, baseRows: m.rows }
+    })
+
+    const attach = await owner.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      milestoneId: seeded.milestoneId,
+      objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-e2e-raft',
+      kind: 'github_repo',
+      title: 'Fault-Tolerant Raft WAL Engine',
+      summary: 'Implements leader append pipeline and deterministic log recovery.',
+      artifactUrl: 'https://github.com/learner-lab/raft-wal-engine',
+      revisionPinKind: 'git_commit_sha',
+      artifactRevision: '9f4c2a8e1b0d7c3f4a19e2d8b6c5a4f3e2d1c0b9',
+      deliverableSha256: '7d3a91c4e802f6b19a03d7e4c5128a6b0f9e4d3c2b1a0987654321fedcbab51f',
+      sourceCanonicalUrls: [SOURCE_URL],
+    })
+    expect(attach.ok).toBe(true)
+    if (!attach.ok) throw new Error('expected attach ok')
+    const artifactId = attach.capstoneArtifactId
+
+    const handoff = await owner.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: artifactId,
+      defenseOpportunityId: seeded.defenseOpportunityId,
+    })
+    expect(handoff.ok).toBe(true)
+
+    const defense = await t.run(async (ctx) => {
+      const templateResp = (await ctx.db.get(seeded.baseRows.learnResponses))!
+      const { _id: _rId, _creationTime: _rCt, ...respRest } = templateResp
+      if (!('assessmentOpportunityId' in respRest)) throw new Error('expected v2 assessment response')
+      const acceptedAt = BASE_NOW_MS + 2_000
+      const defenseSubmissionId = await ctx.db.insert('learnResponses', {
+        ...respRest,
+        assessmentOpportunityId: seeded.defenseOpportunityId,
+        acceptedAt,
+        evidenceStatus: 'available',
+        currentEligibility: 'eligible',
+        assistanceSnapshot: { ...respRest.assistanceSnapshot, state: 'unassisted' },
+        validitySnapshot: { ...respRest.validitySnapshot, status: 'valid', masteryEligible: true },
+      })
+      const defenseAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+        kind: 'independent_application',
+        attemptedAt: acceptedAt + 100,
+        idempotencyKey: 'e2e-def-attempt-1',
+        serverScorePercent: 92,
+        allEssentialCriteriaMet: true,
+        submissionId: defenseSubmissionId,
+        assessmentOpportunityId: seeded.defenseOpportunityId,
+        sourceSnapshotIdsJson: JSON.stringify([seeded.sourceSnapshotId]),
+      })
+      const templateExec = (await ctx.db.get(seeded.baseRows.learnScoringExecutions))!
+      const { _id: _eId, _creationTime: _eCt, ...execRest } = templateExec
+      await ctx.db.insert('learnScoringExecutions', {
+        ...execRest,
+        assessmentOpportunityId: seeded.defenseOpportunityId,
+        submissionId: defenseSubmissionId,
+        authoritativeAttemptId: defenseAttemptId,
+        outcome: 'validated',
+        evidenceStatus: 'available',
+        allEssentialCriteriaMet: true,
+        verdict: { criterionResults: [{ key: 'core', awarded: true }], misconceptionTags: [], scorePercent: 92, verdictDigest: 'e2e-verdict-digest', responseDigest: 'e2e-answer-hash' },
+        committedAt: acceptedAt + 200,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId,
+        learningVoidId: seeded.learningVoidId,
+        submissionId: defenseSubmissionId,
+        aggregate: { learningVoidId: seeded.learningVoidId },
+        evidenceStatus: 'available',
+        dependency: { kind: 'snapshot', sourceSnapshotId: seeded.sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: 'e2e-support-digest' },
+        createdAt: acceptedAt,
+      })
+      await ctx.db.patch(seeded.defenseOpportunityId, {
+        phase: 'scored_pass',
+        submissionId: defenseSubmissionId,
+        authoritativeAttemptId: defenseAttemptId,
+      })
+      return { defenseSubmissionId, defenseAttemptId }
+    })
+
+    vi.setSystemTime(BASE_NOW_MS + 10_000)
+    const award = await owner.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: artifactId,
+      defenseSubmissionId: defense.defenseSubmissionId,
+      defenseAttemptId: defense.defenseAttemptId,
+    })
+    expect(award).toMatchObject({ ok: true, awarded: true })
+
+    const issued = await owner.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: artifactId,
+      learnerConsentGranted: true,
+    })
+    expect(issued.ok).toBe(true)
+    if (!issued.ok) throw new Error('expected issue ok')
+    expect(issued.opaqueUrl).toBe(buildCompetenceVerificationUrl(issued.credentialRef))
+    const parsedUrl = new URL(issued.opaqueUrl)
+    expect(parsedUrl.origin).toBe(COMPETENCE_LINK_ISSUER)
+    expect(parsedUrl.pathname).toBe(COMPETENCE_LINK_VERIFY_PATH)
+    expect(parsedUrl.searchParams.get('ref')).toBe(issued.credentialRef)
+
+    // Route the EXACT issued URL path + query string into GET /api/learn/v2/competence/verify backed by real Convex verifyCompetenceLink
+    convexMock.queryFn.mockImplementation((_ref: unknown, args: { credentialRef: string }) =>
+      t.query(api.learnM5Capstones.verifyCompetenceLink, args),
+    )
+    const ctx = createMockEvent({
+      path: `${parsedUrl.pathname}${parsedUrl.search}`,
+      headers: { 'cf-connecting-ip': '203.0.113.99' },
+    })
+    const handler = (await import('./verify.get')).default
+    const body = await handler(ctx.event) as Record<string, unknown>
+
+    expect(ctx.getStatus()).toBe(200)
+    expect(ctx.getHeaders()['cache-control']).toBe('no-store')
+    expect(convexMock.setAuthCalls).toBe(0)
+    expect(Object.keys(body).every(key => (PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS as readonly string[]).includes(key))).toBe(true)
+    expect(body).toMatchObject({
+      verified: true,
+      status: 'verified',
+      credentialRef: issued.credentialRef,
+      capabilityLabel: 'Applied Distributed Storage Raft Consensus and WAL Durability',
+      milestoneTitle: 'Milestone 3 Consensus and Crash Recovery',
+    })
+  }, 20_000)
 
   test('fails closed with 503 and no-store when Convex URL is unconfigured', async () => {
     m5Flags.appliedCapstones = true

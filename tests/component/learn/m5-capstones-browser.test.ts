@@ -15,9 +15,9 @@ import {
   signCompetenceCertificate,
   verifyCompetenceCertificate,
   type CapstoneDeliverableAttachment,
+  type CapstoneLearnerDefenseSummary,
   type CapstoneLifecycleState,
   type CapstoneLocalLabSummary,
-  type CapstoneSealedDefenseVerdict,
   type CapstoneWithdrawalAuthority,
   type PublicCompetenceVerificationProjection,
 } from '../../../shared/learn-m5-capstones'
@@ -41,6 +41,7 @@ interface MountCapstoneOptions {
   sealedDefense?: unknown
   publicVerification?: unknown
   withdrawalAuthority?: CapstoneWithdrawalAuthority | null
+  backingSourceUrls?: readonly string[] | null
   revocationState?: 'active' | 'revoked' | null
   nowMs?: number
   initialStation?: 'apply' | 'defense' | 'verify'
@@ -127,6 +128,7 @@ window.__m5CapstonesTest = {
       sealedDefense: options.sealedDefense ?? null,
       publicVerification: options.publicVerification ?? null,
       withdrawalAuthority: options.withdrawalAuthority,
+      backingSourceUrls: options.backingSourceUrls ?? null,
       revocationState: options.revocationState ?? 'active',
       nowMs: options.nowMs,
       initialStation: options.initialStation,
@@ -204,7 +206,6 @@ const COMMIT_SHA = '9f4c2a8e1b0d7c3f4a19e2d8b6c5a4f3e2d1c0b9'
 const DELIVERABLE_SHA256 = '7d3a91c4e802f6b19a03d7e4c5128a6b0f9e4d3c2b1a0987654321fedcbab51f'
 const MANIFEST_SHA256 = '1b84e2c9a701d5f3e8c2b4a6901d3e5f7a9c1b3d5e7f9a1c3b5d7e9f1a3c2d8e'
 const STDOUT_SHA256 = '2c95f3d0b812e6a4f9d3c5b7012e4f6a8b0d2c4e6f8a0b2d4c6e8f0a2b4d3e9f'
-const RUBRIC_SHA256 = '3d06a4e1c923f7b5a0e4d6c8123f5a7b9c1e3d5f7a9b1c3e5d7f9a1b3c5e4f0a'
 const SOURCE_SHA256 = '4e17b5f2da34a8c6b1f5e7d9234a6b8cad2f4e6a8b0c2d4f6e8a0b2c4d6f5a1b'
 const SOURCE_URL_1 = 'https://raft.github.io/raft.pdf'
 const SOURCE_URL_2 = 'https://dataintensive.net/chapters/consensus'
@@ -267,31 +268,18 @@ const SAMPLE_PREREQS = [
   { objectiveId: 'obj-read-leases', rung: 'retained', liveReadiness: true, evidenceAvailability: 'available', label: 'Linearizable read leases under network partition', spanLabel: '31 days · 3 spaced checks', citationIndex: 2 },
 ]
 
-const SAMPLE_DEFENSE: CapstoneSealedDefenseVerdict = {
-  submissionId: 'sub-defense-901',
-  defenseAttemptId: 'att-defense-901',
-  caseId: 'srv_case_raft_01',
-  ownerKey: 'usr_owner_demo',
+const SAMPLE_DEFENSE: CapstoneLearnerDefenseSummary = {
   capstoneId: 'cap-raft-wal',
   objectiveId: 'obj-raft-wal',
   artifactRevisionId: COMMIT_SHA,
   deliverableSha256: DELIVERABLE_SHA256,
-  assessmentRevision: 1,
-  rubricCommitHash: RUBRIC_SHA256,
   sealedAt: BASE_NOW_MS - 1_800_000,
-  independentUnassisted: true,
   passed: true,
   authoritative: true,
   scoringStatus: 'scored',
   assistanceState: 'unassisted',
-  scorePercent: 92,
-  allEssentialCriteriaMet: true,
   provenanceTier: 'T0',
   t0EvidenceChainValid: true,
-  sourceDependencies: [
-    { canonicalUrl: SOURCE_URL_1, sourceSnapshotId: 'snap-raft-01' },
-    { canonicalUrl: SOURCE_URL_2, sourceSnapshotId: 'snap-ddia-09' },
-  ],
   scoredAtMs: BASE_NOW_MS - 900_000,
 }
 
@@ -446,6 +434,7 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
       localBridgeMeta: SAMPLE_BRIDGE_META,
       prerequisites: SAMPLE_PREREQS,
       withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      backingSourceUrls: [SOURCE_URL_1, SOURCE_URL_2],
       nowMs: BASE_NOW_MS,
     }
 
@@ -475,7 +464,7 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
         options: {
           ...baseMount,
           lifecycleState: 'defense_scored',
-          sealedDefense: { ...SAMPLE_DEFENSE, passed: false, scorePercent: 62, allEssentialCriteriaMet: false },
+          sealedDefense: { ...SAMPLE_DEFENSE, passed: false },
           initialStation: 'defense',
         },
       },
@@ -637,6 +626,7 @@ describe('M5-01B-UI Applied Capstones real Chromium + WCAG 2.1 AA + Quiet Capsto
       sealedDefense: SAMPLE_DEFENSE,
       publicVerification: verifiedProjection,
       withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      backingSourceUrls: [SOURCE_URL_1, SOURCE_URL_2],
       nowMs: BASE_NOW_MS,
       linkConsentEnabled: true,
       initialStation: 'verify',

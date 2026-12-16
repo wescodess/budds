@@ -3716,7 +3716,16 @@ export default defineSchema({
     artifactRevision: v.string(), deliverableSha256: v.string(), attachedAtMs: v.number(),
     writeupMeta: v.optional(v.object({ filename: v.string(), wordCountLabel: v.string(), updatedAtLabel: v.string(), excerpt: v.string() })),
     approvedTestManifestDigest: v.optional(v.string()), assessmentRevision: v.number(),
-    defenseHandoffOpenedAtMs: v.optional(v.number()), defenseSubmissionId: v.optional(v.id('learnResponses')),
+    defenseHandoffOpenedAtMs: v.optional(v.number()),
+    defenseOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
+    defenseHandoffBinding: v.optional(v.object({
+      capstoneId: v.string(),
+      artifactRevision: v.string(),
+      deliverableSha256: v.string(),
+      assessmentRevision: v.number(),
+      openedAtMs: v.number(),
+    })),
+    defenseSubmissionId: v.optional(v.id('learnResponses')),
     defenseAttemptId: v.optional(v.id('masteryAttempts')), defenseCaseId: v.optional(v.id('learnAssessmentCases')),
     capstoneAwardId: v.optional(v.id('learnM5CapstoneAwards')),
     rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
@@ -3726,7 +3735,8 @@ export default defineSchema({
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
     .index('by_userId_and_learningVoidId_and_capstoneId', ['userId', 'learningVoidId', 'capstoneId'])
-    .index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']),
+    .index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId'])
+    .index('by_userId_and_defenseOpportunityId', ['userId', 'defenseOpportunityId']),
 
   learnM5CapstoneLocalReceipts: defineTable({
     userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'),
@@ -3752,6 +3762,7 @@ export default defineSchema({
     storageVersion: v.literal('learn-v2.m5-capstones-storage.v1'), contractVersion: v.literal('learn-v2.m5-capstones.v1'),
     capstoneId: v.string(), ownerKey: v.string(), capabilityLabel: v.string(), milestoneTitle: v.string(),
     artifactRevision: v.string(), deliverableSha256: v.string(),
+    defenseOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     defenseSubmissionId: v.id('learnResponses'), defenseAttemptId: v.id('masteryAttempts'), defenseCaseId: v.id('learnAssessmentCases'),
     defenseSealedAtMs: v.number(), defenseScoredAtMs: v.number(), defenseScorePercent: v.number(), rubricCommitHash: v.string(),
     prerequisiteObjectiveIds: v.array(v.id('learnObjectives')), sourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
@@ -3762,7 +3773,27 @@ export default defineSchema({
   })
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
-    .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId']),
+    .index('by_userId_and_capstoneArtifactId', ['userId', 'capstoneArtifactId'])
+    .index('by_userId_and_defenseSubmissionId', ['userId', 'defenseSubmissionId'])
+    .index('by_userId_and_defenseOpportunityId', ['userId', 'defenseOpportunityId']),
+
+  // Server-controlled immutable approved public competence label catalog
+  // (never writable by learner draft map editing; strictly excluded from learner data exports & pilot scopes).
+  learnM5CompetenceApprovedLabels: defineTable({
+    labelKey: v.string(),
+    milestoneStableKey: v.string(),
+    objectiveStableKey: v.string(),
+    capabilityLabel: v.string(),
+    milestoneTitle: v.string(),
+    catalogSource: v.union(v.literal('starter_track_catalog'), v.literal('server_approved_catalog')),
+    status: v.union(v.literal('approved'), v.literal('revoked')),
+    approvedAtMs: v.number(),
+    revokedAtMs: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_labelKey', ['labelKey'])
+    .index('by_milestoneStableKey_and_objectiveStableKey', ['milestoneStableKey', 'objectiveStableKey']),
 
   // Server-controlled Ed25519 key registry (strictly excluded from learner data exports & pilot scopes).
   learnM5CompetenceSigningKeys: defineTable({

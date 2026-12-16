@@ -17,10 +17,13 @@ import {
   LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
 } from '../shared/learn-phase-e-capabilities'
 import {
+  CAPSTONE_STANDARD_20_FORBIDDEN_KEYS,
   LEARN_M5_CAPSTONE_CONTRACT_VERSION,
   PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS,
+  buildCompetenceVerificationUrl,
   type CapstoneLocalLabSummary,
 } from '../shared/learn-m5-capstones'
+import { FLAGSHIP_STARTER_TRACKS } from '../shared/learn-m3-starter-tracks'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 
@@ -125,6 +128,7 @@ async function seedCapstoneOwner(
       name: identity.name,
       email: identity.email,
       ...(options.learnV2Enabled !== false ? { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } } : {}),
+      ...(options.pilotScoped ? { hasPilotAuthority: true as const } : {}),
     })
     const m = await seedMeasurementStorage(ctx, userId)
     await ctx.db.patch(m.learningVoidId, {
@@ -132,6 +136,16 @@ async function seedCapstoneOwner(
       activeBlueprintRevisionId: m.scope.blueprintRevisionId,
       ...(options.pilotScoped ? { pilotScoped: true as const } : {}),
     })
+    if (options.pilotScoped) {
+      await ctx.db.patch(m.folderId, { pilotSpaceId: m.learningVoidId })
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        userId,
+        folderId: m.folderId,
+        learningVoidId: m.learningVoidId,
+        objectiveId: m.scope.objectiveId,
+        creationKey: `pilot-m5-${userId}`,
+      })
+    }
     const milestoneId = await ctx.db.insert('learnMilestones', {
       userId,
       blueprintRevisionId: m.scope.blueprintRevisionId,
@@ -141,9 +155,22 @@ async function seedCapstoneOwner(
     })
     await ctx.db.patch(m.scope.objectiveId, {
       milestoneId,
+      stableKey: 'obj-raft-wal',
       title: 'Raft Consensus and WAL Durability',
       capability: 'Applied Distributed Storage Raft Consensus and WAL Durability',
       ...(options.pilotScoped ? { pilotScoped: true as const } : {}),
+    })
+    const approvedLabelId = await ctx.db.insert('learnM5CompetenceApprovedLabels', {
+      labelKey: 'ms-consensus::obj-raft-wal',
+      milestoneStableKey: 'ms-consensus',
+      objectiveStableKey: 'obj-raft-wal',
+      capabilityLabel: 'Applied Distributed Storage Raft Consensus and WAL Durability',
+      milestoneTitle: 'Milestone 3 Consensus and Crash Recovery',
+      catalogSource: 'server_approved_catalog',
+      status: 'approved',
+      approvedAtMs: BASE_TIME - 10_000,
+      createdAt: BASE_TIME - 10_000,
+      updatedAt: BASE_TIME - 10_000,
     })
     const prereqObjectiveId = await ctx.db.insert('learnObjectives', {
       userId,
@@ -175,8 +202,10 @@ async function seedCapstoneOwner(
       learningVoidId: m.learningVoidId,
       sourceIdentityId,
       revision: 1,
+      recordRevision: 1,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      conflictStatus: 'clear',
       rightsStatus: 'permitted',
       contentHash: 'a'.repeat(64),
       publicLocator: SOURCE_URL_A,
@@ -190,6 +219,7 @@ async function seedCapstoneOwner(
       blueprintRevisionId: m.scope.blueprintRevisionId,
       milestoneId,
       objectiveId: m.scope.objectiveId,
+      approvedLabelId,
       prereqObjectiveId,
       sourceIdentityId,
       sourceSnapshotId,
@@ -198,10 +228,27 @@ async function seedCapstoneOwner(
   })
 }
 
+async function seedFreshDefenseOpportunity(
+  t: TestConvex<typeof schema>,
+  seeded: Awaited<ReturnType<typeof seedCapstoneOwner>>,
+  _suffix?: string,
+): Promise<Id<'learnAssessmentOpportunities'>> {
+  return await t.run(async (ctx) => {
+    const templateOpp = (await ctx.db.get(seeded.measurementFixture.rows.learnAssessmentOpportunities))!
+    const { _id: _oId, _creationTime: _oCt, submissionId: _s, deliveryGrantId: _g, authoritativeAttemptId: _a, ...rest } = templateOpp
+    return await ctx.db.insert('learnAssessmentOpportunities', {
+      ...rest,
+      phase: 'ready',
+      createdAt: BASE_TIME,
+    })
+  })
+}
+
 async function seedAuthoritativeDefenseAndRetainedLadders(
   t: TestConvex<typeof schema>,
   seeded: Awaited<ReturnType<typeof seedCapstoneOwner>>,
   options: {
+    readonly defenseOpportunityId?: Id<'learnAssessmentOpportunities'>
     readonly scorePercent?: number
     readonly allEssentialCriteriaMet?: boolean
     readonly assistanceState?: 'unassisted' | 'assisted'
@@ -218,8 +265,10 @@ async function seedAuthoritativeDefenseAndRetainedLadders(
     const templateResp = (await ctx.db.get(m.rows.learnResponses))!
     const { _id: _rId, _creationTime: _rCt, ...respRest } = templateResp
     if (!('assessmentOpportunityId' in respRest)) throw new Error('expected v2 assessment response')
+    const assessmentOpportunityId = options.defenseOpportunityId ?? respRest.assessmentOpportunityId
     const defenseSubmissionId = await ctx.db.insert('learnResponses', {
       ...respRest,
+      assessmentOpportunityId,
       acceptedAt,
       evidenceStatus: 'available',
       currentEligibility: 'eligible',
@@ -232,17 +281,18 @@ async function seedAuthoritativeDefenseAndRetainedLadders(
       objectiveId: seeded.objectiveId,
       kind: 'independent_application',
       attemptedAt: acceptedAt + 100,
-      idempotencyKey: `def-attempt-${acceptedAt}`,
+      idempotencyKey: `def-attempt-${acceptedAt}-${Math.random().toString(36).slice(2, 8)}`,
       serverScorePercent: options.scorePercent ?? 92,
       allEssentialCriteriaMet: options.allEssentialCriteriaMet ?? true,
       submissionId: defenseSubmissionId,
-      assessmentOpportunityId: respRest.assessmentOpportunityId,
+      assessmentOpportunityId,
       sourceSnapshotIdsJson: JSON.stringify(options.pinnedSnapshotIdsJson ?? [seeded.sourceSnapshotId]),
     })
     const templateExec = (await ctx.db.get(m.rows.learnScoringExecutions))!
     const { _id: _eId, _creationTime: _eCt, ...execRest } = templateExec
     await ctx.db.insert('learnScoringExecutions', {
       ...execRest,
+      assessmentOpportunityId,
       submissionId: defenseSubmissionId,
       authoritativeAttemptId: defenseAttemptId,
       outcome: 'validated',
@@ -250,6 +300,11 @@ async function seedAuthoritativeDefenseAndRetainedLadders(
       allEssentialCriteriaMet: options.allEssentialCriteriaMet ?? true,
       verdict: { criterionResults: [{ key: 'core', awarded: true }], misconceptionTags: [], scorePercent: options.scorePercent ?? 92, verdictDigest: 'verdict-digest', responseDigest: 'answer-hash' },
       committedAt: acceptedAt + 200,
+    })
+    await ctx.db.patch(assessmentOpportunityId, {
+      phase: (options.scorePercent ?? 92) >= 80 && (options.allEssentialCriteriaMet ?? true) ? 'scored_pass' : 'scored_fail',
+      submissionId: defenseSubmissionId,
+      authoritativeAttemptId: defenseAttemptId,
     })
     const evidenceLinkId = await ctx.db.insert('learnResponseEvidenceLinks', {
       storageVersion: 'learn-v2.measurement-storage.v1',
@@ -396,8 +451,10 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     expect(await t.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
       capstoneArtifactId: fakeArtifactId, localLabSummaryJson: '{}',
     })).toEqual({ ok: false, enabled: false, awardsMastery: false, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, reason: 'm5_bridge_local_verification_disabled' })
-    expect(await t.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: fakeArtifactId }))
-      .toEqual({ ok: false, enabled: false, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, reason: 'm5_applied_capstones_disabled' })
+    expect(await t.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: fakeArtifactId,
+      defenseOpportunityId: seeded.measurementFixture.rows.learnAssessmentOpportunities,
+    })).toEqual({ ok: false, enabled: false, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, reason: 'm5_applied_capstones_disabled' })
     expect(await t.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: fakeArtifactId, defenseSubmissionId: seeded.measurementFixture.rows.learnResponses, defenseAttemptId: fakeAttemptId,
     })).toEqual({ ok: false, enabled: false, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, reason: 'm5_applied_capstones_disabled' })
@@ -461,7 +518,10 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     // Foreign owner B cannot read or mutate Owner A's capstone
     const asB = t.withIdentity(USER_B)
     expect(await asB.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seededA.learningVoidId })).toBeNull()
-    await expect(asB.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId })).rejects.toThrow(/access denied/i)
+    await expect(asB.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: attached.capstoneArtifactId,
+      defenseOpportunityId: seededA.measurementFixture.rows.learnAssessmentOpportunities,
+    })).rejects.toThrow(/access denied/i)
     await expect(asB.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
       learningVoidId: seededA.learningVoidId, milestoneId: seededA.milestoneId, objectiveId: seededA.objectiveId,
       capstoneId: 'cap-foreign', kind: 'github_repo', title: 'Foreign', summary: 'Foreign attempt.',
@@ -538,21 +598,23 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       localLabSummaryJson: JSON.stringify(conflictingSummary),
     })).rejects.toThrow(/Conflicting budds-bridge receipt/i)
 
-    // Seed defense that predates deliverable + real passing defense after deliverable
-    const staleDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME - 10_000 })
-    const passingDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 5_000, scorePercent: 92, prereqRung: 'independent' })
-
     // Cannot skip `defense_pending`!
+    const preSkipOpp = await seedFreshDefenseOpportunity(t, seeded, 'p1-skip')
+    const preSkipDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: preSkipOpp, acceptedAtMs: BASE_TIME + 5_000, scorePercent: 92, prereqRung: 'independent' })
     const skipRes = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: attached.capstoneArtifactId,
-      defenseSubmissionId: passingDef.defenseSubmissionId,
-      defenseAttemptId: passingDef.defenseAttemptId,
+      defenseSubmissionId: preSkipDef.defenseSubmissionId,
+      defenseAttemptId: preSkipDef.defenseAttemptId,
     })
     expect(skipRes).toMatchObject({ ok: false, awarded: false, reason: 'defense_gate_skip_not_allowed' })
 
-    // Open sealed defense handoff (`local_outcome_recorded -> defense_pending`)
-    const handoff = await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId })
-    expect(handoff).toMatchObject({ ok: true, awardsMastery: false, lifecycleState: 'defense_pending' })
+    // Open sealed defense handoff (`local_outcome_recorded -> defense_pending`) bound to a fresh Phase C opportunity
+    const defenseOppId = await seedFreshDefenseOpportunity(t, seeded, 'p1-main')
+    const handoff = await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: attached.capstoneArtifactId,
+      defenseOpportunityId: defenseOppId,
+    })
+    expect(handoff).toMatchObject({ ok: true, awardsMastery: false, lifecycleState: 'defense_pending', defenseOpportunityId: defenseOppId })
 
     // Deliverable is now locked once defense_pending starts
     expect(await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
@@ -563,11 +625,15 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     })).toMatchObject({ ok: false, reason: 'capstone_locked_for_defense_or_award' })
 
     // Pre-existing defense submission predating deliverable MUST fail closed!
+    const staleDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: defenseOppId, acceptedAtMs: BASE_TIME - 10_000, prereqRung: 'independent' })
     expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: attached.capstoneArtifactId,
       defenseSubmissionId: staleDef.defenseSubmissionId,
       defenseAttemptId: staleDef.defenseAttemptId,
     })).toMatchObject({ ok: false, awarded: false, reason: 'defense_predates_deliverable' })
+
+    // Real passing defense accepted AFTER handoff on the bound defenseOpportunityId
+    const passingDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: defenseOppId, acceptedAtMs: BASE_TIME + 5_000, scorePercent: 92, prereqRung: 'independent' })
 
     // Prerequisite still 'independent' (not 'retained') -> transitions `defense_pending -> defense_scored` WITHOUT awarding!
     const blockedAward = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
@@ -599,11 +665,11 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     const seeded = await seedCapstoneOwner(t, USER_A)
     const asA = t.withIdentity(USER_A)
 
-    // Master key domain isolation check (cannot equal BYOK secret!)
-    vi.stubEnv('LEARN_M3_BYOK_MASTER_KEY', MASTER_KEY)
+    // Master key domain isolation check against ACTUAL deployed BYOK env var!
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY', MASTER_KEY)
     await expect(t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-2026-q4-v1' }))
       .rejects.toThrow(/unconfigured or collides/i)
-    vi.stubEnv('LEARN_M3_BYOK_MASTER_KEY', 'distinct-byok-secret-0000000000000000000')
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEY', 'distinct-byok-secret-0000000000000000000')
 
     // Provision active Ed25519 key v1
     const keyV1 = await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-2026-q4-v1', nowMs: BASE_TIME })
@@ -619,8 +685,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       sourceCanonicalUrls: [SOURCE_URL_A],
     })
     if (!attached.ok) throw new Error('expected attach ok')
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId })
-    const defense = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 5_000 })
+    const p2Opp = await seedFreshDefenseOpportunity(t, seeded, 'p2')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId, defenseOpportunityId: p2Opp })
+    const defense = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: p2Opp, acceptedAtMs: BASE_TIME + 5_000 })
     vi.setSystemTime(BASE_TIME + 10_000)
     const awarded = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: attached.capstoneArtifactId,
@@ -641,6 +708,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     })
     expect(link1).toMatchObject({ ok: true, keyId: 'budds-ed25519-2026-q4-v1' })
     if (!link1.ok) throw new Error('expected link1 ok')
+    expect(link1.opaqueUrl).toBe(buildCompetenceVerificationUrl(link1.credentialRef))
+    const listed1 = await asA.query(api.learnM5Capstones.listOwnerCompetenceLinks, { learningVoidId: seeded.learningVoidId })
+    expect(listed1?.links[0]?.opaqueUrl).toBe(buildCompetenceVerificationUrl(link1.credentialRef))
 
     // Public verification succeeds with STRICT PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS and ZERO PII!
     const verified1 = await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: link1.credentialRef })
@@ -713,7 +783,7 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       })
       return await ctx.db.insert('learnSourceSnapshots', {
         userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: id2,
-        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'clear', rightsStatus: 'permitted',
         contentHash: 'b'.repeat(64), publicLocator: SOURCE_URL_B, privateLocator: SOURCE_URL_B, createdAt: BASE_TIME, updatedAt: BASE_TIME,
       })
     })
@@ -752,8 +822,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
       capstoneArtifactId: attached.capstoneArtifactId, localLabSummaryJson: JSON.stringify(signedSummary),
     })).toMatchObject({ ok: true, awardsMastery: false })
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId })
-    const defense = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 5_000 })
+    const ovfOpp = await seedFreshDefenseOpportunity(t, seeded, 'ovf')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId, defenseOpportunityId: ovfOpp })
+    const defense = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: ovfOpp, acceptedAtMs: BASE_TIME + 5_000 })
     vi.setSystemTime(BASE_TIME + 10_000)
     await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: attached.capstoneArtifactId,
@@ -851,8 +922,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       sourceCanonicalUrls: [MIXED_CASE_URL, LOWER_CASE_URL],
     })
     if (!cap1.ok) throw new Error('expected cap1 attach ok')
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap1.capstoneArtifactId })
-    const def1 = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 5_000 })
+    const caseOpp1 = await seedFreshDefenseOpportunity(t, seeded, 'case1')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap1.capstoneArtifactId, defenseOpportunityId: caseOpp1 })
+    const def1 = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: caseOpp1, acceptedAtMs: BASE_TIME + 5_000 })
     vi.setSystemTime(BASE_TIME + 10_000)
     const award1 = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: cap1.capstoneArtifactId, defenseSubmissionId: def1.defenseSubmissionId, defenseAttemptId: def1.defenseAttemptId,
@@ -874,8 +946,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       sourceCanonicalUrls: [MIXED_CASE_URL, LOWER_CASE_URL],
     })
     if (!cap2.ok) throw new Error('expected cap2 attach ok')
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap2.capstoneArtifactId })
-    const def2 = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 15_000 })
+    const caseOpp2 = await seedFreshDefenseOpportunity(t, seeded, 'case2')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap2.capstoneArtifactId, defenseOpportunityId: caseOpp2 })
+    const def2 = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: caseOpp2, acceptedAtMs: BASE_TIME + 15_000 })
 
     // Withdraw ONLY lowercase `/guide/intro`; `/Guide/Intro` remains `permitted`!
     await t.run(async (ctx) => { await withdrawObservedPublicAccess(ctx, { urls: [LOWER_CASE_URL], reason: 'robots_denied', now: BASE_TIME + 20_000 }) })
@@ -1018,7 +1091,7 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
         })
         const snapId = await ctx.db.insert('learnSourceSnapshots', {
           userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: identityId,
-          revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+          revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'clear', rightsStatus: 'permitted',
           contentHash: `${String(i).padStart(2, '0')}${'e'.repeat(62)}`, publicLocator: url, privateLocator: url,
           createdAt: BASE_TIME, updatedAt: BASE_TIME,
         })
@@ -1037,8 +1110,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       sourceCanonicalUrls: extraUrls.slice(0, 32),
     })
     if (!capOverflow.ok) throw new Error('expected capOverflow attach ok')
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: capOverflow.capstoneArtifactId })
-    const defOverflow = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 5_000 })
+    const depOpp1 = await seedFreshDefenseOpportunity(t, seeded, 'dep1')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: capOverflow.capstoneArtifactId, defenseOpportunityId: depOpp1 })
+    const defOverflow = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: depOpp1, acceptedAtMs: BASE_TIME + 5_000 })
     vi.setSystemTime(BASE_TIME + 10_000)
     const awardRes = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: capOverflow.capstoneArtifactId,
@@ -1058,8 +1132,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       sourceCanonicalUrls: extraUrls.slice(0, 16),
     })
     if (!capLink.ok) throw new Error('expected capLink attach ok')
-    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: capLink.capstoneArtifactId })
-    const defLink = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { acceptedAtMs: BASE_TIME + 15_000 })
+    const depOpp2 = await seedFreshDefenseOpportunity(t, seeded, 'dep2')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: capLink.capstoneArtifactId, defenseOpportunityId: depOpp2 })
+    const defLink = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: depOpp2, acceptedAtMs: BASE_TIME + 15_000 })
     vi.setSystemTime(BASE_TIME + 20_000)
     const awardedLinkCap = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
       capstoneArtifactId: capLink.capstoneArtifactId,
@@ -1087,5 +1162,678 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       reason: 'withdrawal_authority_unavailable',
       reissuanceRequired: false,
     })
+  }, 30_000)
+
+  test('Fix #1 regression: enforces authoritative Phase C defense opportunity binding, rejects pre-handoff submissions, blocks single-use submission/opportunity reuse across distinct capstones, and rejects post-handoff revision drift', async () => {
+    m5Flags.appliedCapstones = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    const capA = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-bind-a', kind: 'github_repo', title: 'Capstone A', summary: 'First distinct capstone artifact.',
+      artifactUrl: 'https://github.com/learner-lab/cap-a',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    const capB = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-bind-b', kind: 'github_repo', title: 'Capstone B', summary: 'Second distinct capstone artifact.',
+      artifactUrl: 'https://github.com/learner-lab/cap-b',
+      revisionPinKind: 'git_commit_sha', artifactRevision: '1'.repeat(40), deliverableSha256: '2'.repeat(64),
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!capA.ok || !capB.ok) throw new Error('expected capA and capB attach ok')
+
+    // Advance clock before opening handoff so we can distinguish post-attach vs pre-handoff timestamps
+    vi.setSystemTime(BASE_TIME + 10_000)
+    const oppA = await seedFreshDefenseOpportunity(t, seeded, 'bind-a')
+    const oppOther = await seedFreshDefenseOpportunity(t, seeded, 'bind-other')
+    const oppB = await seedFreshDefenseOpportunity(t, seeded, 'bind-b')
+
+    const handoffA = await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseOpportunityId: oppA,
+    })
+    expect(handoffA).toMatchObject({ ok: true, defenseOpportunityId: oppA, defenseHandoffOpenedAtMs: BASE_TIME + 10_000 })
+
+    // 1. Pre-handoff submission (accepted at BASE_TIME + 5_000, AFTER attach BASE_TIME but BEFORE handoff BASE_TIME + 10_000) MUST fail closed!
+    const preHandoffDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: oppA,
+      acceptedAtMs: BASE_TIME + 5_000,
+    })
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseSubmissionId: preHandoffDef.defenseSubmissionId,
+      defenseAttemptId: preHandoffDef.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_predates_handoff' })
+
+    // 2. Submission from an UNBOUND opportunity (`oppOther`) MUST fail closed!
+    const otherOppDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: oppOther,
+      acceptedAtMs: BASE_TIME + 15_000,
+    })
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseSubmissionId: otherOppDef.defenseSubmissionId,
+      defenseAttemptId: otherOppDef.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_opportunity_mismatch' })
+
+    // 3. Valid post-handoff defense on bound `oppA` awards capA cleanly
+    const validDefA = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: oppA,
+      acceptedAtMs: BASE_TIME + 15_000,
+    })
+    vi.setSystemTime(BASE_TIME + 20_000)
+    const awardA = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseSubmissionId: validDefA.defenseSubmissionId,
+      defenseAttemptId: validDefA.defenseAttemptId,
+    })
+    expect(awardA).toMatchObject({ ok: true, awarded: true, lifecycleState: 'capstone_awarded' })
+
+    // 4. Distinct capstone B CANNOT bind the same `oppA` (already submitted/closed) OR an already-bound open opportunity!
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capB.capstoneArtifactId,
+      defenseOpportunityId: oppA,
+    })).toMatchObject({ ok: false, reason: 'defense_opportunity_already_submitted_or_closed' })
+
+    // 5. Even with its own `oppB`, capB CANNOT reuse capA's scored defenseSubmissionId AND no third capstone can bind capB's open `oppB`!
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capB.capstoneArtifactId,
+      defenseOpportunityId: oppB,
+    })).toMatchObject({ ok: true, lifecycleState: 'defense_pending' })
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capB.capstoneArtifactId,
+      defenseSubmissionId: validDefA.defenseSubmissionId,
+      defenseAttemptId: validDefA.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_submission_already_used' })
+
+    // 6. Post-handoff artifact digest/revision tampering diverges from persisted `defenseHandoffBinding` -> fails closed (verdict is NOT synthesized from candidate artifact!)
+    const capC = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-bind-c', kind: 'github_repo', title: 'Capstone C', summary: 'Tests immutable binding.',
+      artifactUrl: 'https://github.com/learner-lab/cap-c',
+      revisionPinKind: 'git_commit_sha', artifactRevision: '3'.repeat(40), deliverableSha256: '4'.repeat(64),
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!capC.ok) throw new Error('expected capC ok')
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capC.capstoneArtifactId,
+      defenseOpportunityId: oppB,
+    })).toMatchObject({ ok: false, reason: 'defense_opportunity_already_bound' })
+    const oppC = await seedFreshDefenseOpportunity(t, seeded, 'bind-c')
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capC.capstoneArtifactId,
+      defenseOpportunityId: oppC,
+    })).toMatchObject({ ok: true })
+    const defC = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: oppC,
+      acceptedAtMs: BASE_TIME + 25_000,
+    })
+    // Simulate tampered deliverableSha256 deviating from persisted handoff binding -> fails closed on bound digest!
+    await t.run(async (ctx) => { await ctx.db.patch(capC.capstoneArtifactId, { deliverableSha256: '5'.repeat(64) }) })
+    vi.setSystemTime(BASE_TIME + 30_000)
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capC.capstoneArtifactId,
+      defenseSubmissionId: defC.defenseSubmissionId,
+      defenseAttemptId: defC.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_deliverable_digest_mismatch' })
+  }, 30_000)
+
+  test('Fix #2 & Fix #3 regression: strips prohibited #20 scoring metadata from learner workspace, enforces stored rubric/CJK held-out isolation, and suppresses workspace server-side on canonical withdrawal', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.bridgeLocalVerification = true
+    m5Flags.verifiableCompetenceLinks = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+    await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-s20-v1', nowMs: BASE_TIME })
+
+    const STORED_RUBRIC_PHRASE = 'Verify Raft term monotonicity across log compaction and leader step-down'
+    const STORED_CJK_HELDOUT = '隐藏评测题：推导分布式共识中任期号严格单调递增的日志安全性'
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.objectiveId, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'structured',
+          instructions: 'Evaluate Raft protocol invariants without external aids.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'raft-monotonicity', description: STORED_RUBRIC_PHRASE, weightPercent: 100, essential: true }],
+        },
+      })
+      await ctx.db.patch(seeded.measurementFixture.rows.learnMeasurementItems, {
+        prompt: STORED_CJK_HELDOUT,
+      })
+    })
+
+    // 1. Write-side stored rubric & CJK held-out prompt echo rejection
+    await expect(asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-echo-rubric', kind: 'github_repo', title: 'Echo Rubric',
+      summary: `Implementation notes: ${STORED_RUBRIC_PHRASE}.`,
+      artifactUrl: 'https://github.com/learner-lab/echo-rubric',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+    })).rejects.toThrow(/Standard #20|rubric|disclosure/i)
+
+    await expect(asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-echo-cjk', kind: 'essay_writeup', title: 'CJK Echo Check',
+      summary: 'Clean architecture walkthrough.',
+      revisionPinKind: 'content_sha256', artifactRevision: DELIVERABLE_SHA256, deliverableSha256: DELIVERABLE_SHA256,
+      writeupMeta: { filename: 'design.md', wordCountLabel: '650 words', updatedAtLabel: 'Dec 15', excerpt: `笔记摘录：${STORED_CJK_HELDOUT}` },
+    })).rejects.toThrow(/Standard #20|held-out|disclosure/i)
+
+    // 2. Clean capstone lifecycle -> inspect RAW getCapstoneWorkspaceState for zero #20 scoring keys
+    const attached = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-clean-ws', kind: 'github_repo', title: 'Fault-Tolerant Raft WAL Engine',
+      summary: 'Implements segmented WAL compaction and deterministic partition recovery.',
+      artifactUrl: 'https://github.com/learner-lab/raft-wal-engine',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      approvedTestManifestDigest: MANIFEST_SHA256,
+      writeupMeta: { filename: 'wal-design-memo.md', wordCountLabel: '1,120 words', updatedAtLabel: 'Dec 15', excerpt: 'Segmented write-ahead log flush batching tradeoffs.' },
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!attached.ok) throw new Error('expected clean attach ok')
+    const signedSummary = await buildSignedBridgeSummary(attached.ownerKey, seeded.objectiveId, { capstoneId: 'cap-clean-ws', idempotencyKey: 'bridge_s20_01' })
+    await expect(asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: attached.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(signedSummary),
+      workstationLabel: STORED_CJK_HELDOUT,
+    })).rejects.toThrow(/Standard #20|held-out|disclosure/i)
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: attached.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(signedSummary),
+      workstationLabel: 'Workstation-M4',
+      bridgeVersion: 'budds-bridge v1.0.0',
+      commandLabel: 'budds-bridge run wal-chaos',
+    })).toMatchObject({ ok: true })
+
+    const opp = await seedFreshDefenseOpportunity(t, seeded, 's20-ws')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: attached.capstoneArtifactId, defenseOpportunityId: opp })
+    const def = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: opp, acceptedAtMs: BASE_TIME + 5_000 })
+    vi.setSystemTime(BASE_TIME + 10_000)
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: attached.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })).toMatchObject({ ok: true, awarded: true })
+
+    const ws = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
+    expect(ws).not.toBeNull()
+    expect(ws?.sealedDefense).not.toBeNull()
+    const defenseKeys = Object.keys(ws!.sealedDefense!).sort()
+    expect(defenseKeys).toEqual([
+      'artifactRevisionId', 'assistanceState', 'authoritative', 'capstoneId',
+      'deliverableSha256', 'objectiveId', 'passed', 'provenanceTier',
+      'scoredAtMs', 'scoringStatus', 'sealedAt', 't0EvidenceChainValid',
+    ])
+    for (const forbidden of ['allEssentialCriteriaMet', 'scorePercent', 'rubricCommitHash', ...CAPSTONE_STANDARD_20_FORBIDDEN_KEYS]) {
+      expect(ws!.sealedDefense!).not.toHaveProperty(forbidden)
+    }
+
+    // 3. Read-side stored assessment echo guard catches newly added held-out text colliding with existing workspace text
+    const originalPrompt = STORED_CJK_HELDOUT
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.measurementFixture.rows.learnMeasurementItems, {
+        prompt: 'Segmented write-ahead log flush batching tradeoffs.',
+      })
+    })
+    await expect(asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }))
+      .rejects.toThrow(/Standard #20|held-out|disclosure/i)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.measurementFixture.rows.learnMeasurementItems, { prompt: originalPrompt })
+    })
+
+    // 4. Fix #3: Canonical source withdrawal returns a minimal SERVER-SIDE suppressed workspace with ZERO deliverable/writeup/bridge/URL leaks!
+    await t.run(async (ctx) => { await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_URL_A], reason: 'robots_denied', now: BASE_TIME + 15_000 }) })
+    const suppressedWs = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
+    expect(suppressedWs).toMatchObject({
+      enabled: true,
+      deliverable: null,
+      writeup: null,
+      localLabSummary: null,
+      localBridgeMeta: null,
+      sealedDefense: null,
+      prerequisites: [],
+      backingSourceUrls: [],
+      activeCredentialRef: null,
+      awardsMastery: false,
+      withdrawnSourceDetected: true,
+    })
+    const serializedSuppressed = JSON.stringify(suppressedWs)
+    expect(serializedSuppressed).not.toContain('Fault-Tolerant Raft WAL Engine')
+    expect(serializedSuppressed).not.toContain('wal-design-memo.md')
+    expect(serializedSuppressed).not.toContain('Segmented write-ahead log')
+    expect(serializedSuppressed).not.toContain('Workstation-M4')
+    expect(serializedSuppressed).not.toContain('budds-bridge run wal-chaos')
+    expect(serializedSuppressed).not.toContain(SOURCE_URL_A)
+    expect(serializedSuppressed).not.toContain('raft-wal-engine')
+  }, 30_000)
+
+  test('Fix #4 regression: enforces authoritative T0 snapshot qualification, revision pinning, and unified prerequisite ladder/excerpt withdrawal across award, verification, and off-mode rollback export', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.verifiableCompetenceLinks = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    await seedPublicSource(t, SOURCE_URL_B, 0, 'b'.repeat(64))
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+    await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-t0-v1', nowMs: BASE_TIME })
+
+    const cap = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-t0-auth', kind: 'github_repo', title: 'Authoritative T0 Capstone',
+      summary: 'Verifies live T0 source qualification and prerequisite excerpt dependencies.',
+      artifactUrl: 'https://github.com/learner-lab/t0-capstone',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!cap.ok) throw new Error('expected cap ok')
+    const opp = await seedFreshDefenseOpportunity(t, seeded, 't0')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: opp })
+    const def = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: opp, acceptedAtMs: BASE_TIME + 5_000 })
+
+    // 1. Unaccepted source snapshot (`status: 'fetched'`) MUST NOT be marked T0 -> fails closed at award!
+    await t.run(async ctx => { await ctx.db.patch(seeded.sourceSnapshotId, { status: 'fetched', effectiveStatus: 'fetched' }) })
+    vi.setSystemTime(BASE_TIME + 10_000)
+    const unacceptedRes = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(unacceptedRes).toMatchObject({ ok: false, awarded: false })
+    expect(['defense_t0_evidence_chain_invalid', 'source_withdrawn_suppressed']).toContain('reason' in unacceptedRes ? unacceptedRes.reason : '')
+
+    // 2. Unresolved conflict (`conflictStatus: 'unresolved'`) -> fails closed!
+    await t.run(async ctx => { await ctx.db.patch(seeded.sourceSnapshotId, { status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'unresolved' }) })
+    const conflictRes = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(conflictRes).toMatchObject({ ok: false, awarded: false })
+    expect(['defense_t0_evidence_chain_invalid', 'source_withdrawn_suppressed']).toContain('reason' in conflictRes ? conflictRes.reason : '')
+
+    // 3. Snapshot revision drift away from pinned `learnResponseEvidenceLinks` revision -> fails closed!
+    await t.run(async ctx => { await ctx.db.patch(seeded.sourceSnapshotId, { conflictStatus: 'clear', revision: 2 }) })
+    const driftRes = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(driftRes).toMatchObject({ ok: false, awarded: false })
+    expect(['defense_t0_evidence_chain_invalid', 'source_withdrawn_suppressed']).toContain('reason' in driftRes ? driftRes.reason : '')
+
+    // Restore clean T0 snapshot AND attach a prerequisite ladder excerpt dependency backed by SOURCE_URL_B
+    const prereqExcerptId = await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.sourceSnapshotId, { revision: 1, recordRevision: 1, conflictStatus: 'clear' })
+      const srcIdB = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-prereq-b', canonicalUrl: SOURCE_URL_B, publicLocator: SOURCE_URL_B, title: 'Prereq Source B',
+      })
+      const snapIdB = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: srcIdB,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'clear',
+        rightsStatus: 'permitted', contentHash: 'b'.repeat(64), publicLocator: SOURCE_URL_B, privateLocator: SOURCE_URL_B,
+        createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', {
+        userId: USER_A.tokenIdentifier, sourceSnapshotId: snapIdB,
+        locator: 'p.42', excerpt: 'Log matching invariant across leader elections.',
+        rightsStatus: 'permitted',
+      })
+      await ctx.db.insert('learnMasteryLadderDependencies', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId,
+        ladderRecordId: def.prereqLadderId, dependencyKind: 'source_excerpt',
+        sourceSnapshotId: snapIdB, sourceExcerptId: excerptId, pinnedRevision: 1, createdAt: BASE_TIME,
+      })
+      return excerptId
+    })
+
+    // Award + issue link succeed when all T0 + prerequisite excerpt dependencies are clean
+    const awarded = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(awarded).toMatchObject({ ok: true, awarded: true })
+    const issued = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: cap.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    if (!issued.ok) throw new Error('expected issued ok')
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issued.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified' })
+
+    // 4. Withdraw/purge the prerequisite excerpt (`evidencePurgedAt` + `rightsStatus: 'prohibited'`) while SOURCE_URL_A stays permitted!
+    // BOTH live verifyCompetenceLink AND off-mode rollback personal export MUST fail closed!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(prereqExcerptId, { evidencePurgedAt: BASE_TIME + 15_000, rightsStatus: 'prohibited' })
+    })
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issued.credentialRef }))
+      .toMatchObject({ verified: false, status: 'revoked', reason: 'backing_source_withdrawn', reissuanceRequired: true })
+
+    // Off-mode rollback export also closes via unified prerequisite ladder/excerpt evaluator
+    m5Flags.appliedCapstones = false
+    m5Flags.verifiableCompetenceLinks = false
+    const authorizationId = await authorizeExport(asA)
+    for (const collection of ['learnM5CapstoneArtifacts', 'learnM5CapstoneAwards', 'learnM5CompetenceLinks'] as const) {
+      const page: { page: Array<Record<string, unknown>> } = await asA.query(api.dataExport.getUserDataPage, {
+        collection, authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(page.page.length, collection).toBeGreaterThanOrEqual(1)
+      expect(page.page[0]?.availability, collection).toBe('source_withdrawn_suppressed')
+    }
+  }, 30_000)
+
+  test('Fix #6, #7, #9, #10b regression: server-approved public label catalog, deployed secret env isolation, owner revocation fresh reissuance, and deliverable replace metadata/receipt clearing', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.bridgeLocalVerification = true
+    m5Flags.verifiableCompetenceLinks = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    // Fix #7: Assert signing-domain secret collision against ACTUAL deployed env vars (BYOK keyring JSON, OAuth, Billing, Auth, Calendar, Cross-M5)
+    for (const envVar of [
+      'BYOK_KEY_ENCRYPTION_KEY',
+      'BUDDS_M3_BYOK_BRIDGE_SECRET',
+      'M3_OAUTH_TOKEN_HMAC_KEY',
+      'BUDDS_M3_BILLING_BRIDGE_SECRET',
+      'BETTER_AUTH_SECRET',
+      'CALENDAR_TOKEN_ENCRYPTION_KEY',
+    ]) {
+      vi.stubEnv(envVar, MASTER_KEY)
+      await expect(t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: `key-col-${envVar.toLowerCase().replace(/_/gu, '-')}` }), envVar)
+        .rejects.toThrow(/unconfigured or collides/i)
+      vi.stubEnv(envVar, `distinct-secret-for-${envVar}-00000000`)
+    }
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEYS_JSON', JSON.stringify({ k1: MASTER_KEY }))
+    await expect(t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'key-col-keyring' }))
+      .rejects.toThrow(/unconfigured or collides/i)
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEYS_JSON', '{not-valid-json')
+    await expect(t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'key-col-keyring-bad' }))
+      .rejects.toThrow(/unconfigured or collides/i)
+    vi.stubEnv('BYOK_KEY_ENCRYPTION_KEYS_JSON', JSON.stringify({ k1: 'distinct-keyring-secret-00000000' }))
+
+    await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-fix-v1', nowMs: BASE_TIME })
+
+    // Fix #10b: Replacing deliverable clears omitted optional metadata (artifactUrl, writeupMeta, approvedTestManifestDigest) and excludes prior-revision bridge receipts
+    const v1 = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-replace', kind: 'github_repo', title: 'Replace Metadata Capstone',
+      summary: 'Initial commit with URL, writeup, and manifest.',
+      artifactUrl: 'https://github.com/learner-lab/old-repo',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      approvedTestManifestDigest: MANIFEST_SHA256,
+      writeupMeta: { filename: 'old-memo.md', wordCountLabel: '500 words', updatedAtLabel: 'Dec 15', excerpt: 'Initial draft.' },
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!v1.ok) throw new Error('expected v1 ok')
+    const v1Summary = await buildSignedBridgeSummary(v1.ownerKey, seeded.objectiveId, { capstoneId: 'cap-replace', idempotencyKey: 'bridge_rep_v1' })
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: v1.capstoneArtifactId, localLabSummaryJson: JSON.stringify(v1Summary),
+    })).toMatchObject({ ok: true })
+    const wsV1 = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-replace' })
+    expect(wsV1?.deliverable?.artifactUrl).toBe('https://github.com/learner-lab/old-repo')
+    expect(wsV1?.writeup?.filename).toBe('old-memo.md')
+    expect(wsV1?.localLabSummary?.artifactRevision).toBe(COMMIT_SHA)
+
+    // Replace omitting artifactUrl, writeupMeta, approvedTestManifestDigest & switching to a new commit revision
+    const COMMIT_SHA_2 = 'b'.repeat(40)
+    const v2 = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-replace', kind: 'essay_writeup', title: 'Replace Metadata Capstone v2',
+      summary: 'Replaced without URL, writeupMeta, or manifest.',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA_2, deliverableSha256: 'c'.repeat(64),
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    expect(v2).toMatchObject({ ok: true, lifecycleState: 'artifact_attached' })
+    const rowV2 = await t.run(ctx => ctx.db.get(v1.capstoneArtifactId))
+    expect(rowV2?.artifactUrl).toBeUndefined()
+    expect(rowV2?.writeupMeta).toBeUndefined()
+    expect(rowV2?.approvedTestManifestDigest).toBeUndefined()
+    const wsV2 = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-replace' })
+    expect(wsV2?.deliverable?.artifactUrl).toBeUndefined()
+    expect(wsV2?.writeup).toBeNull()
+    expect(wsV2?.localLabSummary).toBeNull()
+
+    // Award capstone so we can test Fix #6 and Fix #9
+    const opp = await seedFreshDefenseOpportunity(t, seeded, 'fix69')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: v1.capstoneArtifactId, defenseOpportunityId: opp })
+    const def = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: opp, acceptedAtMs: BASE_TIME + 5_000 })
+    vi.setSystemTime(BASE_TIME + 10_000)
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: v1.capstoneArtifactId, defenseSubmissionId: def.defenseSubmissionId, defenseAttemptId: def.defenseAttemptId,
+    })).toMatchObject({ ok: true, awarded: true })
+
+    // Fix #6: Learner-edited blueprint text with personal name / private-source title is REJECTED fail-closed!
+    await t.run(ctx => ctx.db.patch(seeded.objectiveId, { capability: 'Alice Smith Personal Raft Thesis and Acme Internal Doc' }))
+    expect(await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: v1.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })).toMatchObject({ ok: false, reason: 'approved_labels_mismatch' })
+
+    // Restore server-approved label wording, issue cred_1, then verify Fix #9 revoke -> old ref stays dead -> fresh cred_2 succeeds!
+    await t.run(ctx => ctx.db.patch(seeded.objectiveId, { capability: 'Applied Distributed Storage Raft Consensus and WAL Durability' }))
+    const cred1 = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: v1.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    if (!cred1.ok) throw new Error('expected cred1 ok')
+    expect(cred1.opaqueUrl).toBe(buildCompetenceVerificationUrl(cred1.credentialRef))
+
+    const revoked1 = await asA.mutation(api.learnM5Capstones.revokeCompetenceLink, { credentialRef: cred1.credentialRef })
+    expect(revoked1).toMatchObject({ ok: true, revocationState: 'revoked', previouslyRevokedOrWithdrawn: true })
+    const wsRevoked = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-replace' })
+    expect(wsRevoked).toMatchObject({
+      revocationState: 'revoked',
+      previouslyRevokedOrWithdrawn: true,
+      activeCredentialRef: null,
+      publicVerification: { status: 'revoked', verified: false, reason: 'revoked', reissuanceRequired: true },
+    })
+
+    // Fresh reissuance issues brand-new cred_2 while cred_1 stays permanently revoked!
+    vi.setSystemTime(BASE_TIME + 12_000)
+    const cred2 = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: v1.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    if (!cred2.ok) throw new Error('expected cred2 ok')
+    expect(cred2.credentialRef).not.toBe(cred1.credentialRef)
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: cred1.credentialRef }))
+      .toMatchObject({ verified: false, status: 'revoked', reason: 'revoked', reissuanceRequired: true })
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: cred2.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified', credentialRef: cred2.credentialRef })
+    const wsReissued = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-replace' })
+    expect(wsReissued).toMatchObject({
+      revocationState: 'active',
+      activeCredentialRef: cred2.credentialRef,
+      publicVerification: { status: 'verified', verified: true, credentialRef: cred2.credentialRef },
+    })
+
+    // Fix #6 (live catalog revocation): revoking the server-approved catalog row immediately invalidates cred_2!
+    await t.run(ctx => ctx.db.patch(seeded.approvedLabelId, { status: 'revoked', revokedAtMs: BASE_TIME + 14_000 }))
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: cred2.credentialRef }))
+      .toMatchObject({ verified: false, status: 'invalid', reason: 'policy_violation' })
+
+    // Fix #6 (static flagship starter track catalog): an unmodified flagship track milestone + objective passes without manual catalog seeding!
+    const flagshipTrack = FLAGSHIP_STARTER_TRACKS[0]!
+    const flagshipObjective = flagshipTrack.objectives.find(o => o.capability.trim().length <= 120) ?? flagshipTrack.objectives[0]!
+    const flagshipMilestone = flagshipTrack.milestones.find(m => m.key === flagshipObjective.milestoneKey)!
+    const expectedCapabilityLabel = flagshipObjective.capability.trim().length <= 120 ? flagshipObjective.capability.trim() : flagshipObjective.title.trim()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.milestoneId, { stableKey: flagshipMilestone.key, title: flagshipMilestone.title })
+      await ctx.db.patch(seeded.objectiveId, { stableKey: flagshipObjective.key, title: flagshipObjective.title, capability: expectedCapabilityLabel })
+    })
+    const capStarter = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-starter-catalog', kind: 'github_repo', title: 'Starter Track Capstone',
+      summary: 'Validates immutable flagship starter track public competence label catalog.',
+      artifactUrl: 'https://github.com/learner-lab/starter-capstone',
+      revisionPinKind: 'git_commit_sha', artifactRevision: 'd'.repeat(40), deliverableSha256: 'e'.repeat(64),
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!capStarter.ok) throw new Error('expected capStarter ok')
+    const oppStarter = await seedFreshDefenseOpportunity(t, seeded, 'starter')
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: capStarter.capstoneArtifactId, defenseOpportunityId: oppStarter,
+    })).toMatchObject({ ok: true })
+    const defStarter = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: oppStarter, acceptedAtMs: BASE_TIME + 16_000,
+    })
+    vi.setSystemTime(BASE_TIME + 18_000)
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capStarter.capstoneArtifactId,
+      defenseSubmissionId: defStarter.defenseSubmissionId,
+      defenseAttemptId: defStarter.defenseAttemptId,
+    })).toMatchObject({ ok: true, awarded: true })
+    const credStarter = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: capStarter.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    expect(credStarter).toMatchObject({ ok: true })
+    if (credStarter.ok) {
+      expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: credStarter.credentialRef }))
+        .toMatchObject({ verified: true, status: 'verified', capabilityLabel: expectedCapabilityLabel, milestoneTitle: flagshipMilestone.title })
+    }
+  }, 30_000)
+
+  test('Fix #8 regression: authenticated default-off calls execute literally 0 DB reads and 0 DB writes across ALL endpoints, while pilot spaces stay blocked when enabled', async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const pilotSeeded = await seedCapstoneOwner(t, USER_B, { pilotScoped: true })
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+
+    const fakeArtifactId = await t.run(async (ctx) => {
+      const id = await ctx.db.insert('learnM5CapstoneArtifacts', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, blueprintRevisionId: seeded.blueprintRevisionId,
+        milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId, storageVersion: 'learn-v2.m5-capstones-storage.v1',
+        contractVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, capstoneId: 'tmp-zero', ownerKey: 'usr_zero', mode: 'apply',
+        lifecycleState: 'artifact_attached', kind: 'github_repo', title: 'Tmp', summary: 'Tmp summary.',
+        revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+        attachedAtMs: BASE_TIME, assessmentRevision: 1, rightsDependent: false, sourceCanonicalUrls: [], revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      await ctx.db.delete(id)
+      return id
+    })
+    const oppId = seeded.measurementFixture.rows.learnAssessmentOpportunities
+    const respId = seeded.measurementFixture.rows.learnResponses
+    const attId = await t.run(async (ctx) => {
+      const id = await ctx.db.insert('masteryAttempts', { userId: USER_A.tokenIdentifier, objectiveId: seeded.objectiveId, attemptedAt: BASE_TIME, idempotencyKey: 'tmp-zero-attempt' })
+      await ctx.db.delete(id)
+      return id
+    })
+
+    // Authenticated off-mode checks across ALL 11 endpoints: ZERO documentsRead, ZERO databaseQueries, ZERO bytesRead, ZERO documentsWritten!
+    const checks = [
+      {
+        name: 'getCapstoneWorkspaceState',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runQuery(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'listOwnerCompetenceLinks',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runQuery(api.learnM5Capstones.listOwnerCompetenceLinks, { learningVoidId: seeded.learningVoidId }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'verifyCompetenceLink',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runQuery(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: 'cred_aaaaaaaaaaaaaaaaaaaa' }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'attachCapstoneDeliverable',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+            learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+            capstoneId: 'cap-zero', kind: 'github_repo', title: 'Zero', summary: 'Zero DB reads.',
+            revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'recordBridgeLocalReceipt',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+            capstoneArtifactId: fakeArtifactId, localLabSummaryJson: '{}',
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'openSealedDefenseHandoff',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+            capstoneArtifactId: fakeArtifactId, defenseOpportunityId: oppId,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'awardCapstoneFromSealedDefense',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+            capstoneArtifactId: fakeArtifactId, defenseSubmissionId: respId, defenseAttemptId: attId,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'issueCompetenceLink',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.issueCompetenceLink, {
+            capstoneArtifactId: fakeArtifactId, learnerConsentGranted: true,
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'revokeCompetenceLink',
+        run: () => asA.run(async ctx => ({
+          result: await ctx.runMutation(api.learnM5Capstones.revokeCompetenceLink, {
+            credentialRef: 'cred_aaaaaaaaaaaaaaaaaaaa',
+          }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'rotateCompetenceSigningKey',
+        run: () => t.run(async ctx => ({
+          result: await ctx.runMutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'key-zero-1' }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+      {
+        name: 'revokeCompetenceSigningKey',
+        run: () => t.run(async ctx => ({
+          result: await ctx.runMutation(internal.learnM5Capstones.revokeCompetenceSigningKey, { keyId: 'key-zero-1' }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        })),
+      },
+    ]
+
+    for (const check of checks) {
+      const { metrics } = await check.run()
+      expect(metrics.documentsRead.used, `${check.name} documentsRead`).toBe(0)
+      expect(metrics.databaseQueries.used, `${check.name} databaseQueries`).toBe(0)
+      expect(metrics.bytesRead.used, `${check.name} bytesRead`).toBe(0)
+      expect(metrics.documentsWritten.used, `${check.name} documentsWritten`).toBe(0)
+    }
+
+    // When enabled, pilot-scoped learningVoids are still strictly blocked by ordinary-space boundary!
+    m5Flags.appliedCapstones = true
+    await expect(asB.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: pilotSeeded.learningVoidId }))
+      .rejects.toThrow(/pilot|ordinary|not allowed/i)
   }, 30_000)
 })

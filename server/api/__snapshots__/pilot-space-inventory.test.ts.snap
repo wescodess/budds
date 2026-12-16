@@ -568,13 +568,13 @@ learnM4PhaseFPlanner
   recordDeliveredExposure [shared guard]: assignmentKey -> identifier or key, blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, exposureKey -> identifier or key, learningVoidId -> learningVoids
 
 learnM5Capstones
-  attachCapstoneDeliverable [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids, milestoneId -> learnMilestones, objectiveId -> learnObjectives
-  awardCapstoneFromSealedDefense [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts, defenseAttemptId -> masteryAttempts, defenseSubmissionId -> learnResponses
-  getCapstoneWorkspaceState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids
-  issueCompetenceLink [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
-  listOwnerCompetenceLinks [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts, learningVoidId -> learningVoids
-  openSealedDefenseHandoff [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
-  recordBridgeLocalReceipt [shared guard]: capstoneArtifactId -> learnM5CapstoneArtifacts
+  attachCapstoneDeliverable [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids, milestoneId -> learnMilestones, objectiveId -> learnObjectives
+  awardCapstoneFromSealedDefense [specific authority]: capstoneArtifactId -> learnM5CapstoneArtifacts, defenseAttemptId -> masteryAttempts, defenseSubmissionId -> learnResponses
+  getCapstoneWorkspaceState [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, capstoneId -> identifier or key, learningVoidId -> learningVoids
+  issueCompetenceLink [specific authority]: capstoneArtifactId -> learnM5CapstoneArtifacts
+  listOwnerCompetenceLinks [specific authority]: capstoneArtifactId -> learnM5CapstoneArtifacts, learningVoidId -> learningVoids
+  openSealedDefenseHandoff [specific authority]: capstoneArtifactId -> learnM5CapstoneArtifacts, defenseOpportunityId -> learnAssessmentOpportunities
+  recordBridgeLocalReceipt [specific authority]: capstoneArtifactId -> learnM5CapstoneArtifacts
   revokeCompetenceLink [shared guard]
   revokeCompetenceSigningKey [shared guard]: keyId -> identifier or key
   rotateCompetenceSigningKey [shared guard]: keyId -> identifier or key
@@ -1660,6 +1660,7 @@ learnM5CapstoneArtifacts [owner]
   capstoneAwardId -> learnM5CapstoneAwards
   defenseAttemptId -> masteryAttempts
   defenseCaseId -> learnAssessmentCases
+  defenseOpportunityId -> learnAssessmentOpportunities
   defenseSubmissionId -> learnResponses
   learningVoidId -> learningVoids
   milestoneId -> learnMilestones
@@ -1669,6 +1670,7 @@ learnM5CapstoneAwards [owner]
   capstoneArtifactId -> learnM5CapstoneArtifacts
   defenseAttemptId -> masteryAttempts
   defenseCaseId -> learnAssessmentCases
+  defenseOpportunityId -> learnAssessmentOpportunities
   defenseSubmissionId -> learnResponses
   learningVoidId -> learningVoids
   milestoneId -> learnMilestones

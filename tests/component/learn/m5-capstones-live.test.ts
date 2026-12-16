@@ -17,6 +17,20 @@ import {
   type LiveCapstoneConvexClientLike,
 } from '~/composables/useLearnM5CapstonesLive'
 
+const accessSpyState = vi.hoisted(() => ({
+  calls: 0,
+}))
+
+vi.mock('~/composables/useLearnV2Access', () => ({
+  useLearnV2Access: () => {
+    accessSpyState.calls += 1
+    return {
+      allowed: ref(true),
+      checkingAccess: ref(false),
+    }
+  },
+}))
+
 const m5LiveFlags = vi.hoisted(() => ({
   appliedCapstones: false,
   bridgeLocalVerification: false,
@@ -55,6 +69,7 @@ const REV_ID = 'rev_m5_a' as Id<'learnBlueprintRevisions'>
 const MS_ID = 'ms_m5_a' as Id<'learnMilestones'>
 const OBJ_ID = 'obj_m5_a' as Id<'learnObjectives'>
 const ARTIFACT_ID = 'art_m5_a' as Id<'learnM5CapstoneArtifacts'>
+const DEFENSE_OPP_ID = 'opp_m5_a' as Id<'learnAssessmentOpportunities'>
 
 function buildLiveWorkspaceDto(options: {
   readonly revoked?: boolean
@@ -103,6 +118,7 @@ function buildLiveWorkspaceDto(options: {
     milestoneId: MS_ID,
     objectiveId: OBJ_ID,
     capstoneArtifactId: ARTIFACT_ID,
+    defenseOpportunityId: DEFENSE_OPP_ID,
     lifecycleState: 'capstone_awarded',
     subjectTitle: 'Distributed Storage',
     milestoneTitle: 'Milestone 3 · Consensus & Crash Recovery',
@@ -130,27 +146,17 @@ function buildLiveWorkspaceDto(options: {
       { objectiveId: String(OBJ_ID), rung: 'retained', liveReadiness: true, evidenceAvailability: 'available', label: 'Raft Log Safety & Durability' },
     ],
     sealedDefense: {
-      submissionId: 'sub_def_1',
-      defenseAttemptId: 'att_def_1',
-      caseId: 'case_def_1',
-      ownerKey: 'owner_cap_0001',
       capstoneId: 'cap-raft-wal',
       objectiveId: String(OBJ_ID),
       artifactRevisionId: COMMIT_SHA,
       deliverableSha256: DELIVERABLE_SHA256,
-      assessmentRevision: 1,
-      rubricCommitHash: RUBRIC_SHA256,
       sealedAt: BASE_NOW_MS - 5_000_000,
-      independentUnassisted: true,
       passed: true,
       authoritative: true,
       scoringStatus: 'scored',
       assistanceState: 'unassisted',
-      scorePercent: 92,
-      allEssentialCriteriaMet: true,
       provenanceTier: 'T0',
       t0EvidenceChainValid: true,
-      sourceDependencies: [{ canonicalUrl: SOURCE_URL, sourceSnapshotId: 'snap_1' }],
       scoredAtMs: BASE_NOW_MS - 4_000_000,
     },
     publicVerification: verifiedProjection,
@@ -192,6 +198,7 @@ function createFakeConvexClient() {
 
 describe('useLearnM5CapstonesLive', () => {
   beforeEach(() => {
+    accessSpyState.calls = 0
     m5LiveFlags.appliedCapstones = false
     m5LiveFlags.bridgeLocalVerification = false
     m5LiveFlags.verifiableCompetenceLinks = false
@@ -201,17 +208,17 @@ describe('useLearnM5CapstonesLive', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps exact +0 Convex subscriptions and +0 fetch calls while default-off', async () => {
+  it('keeps exact +0 Convex subscriptions, +0 useLearnV2Access calls, and +0 fetch calls while default-off (Fix #8)', async () => {
     const fake = createFakeConvexClient()
     const fetchSpy = vi.fn()
+    // Omit allowed & checkingAccess to prove useLearnV2Access() is NEVER initialized while disabled
     const live = useLearnM5CapstonesLive({
       learningVoidId: VOID_ID,
-      allowed: true,
-      checkingAccess: false,
       convexClient: fake.client,
       fetchImpl: fetchSpy as unknown as typeof fetch,
     })
 
+    expect(accessSpyState.calls).toBe(0)
     expect(live.backendEnabled.value).toBe(false)
     expect(live.canSubscribe.value).toBe(false)
     expect(live.controller.isEnabled.value).toBe(false)
@@ -252,7 +259,7 @@ describe('useLearnM5CapstonesLive', () => {
     expect(fake.onUpdateSpy).not.toHaveBeenCalled()
     expect(liveApi.effectiveCheckingAccess.value).toBe(true)
     expect(liveApi.controller.controlsDisabled.value).toBe(true)
-    expect(await liveApi.openDefenseHandoff(ARTIFACT_ID)).toEqual({ ok: false, reason: 'access_pending_or_denied' })
+    expect(await liveApi.openDefenseHandoff(ARTIFACT_ID, DEFENSE_OPP_ID)).toEqual({ ok: false, reason: 'access_pending_or_denied' })
 
     // Access resolves -> subscription starts -> still pending until first payload arrives
     checkingAccess.value = false
@@ -441,7 +448,7 @@ describe('useLearnM5CapstonesLive', () => {
     await nextTick()
 
     // 1. Overlapping mutations serialize cleanly (second call rejected with mutation_in_progress while first is in flight)
-    const firstMut = liveApi.openDefenseHandoff(ARTIFACT_ID)
+    const firstMut = liveApi.openDefenseHandoff(ARTIFACT_ID, DEFENSE_OPP_ID)
     expect(liveApi.submittingMutation.value).toBe(true)
     const overlappingMut = await liveApi.revokeLink(CREDENTIAL_REF)
     expect(overlappingMut).toEqual({ ok: false, reason: 'mutation_in_progress' })
@@ -492,6 +499,81 @@ describe('useLearnM5CapstonesLive', () => {
     expect(liveApi.liveState.value).toBeNull()
     expect(liveApi.publicVerifyResult.value).toBeNull()
     expect(await inflightVerify4).toEqual({ ok: false, projection: null, reason: 'aborted' })
+
+    wrapper.unmount()
+  })
+
+  it('rejects #20 prohibited scoring fields on live workspace state, allows fresh owner reissuance after revocation, and handles allowlisted 429 verify cleanly (Fix #2, #9, #10a)', async () => {
+    m5LiveFlags.appliedCapstones = true
+    m5LiveFlags.bridgeLocalVerification = true
+    m5LiveFlags.verifiableCompetenceLinks = true
+    const fake = createFakeConvexClient()
+    fake.mutationSpy.mockResolvedValue({ ok: true, enabled: true, credentialRef: 'cred_fresh_reissued_0123456789' })
+
+    const fetchImpl = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      json: async () => ({
+        schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+        issuer: COMPETENCE_LINK_ISSUER,
+        credentialRef: null,
+        status: 'unavailable',
+        verified: false,
+        reason: 'withdrawal_authority_unavailable',
+        reissuanceRequired: false,
+        verifiedAt: BASE_NOW_MS,
+      }),
+    } as unknown as Response)
+
+    let liveApi!: ReturnType<typeof useLearnM5CapstonesLive>
+    const Host = defineComponent({
+      setup() {
+        liveApi = useLearnM5CapstonesLive({
+          learningVoidId: VOID_ID,
+          allowed: true,
+          checkingAccess: false,
+          convexClient: fake.client,
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+          initialStation: 'verify',
+        })
+        return () => h(CapstoneQuietVoidFolio, { ...liveApi.folioProps.value })
+      },
+    })
+
+    const wrapper = mount(Host)
+
+    // 1. Fix #2: Live payload with forbidden #20 scoring fields (scorePercent / allEssentialCriteriaMet / rubricCommitHash) is rejected fail-closed
+    const base = buildLiveWorkspaceDto()
+    fake.emit({
+      ...base,
+      sealedDefense: {
+        ...base.sealedDefense,
+        scorePercent: 92,
+        allEssentialCriteriaMet: true,
+        rubricCommitHash: RUBRIC_SHA256,
+      },
+    })
+    await nextTick()
+    expect(liveApi.liveState.value).toBeNull()
+    expect(liveApi.liveStatus.value).toBe('error')
+    expect(liveApi.liveError.value).toContain('Learn Standard #20')
+
+    // 2. Fix #9: Owner-revoked live DTO (revocationState: 'revoked', previouslyRevokedOrWithdrawn: true) allows fresh reissuance
+    fake.emit(buildLiveWorkspaceDto({ revoked: true }))
+    await nextTick()
+    expect(liveApi.liveStatus.value).toBe('ready')
+    expect(liveApi.controller.lifecycle.value).toBe('revoked_withdrawn')
+    expect(liveApi.controller.canReissueLink.value).toBe(true)
+    expect(liveApi.controller.requestReissueLink()).toBe(true)
+    await nextTick()
+    expect(fake.mutationSpy).toHaveBeenCalledTimes(1)
+
+    // 3. Fix #10a: HTTP 429 allowlist-aligned verification envelope is handled cleanly without unallowlisted `error` key
+    const limited = await liveApi.verifyPublicCredential(CREDENTIAL_REF)
+    expect(limited.ok).toBe(false)
+    expect(limited.reason).toBe('rate_limited')
+    expect(limited.projection).toMatchObject({ status: 'unavailable', verified: false, reason: 'withdrawal_authority_unavailable', credentialRef: null })
+    expect(liveApi.publicVerifyError.value).toContain('Too many verification requests')
 
     wrapper.unmount()
   })

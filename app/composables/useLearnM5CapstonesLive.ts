@@ -15,8 +15,11 @@ import type { FunctionReference, FunctionReturnType } from 'convex/server'
 import { api } from '#convex/api'
 import type { Id } from '~~/convex/_generated/dataModel'
 import {
+  capstoneLearnerDefenseSummarySchema,
+  detectCapstoneStandard20Violation,
   isAppliedCapstonesEnabled,
   isVerifiableCompetenceLinksEnabled,
+  PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS,
   type PublicCompetenceVerificationProjection,
 } from '#shared/learn-m5-capstones'
 import { useLearnV2Access } from '~/composables/useLearnV2Access'
@@ -42,6 +45,7 @@ export interface UseLearnM5CapstonesLiveOptions {
   readonly learningVoidId: MaybeRefOrGetter<Id<'learningVoids'> | string | null | undefined>
   readonly blueprintRevisionId?: MaybeRefOrGetter<Id<'learnBlueprintRevisions'> | string | null | undefined>
   readonly capstoneId?: MaybeRefOrGetter<string | null | undefined>
+  readonly defenseOpportunityId?: MaybeRefOrGetter<Id<'learnAssessmentOpportunities'> | string | null | undefined>
   readonly allowed?: MaybeRefOrGetter<boolean>
   readonly checkingAccess?: MaybeRefOrGetter<boolean>
   readonly showBackAction?: MaybeRefOrGetter<boolean>
@@ -56,8 +60,16 @@ export interface UseLearnM5CapstonesLiveOptions {
 }
 
 const CREDENTIAL_REF_RE = /^cred_[A-Za-z0-9_-]{16,96}$/u
+const ALLOWED_PUBLIC_VERIFY_KEYS: ReadonlySet<string> = new Set(PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS)
 const normalizeOptionalId = (value: unknown): string | null => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null)
 const toLiveErrorMessage = (cause: unknown): string => (cause instanceof Error && cause.message.trim().length > 0 ? cause.message : 'Applied Capstones sync failed.')
+
+function isAllowlistedPublicVerificationPayload(raw: unknown): raw is PublicCompetenceVerificationProjection {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const rec = raw as Record<string, unknown>
+  if (Object.keys(rec).some(key => !ALLOWED_PUBLIC_VERIFY_KEYS.has(key))) return false
+  return typeof rec.verified === 'boolean' && typeof rec.status === 'string' && typeof rec.reason === 'string'
+}
 
 function isDefinitiveRefusalError(cause: unknown): boolean {
   if (!cause) return false
@@ -92,12 +104,16 @@ function isDefinitiveRefusalError(cause: unknown): boolean {
 
 /** Opt-in live Convex + public verification connector gated by `isAppliedCapstonesEnabled()`, `allowed`, and `!checkingAccess`. */
 export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions) {
-  const defaultAccess = options.allowed === undefined || options.checkingAccess === undefined ? useLearnV2Access() : null
+  const initialCapabilityEnabled = isAppliedCapstonesEnabled()
+  // Never initialize access queries or Convex injection when M5 Applied Capstones are disabled (zero-read default-off parity).
+  const defaultAccess = initialCapabilityEnabled && (options.allowed === undefined || options.checkingAccess === undefined)
+    ? useLearnV2Access()
+    : null
   const allowedSource: MaybeRefOrGetter<boolean> = options.allowed ?? (() => defaultAccess?.allowed.value ?? false)
-  const checkingAccessSource: MaybeRefOrGetter<boolean> = options.checkingAccess ?? (() => defaultAccess?.checkingAccess.value ?? true)
+  const checkingAccessSource: MaybeRefOrGetter<boolean> = options.checkingAccess ?? (() => (defaultAccess ? defaultAccess.checkingAccess.value : false))
   const injectedClient = options.convexClient !== undefined
     ? options.convexClient
-    : (import.meta.server ? null : (inject(CONVEX_INJECTION_KEY, null) as LiveCapstoneConvexClientLike | null))
+    : (!initialCapabilityEnabled || import.meta.server ? null : (inject(CONVEX_INJECTION_KEY, null) as LiveCapstoneConvexClientLike | null))
 
   const liveState = shallowRef<CapstoneWorkspaceLiveStateDto | null>(null)
   const liveStatus = ref<'idle' | 'pending' | 'ready' | 'error'>('idle')
@@ -120,6 +136,7 @@ export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions)
   const resolvedVoidId = computed(() => normalizeOptionalId(toValue(options.learningVoidId)))
   const resolvedBlueprintRevisionId = computed(() => options.blueprintRevisionId ? normalizeOptionalId(toValue(options.blueprintRevisionId)) : null)
   const resolvedCapstoneId = computed(() => options.capstoneId ? normalizeOptionalId(toValue(options.capstoneId)) : null)
+  const resolvedDefenseOpportunityId = computed(() => options.defenseOpportunityId ? normalizeOptionalId(toValue(options.defenseOpportunityId)) : null)
   const isAllowed = computed(() => Boolean(toValue(allowedSource)))
   const isCheckingAccess = computed(() => Boolean(toValue(checkingAccessSource)))
   const canSubscribe = computed(() => backendEnabled.value && isAllowed.value && !isCheckingAccess.value && resolvedVoidId.value !== null)
@@ -165,9 +182,23 @@ export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions)
   function applyServerState(next: CapstoneWorkspaceLiveStateDto | null): void {
     if (!next || next.enabled !== true) {
       wipeHydratedAndPublicVerify()
+      liveError.value = null
+      liveStatus.value = 'ready'
+      return
+    }
+    if (
+      next.sealedDefense !== null
+      && (
+        !capstoneLearnerDefenseSummarySchema.safeParse(next.sealedDefense).success
+        || detectCapstoneStandard20Violation(next.sealedDefense).length > 0
+      )
+    ) {
+      recordSyncError(new Error('Learn Standard #20 violation: prohibited scoring metadata rejected on learner workspace state.'))
       return
     }
     liveState.value = next
+    liveError.value = null
+    liveStatus.value = 'ready'
   }
 
   function recordSyncError(cause: unknown): void {
@@ -196,8 +227,6 @@ export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions)
         (payload) => {
           if (disposed || capturedEpoch !== subscriptionEpoch || !canSubscribe.value) return
           applyServerState(payload)
-          liveError.value = null
-          liveStatus.value = 'ready'
         },
         (cause) => {
           if (disposed || capturedEpoch !== subscriptionEpoch || !canSubscribe.value) return
@@ -277,10 +306,18 @@ export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions)
     return runGuardedMutation(api.learnM5Capstones.recordBridgeLocalReceipt, { ...args, capstoneArtifactId })
   }
 
-  const openDefenseHandoff = (capstoneArtifactId?: Id<'learnM5CapstoneArtifacts'>) => {
+  const openDefenseHandoff = (
+    capstoneArtifactId?: Id<'learnM5CapstoneArtifacts'>,
+    defenseOpportunityId?: Id<'learnAssessmentOpportunities'>,
+  ) => {
     const targetId = capstoneArtifactId ?? liveState.value?.capstoneArtifactId
     if (!targetId) return Promise.resolve({ ok: false as const, reason: 'capstone_artifact_unavailable' as const })
-    return runGuardedMutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: targetId })
+    const opportunityId = defenseOpportunityId ?? resolvedDefenseOpportunityId.value ?? liveState.value?.defenseOpportunityId
+    if (!opportunityId) return Promise.resolve({ ok: false as const, reason: 'defense_opportunity_unavailable' as const })
+    return runGuardedMutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: targetId,
+      defenseOpportunityId: opportunityId,
+    })
   }
 
   const awardFromSealedDefense = (args: { readonly capstoneArtifactId?: Id<'learnM5CapstoneArtifacts'>, readonly defenseSubmissionId: Id<'learnResponses'>, readonly defenseAttemptId: Id<'masteryAttempts'> }) => {
@@ -327,10 +364,19 @@ export function useLearnM5CapstonesLive(options: UseLearnM5CapstonesLiveOptions)
         signal: controller.signal,
       })
       if (disposed || capturedEpoch !== verifyFetchEpoch) return { ok: false, projection: null, reason: 'stale_epoch_discarded' }
-      const payload = await response.json() as PublicCompetenceVerificationProjection
+      const rawPayload: unknown = await response.json()
       if (disposed || capturedEpoch !== verifyFetchEpoch) return { ok: false, projection: null, reason: 'stale_epoch_discarded' }
-      publicVerifyResult.value = payload
-      return { ok: response.ok && payload.verified === true, projection: payload, reason: payload.verified ? 'verified' : payload.reason }
+      if (!isAllowlistedPublicVerificationPayload(rawPayload)) {
+        publicVerifyResult.value = null
+        publicVerifyError.value = 'Verification response failed allowlist validation.'
+        return { ok: false, projection: null, reason: 'invalid_verification_response' }
+      }
+      publicVerifyResult.value = rawPayload
+      if (response.status === 429) {
+        publicVerifyError.value = 'Too many verification requests. Please try again shortly.'
+        return { ok: false, projection: rawPayload, reason: 'rate_limited' }
+      }
+      return { ok: response.ok && rawPayload.verified === true, projection: rawPayload, reason: rawPayload.verified ? 'verified' : rawPayload.reason }
     }
     catch (cause) {
       if (cause && typeof cause === 'object' && 'name' in cause && (cause as { name?: unknown }).name === 'AbortError') {
