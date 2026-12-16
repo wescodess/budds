@@ -2930,6 +2930,35 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       expect(await validate('changed', changed), changed).toMatchObject({ status: 'quarantined' })
     }
 
+    // Preserve which quantity each amount modifies, including repeated amounts.
+    const validateAmplifierClaim = (suffix: string, source: string, option: string) => {
+      const claim = (predicate: string) => `The amplifier increases ${predicate}.`
+      return runRegisteredValidationWithAcceptedOptionRewrite({
+        suffix: `mult-binding-${suffix}`,
+        sources: baseSources.map((src, idx) => idx === 1 ? { ...src, excerpt: claim(source) } : src),
+        matchOriginalSubstring: 'signal amplitude',
+        replacementAcceptedText: claim(option),
+      })
+    }
+    const separate = 'signal amplitude two hundred times and noise three hundred times'
+    const repeated = 'signal amplitude two hundred times and noise two hundred times'
+    for (const [suffix, original, changed] of [
+      ['amounts', separate, 'signal amplitude three hundred times and noise two hundred times'],
+      ['objects', separate, 'noise two hundred times and signal amplitude three hundred times'],
+      ['scope', 'signal amplitude two hundred times and leaves noise unchanged', 'noise two hundred times and leaves signal amplitude unchanged'],
+      ['omitted', repeated, 'signal amplitude two hundred times and noise'],
+      ['added', 'signal amplitude two hundred times and noise', repeated],
+      ['mixed', 'signal amplitude tenfold and noise five times', 'signal amplitude five times and noise tenfold'],
+      ['verbs', 'signal amplitude twice and triples noise', 'noise twice and triples signal amplitude'],
+      ['ratio', 'signal amplitude two hundred times relative to noise', 'noise two hundred times relative to signal amplitude'],
+      ['unsupported', 'signal amplitude two fifths times under normal conditions', 'signal amplitude three fifths times under normal conditions'],
+    ] as const) {
+      expect(await validateAmplifierClaim(`${suffix}-same`, original, original), suffix)
+        .toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+      expect(await validateAmplifierClaim(`${suffix}-changed`, original, changed), suffix)
+        .toMatchObject({ status: 'quarantined' })
+    }
+
     // 4. Exhaustive unit-level matrix on verifyKeyedSourceKey & runKeyedMeasurementHarness
     const buildStandaloneFixture = async (excerptText: string, idSuffix: string) => {
       const contentHash = await measurementDigest(excerptText)

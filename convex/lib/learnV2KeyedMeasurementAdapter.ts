@@ -1122,7 +1122,13 @@ const COMPOUND_MULTIPLIER_RE = new RegExp(
 )
 
 export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: readonly string[]): Set<string> {
+  return collectMagnitudeEvidence(text, preTokenized).concepts
+}
+
+function collectMagnitudeEvidence(text: string, preTokenized?: readonly string[]) {
   const concepts = new Set<string>()
+  let occurrences = 0
+  let unparsedCount = false
   const normalized = text
     .normalize('NFKC')
     .replace(INVISIBLE_FORMAT_RE, '')
@@ -1130,6 +1136,7 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   // Consume the entire phrase before matching single terms. "Two hundred times"
   // must support neither "three hundred times" nor a separate "hundred times".
   const remaining = normalized.replace(COMPOUND_MULTIPLIER_RE, (_, count: string, unit?: string) => {
+    occurrences++
     const kind = unit?.toLowerCase().startsWith('order') ? 'order' : 'mult'
     concepts.add(`${kind}:compound:${count.toLowerCase().replace(/[\s-]+/gu, ' ')}`)
     return ' '
@@ -1139,6 +1146,8 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   for (const tok of tokens) {
     const concept = MAGNITUDE_SPECIFIC_CONCEPTS[tok]
     if (concept !== undefined) {
+      // Fused forms such as "tenfold" also match PRODUCTIVE_FOLD_RE below.
+      if (!tok.endsWith('fold')) occurrences++
       concepts.add(concept)
     }
   }
@@ -1148,6 +1157,7 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
   while ((match = PRODUCTIVE_FOLD_RE.exec(remaining)) !== null) {
     const compact = match[0]!.toLowerCase().replace(/-/gu, '')
     if (NON_MULTIPLIER_FOLD_WORDS.has(compact)) continue
+    occurrences++
     const prefix = match[1]!.toLowerCase()
     if (/^\d+(?:\.\d+)?$/u.test(prefix)) {
       concepts.add(`mult:${normalizeNumericCore(prefix)}`)
@@ -1162,17 +1172,20 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
 
   NUMERIC_MULTIPLIER_SUFFIX_RE.lastIndex = 0
   while ((match = NUMERIC_MULTIPLIER_SUFFIX_RE.exec(remaining)) !== null) {
+    occurrences++
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   NUMERIC_MULTIPLIER_PREFIX_RE.lastIndex = 0
   while ((match = NUMERIC_MULTIPLIER_PREFIX_RE.exec(remaining)) !== null) {
+    occurrences++
     concepts.add(`mult:${normalizeNumericCore(match[1]!)}`)
   }
 
   TIMES_MULTIPLIER_RE.lastIndex = 0
   while ((match = TIMES_MULTIPLIER_RE.exec(remaining)) !== null) {
     const rawCount = match[1]!.toLowerCase()
+    occurrences++
     if (/^\d+(?:\.\d+)?$/u.test(rawCount)) {
       concepts.add(`mult:${normalizeNumericCore(rawCount)}`)
     }
@@ -1182,10 +1195,14 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
     else if (QUANTIFIER_TIMES_WORDS.has(rawCount)) {
       concepts.add(`times:${rawCount}`)
     }
+    else {
+      unparsedCount = true
+    }
   }
 
   ORDER_OF_MAGNITUDE_RE.lastIndex = 0
   while ((match = ORDER_OF_MAGNITUDE_RE.exec(remaining)) !== null) {
+    occurrences++
     concepts.add('order_of_magnitude')
     const rawCount = match[1]?.toLowerCase()
     if (rawCount) {
@@ -1204,7 +1221,11 @@ export function collectMagnitudeSpecificConcepts(text: string, preTokenized?: re
     }
   }
 
-  return concepts
+  // A set cannot bind several amounts to their objects or preserve repetitions.
+  // Use the source wording for these, coordinated targets and unknown counts.
+  const coordinated = occurrences > 0 && /\b(?:and|or|but|while|whereas)\b|[,&]/iu.test(remaining)
+  const ambiguous = occurrences > 1 || coordinated || unparsedCount
+  return { concepts, boundClause: ambiguous ? capitalizeLead(normalized.replace(/\s+/gu, ' ').trim()) : null }
 }
 
 function magnitudeConceptsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
@@ -1716,7 +1737,7 @@ async function findEntailingSourceClause(
   const optNegated = hasNegationCue(cleanedOpt)
   const optComps = extractDirectedComparisons(cleanedOpt)
   const optQuantOps = extractQuantitativeOperands(cleanedOpt)
-  const optMagConcepts = collectMagnitudeSpecificConcepts(cleanedOpt)
+  const optMagnitude = collectMagnitudeEvidence(cleanedOpt)
 
   for (const excerpt of excerpts) {
     if (excerpt.rightsStatus !== 'permitted' || excerpt.evidencePurgedAt !== undefined || !excerpt.excerpt?.trim()) {
@@ -1734,8 +1755,9 @@ async function findEntailingSourceClause(
       const clauseQuantOps = extractQuantitativeOperands(clause)
       if (!quantitativeOperandsEqual(optQuantOps, clauseQuantOps)) continue
 
-      const clauseMagConcepts = collectMagnitudeSpecificConcepts(clause)
-      if (!magnitudeConceptsEqual(optMagConcepts, clauseMagConcepts)) continue
+      const clauseMagnitude = collectMagnitudeEvidence(clause)
+      if (optMagnitude.boundClause !== clauseMagnitude.boundClause) continue
+      if (!magnitudeConceptsEqual(optMagnitude.concepts, clauseMagnitude.concepts)) continue
 
       const normClause = normalizeComparable(clause)
       let entailed = false
