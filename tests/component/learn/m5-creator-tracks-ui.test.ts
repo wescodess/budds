@@ -23,6 +23,7 @@ import CreatorTrackMonograph from '~/components/learn-v2/creator-tracks/CreatorT
 import {
   useLearnM5CreatorTracks,
   type CreatorTrackCapabilityFlags,
+  type CreatorTrackIdentity,
 } from '~/composables/useLearnM5CreatorTracks'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -1202,6 +1203,7 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     // 1. Direct composable call with literal creatorIdentity: null MUST reject external draft & block fork/publish
     const nullLiteralCtrl = useLearnM5CreatorTracks({
       enabled: true,
+      checkingAccess: false,
       capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
       withdrawalAuthority: EMPTY_AUTH,
       draft: alphaDraft,
@@ -1216,6 +1218,7 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     // 2. Direct composable call with falsy malformed creatorIdentity: '' MUST fail closed (invalid_envelope)
     const emptyLiteralCtrl = useLearnM5CreatorTracks({
       enabled: true,
+      checkingAccess: false,
       capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
       withdrawalAuthority: EMPTY_AUTH,
       draft: null,
@@ -1231,6 +1234,7 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     const draftRef = ref<CreatorTrackDraft | null>(alphaDraft)
     const signOutCtrl = useLearnM5CreatorTracks({
       enabled: true,
+      checkingAccess: false,
       capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
       withdrawalAuthority: EMPTY_AUTH,
       draft: draftRef,
@@ -1257,6 +1261,7 @@ describe('M5-02B-UI Astra Fix Cycle 1 regressions (workspace isolation, null wit
     const omittedDraftRef = ref<CreatorTrackDraft | null>(null)
     const upgradeCtrl = useLearnM5CreatorTracks({
       enabled: true,
+      checkingAccess: false,
       capabilities: { openTrackSchema: true, trackForkAndPublish: true, paidCreatorCommerce: false },
       withdrawalAuthority: EMPTY_AUTH,
       draft: omittedDraftRef,
