@@ -26,7 +26,7 @@ import {
   useLearnM4MultimodalStudioLive,
   type LiveMultimodalConvexClientLike,
   type MultimodalStudioLiveStateDto,
-} from '~/composables/useLearnM4MultimodalStudio'
+} from '~/composables/useLearnM4MultimodalStudioLive'
 
 const m4LiveFlag = vi.hoisted(() => ({ enabled: false }))
 

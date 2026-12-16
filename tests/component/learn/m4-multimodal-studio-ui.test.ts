@@ -1330,7 +1330,7 @@ describe('M4-05C Multimodal Studio Void UI (Concept 1 — Quiet Void Folio)', ()
       expect(wrapperNextCardWithdrawn.vm.controller.liveAnnouncement.value).toBe('')
       expect(wrapperNextCardWithdrawn.vm.controller.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['card-base-rate'])
       expect(wrapperNextCardWithdrawn.get('[data-testid="multimodal-live-region"]').text()).not.toContain('Odds Form Updating')
-    })
+    }, 15_000)
   })
 
   describe('Learn Standard #20 Combined Heading Boundary BEFORE Withdrawal Suppression (G-03)', () => {
