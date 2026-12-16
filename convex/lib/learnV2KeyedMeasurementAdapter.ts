@@ -108,11 +108,20 @@ export interface KeyedHarnessArtifact {
 }
 
 type GrammaticalNumber = 'singular' | 'plural' | 'invariant'
+type PredicateFrame = 'modal' | 'past_invariant' | 'present_inflectable' | 'past_inflectable'
+
+interface SemanticPolarity {
+  readonly axis: string
+  readonly sign: 1 | -1 | 0
+}
 
 interface ParsedProposition {
   readonly subject: string
   readonly predicate: string
   readonly subjectNumber: GrammaticalNumber
+  readonly predicateFrame: PredicateFrame
+  readonly leadFiniteVerb: string
+  readonly mainLexicalVerb: string
   readonly subjectTokens: readonly string[]
   readonly predicateTokens: readonly string[]
   readonly allTokens: readonly string[]
@@ -221,33 +230,52 @@ const SUBJECT_DANGLING_TAIL = new Set([
   'without', 'your',
 ])
 
-const TRUE_AUXILIARIES = new Set([
-  'is', 'are', 'was', 'were', 'has', 'have', 'had', 'does', 'do', 'did',
+const MODAL_AUXILIARIES = new Set([
   'can', 'will', 'may', 'might', 'must', 'should', 'would', 'could',
 ])
 
-const LEADING_AUXILIARY_OR_ADVERB = new Set([
-  'can', 'will', 'may', 'might', 'must', 'should', 'would', 'could',
-  'does', 'do', 'did', 'has', 'have', 'had', 'not', 'never',
+const PAST_INFLECTABLE_VERBS = new Set([
+  'was', 'were',
+])
+
+const TRUE_AUXILIARIES = new Set([
+  'is', 'are', 'was', 'were', 'has', 'have', 'had', 'does', 'do', 'did',
+  ...MODAL_AUXILIARIES,
+])
+
+const LEADING_ADVERBS = new Set([
   'typically', 'usually', 'directly', 'rapidly', 'gradually', 'progressively',
   'strongly', 'weakly', 'selectively', 'reversibly', 'irreversibly', 'primarily',
   'exclusively', 'always', 'often', 'continuously', 'spontaneously', 'actively',
-  'passively', 'rapidly', 'slowly', 'consistently', 'deterministically',
+  'passively', 'slowly', 'consistently', 'deterministically', 'never', 'instantly',
+  'permanently', 'frequently', 'rarely', 'readily', 'sharply', 'steadily',
+])
+
+const LEADING_AUXILIARY_OR_ADVERB = new Set([
+  ...MODAL_AUXILIARIES,
+  'does', 'do', 'did', 'has', 'have', 'had', 'not',
+  ...LEADING_ADVERBS,
 ])
 
 const INVARIANT_MODAL_OR_PAST = new Set([
-  'can', 'will', 'may', 'might', 'must', 'should', 'would', 'could', 'did', 'had',
+  ...MODAL_AUXILIARIES, 'did', 'had',
   'became', 'remained', 'stayed', 'acted', 'caused', 'produced', 'yielded', 'generated',
   'formed', 'created', 'built', 'raised', 'lowered', 'increased', 'decreased', 'reduced',
-  'elevated', 'diminished', 'drove', 'powered', 'triggered', 'initiated', 'promoted',
-  'accelerated', 'slowed', 'halted', 'stopped', 'blocked', 'prevented', 'inhibited',
-  'suppressed', 'activated', 'stimulated', 'catalyzed', 'bound', 'attached', 'detached',
-  'unfolded', 'folded', 'denatured', 'stabilized', 'destabilized', 'neutralized',
-  'oxidized', 'absorbed', 'released', 'emitted', 'stored', 'transferred', 'transported',
+  'elevated', 'diminished', 'boosted', 'augmented', 'heightened', 'intensified', 'escalated',
+  'climbed', 'surged', 'declined', 'lessened', 'dampened', 'halved', 'doubled', 'multiplied',
+  'enriched', 'drove', 'powered', 'triggered', 'initiated', 'promoted', 'facilitated',
+  'accelerated', 'quickened', 'hastened', 'sped', 'slowed', 'decelerated', 'retarded',
+  'delayed', 'stalled', 'halted', 'stopped', 'blocked', 'prevented', 'inhibited',
+  'suppressed', 'disabled', 'prohibited', 'forbade', 'eliminated', 'abolished', 'obstructed',
+  'activated', 'stimulated', 'catalyzed', 'bound', 'unbound', 'attached', 'detached',
+  'associated', 'dissociated', 'adhered', 'disconnected', 'severed', 'disrupted',
+  'unfolded', 'folded', 'denatured', 'stabilized', 'destabilized', 'strengthened', 'weakened',
+  'undermined', 'neutralized', 'oxidized', 'absorbed', 'gained', 'captured', 'released',
+  'lost', 'emitted', 'expelled', 'discharged', 'shed', 'stored', 'transferred', 'transported',
   'carried', 'delivered', 'converted', 'transformed', 'shifted', 'altered', 'modified',
-  'changed', 'maintained', 'preserved', 'protected', 'resisted', 'regulated', 'controlled',
-  'governed', 'determined', 'depended', 'required', 'needed', 'used', 'consumed', 'relied',
-  'limited', 'restricted', 'constrained', 'bounded', 'enabled', 'allowed', 'permitted',
+  'changed', 'maintained', 'kept', 'upheld', 'preserved', 'protected', 'resisted', 'regulated',
+  'controlled', 'governed', 'determined', 'depended', 'required', 'needed', 'used', 'consumed',
+  'relied', 'limited', 'restricted', 'constrained', 'bounded', 'enabled', 'allowed', 'permitted',
   'supported', 'separated', 'divided', 'split', 'combined', 'merged', 'joined', 'linked',
   'connected', 'mapped', 'projected', 'minimized', 'maximized', 'optimized', 'approximated',
   'estimated', 'measured', 'computed', 'calculated', 'evaluated', 'scaled', 'varied',
@@ -262,14 +290,14 @@ const INVARIANT_MODAL_OR_PAST = new Set([
   'functioned', 'behaved', 'responded', 'adapted', 'evolved', 'mutated', 'transcribed',
   'translated', 'synthesized', 'degraded', 'hydrolyzed', 'phosphorylated', 'dissolved',
   'precipitated', 'conducted', 'insulated', 'induced', 'polarized', 'ionized', 'reacted',
-  'interacted', 'collided', 'interfered', 'canceled', 'reinforced', 'dominated',
+  'interacted', 'collided', 'interfered', 'canceled', 'cancelled', 'reinforced', 'dominated',
   'outweighed', 'offset', 'compensated', 'correlated', 'corresponded', 'aligned', 'coupled',
   'decoupled', 'mediated', 'signaled', 'exchanged', 'depleted', 'replenished',
   'accumulated', 'dissipated', 'conserved', 'redistributed', 'concentrated', 'diluted',
-  'buffered', 'modulated', 'extended', 'shortened', 'widened', 'narrowed', 'steepened',
-  'flattened', 'curved', 'bent', 'stretched', 'sheared', 'fractured', 'melted', 'froze',
-  'boiled', 'condensed', 'evaporated', 'sublimed', 'crystallized', 'polymerized',
-  'depolymerized', 'cleaved', 'ligated', 'methylated', 'acetylated', 'repressed',
+  'buffered', 'modulated', 'extended', 'lengthened', 'shortened', 'widened', 'narrowed',
+  'steepened', 'flattened', 'curved', 'bent', 'stretched', 'sheared', 'fractured', 'melted',
+  'froze', 'solidified', 'boiled', 'condensed', 'evaporated', 'sublimed', 'crystallized',
+  'polymerized', 'depolymerized', 'cleaved', 'ligated', 'methylated', 'acetylated', 'repressed',
   'expressed', 'secreted', 'ingested', 'exported', 'imported', 'circulated', 'pumped',
   'relaxed', 'fired', 'depolarized', 'repolarized', 'hyperpolarized', 'integrated',
   'differentiated', 'factorized', 'diagonalized', 'orthogonalized', 'normalized',
@@ -278,11 +306,215 @@ const INVARIANT_MODAL_OR_PAST = new Set([
   'locked', 'unlocked', 'acquired', 'spawned', 'terminated', 'suspended', 'resumed',
   'serialized', 'parsed', 'rendered', 'hydrated', 'mounted', 'observed', 'notified',
   'subscribed', 'published', 'handled', 'caught', 'threw', 'retried', 'reverted', 'migrated',
+  'reversed', 'inverted', 'flipped', 'warmed', 'heated', 'cooled', 'chilled', 'attracted',
+  'repelled', 'opened', 'closed', 'sealed', 'preceded', 'followed',
 ])
 
-const FINITE_VERB_RE = /\b(is|are|was|were|has|have|had|does|do|did|can|will|may|might|must|should|would|could|becomes?|became|remains?|remained|stays?|stayed|acts?|acted|causes?|caused|produces?|produced|yields?|yielded|generates?|generated|forms?|formed|creates?|created|builds?|built|raises?|raised|lowers?|lowered|increases?|increased|decreases?|decreased|reduces?|reduced|elevates?|elevated|diminishes|diminish|diminished|drives?|drove|powers?|powered|triggers?|triggered|initiates?|initiated|promotes?|promoted|accelerates?|accelerated|slows?|slowed|halts?|halted|stops?|stopped|blocks?|blocked|prevents?|prevented|inhibits?|inhibited|suppresses|suppress|suppressed|activates?|activated|stimulates?|stimulated|catalyzes?|catalyzed|binds?|bound|attaches|attach|attached|detaches|detach|detached|unfolds?|unfolded|folds?|folded|denatures?|denatured|stabilizes?|stabilized|destabilizes?|destabilized|neutralizes?|neutralized|oxidizes?|oxidized|absorbs?|absorbed|releases?|released|emits?|emitted|stores?|stored|transfers?|transferred|transports?|transported|carries|carry|carried|delivers?|delivered|converts?|converted|transforms?|transformed|shifts?|shifted|alters?|altered|modifies|modify|modified|changes?|changed|maintains?|maintained|preserves?|preserved|protects?|protected|resists?|resisted|regulates?|regulated|controls?|controlled|governs?|governed|determines?|determined|depends?|depended|requires?|required|needs?|needed|uses?|used|consumes?|consumed|relies|rely|relied|limits?|limited|restricts?|restricted|constrains?|constrained|bounds?|bounded|enables?|enabled|allows?|allowed|permits?|permitted|supports?|supported|separates?|separated|divides?|divided|splits?|split|combines?|combined|merges?|merged|joins?|joined|links?|linked|connects?|connected|maps?|mapped|projects?|projected|minimizes?|minimized|maximizes?|maximized|optimizes?|optimized|approximates?|approximated|estimates?|estimated|measures?|measured|computed|computes?|calculates?|calculated|evaluates?|evaluated|scales?|scaled|varies|vary|varied|balances?|balanced|equals?|equaled|matches|match|matched|exceeds?|exceeded|falls?|fell|rises?|rose|drops?|dropped|grows?|grew|shrinks?|shrank|expands?|expanded|contracts?|contracted|converges?|converged|diverges?|diverged|propagates?|propagated|diffuses?|diffused|flows?|flowed|rotates?|rotated|oscillates?|oscillated|reflects?|reflected|refracts?|refracted|amplifies|amplify|amplified|attenuates?|attenuated|filters?|filtered|routes?|routed|encodes?|encoded|decodes?|decoded|compresses|compress|compressed|encrypts?|encrypted|decrypts?|decrypted|hashes|hash|hashed|indexes|index|indexed|caches?|cached|evicts?|evicted|retains?|retained|commits?|committed|isolates?|isolated|partitions?|partitioned|schedules?|scheduled|allocates?|allocated|synchronizes?|synchronized|replicates?|replicated|persists?|persisted|removes?|removed|clears?|cleared|replaces?|replaced|updates?|updated|inserts?|inserted|deletes?|deleted|appends?|appended|sorts?|sorted|searches|search|searched|traverses?|traversed|checks?|checked|validates?|validated|enforces?|enforced|guarantees?|guaranteed|ensures?|ensured|operates?|operated|functions?|functioned|behaves?|behaved|responds?|responded|adapts?|adapted|evolves?|evolved|mutates?|mutated|transcribes?|transcribed|translates?|translated|synthesizes?|synthesized|degrades?|degraded|hydrolyzes?|hydrolyzed|phosphorylates?|phosphorylated|dissolved|dissolves?|precipitates?|precipitated|conducts?|conducted|insulates?|insulated|induces?|induced|polarizes?|polarized|ionizes?|ionized|reacts?|reacted|interacts?|interacted|collides?|collided|interferes?|interfered|cancels?|canceled|reinforces?|reinforced|dominates?|dominated|outweighs?|outweighed|offsets?|offset|compensates?|compensated|correlates?|correlated|corresponds?|corresponded|aligns?|aligned|couples?|coupled|decouples?|decoupled|mediates?|mediated|signals?|signaled|exchanges?|exchanged|depletes?|depleted|replenishes|replenish|replenished|accumulates?|accumulated|dissipates?|dissipated|conserves?|conserved|redistributes?|redistributed|concentrates?|concentrated|dilutes?|diluted|buffers?|buffered|modulates?|modulated|extends?|extended|shortens?|shortened|widens?|widened|narrows?|narrowed|steepens?|steepened|flattens?|flattened|curves?|curved|bends?|bent|stretches|stretch|stretched|shears?|sheared|fractures?|fractured|melts?|melted|freezes?|froze|boils?|boiled|condenses?|condensed|evaporates?|evaporated|sublimes?|sublimed|crystallizes?|crystallized|polymerizes?|polymerized|depolymerizes?|depolymerized|cleaves?|cleaved|ligates?|ligated|methylates?|methylated|acetylates?|acetylated|represses|repress|repressed|expresses|express|expressed|secretes?|secreted|ingests?|ingested|exports?|exported|imports?|imported|circulates?|circulated|pumps?|pumped|relaxes|relax|relaxed|fires?|fired|depolarizes?|depolarized|repolarizes?|repolarized|hyperpolarizes?|hyperpolarized|integrates?|integrated|differentiates?|differentiated|factorizes?|factorized|diagonalizes?|diagonalized|orthogonalizes?|orthogonalized|normalizes?|normalized|regularizes?|regularized|penalizes?|penalized|clusters?|clustered|classifies|classify|classified|predicts?|predicted|infers?|inferred|samples?|sampled|assigns?|assigned|resolves?|resolved|dispatches|dispatch|dispatched|forwards?|forwarded|broadcasts?|broadcast|throttles?|throttled|queues?|queued|locks?|locked|unlocks?|unlocked|acquires?|acquired|spawns?|spawned|terminates?|terminated|suspends?|suspended|resumes?|resumed|serializes?|serialized|parses?|parsed|renders?|rendered|hydrates?|hydrated|mounts?|mounted|observes?|observed|notifies|notify|notified|subscribes?|subscribed|publishes|publish|published|handles?|handled|catches|catch|caught|throws?|threw|retries|retry|retried|reverts?|reverted|migrates?|migrated)\b/giu
+const FINITE_VERB_RE = /\b(is|are|was|were|has|have|had|does|do|did|can|will|may|might|must|should|would|could|becomes?|became|remains?|remained|stays?|stayed|acts?|acted|causes?|caused|produces?|produced|yields?|yielded|generates?|generated|forms?|formed|creates?|created|builds?|built|raises?|raised|lowers?|lowered|increases?|increased|decreases?|decreased|reduces?|reduced|elevates?|elevated|diminishes|diminish|diminished|boosts?|boosted|augments?|augmented|heightens?|heightened|intensifies|intensify|intensified|escalates?|escalated|climbs?|climbed|surges?|surged|declines?|declined|lessens?|lessened|dampens?|dampened|halves?|halved|doubles?|doubled|multiplies|multiply|multiplied|enriches|enrich|enriched|drives?|drove|powers?|powered|triggers?|triggered|initiates?|initiated|promotes?|promoted|facilitates?|facilitated|accelerates?|accelerated|quickens?|quickened|hastens?|hastened|speeds?|sped|slows?|slowed|decelerates?|decelerated|retards?|retarded|delays?|delayed|stalls?|stalled|halts?|halted|stops?|stopped|blocks?|blocked|prevents?|prevented|inhibits?|inhibited|suppresses|suppress|suppressed|disables?|disabled|prohibits?|prohibited|forbids?|forbade|eliminates?|eliminated|abolishes|abolish|abolished|obstructs?|obstructed|activates?|activated|stimulates?|stimulated|catalyzes?|catalyzed|binds?|bound|unbinds?|unbound|attaches|attach|attached|detaches|detach|detached|associates?|associated|dissociates?|dissociated|adheres?|adhered|disconnects?|disconnected|severs?|severed|disrupts?|disrupted|unfolds?|unfolded|folds?|folded|denatures?|denatured|stabilizes?|stabilized|destabilizes?|destabilized|strengthens?|strengthened|weakens?|weakened|undermines?|undermined|neutralizes?|neutralized|oxidizes?|oxidized|absorbs?|absorbed|gains?|gained|captures?|captured|releases?|released|loses?|lost|emits?|emitted|expels?|expelled|discharges?|discharged|sheds?|stores?|stored|transfers?|transferred|transports?|transported|carries|carry|carried|delivers?|delivered|converts?|converted|transforms?|transformed|shifts?|shifted|alters?|altered|modifies|modify|modified|changes?|changed|maintains?|maintained|keeps?|kept|upholds?|upheld|preserves?|preserved|protects?|protected|resists?|resisted|regulates?|regulated|controls?|controlled|governs?|governed|determines?|determined|depends?|depended|requires?|required|needs?|needed|uses?|used|consumes?|consumed|relies|rely|relied|limits?|limited|restricts?|restricted|constrains?|constrained|bounds?|bounded|enables?|enabled|allows?|allowed|permits?|permitted|supports?|supported|separates?|separated|divides?|divided|splits?|split|combines?|combined|merges?|merged|joins?|joined|links?|linked|connects?|connected|maps?|mapped|projects?|projected|minimizes?|minimized|maximizes?|maximized|optimizes?|optimized|approximates?|approximated|estimates?|estimated|measures?|measured|computed|computes?|calculates?|calculated|evaluates?|evaluated|scales?|scaled|varies|vary|varied|balances?|balanced|equals?|equaled|matches|match|matched|exceeds?|exceeded|falls?|fell|rises?|rose|drops?|dropped|grows?|grew|shrinks?|shrank|expands?|expanded|contracts?|contracted|converges?|converged|diverges?|diverged|propagates?|propagated|diffuses?|diffused|flows?|flowed|rotates?|rotated|oscillates?|oscillated|reflects?|reflected|refracts?|refracted|amplifies|amplify|amplified|attenuates?|attenuated|filters?|filtered|routes?|routed|encodes?|encoded|decodes?|decoded|compresses|compress|compressed|encrypts?|encrypted|decrypts?|decrypted|hashes|hash|hashed|indexes|index|indexed|caches?|cached|evicts?|evicted|retains?|retained|commits?|committed|isolates?|isolated|partitions?|partitioned|schedules?|scheduled|allocates?|allocated|synchronizes?|synchronized|replicates?|replicated|persists?|persisted|removes?|removed|clears?|cleared|replaces?|replaced|updates?|updated|inserts?|inserted|deletes?|deleted|appends?|appended|sorts?|sorted|searches|search|searched|traverses?|traversed|checks?|checked|validates?|validated|enforces?|enforced|guarantees?|guaranteed|ensures?|ensured|operates?|operated|functions?|functioned|behaves?|behaved|responds?|responded|adapts?|adapted|evolves?|evolved|mutates?|mutated|transcribes?|transcribed|translates?|translated|synthesizes?|synthesized|degrades?|degraded|hydrolyzes?|hydrolyzed|phosphorylates?|phosphorylated|dissolved|dissolves?|precipitates?|precipitated|conducts?|conducted|insulates?|insulated|induces?|induced|polarizes?|polarized|ionizes?|ionized|reacts?|reacted|interacts?|interacted|collides?|collided|interferes?|interfered|cancels?|canceled|cancelled|reinforces?|reinforced|dominates?|dominated|outweighs?|outweighed|offsets?|offset|compensates?|compensated|correlates?|correlated|corresponds?|corresponded|aligns?|aligned|couples?|coupled|decouples?|decoupled|mediates?|mediated|signals?|signaled|exchanges?|exchanged|depletes?|depleted|replenishes|replenish|replenished|accumulates?|accumulated|dissipates?|dissipated|conserves?|conserved|redistributes?|redistributed|concentrates?|concentrated|dilutes?|diluted|buffers?|buffered|modulates?|modulated|extends?|extended|lengthens?|lengthened|shortens?|shortened|widens?|widened|narrows?|narrowed|steepens?|steepened|flattens?|flattened|curves?|curved|bends?|bent|stretches|stretch|stretched|shears?|sheared|fractures?|fractured|melts?|melted|freezes?|froze|solidifies|solidify|solidified|boils?|boiled|condenses?|condensed|evaporates?|evaporated|sublimes?|sublimed|crystallizes?|crystallized|polymerizes?|polymerized|depolymerizes?|depolymerized|cleaves?|cleaved|ligates?|ligated|methylates?|methylated|acetylates?|acetylated|represses|repress|repressed|expresses|express|expressed|secretes?|secreted|ingests?|ingested|exports?|exported|imports?|imported|circulates?|circulated|pumps?|pumped|relaxes|relax|relaxed|fires?|fired|depolarizes?|depolarized|repolarizes?|repolarized|hyperpolarizes?|hyperpolarized|integrates?|integrated|differentiates?|differentiated|factorizes?|factorized|diagonalizes?|diagonalized|orthogonalizes?|orthogonalized|normalizes?|normalized|regularizes?|regularized|penalizes?|penalized|clusters?|clustered|classifies|classify|classified|predicts?|predicted|infers?|inferred|samples?|sampled|assigns?|assigned|resolves?|resolved|dispatches|dispatch|dispatched|forwards?|forwarded|broadcasts?|broadcast|throttles?|throttled|queues?|queued|locks?|locked|unlocks?|unlocked|acquires?|acquired|spawns?|spawned|terminates?|terminated|suspends?|suspended|resumes?|resumed|serializes?|serialized|parses?|parsed|renders?|rendered|hydrates?|hydrated|mounts?|mounted|observes?|observed|notifies|notify|notified|subscribes?|subscribed|publishes|publish|published|handles?|handled|catches|catch|caught|throws?|threw|retries|retry|retried|reverts?|reverted|migrates?|migrated|reverses?|reversed|inverts?|inverted|flips?|flipped|warms?|warmed|heats?|heated|cools?|cooled|chills?|chilled|attracts?|attracted|repels?|repelled|opens?|opened|closes?|closed|seals?|sealed|precedes?|preceded|follows?|followed)\b/giu
 
 const SINGLE_FINITE_VERB_RE = new RegExp(`^(?:${FINITE_VERB_RE.source})$`, 'iu')
+
+const IRREGULAR_VERB_LEMMAS: Readonly<Record<string, string>> = {
+  is: 'be',
+  are: 'be',
+  was: 'be',
+  were: 'be',
+  been: 'be',
+  being: 'be',
+  has: 'have',
+  have: 'have',
+  had: 'have',
+  does: 'do',
+  do: 'do',
+  did: 'do',
+  rose: 'rise',
+  risen: 'rise',
+  fell: 'fall',
+  fallen: 'fall',
+  grew: 'grow',
+  grown: 'grow',
+  shrank: 'shrink',
+  shrunk: 'shrink',
+  bound: 'bind',
+  unbound: 'unbind',
+  drove: 'drive',
+  driven: 'drive',
+  froze: 'freeze',
+  frozen: 'freeze',
+  threw: 'throw',
+  thrown: 'throw',
+  caught: 'catch',
+  built: 'build',
+  kept: 'keep',
+  upheld: 'uphold',
+  lost: 'lose',
+  sped: 'speed',
+  forbade: 'forbid',
+  forbidden: 'forbid',
+  became: 'become',
+  halves: 'halve',
+  halved: 'halve',
+  halving: 'halve',
+}
+
+function buildSemanticPolarityMap(): ReadonlyMap<string, SemanticPolarity> {
+  const entries: ReadonlyArray<readonly [string, 1 | -1 | 0, readonly string[]]> = [
+    ['magnitude_change', 1, [
+      'increase', 'increases', 'increased', 'increasing', 'raise', 'raises', 'raised', 'raising',
+      'rise', 'rises', 'rose', 'risen', 'rising', 'elevate', 'elevates', 'elevated', 'elevating',
+      'boost', 'boosts', 'boosted', 'boosting', 'amplify', 'amplifies', 'amplified', 'amplifying',
+      'augment', 'augments', 'augmented', 'augmenting', 'heighten', 'heightens', 'heightened',
+      'intensify', 'intensifies', 'intensified', 'escalate', 'escalates', 'escalated',
+      'climb', 'climbs', 'climbed', 'surge', 'surges', 'surged', 'maximize', 'maximizes', 'maximized',
+      'steepen', 'steepens', 'steepened', 'accumulate', 'accumulates', 'accumulated',
+      'replenish', 'replenishes', 'replenished', 'concentrate', 'concentrates', 'concentrated',
+      'enrich', 'enriches', 'enriched', 'double', 'doubles', 'doubled', 'multiply', 'multiplies', 'multiplied',
+    ]],
+    ['magnitude_change', -1, [
+      'decrease', 'decreases', 'decreased', 'decreasing', 'lower', 'lowers', 'lowered', 'lowering',
+      'reduce', 'reduces', 'reduced', 'reducing', 'fall', 'falls', 'fell', 'fallen', 'falling',
+      'drop', 'drops', 'dropped', 'dropping', 'diminish', 'diminishes', 'diminished', 'diminishing',
+      'decline', 'declines', 'declined', 'declining', 'attenuate', 'attenuates', 'attenuated', 'attenuating',
+      'lessen', 'lessens', 'lessened', 'minimize', 'minimizes', 'minimized',
+      'deplete', 'depletes', 'depleted', 'dissipate', 'dissipates', 'dissipated',
+      'dilute', 'dilutes', 'diluted', 'dampen', 'dampens', 'dampened',
+      'halve', 'halves', 'halved', 'halving', 'flatten', 'flattens', 'flattened',
+      'shrink', 'shrinks', 'shrank', 'shrunk', 'shrinking',
+    ]],
+    ['magnitude_change', 0, [
+      'unchanged', 'constant', 'invariant', 'unaffected', 'static',
+    ]],
+    ['rate_speed', 1, [
+      'accelerate', 'accelerates', 'accelerated', 'accelerating', 'speed', 'speeds', 'sped', 'speeding',
+      'quicken', 'quickens', 'quickened', 'hasten', 'hastens', 'hastened', 'faster',
+    ]],
+    ['rate_speed', -1, [
+      'decelerate', 'decelerates', 'decelerated', 'decelerating', 'slow', 'slows', 'slowed', 'slowing',
+      'retard', 'retards', 'retarded', 'delay', 'delays', 'delayed', 'stall', 'stalls', 'stalled',
+      'halt', 'halts', 'halted', 'stop', 'stops', 'stopped', 'slower', 'throttle', 'throttles', 'throttled',
+    ]],
+    ['activation_control', 1, [
+      'enable', 'enables', 'enabled', 'enabling', 'activate', 'activates', 'activated', 'activating',
+      'promote', 'promotes', 'promoted', 'promoting', 'allow', 'allows', 'allowed', 'allowing',
+      'permit', 'permits', 'permitted', 'stimulate', 'stimulates', 'stimulated',
+      'trigger', 'triggers', 'triggered', 'initiate', 'initiates', 'initiated',
+      'induce', 'induces', 'induced', 'drive', 'drives', 'drove', 'driven',
+      'power', 'powers', 'powered', 'express', 'expresses', 'expressed',
+      'unlock', 'unlocks', 'unlocked', 'resume', 'resumes', 'resumed',
+      'facilitate', 'facilitates', 'facilitated', 'catalyze', 'catalyzes', 'catalyzed',
+      'reinforce', 'reinforces', 'reinforced', 'support', 'supports', 'supported',
+    ]],
+    ['activation_control', -1, [
+      'inhibit', 'inhibits', 'inhibited', 'inhibiting', 'suppress', 'suppresses', 'suppressed', 'suppressing',
+      'block', 'blocks', 'blocked', 'blocking', 'prevent', 'prevents', 'prevented', 'preventing',
+      'disable', 'disables', 'disabled', 'repress', 'represses', 'repressed',
+      'prohibit', 'prohibits', 'prohibited', 'forbid', 'forbids', 'forbade', 'forbidden',
+      'lock', 'locks', 'locked', 'suspend', 'suspends', 'suspended',
+      'terminate', 'terminates', 'terminated', 'cancel', 'cancels', 'canceled', 'cancelled',
+      'eliminate', 'eliminates', 'eliminated', 'abolish', 'abolishes', 'abolished',
+      'restrict', 'restricts', 'restricted', 'constrain', 'constrains', 'constrained',
+      'obstruct', 'obstructs', 'obstructed', 'degrade', 'degrades', 'degraded',
+    ]],
+    ['binding_folding', 1, [
+      'bind', 'binds', 'bound', 'binding', 'attach', 'attaches', 'attached', 'attaching',
+      'associate', 'associates', 'associated', 'fold', 'folds', 'folded', 'folding',
+      'join', 'joins', 'joined', 'link', 'links', 'linked', 'connect', 'connects', 'connected',
+      'couple', 'couples', 'coupled', 'merge', 'merges', 'merged', 'combine', 'combines', 'combined',
+      'polymerize', 'polymerizes', 'polymerized', 'ligate', 'ligates', 'ligated', 'adhere', 'adheres', 'adhered',
+    ]],
+    ['binding_folding', -1, [
+      'unbind', 'unbinds', 'unbound', 'detach', 'detaches', 'detached', 'detaching',
+      'dissociate', 'dissociates', 'dissociated', 'unfold', 'unfolds', 'unfolded', 'unfolding',
+      'denature', 'denatures', 'denatured', 'denaturing', 'separate', 'separates', 'separated',
+      'split', 'splits', 'divide', 'divides', 'divided', 'decouple', 'decouples', 'decoupled',
+      'cleave', 'cleaves', 'cleaved', 'depolymerize', 'depolymerizes', 'depolymerized',
+      'disconnect', 'disconnects', 'disconnected', 'sever', 'severs', 'severed',
+      'disrupt', 'disrupts', 'disrupted', 'fracture', 'fractures', 'fractured',
+      'hydrolyze', 'hydrolyzes', 'hydrolyzed',
+    ]],
+    ['flux_transfer', 1, [
+      'absorb', 'absorbs', 'absorbed', 'absorbing', 'gain', 'gains', 'gained', 'gaining',
+      'import', 'imports', 'imported', 'uptake', 'ingest', 'ingests', 'ingested',
+      'retain', 'retains', 'retained', 'store', 'stores', 'stored', 'acquire', 'acquires', 'acquired',
+      'capture', 'captures', 'captured', 'preserve', 'preserves', 'preserved',
+      'conserve', 'conserves', 'conserved', 'insert', 'inserts', 'inserted',
+      'append', 'appends', 'appended', 'cache', 'caches', 'cached',
+    ]],
+    ['flux_transfer', -1, [
+      'release', 'releases', 'released', 'releasing', 'lose', 'loses', 'lost', 'losing',
+      'export', 'exports', 'exported', 'secrete', 'secretes', 'secreted', 'emit', 'emits', 'emitted',
+      'evict', 'evicts', 'evicted', 'remove', 'removes', 'removed', 'clear', 'clears', 'cleared',
+      'delete', 'deletes', 'deleted', 'expel', 'expels', 'expelled', 'discharge', 'discharges', 'discharged',
+      'shed', 'sheds',
+    ]],
+    ['comparison_bound', 1, [
+      'above', 'higher', 'greater', 'exceed', 'exceeds', 'exceeded', 'beyond',
+      'outweigh', 'outweighs', 'outweighed', 'dominate', 'dominates', 'dominated',
+      'upper', 'maximum', 'more', 'larger', 'wider', 'longer',
+    ]],
+    ['comparison_bound', -1, [
+      'below', 'less', 'fewer', 'under', 'beneath', 'minimum', 'smaller', 'narrower', 'shorter',
+    ]],
+    ['temporal_order', 1, [
+      'before', 'precede', 'precedes', 'preceded', 'prior', 'earlier',
+    ]],
+    ['temporal_order', -1, [
+      'after', 'follow', 'follows', 'followed', 'subsequent', 'later',
+    ]],
+    ['force_polarity', 1, ['attract', 'attracts', 'attracted', 'attracting']],
+    ['force_polarity', -1, ['repel', 'repels', 'repelled', 'repelling']],
+    ['aperture_state', 1, ['open', 'opens', 'opened', 'opening']],
+    ['aperture_state', -1, ['close', 'closes', 'closed', 'closing', 'seal', 'seals', 'sealed']],
+    ['size_dimension', 1, [
+      'expand', 'expands', 'expanded', 'expanding', 'grow', 'grows', 'grew', 'grown', 'growing',
+      'widen', 'widens', 'widened', 'extend', 'extends', 'extended', 'stretch', 'stretches', 'stretched',
+      'lengthen', 'lengthens', 'lengthened',
+    ]],
+    ['size_dimension', -1, [
+      'contract', 'contracts', 'contracted', 'contracting', 'narrow', 'narrows', 'narrowed',
+      'shorten', 'shortens', 'shortened', 'compress', 'compresses', 'compressed',
+      'condense', 'condenses', 'condensed',
+    ]],
+    ['stability_strength', 1, [
+      'stabilize', 'stabilizes', 'stabilized', 'stabilizing', 'strengthen', 'strengthens', 'strengthened',
+      'protect', 'protects', 'protected', 'resist', 'resists', 'resisted', 'buffer', 'buffers', 'buffered',
+    ]],
+    ['stability_strength', -1, [
+      'destabilize', 'destabilizes', 'destabilized', 'destabilizing',
+      'weaken', 'weakens', 'weakened', 'undermine', 'undermines', 'undermined',
+    ]],
+    ['convergence', 1, ['converge', 'converges', 'converged', 'converging']],
+    ['convergence', -1, ['diverge', 'diverges', 'diverged', 'diverging']],
+    ['phase_change', 1, [
+      'melt', 'melts', 'melted', 'evaporate', 'evaporates', 'evaporated',
+      'boil', 'boils', 'boiled', 'dissolve', 'dissolves', 'dissolved', 'sublime', 'sublimes', 'sublimed',
+    ]],
+    ['phase_change', -1, [
+      'freeze', 'freezes', 'froze', 'frozen', 'solidify', 'solidifies', 'solidified',
+      'crystallize', 'crystallizes', 'crystallized', 'precipitate', 'precipitates', 'precipitated',
+    ]],
+    ['electrical_state', 1, ['depolarize', 'depolarizes', 'depolarized']],
+    ['electrical_state', -1, [
+      'repolarize', 'repolarizes', 'repolarized', 'hyperpolarize', 'hyperpolarizes', 'hyperpolarized',
+    ]],
+    ['direction_reversal', 1, ['maintain', 'maintains', 'maintained', 'keep', 'keeps', 'kept', 'uphold', 'upholds', 'upheld']],
+    ['direction_reversal', -1, [
+      'reverse', 'reverses', 'reversed', 'reversing', 'invert', 'inverts', 'inverted', 'inverting',
+      'flip', 'flips', 'flipped', 'revert', 'reverts', 'reverted',
+    ]],
+    ['thermal_direction', 1, ['warm', 'warms', 'warmed', 'warming', 'heat', 'heats', 'heated', 'heating']],
+    ['thermal_direction', -1, ['cool', 'cools', 'cooled', 'cooling', 'chill', 'chills', 'chilled']],
+  ]
+  const map = new Map<string, SemanticPolarity>()
+  for (const [axis, sign, words] of entries) {
+    for (const word of words) {
+      map.set(word, { axis, sign })
+    }
+  }
+  return map
+}
+
+const SEMANTIC_POLARITY_MAP = buildSemanticPolarityMap()
 
 const SINGULAR_TO_PLURAL_IRREGULAR: Readonly<Record<string, string>> = {
   is: 'are',
@@ -426,8 +658,12 @@ export function detectKeyedOptionGiveawayCue(text: string): string | null {
   return null
 }
 
+function cleanWordAlpha(word: string): string {
+  return word.replace(/^[^a-z]+|[^a-z]+$/giu, '').toLowerCase()
+}
+
 function classifyVerbNumber(word: string): GrammaticalNumber {
-  const lower = word.toLowerCase()
+  const lower = cleanWordAlpha(word)
   if (INVARIANT_MODAL_OR_PAST.has(lower)) return 'invariant'
   if (Object.hasOwn(SINGULAR_TO_PLURAL_IRREGULAR, lower)) return 'singular'
   if (Object.hasOwn(PLURAL_TO_SINGULAR_IRREGULAR, lower)) return 'plural'
@@ -435,6 +671,163 @@ function classifyVerbNumber(word: string): GrammaticalNumber {
     return 'singular'
   }
   return 'plural'
+}
+
+function classifyPredicateFrame(leadFiniteVerb: string): PredicateFrame {
+  const lower = cleanWordAlpha(leadFiniteVerb)
+  if (MODAL_AUXILIARIES.has(lower)) return 'modal'
+  if (PAST_INFLECTABLE_VERBS.has(lower)) return 'past_inflectable'
+  if (INVARIANT_MODAL_OR_PAST.has(lower)) return 'past_invariant'
+  return 'present_inflectable'
+}
+
+function extractMainLexicalVerb(predWords: readonly string[], finiteIdx: number): string {
+  const lead = cleanWordAlpha(predWords[finiteIdx] ?? '')
+  if (!lead) return ''
+  const isAux = MODAL_AUXILIARIES.has(lead)
+    || lead === 'does' || lead === 'do' || lead === 'did'
+    || lead === 'has' || lead === 'have' || lead === 'had'
+    || lead === 'is' || lead === 'are' || lead === 'was' || lead === 'were'
+  if (isAux) {
+    for (let i = finiteIdx + 1; i < Math.min(predWords.length, finiteIdx + 4); i++) {
+      const candidate = cleanWordAlpha(predWords[i] ?? '')
+      if (!candidate) continue
+      if (
+        candidate === 'not'
+        || candidate === 'never'
+        || LEADING_ADVERBS.has(candidate)
+        || candidate === 'be'
+        || candidate === 'been'
+        || candidate === 'being'
+      ) {
+        continue
+      }
+      if (SINGLE_FINITE_VERB_RE.test(candidate) || SEMANTIC_POLARITY_MAP.has(candidate)) {
+        return candidate
+      }
+      break
+    }
+  }
+  return lead
+}
+
+function verbBaseLemma(word: string): string {
+  const lower = cleanWordAlpha(word)
+  if (!lower) return ''
+  const irregular = IRREGULAR_VERB_LEMMAS[lower]
+  if (irregular) return irregular
+  return stemToken(lower)
+}
+
+function verbsMatchLemma(left: string, right: string): boolean {
+  const a = verbBaseLemma(left)
+  const b = verbBaseLemma(right)
+  if (!a || !b) return false
+  return a === b || `${a}e` === b || a === `${b}e`
+}
+
+function verbsSharePolarity(left: string, right: string): boolean {
+  const polA = SEMANTIC_POLARITY_MAP.get(cleanWordAlpha(left))
+  const polB = SEMANTIC_POLARITY_MAP.get(cleanWordAlpha(right))
+  return polA !== undefined && polB !== undefined && polA.axis === polB.axis && polA.sign === polB.sign
+}
+
+function collectTokenPolarities(tokens: readonly string[]): Map<string, Set<1 | -1 | 0>> {
+  const out = new Map<string, Set<1 | -1 | 0>>()
+  for (const tok of tokens) {
+    const pol = SEMANTIC_POLARITY_MAP.get(tok)
+    if (!pol) continue
+    const existing = out.get(pol.axis)
+    if (existing) existing.add(pol.sign)
+    else out.set(pol.axis, new Set([pol.sign]))
+  }
+  return out
+}
+
+function extractClauseLexicalVerbs(clause: string, prop: ParsedProposition | null): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (verb: string) => {
+    const clean = cleanWordAlpha(verb)
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  if (prop?.mainLexicalVerb) push(prop.mainLexicalVerb)
+  if (prop?.leadFiniteVerb && !TRUE_AUXILIARIES.has(prop.leadFiniteVerb)) {
+    push(prop.leadFiniteVerb)
+  }
+  const rawWords = clause.trim().split(/\s+/u)
+  for (const rawWord of rawWords) {
+    if (/[,;:]$/u.test(rawWord)) continue
+    const tok = cleanWordAlpha(rawWord)
+    if (!tok || TRUE_AUXILIARIES.has(tok)) continue
+    if (SINGLE_FINITE_VERB_RE.test(tok)) {
+      push(tok)
+    }
+  }
+  return out
+}
+
+function verifyPredicateDirectionAndPolarity(input: {
+  readonly cleanedOpt: string
+  readonly optProp: ParsedProposition | null
+  readonly clause: string
+  readonly clauseProp: ParsedProposition | null
+}): boolean {
+  const { cleanedOpt, optProp, clause, clauseProp } = input
+  const optRawTokens = tokenizeNormalized(cleanedOpt)
+  const srcRawTokens = tokenizeNormalized(clause)
+
+  // (a) Check directional/relational polarity consistency across all semantic axes:
+  // every polarity-bearing token in the option must be attested with the exact same
+  // (axis, sign) in the matched source clause, and never oppose a source polarity.
+  const optPolarities = collectTokenPolarities(optRawTokens)
+  const srcPolarities = collectTokenPolarities(srcRawTokens)
+  for (const [axis, optSigns] of optPolarities) {
+    const srcSigns = srcPolarities.get(axis)
+    if (!srcSigns || srcSigns.size === 0) {
+      return false
+    }
+    for (const sign of optSigns) {
+      if (!srcSigns.has(sign)) {
+        return false
+      }
+    }
+  }
+
+  // (b) Require main predicate verb grounding in BOTH directions so swapping an opposite
+  // or unmapped verb NEVER slips past on shared nouns alone.
+  const srcVerbs = extractClauseLexicalVerbs(clause, clauseProp)
+  const optVerbs = extractClauseLexicalVerbs(cleanedOpt, optProp)
+
+  if (optProp?.mainLexicalVerb) {
+    const optMain = optProp.mainLexicalVerb
+    const optMainPol = SEMANTIC_POLARITY_MAP.get(optMain)
+    const matchedByLemma = srcVerbs.some(sv => verbsMatchLemma(optMain, sv))
+      || srcRawTokens.some(tok => verbsMatchLemma(optMain, tok))
+    const matchedByPolarity = optMainPol !== undefined
+      && (srcVerbs.some(sv => verbsSharePolarity(optMain, sv))
+        || srcRawTokens.some(tok => verbsSharePolarity(optMain, tok)))
+    if (!matchedByLemma && !matchedByPolarity) {
+      return false
+    }
+  }
+
+  if (clauseProp?.mainLexicalVerb) {
+    const srcMain = clauseProp.mainLexicalVerb
+    const srcMainPol = SEMANTIC_POLARITY_MAP.get(srcMain)
+    const preservedByLemma = optVerbs.some(ov => verbsMatchLemma(srcMain, ov))
+      || optRawTokens.some(tok => verbsMatchLemma(srcMain, tok))
+    const preservedByPolarity = srcMainPol !== undefined
+      && (optVerbs.some(ov => verbsSharePolarity(srcMain, ov))
+        || optRawTokens.some(tok => verbsSharePolarity(srcMain, tok)))
+    if (!preservedByLemma && !preservedByPolarity) {
+      return false
+    }
+  }
+
+  return true
 }
 
 function toSingularVerb(verb: string): string {
@@ -465,34 +858,45 @@ function inflectVerbWord(word: string, targetNumber: GrammaticalNumber): string 
   return targetNumber === 'singular' ? toSingularVerb(word) : toPluralVerb(word)
 }
 
-function inflectPredicateForNumber(predicate: string, targetNumber: GrammaticalNumber): string {
-  if (targetNumber === 'invariant') return predicate
+function inflectPredicateForNumber(
+  predicate: string,
+  targetNumber: GrammaticalNumber,
+  targetFrame: PredicateFrame,
+): string | null {
   const parts = predicate.split(/\s+/u)
-  if (parts.length === 0) return predicate
+  if (parts.length === 0) return null
   let verbIdx = 0
-  while (verbIdx < parts.length - 1 && LEADING_AUXILIARY_OR_ADVERB.has(parts[verbIdx]!.toLowerCase())) {
-    const tokenLower = parts[verbIdx]!.toLowerCase()
-    if (INVARIANT_MODAL_OR_PAST.has(tokenLower)) {
-      return predicate
-    }
-    if (tokenLower === 'does' || tokenLower === 'do' || tokenLower === 'has' || tokenLower === 'have') {
-      parts[verbIdx] = inflectVerbWord(parts[verbIdx]!, targetNumber)
-      return parts.join(' ')
-    }
+  while (verbIdx < parts.length - 1 && LEADING_ADVERBS.has(cleanWordAlpha(parts[verbIdx]!))) {
     verbIdx += 1
   }
-  const leadVerb = parts[verbIdx]!
-  const leadNumber = classifyVerbNumber(leadVerb)
-  if (leadNumber === 'invariant') return predicate
-  parts[verbIdx] = inflectVerbWord(leadVerb, targetNumber)
+  const leadWord = parts[verbIdx]!
+  const leadLower = cleanWordAlpha(leadWord)
+  if (!leadLower || !SINGLE_FINITE_VERB_RE.test(leadLower)) return null
+  const leadFrame = classifyPredicateFrame(leadLower)
+  if (leadFrame !== targetFrame) return null
+
+  if (targetNumber === 'invariant') {
+    // Only invariant frames ('modal' or 'past_invariant') match an invariant target,
+    // and they remain grammatically invariant across all subjects without inflection.
+    return leadFrame === 'modal' || leadFrame === 'past_invariant' ? predicate : null
+  }
+
+  if (leadLower === 'does' || leadLower === 'do' || leadLower === 'has' || leadLower === 'have') {
+    parts[verbIdx] = inflectVerbWord(leadWord, targetNumber)
+    return parts.join(' ')
+  }
+
+  const leadNumber = classifyVerbNumber(leadLower)
+  if (leadNumber === 'invariant') return null
+  parts[verbIdx] = inflectVerbWord(leadWord, targetNumber)
 
   // Also harmonize a coordinated verb immediately following "and" (e.g. "bind ... and raise ...").
   for (let i = verbIdx + 1; i < parts.length - 1; i++) {
     if (parts[i]!.toLowerCase() !== 'and') continue
     const nextWord = parts[i + 1]!
-    FINITE_VERB_RE.lastIndex = 0
-    if (FINITE_VERB_RE.test(nextWord)) {
-      const nextNum = classifyVerbNumber(nextWord)
+    const nextLower = cleanWordAlpha(nextWord)
+    if (nextLower && SINGLE_FINITE_VERB_RE.test(nextLower) && classifyPredicateFrame(nextLower) === targetFrame) {
+      const nextNum = classifyVerbNumber(nextLower)
       if (nextNum === leadNumber) {
         parts[i + 1] = inflectVerbWord(nextWord, targetNumber)
       }
@@ -525,6 +929,10 @@ function parseProposition(rawClause: string): ParsedProposition | null {
   while ((match = FINITE_VERB_RE.exec(cleaned)) !== null) {
     const verbStart = match.index
     if (verbStart < 8) continue
+    // A finite clause verb is never immediately terminated by a comma/semicolon/colon
+    // (guards against noun/verb homonyms at the end of prepositional phrases like "thermal limit,").
+    const afterVerbChar = cleaned[verbStart + match[0]!.length]
+    if (afterVerbChar === ',' || afterVerbChar === ';' || afterVerbChar === ':') continue
     let rawSubject = cleaned.slice(0, verbStart).trim()
     let rawPredicate = cleaned.slice(verbStart).trim()
 
@@ -563,18 +971,25 @@ function parseProposition(rawClause: string): ParsedProposition | null {
     const predWords = rawPredicate.split(/\s+/u)
     let finiteIdx = 0
     while (finiteIdx < predWords.length - 1) {
-      const wordLower = predWords[finiteIdx]!.toLowerCase()
-      if (TRUE_AUXILIARIES.has(wordLower) || wordLower === 'not' || !LEADING_AUXILIARY_OR_ADVERB.has(wordLower)) {
+      const wordLower = cleanWordAlpha(predWords[finiteIdx]!)
+      if (!LEADING_ADVERBS.has(wordLower)) {
         break
       }
       finiteIdx += 1
     }
-    const subjectNumber = classifyVerbNumber(predWords[finiteIdx]!)
+    const leadFiniteVerb = cleanWordAlpha(predWords[finiteIdx] ?? '')
+    if (!leadFiniteVerb || !SINGLE_FINITE_VERB_RE.test(leadFiniteVerb)) continue
+    const subjectNumber = classifyVerbNumber(leadFiniteVerb)
+    const predicateFrame = classifyPredicateFrame(leadFiniteVerb)
+    const mainLexicalVerb = extractMainLexicalVerb(predWords, finiteIdx)
 
     return {
       subject: rawSubject,
       predicate: rawPredicate,
       subjectNumber,
+      predicateFrame,
+      leadFiniteVerb,
+      mainLexicalVerb,
       subjectTokens,
       predicateTokens,
       allTokens: extractContentTokens(cleaned),
@@ -648,6 +1063,7 @@ async function findEntailingSourceClause(
 ): Promise<EntailingClauseMatch | null> {
   const cleanedOpt = optionText.replace(/[.!?;]+$/u, '').trim()
   if (!cleanedOpt) return null
+  const normOpt = normalizeComparable(cleanedOpt)
   const optProp = parseProposition(cleanedOpt)
   const optAllTokens = extractContentTokens(cleanedOpt)
   if (optAllTokens.length < 3) return null
@@ -660,64 +1076,83 @@ async function findEntailingSourceClause(
     const clauses = extractRawClauses(excerpt.excerpt)
     for (let clauseIndex = 0; clauseIndex < clauses.length; clauseIndex++) {
       const clause = clauses[clauseIndex]!
-      const clauseNegated = hasNegationCue(clause)
-      if (optNegated !== clauseNegated) continue
-
-      const clauseProp = parseProposition(clause)
       const clauseAllTokens = extractContentTokens(clause)
       if (clauseAllTokens.length < 3) continue
 
+      const normClause = normalizeComparable(clause)
       let entailed = false
-      if (optProp && clauseProp) {
-        const subjOptInClause = tokenCoverage(optProp.subjectTokens, clauseProp.subjectTokens)
-        const subjClauseInOpt = tokenCoverage(clauseProp.subjectTokens, optProp.subjectTokens)
-        const predOptInClause = tokenCoverage(optProp.predicateTokens, clauseProp.predicateTokens)
-        const predClauseInOpt = tokenCoverage(clauseProp.predicateTokens, optProp.predicateTokens)
+      if (normOpt.length > 0 && normOpt === normClause) {
+        // Exact normalized source-proposition fast path: verbatim subject + predicate fidelity.
+        entailed = true
+      }
+      else {
+        const clauseNegated = hasNegationCue(clause)
+        if (optNegated !== clauseNegated) continue
 
-        // Direct structured subject->predicate entailment on the same single clause.
-        if (
-          subjOptInClause.matched >= 1
-          && predOptInClause.matched >= 2
-          && subjOptInClause.ratio >= 0.7
-          && subjClauseInOpt.ratio >= 0.65
-          && predOptInClause.ratio >= 0.7
-          && predClauseInOpt.ratio >= 0.65
-        ) {
-          entailed = true
-        }
-        else {
-          // Inverted-voice same-clause entailment: requires BOTH subject and predicate sides
-          // of both option and clause to be substantially represented in this single clause,
-          // so cross-paired (S_a, P_b) distractors can never satisfy this check.
-          const optInClause = tokenCoverage(optAllTokens, clauseAllTokens)
-          const clauseInOpt = tokenCoverage(clauseAllTokens, optAllTokens)
-          const optSubjInClause = tokenCoverage(optProp.subjectTokens, clauseAllTokens)
-          const optPredInClause = tokenCoverage(optProp.predicateTokens, clauseAllTokens)
-          const clauseSubjInOpt = tokenCoverage(clauseProp.subjectTokens, optAllTokens)
-          const clausePredInOpt = tokenCoverage(clauseProp.predicateTokens, optAllTokens)
+        const clauseProp = parseProposition(clause)
+        if (optProp && clauseProp) {
+          const subjOptInClause = tokenCoverage(optProp.subjectTokens, clauseProp.subjectTokens)
+          const subjClauseInOpt = tokenCoverage(clauseProp.subjectTokens, optProp.subjectTokens)
+          const predOptInClause = tokenCoverage(optProp.predicateTokens, clauseProp.predicateTokens)
+          const predClauseInOpt = tokenCoverage(clauseProp.predicateTokens, optProp.predicateTokens)
+
+          // Direct structured subject->predicate entailment on the same single clause.
           if (
-            optInClause.matched >= 4
-            && optInClause.ratio >= 0.72
-            && clauseInOpt.ratio >= 0.72
-            && optSubjInClause.ratio >= 0.65
-            && optPredInClause.ratio >= 0.65
-            && clauseSubjInOpt.ratio >= 0.65
-            && clausePredInOpt.ratio >= 0.65
+            subjOptInClause.matched >= 1
+            && predOptInClause.matched >= 2
+            && subjOptInClause.ratio >= 0.7
+            && subjClauseInOpt.ratio >= 0.65
+            && predOptInClause.ratio >= 0.7
+            && predClauseInOpt.ratio >= 0.65
           ) {
             entailed = true
           }
+          else {
+            // Inverted-voice same-clause entailment: requires BOTH subject and predicate sides
+            // of both option and clause to be substantially represented in this single clause,
+            // so cross-paired (S_a, P_b) distractors can never satisfy this check.
+            const optInClause = tokenCoverage(optAllTokens, clauseAllTokens)
+            const clauseInOpt = tokenCoverage(clauseAllTokens, optAllTokens)
+            const optSubjInClause = tokenCoverage(optProp.subjectTokens, clauseAllTokens)
+            const optPredInClause = tokenCoverage(optProp.predicateTokens, clauseAllTokens)
+            const clauseSubjInOpt = tokenCoverage(clauseProp.subjectTokens, optAllTokens)
+            const clausePredInOpt = tokenCoverage(clauseProp.predicateTokens, optAllTokens)
+            if (
+              optInClause.matched >= 4
+              && optInClause.ratio >= 0.72
+              && clauseInOpt.ratio >= 0.72
+              && optSubjInClause.ratio >= 0.65
+              && optPredInClause.ratio >= 0.65
+              && clauseSubjInOpt.ratio >= 0.65
+              && clausePredInOpt.ratio >= 0.65
+            ) {
+              entailed = true
+            }
+          }
         }
-      }
-      else {
-        const optInClause = tokenCoverage(optAllTokens, clauseAllTokens)
-        const clauseInOpt = tokenCoverage(clauseAllTokens, optAllTokens)
-        if (optInClause.matched >= 4 && optInClause.ratio >= 0.78 && clauseInOpt.ratio >= 0.72) {
-          entailed = true
+        else {
+          const optInClause = tokenCoverage(optAllTokens, clauseAllTokens)
+          const clauseInOpt = tokenCoverage(clauseAllTokens, optAllTokens)
+          if (optInClause.matched >= 4 && optInClause.ratio >= 0.78 && clauseInOpt.ratio >= 0.72) {
+            entailed = true
+          }
+        }
+
+        if (
+          entailed
+          && !verifyPredicateDirectionAndPolarity({
+            cleanedOpt,
+            optProp,
+            clause,
+            clauseProp,
+          })
+        ) {
+          entailed = false
         }
       }
 
       if (entailed) {
-        const clauseDigest = await canonicalDigest(normalizeComparable(clause))
+        const clauseDigest = await canonicalDigest(normClause)
         return {
           excerptId: excerpt._id,
           clauseIndex,
@@ -737,6 +1172,75 @@ function hasComparableOptionLengths(options: readonly LearnDeliveredOption[]): b
   const maxLen = Math.max(...lengths)
   if (minLen < 16) return false
   return maxLen <= Math.max(minLen * 3.5 + 32, 160)
+}
+
+function hasGrammaticalOptionSymmetry(options: readonly LearnDeliveredOption[]): boolean {
+  if (options.length < LEARN_DELIVERED_OPTIONS_MIN) return false
+  const parsed = options.map(opt => parseProposition(opt.text))
+  const parsedOnly = parsed.filter((prop): prop is ParsedProposition => prop !== null)
+  if (parsedOnly.length === 0) return true
+
+  // Never permit modal auxiliary framing on only a subset of options (prevents modal-only
+  // giveaway or invariant-modal target paired with non-modal singular/plural distractors).
+  const modalCount = parsedOnly.filter(prop => prop.predicateFrame === 'modal').length
+  if (modalCount > 0 && modalCount < options.length) {
+    return false
+  }
+
+  // Any options sharing the same normalized subject MUST share identical predicateFrame
+  // and subjectNumber so subject-verb agreement never singles out the accepted option.
+  const bySubject = new Map<string, ParsedProposition[]>()
+  for (const prop of parsedOnly) {
+    const subjKey = normalizeComparable(prop.subject)
+    const group = bySubject.get(subjKey)
+    if (group) group.push(prop)
+    else bySubject.set(subjKey, [prop])
+  }
+  for (const group of bySubject.values()) {
+    if (group.length < 2) continue
+    const first = group[0]!
+    if (group.some(prop => prop.predicateFrame !== first.predicateFrame || prop.subjectNumber !== first.subjectNumber)) {
+      return false
+    }
+  }
+
+  // When all options share the same leading 2-word subject prefix, require every option to
+  // parse cleanly and match on both predicateFrame and subjectNumber.
+  const firstTwoWords = new Set(options.map(opt => opt.text.trim().split(/\s+/u).slice(0, 2).join(' ').toLowerCase()))
+  if (firstTwoWords.size === 1) {
+    if (parsedOnly.length !== options.length) return false
+    const first = parsedOnly[0]!
+    if (parsedOnly.some(prop => prop.predicateFrame !== first.predicateFrame || prop.subjectNumber !== first.subjectNumber)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+async function buildSignedSupportPin(
+  prop: GroundedSourceProposition,
+): Promise<KeyedAdapterClaim['supports'][number]> {
+  const excerptDigest = await canonicalDigest(prop.excerpt.excerpt)
+  const locatorDigest = await canonicalDigest(prop.excerpt.locator)
+  const pinBase = {
+    sourceSnapshotId: prop.source._id,
+    sourceSnapshotRevision: prop.source.revision,
+    sourceRecordRevision: prop.source.recordRevision ?? 1,
+    sourceContentHash: prop.source.contentHash!,
+    sourceRevision: prop.source.sourceRevision!,
+    sourceExcerptId: prop.excerpt._id,
+    excerptDigest,
+    locatorDigest,
+    supportRevision: 1,
+    rightsStatus: 'permitted' as const,
+    accessStatus: 'available' as const,
+    conflictStatus: 'none' as const,
+    entailment: 'entailed' as const,
+    verifierVersion: KEYED_MEASUREMENT_VERIFIER_VERSION,
+    verifierModel: KEYED_MEASUREMENT_VERIFIER_MODEL,
+  }
+  return { ...pinBase, supportDigest: await canonicalDigest(pinBase) }
 }
 
 function isKeyedMember(member: KeyedAdapterMemberLike): member is KeyedAdapterMemberLike & {
@@ -826,46 +1330,67 @@ export async function generateKeyedMeasurementFamily(input: {
   const seenScenarioFingerprints = new Set<string>()
   const seenSolutionFingerprints = new Set<string>()
 
-  for (let index = 0; index < selectedFrames.length; index++) {
-    const frame = selectedFrames[index]!
-    // Strictly unique proposition per form (ZERO modulo reuse).
-    const targetProp = distinctPropositions[index]!
+  for (let propIdx = 0; propIdx < distinctPropositions.length && members.length < selectedFrames.length; propIdx++) {
+    const frame = selectedFrames[members.length]!
+    // Strictly unique proposition per form (ZERO modulo reuse); skip any proposition
+    // whose grammatical predicate frame lacks 3 compatible sibling distractors.
+    const targetProp = distinctPropositions[propIdx]!
     const acceptedText = renderDeclarativeOption(targetProp.subject, targetProp.predicate)
-    if (detectKeyedOptionGiveawayCue(acceptedText) !== null) return null
+    if (detectKeyedOptionGiveawayCue(acceptedText) !== null) continue
 
     // Confirm accepted option is independently entailed by its own cited excerpt.
     const acceptedEntailment = await findEntailingSourceClause(acceptedText, [targetProp.excerpt])
-    if (!acceptedEntailment) return null
+    if (!acceptedEntailment) continue
 
     // Build 3 neutral, domain-matched cross-paired distractors by combining targetProp.subject
-    // with predicates drawn from distinct sibling propositions (deterministically rotated per form).
-    const siblingPool = distinctPropositions.filter((_, propIdx) => propIdx !== index)
-    const rotatedSiblings = siblingPool.map((_, offset) => siblingPool[(index + offset) % siblingPool.length]!)
-    const distractorTexts: string[] = []
+    // with predicates drawn from distinct sibling propositions sharing the exact same
+    // grammatical predicateFrame (modal targets only pair with modal siblings; singular/plural
+    // present targets only pair with non-modal present siblings that cleanly inflect).
+    const siblingPool = distinctPropositions.filter(
+      (candidate, candidateIdx) =>
+        candidateIdx !== propIdx && candidate.predicateFrame === targetProp.predicateFrame,
+    )
+    if (siblingPool.length < KEYED_OPTIONS_PER_FORM - 1) continue
+    const rotation = members.length
+    const rotatedSiblings = siblingPool.map((_, offset) => siblingPool[(rotation + offset) % siblingPool.length]!)
+    const selectedDistractors: Array<{ readonly text: string, readonly prop: GroundedSourceProposition }> = []
     const seenOptionNorms = new Set<string>([normalizeComparable(acceptedText)])
 
     for (const sibling of rotatedSiblings) {
-      if (distractorTexts.length >= KEYED_OPTIONS_PER_FORM - 1) break
-      const inflectedPredicate = inflectPredicateForNumber(sibling.predicate, targetProp.subjectNumber)
+      if (selectedDistractors.length >= KEYED_OPTIONS_PER_FORM - 1) break
+      const inflectedPredicate = inflectPredicateForNumber(
+        sibling.predicate,
+        targetProp.subjectNumber,
+        targetProp.predicateFrame,
+      )
+      if (!inflectedPredicate) continue
       const distractorText = renderDeclarativeOption(targetProp.subject, inflectedPredicate)
+      const parsedDistractor = parseProposition(distractorText)
+      if (
+        !parsedDistractor
+        || parsedDistractor.predicateFrame !== targetProp.predicateFrame
+        || parsedDistractor.subjectNumber !== targetProp.subjectNumber
+      ) {
+        continue
+      }
       const normDistractor = normalizeComparable(distractorText)
       if (!normDistractor || seenOptionNorms.has(normDistractor)) continue
       if (detectKeyedOptionGiveawayCue(distractorText) !== null) continue
       // Verify the cross-paired distractor is NOT entailed by ANY verified excerpt in the corpus.
       if (await findEntailingSourceClause(distractorText, allLiveExcerpts) !== null) continue
       seenOptionNorms.add(normDistractor)
-      distractorTexts.push(distractorText)
+      selectedDistractors.push({ text: distractorText, prop: sibling })
     }
 
-    if (distractorTexts.length !== KEYED_OPTIONS_PER_FORM - 1) {
-      return null
+    if (selectedDistractors.length !== KEYED_OPTIONS_PER_FORM - 1) {
+      continue
     }
 
     // Deterministically shuffle all 4 options using a SHA-256 hash of (family, revision, form, proposition, text)
     // so option slot position never leaks the accepted choice.
     const rawChoices = [
       { isAccepted: true, text: acceptedText },
-      ...distractorTexts.map(text => ({ isAccepted: false, text })),
+      ...selectedDistractors.map(distractor => ({ isAccepted: false, text: distractor.text })),
     ]
     const keyedChoices = await Promise.all(rawChoices.map(async choice => ({
       ...choice,
@@ -880,13 +1405,13 @@ export async function generateKeyedMeasurementFamily(input: {
     keyedChoices.sort((left, right) => left.sortKey.localeCompare(right.sortKey))
 
     const acceptedSlotIndex = keyedChoices.findIndex(choice => choice.isAccepted)
-    if (acceptedSlotIndex < 0) return null
+    if (acceptedSlotIndex < 0) continue
 
     const deliveredOptions: LearnDeliveredOption[] = keyedChoices.map((choice, slotIndex) => ({
       optionId: `cand_${frame.formLabel.toLowerCase()}_${slotIndex + 1}`,
       text: choice.text,
     }))
-    if (!hasComparableOptionLengths(deliveredOptions)) return null
+    if (!hasComparableOptionLengths(deliveredOptions) || !hasGrammaticalOptionSymmetry(deliveredOptions)) continue
 
     const correctCandidateId = deliveredOptions[acceptedSlotIndex]!.optionId
     const subjectPhrase = formatSubjectForPrompt(targetProp.subject)
@@ -896,29 +1421,24 @@ export async function generateKeyedMeasurementFamily(input: {
       detectKeyedOptionGiveawayCue(prompt) !== null
       || detectKeyedOptionGiveawayCue(declaredStimulus) !== null
     ) {
-      return null
+      continue
     }
 
-    const excerptDigest = await canonicalDigest(targetProp.excerpt.excerpt)
-    const locatorDigest = await canonicalDigest(targetProp.excerpt.locator)
-    const pinBase = {
-      sourceSnapshotId: targetProp.source._id,
-      sourceSnapshotRevision: targetProp.source.revision,
-      sourceRecordRevision: targetProp.source.recordRevision ?? 1,
-      sourceContentHash: targetProp.source.contentHash!,
-      sourceRevision: targetProp.source.sourceRevision!,
-      sourceExcerptId: targetProp.excerpt._id,
-      excerptDigest,
-      locatorDigest,
-      supportRevision: 1,
-      rightsStatus: 'permitted' as const,
-      accessStatus: 'available' as const,
-      conflictStatus: 'none' as const,
-      entailment: 'entailed' as const,
-      verifierVersion: KEYED_MEASUREMENT_VERIFIER_VERSION,
-      verifierModel: KEYED_MEASUREMENT_VERIFIER_MODEL,
+    // Persist signed support pins for BOTH targetProp AND all 3 selected sibling distractors.
+    // Key & solution claims remain strictly pinned to [targetSupport] so accepted-key entailment
+    // stays isolated, while stimulus persists [targetSupport, ...uniqueDistractorSupports] so
+    // withdrawal/prohibition of ANY distractor source fails closed across staging, validation,
+    // publication, enrollment, and delivery.
+    const targetSupport = await buildSignedSupportPin(targetProp)
+    const seenSupportExcerpts = new Set<string>([String(targetProp.excerpt._id)])
+    const distractorSupports: KeyedAdapterClaim['supports'][number][] = []
+    for (const distractor of selectedDistractors) {
+      const excerptKey = String(distractor.prop.excerpt._id)
+      if (seenSupportExcerpts.has(excerptKey)) continue
+      seenSupportExcerpts.add(excerptKey)
+      distractorSupports.push(await buildSignedSupportPin(distractor.prop))
     }
-    const support = { ...pinBase, supportDigest: await canonicalDigest(pinBase) }
+    const stimulusSupports = [targetSupport, ...distractorSupports]
 
     const responseSpec = {
       kind: 'keyed' as const,
@@ -934,7 +1454,7 @@ export async function generateKeyedMeasurementFamily(input: {
     const derivation = `Source proposition ${family.familyKey}:${frame.formLabel} pinned to snapshot ${targetProp.source.sourceRevision} at ${targetProp.excerpt.locator} (${targetProp.propositionDigest.slice(0, 19)}); alternate choices cross-pair sibling predicates.`
 
     const issuedPreview = issueServerDeliveredOptions(deliveredOptions, privateScoring)
-    if (!issuedPreview) return null
+    if (!issuedPreview) continue
 
     // Fail closed if any candidate text echoes the objective rubric, private solution, derivation, or accepted key.
     const preLeak = detectMeasurementDeliveredOptionsLeak({
@@ -947,7 +1467,7 @@ export async function generateKeyedMeasurementFamily(input: {
       derivation,
     })
     if (preLeak.leaked) {
-      return null
+      continue
     }
 
     const fingerprints = await normalizedInstructionalCaseFingerprints(prompt, referenceSolution)
@@ -955,7 +1475,7 @@ export async function generateKeyedMeasurementFamily(input: {
       seenScenarioFingerprints.has(fingerprints.scenarioFingerprint)
       || seenSolutionFingerprints.has(fingerprints.solutionFingerprint)
     ) {
-      return null
+      continue
     }
     seenScenarioFingerprints.add(fingerprints.scenarioFingerprint)
     seenSolutionFingerprints.add(fingerprints.solutionFingerprint)
@@ -977,24 +1497,28 @@ export async function generateKeyedMeasurementFamily(input: {
           part: 'stimulus',
           claim: `Form ${frame.formLabel} stimulus frames ${subjectPhrase} at locator ${targetProp.excerpt.locator}.`,
           revision: 1,
-          supports: [support],
+          supports: stimulusSupports,
         },
         {
           order: 1,
           part: 'key',
           claim: `Form ${frame.formLabel} keyed mapping binds to clause ${targetProp.clauseIndex} at locator ${targetProp.excerpt.locator}.`,
           revision: 1,
-          supports: [support],
+          supports: [targetSupport],
         },
         {
           order: 2,
           part: 'solution',
           claim: `Form ${frame.formLabel} solution trace pins snapshot ${targetProp.source.sourceRevision} at locator ${targetProp.excerpt.locator}.`,
           revision: 1,
-          supports: [support],
+          supports: [targetSupport],
         },
       ],
     })
+  }
+
+  if (members.length !== selectedFrames.length) {
+    return null
   }
 
   return {
@@ -1016,6 +1540,7 @@ export async function verifyKeyedSourceKey(
   if (!deliveredOptions || !hasServerIssuedDeliveredOptionIds(deliveredOptions)) return reject
   if (deliveredOptions.length < Math.max(LEARN_DELIVERED_OPTIONS_MIN, member.responseSpec.maxSelections)) return reject
   if (!hasComparableOptionLengths(deliveredOptions)) return reject
+  if (!hasGrammaticalOptionSymmetry(deliveredOptions)) return reject
 
   // Enforce neutral phrasing with zero correctness/verification/contradiction/meta-source cues.
   if (
@@ -1400,6 +1925,7 @@ export async function compareKeyedMeasurementFamily(input: {
     return { decision: 'reject', coverage: 'complete' }
   }
 
+  const excerptById = new Map(input.sources.map(src => [src._id, src]))
   const excerptNorms = input.sources.map(src => normalizeComparable(src.excerpt!))
   const seenPrompts = new Set<string>()
   const seenOptionSignatures = new Set<string>()
@@ -1408,6 +1934,14 @@ export async function compareKeyedMeasurementFamily(input: {
     const member = members[i]!
     if (!member.deliveredOptions || !hasServerIssuedDeliveredOptionIds(member.deliveredOptions)) {
       return { decision: 'reject', coverage: 'complete' }
+    }
+    if (!hasGrammaticalOptionSymmetry(member.deliveredOptions)) {
+      return { decision: 'reject', coverage: 'complete' }
+    }
+    for (const claim of member.claims) {
+      if (claim.supports.length === 0 || claim.supports.some(support => !excerptById.has(support.sourceExcerptId))) {
+        return { decision: 'reject', coverage: 'complete' }
+      }
     }
     if (
       detectKeyedOptionGiveawayCue(member.prompt) !== null
@@ -1463,6 +1997,8 @@ export async function verifyKeyedFamilyEquivalence(input: {
   if (excerpts.some(src => src.rightsStatus !== 'permitted' || src.evidencePurgedAt !== undefined || !src.excerpt?.trim())) {
     return reject
   }
+  const excerptById = new Map(excerpts.map(ex => [ex._id, ex]))
+  const sourceById = sources !== undefined ? new Map(sources.map(src => [src._id, src])) : null
   if (sources !== undefined) {
     if (
       sources.length === 0
@@ -1476,11 +2012,40 @@ export async function verifyKeyedFamilyEquivalence(input: {
     ) {
       return reject
     }
-    const sourceIds = new Set(sources.map(src => src._id))
-    for (const member of members) {
-      for (const claim of member.claims) {
-        if (claim.supports.some(support => !sourceIds.has(support.sourceSnapshotId))) {
+  }
+  for (const member of members) {
+    for (const claim of member.claims) {
+      if (claim.supports.length === 0) return reject
+      for (const support of claim.supports) {
+        if (
+          support.rightsStatus !== 'permitted'
+          || support.accessStatus !== 'available'
+          || support.conflictStatus !== 'none'
+        ) {
           return reject
+        }
+        const liveExcerpt = excerptById.get(support.sourceExcerptId)
+        if (!liveExcerpt) return reject
+        if (
+          await canonicalDigest(liveExcerpt.excerpt) !== support.excerptDigest
+          || await canonicalDigest(liveExcerpt.locator) !== support.locatorDigest
+        ) {
+          return reject
+        }
+        const { supportDigest, ...supportFields } = support
+        if (await canonicalDigest(supportFields) !== supportDigest) return reject
+        if (sourceById !== null) {
+          const liveSource = sourceById.get(support.sourceSnapshotId)
+          if (
+            !liveSource
+            || liveExcerpt.sourceSnapshotId !== liveSource._id
+            || liveSource.revision !== support.sourceSnapshotRevision
+            || (liveSource.recordRevision ?? 1) !== support.sourceRecordRevision
+            || liveSource.contentHash !== support.sourceContentHash
+            || liveSource.sourceRevision !== support.sourceRevision
+          ) {
+            return reject
+          }
         }
       }
     }
@@ -1501,6 +2066,7 @@ export async function verifyKeyedFamilyEquivalence(input: {
       || !hasServerIssuedDeliveredOptionIds(member.deliveredOptions)
       || member.deliveredOptions.length !== expectedOptionCount
       || !hasComparableOptionLengths(member.deliveredOptions)
+      || !hasGrammaticalOptionSymmetry(member.deliveredOptions)
       || member.privateScoring.normalizationVersion !== expectedNormalization
       || canonicalJson(member.responseSpec) !== canonicalJson(first.responseSpec)
       || canonicalJson(member.scoringBinding) !== canonicalJson(first.scoringBinding)

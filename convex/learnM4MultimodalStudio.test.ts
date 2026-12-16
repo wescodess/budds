@@ -3112,4 +3112,166 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
       quality: 4,
     })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
   })
+
+  test('F2 P1 regression: catches short-entry ordered answer sequences in sequenced prose ("First Na, then Cl") across admission, projection, and rating without false positives on non-sequenced mentions', async () => {
+    m4Flags.enabled = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedStudioOwner(t, USER_A, { planTier: 'studio' })
+    const asA = t.withIdentity(USER_A)
+
+    // 1. Seed stored ordered scoring spec with short two-letter entries: expected: ['Na', 'Cl'].
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objIndependent,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['Na', 'Cl'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Ionic migration order.',
+      })
+    })
+
+    // 1a. Admission MUST reject Astra's exact counterexample "First Na, then Cl" plus arrow/step/causal forms!
+    for (const [cardId, prose] of [
+      ['card-short-order-prose', 'First Na, then Cl'],
+      ['card-short-order-bridge', 'In the assay, Na, then Cl enters the chamber.'],
+      ['card-short-order-arrow', 'Sequence trace: Na -> Cl'],
+      ['card-short-order-numbered', 'Step 1: Na, Step 2: Cl'],
+      ['card-short-order-causal', 'Channel activation leads Na followed by Cl across the pore.'],
+    ] as const) {
+      await expect(asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: seeded.learningVoidId,
+        objectiveId: seeded.objIndependent,
+        artifactKind: 'maintenance_drill_card',
+        explanation: prose,
+        payloadJson: JSON.stringify(buildDrillCardPayload({
+          cardId,
+          conceptId: 'ionic-transport-order',
+          sourceUrl: SOURCE_B,
+        })),
+      })).rejects.toThrow(/Standard #20/)
+    }
+
+    // 1b. Negative controls: non-sequenced prose mentioning Na and Cl separately MUST admit cleanly!
+    for (const [cardId, prose] of [
+      ['card-short-neg-both', 'Both Na and Cl ions regulate extracellular osmolarity in plasma.'],
+      ['card-short-neg-intro', 'First, remember that Na and Cl form crystalline ionic bonds.'],
+      ['card-short-neg-ratio', 'Compare the ratio of Na to Cl across extracellular compartments.'],
+      ['card-short-neg-wide', 'Na is measured in millimoles per liter, whereas Cl is tracked independently in serum.'],
+    ] as const) {
+      expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+        learningVoidId: seeded.learningVoidId,
+        objectiveId: seeded.objIndependent,
+        artifactKind: 'maintenance_drill_card',
+        explanation: prose,
+        payloadJson: JSON.stringify(buildDrillCardPayload({
+          cardId,
+          conceptId: 'electrolyte-osmolarity',
+          sourceUrl: SOURCE_B,
+        })),
+      })).toMatchObject({ ok: true })
+    }
+
+    // 2. Post-admission flow: admit a drill with "First K, then Br" BEFORE expected: ['K', 'Br'] exists,
+    //    then store ['K', 'Br'] and verify BOTH getMultimodalStudioState projection AND
+    //    recordMaintenanceDrillRating fail closed while negative controls remain active!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.upsertMultimodalArtifact, {
+      learningVoidId: seeded.learningVoidId,
+      objectiveId: seeded.objIndependent,
+      artifactKind: 'maintenance_drill_card',
+      explanation: 'First K, then Br',
+      payloadJson: JSON.stringify(buildDrillCardPayload({
+        cardId: 'card-post-short-order',
+        conceptId: 'halide-migration-review',
+        sourceUrl: SOURCE_B,
+      })),
+    })).toMatchObject({ ok: true })
+
+    // Also test direct stored row containing "First Na, then Cl" (simulating pre-existing stored drill).
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const specTpl = (await ctx.db.get(m.rows.learnMeasurementScoringSpecs))!
+      const { _id: _sId, _creationTime: _sCt, ...specRest } = specTpl
+      await ctx.db.insert('learnMeasurementScoringSpecs', {
+        ...specRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objRetained,
+        evidenceStatus: 'available',
+        payload: {
+          kind: 'ordered',
+          expected: ['K', 'Br'],
+          normalizationVersion: 'normalize.v1',
+        },
+        referenceSolution: 'Halide migration order.',
+      })
+      const existing = await ctx.db.query('learnM4MaintenanceDrillStates')
+        .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId_and_cardId', q =>
+          q.eq('userId', USER_A.tokenIdentifier)
+            .eq('blueprintRevisionId', seeded.blueprintRevisionId)
+            .eq('objectiveId', seeded.objIndependent)
+            .eq('cardId', 'card-short-neg-wide'))
+        .unique()
+      if (!existing) throw new Error('Expected negative control drill row')
+      const { _id: _dId, _creationTime: _dCt, ...drillRest } = existing
+      await ctx.db.insert('learnM4MaintenanceDrillStates', {
+        ...drillRest,
+        cardId: 'card-stored-na-cl-prose',
+        conceptId: 'stored-na-cl-review',
+        prompt: 'First Na, then Cl',
+        explanation: 'First Na, then Cl',
+      })
+    })
+
+    // Projection MUST suppress BOTH stored short-order prose drills while preserving all 4 negative controls!
+    const projectedState = await asA.query(api.learnM4MultimodalStudio.getMultimodalStudioState, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(projectedState).not.toBeNull()
+    const projectedCardIds = projectedState!.maintenanceDrillQueue.selectedCards.map(c => c.cardId).sort()
+    expect(projectedCardIds).toEqual([
+      'card-short-neg-both',
+      'card-short-neg-intro',
+      'card-short-neg-ratio',
+      'card-short-neg-wide',
+    ])
+    const serialized = JSON.stringify(projectedState)
+    expect(serialized).not.toContain('card-post-short-order')
+    expect(serialized).not.toContain('card-stored-na-cl-prose')
+    expect(serialized).not.toContain('First Na, then Cl')
+    expect(serialized).not.toContain('First K, then Br')
+
+    // Rating MUST fail closed on BOTH stored short-order prose drills and SUCCEED on a negative control!
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-stored-na-cl-prose',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-post-short-order',
+      quality: 4,
+    })).toMatchObject({ ok: false, reason: 'standard20_isolation_suppressed' })
+
+    expect(await asA.mutation(api.learnM4MultimodalStudio.recordMaintenanceDrillRating, {
+      learningVoidId: seeded.learningVoidId,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objIndependent,
+      cardId: 'card-short-neg-both',
+      quality: 4,
+    })).toMatchObject({ ok: true, cardId: 'card-short-neg-both' })
+  })
 })

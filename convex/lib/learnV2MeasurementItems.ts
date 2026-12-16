@@ -222,7 +222,14 @@ export async function sessionMeasurementScope(ctx: QueryCtx | MutationCtx, userI
   await requireLearnActiveWorkPlan(ctx, userId, plan)
   return { scope, plan, learningVoid }
 }
-async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin: Support, links: Doc<'learnObjectiveSources'>[] | null = null) {
+async function liveSupport(
+  ctx: ReadCtx,
+  userId: string,
+  scope: Capability,
+  pin: Support,
+  links: Doc<'learnObjectiveSources'>[] | null = null,
+  options?: { forceCanonicalCheck?: boolean, learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null },
+) {
   const [source, excerpt] = await Promise.all([ctx.db.get(pin.sourceSnapshotId), ctx.db.get(pin.sourceExcerptId)])
   if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
     || excerpt.sourceSnapshotId !== source._id || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
@@ -243,7 +250,7 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
     if (!document || document.userId !== userId || document.status !== 'success' || document.contentHash !== source.contentHash
       || document.sourceRevision !== source.sourceRevision) fail('evidence_unavailable')
   }
-  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) fail('evidence_unavailable')
+  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, options)) fail('evidence_unavailable')
   const { supportDigest: _digest, ...fields } = pin
   if (await measurementDigest(fields) !== pin.supportDigest) fail('support_pins_mismatch')
   return { source, excerpt }
@@ -567,7 +574,14 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
         const { supportDigest: _digest, ...supportFields } = pin
         if (await measurementDigest(supportFields) !== supportDigest) fail('support_pins_mismatch')
         const evidenceKey = measurementCanonical(evidencePins)
-        const verifiedEvidence = evidenceChecks.get(evidenceKey) ?? await liveSupport(ctx, userId, family, pin, links.length <= itemLimits.sources ? links : null)
+        const verifiedEvidence = evidenceChecks.get(evidenceKey) ?? await liveSupport(
+          ctx,
+          userId,
+          family,
+          pin,
+          links.length <= itemLimits.sources ? links : null,
+          { forceCanonicalCheck: family.pilotSpaceId === undefined, learningVoid },
+        )
         evidenceChecks.set(evidenceKey, verifiedEvidence)
         excerpts.set(verifiedEvidence.excerpt._id, verifiedEvidence.excerpt)
         sources.set(verifiedEvidence.source._id, verifiedEvidence.source)

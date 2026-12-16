@@ -18,6 +18,7 @@ import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority } from './learnV2FixedChecks'
 import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import type { MeasurementScope } from './learnV2Measurement'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
@@ -223,6 +224,13 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       if (!identity || identity.userId !== userId || identity.learningVoidId !== scope.learningVoidId
         || identity.origin === 'folder_document' && !identity.folderDocumentId
         || identity.tombstonedAt !== undefined) return 'evidence_unavailable'
+      if (
+        family.pilotSpaceId === undefined
+        && identity.origin !== 'folder_document'
+        && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck: true })
+      ) {
+        return 'evidence_unavailable'
+      }
       if (identity.folderDocumentId) {
         const document = await ctx.db.get(identity.folderDocumentId)
         if (!document || document.userId !== userId || document.status !== 'success' || !documentMatchesSnapshot(document, source)

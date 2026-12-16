@@ -77,8 +77,39 @@ const CONCEPT_LABEL_FALLBACK_KEYS = new Set<string>([
 ])
 
 const MAX_ORDERED_STEP_GAP_TOKENS = 6
+const MAX_SHORT_ORDERED_STEP_GAP_TOKENS = 4
 const MAX_ORDERED_STEP_GAP_CJK_CHARS = 12
 const MAX_ORDERED_STEP_GAP_SYMBOL_CHARS = 8
+
+const SEQUENCE_BRIDGE_TOKENS = new Set([
+  'first', 'then', 'next', 'before', 'after', 'second', 'third', 'fourth', 'fifth',
+  'sixth', 'finally', 'lastly', 'last', 'afterward', 'afterwards',
+  'subsequently', 'thereafter', 'followed', 'precedes', 'preceding',
+  'yields', 'becomes', 'into', 'to', 'onto',
+])
+
+const SEQUENCE_LEAD_TOKENS = new Set([
+  'first', 'initially', 'order', 'ordered', 'sequence', 'sequenced', 'rank',
+  'ranking', 'after', 'begin', 'begins', 'beginning', 'start', 'starts',
+  'starting', 'step', 'stage', 'phase',
+])
+
+const SEQUENCE_LEAD_CONNECTOR_WORDS = new Set([
+  'is', 'are', 'comes', 'come', 'place', 'put', 'select', 'choose', 'pick',
+  'take', 'add', 'apply', 'do', 'use', 'with', 'at', 'the', 'a', 'an', 'in',
+  'of', 'from', 'by', 'as', '1', 'one',
+])
+
+const SEQUENCE_BRIDGE_ARROW_RE = /(?:-->|->|==>|=>|[→⇒➜➡↦⟶⟹»>])/u
+const SEQUENCE_BRIDGE_PHRASE_RE = /\b(?:followed\s+by|leads?\s+to|leading\s+to|goes?\s+to|moves?\s+to|turns?\s+into|converts?\s+to|transitions?\s+to|gives?\s+way\s+to|prior\s+to|and\s+then)\b/iu
+const SEQUENCE_STEP_MARKER_RE = /\b(?:step|stage|phase|part|item)\s*\d+\b|(?:^|[\s,;:-])(?:\(\d+\)|\d+[.)])(?=\s|$)/iu
+const NON_SEQUENCED_TO_PREFIX_RE = /\b(?:ratio|proportion|compar(?:e|es|ed|ing|ison)|relative|versus|vs\.?)\b/iu
+
+interface TokenSpan {
+  readonly token: string
+  readonly start: number
+  readonly end: number
+}
 
 const INVISIBLE_FORMAT_RE = /\p{Cf}/gu
 const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/gu
@@ -98,6 +129,7 @@ interface CompiledHeldOutMatcher {
   readonly cjkCompact: string | null
   readonly cjkWindows: readonly string[]
   readonly orderedStepTokens?: readonly (readonly string[])[]
+  readonly sequencedShortStepTokens?: readonly (readonly string[])[]
   readonly orderedStepCjk?: readonly string[]
   readonly orderedStepSymbols?: readonly string[]
 }
@@ -313,7 +345,9 @@ function compileOrderedSequenceMatcher(expected: readonly string[]): CompiledHel
     tokenWindows: buildTokenWindowPhrases(allTokens, 6),
     cjkCompact: null,
     cjkWindows: [],
-    ...(allowGappedOrder ? { orderedStepTokens: stepTokenGroups } : {}),
+    ...(allowGappedOrder
+      ? { orderedStepTokens: stepTokenGroups }
+      : { sequencedShortStepTokens: stepTokenGroups }),
   }
 }
 
@@ -710,12 +744,138 @@ function matchesOrderedSubstringSteps(
   return false
 }
 
+function tokenizeNormalizedWithSpans(rawText: string): { readonly surface: string, readonly spans: readonly TokenSpan[] } {
+  const surface = stripInvisibleAndNfkc(rawText)
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
+  const spans: TokenSpan[] = []
+  const tokenRe = /[\p{L}\p{N}]+/gu
+  let match: RegExpExecArray | null
+  while ((match = tokenRe.exec(surface)) !== null) {
+    spans.push({
+      token: match[0].toLowerCase(),
+      start: match.index,
+      end: match.index + match[0].length,
+    })
+  }
+  return { surface, spans }
+}
+
+function hasImmediateSequenceLeadCue(
+  surface: string,
+  spans: readonly TokenSpan[],
+  firstStepStartIdx: number,
+): boolean {
+  if (firstStepStartIdx <= 0) return false
+  const firstStartChar = spans[firstStepStartIdx]!.start
+  const minIdx = Math.max(0, firstStepStartIdx - 3)
+  for (let idx = firstStepStartIdx - 1; idx >= minIdx; idx--) {
+    const span = spans[idx]!
+    const betweenFromTokenStart = surface.slice(span.start, firstStartChar)
+    const betweenAfterToken = surface.slice(span.end, firstStartChar)
+    if (SEQUENCE_STEP_MARKER_RE.test(betweenFromTokenStart)) {
+      return true
+    }
+    if (/[!?;]/u.test(betweenAfterToken)) {
+      break
+    }
+    if (SEQUENCE_LEAD_TOKENS.has(span.token)) {
+      // Do not treat clause-introductory "First, remember that ..." as sequencing a distant pair.
+      if (/,/u.test(betweenAfterToken) && idx < firstStepStartIdx - 1) {
+        break
+      }
+      let allConnectors = true
+      for (let k = idx + 1; k < firstStepStartIdx; k++) {
+        if (!SEQUENCE_LEAD_CONNECTOR_WORDS.has(spans[k]!.token)) {
+          allConnectors = false
+          break
+        }
+      }
+      if (allConnectors) return true
+      break
+    }
+    if (!SEQUENCE_LEAD_CONNECTOR_WORDS.has(span.token)) {
+      break
+    }
+  }
+  return false
+}
+
+function hasSequenceBridgeCue(
+  rawBridge: string,
+  gapTokens: readonly string[],
+  surface: string,
+  spans: readonly TokenSpan[],
+  firstStepStartIdx: number,
+): boolean {
+  if (SEQUENCE_BRIDGE_ARROW_RE.test(rawBridge)) return true
+  if (SEQUENCE_STEP_MARKER_RE.test(rawBridge)) return true
+  if (SEQUENCE_BRIDGE_PHRASE_RE.test(rawBridge)) return true
+  const matchedTokens = gapTokens.filter(tok => SEQUENCE_BRIDGE_TOKENS.has(tok))
+  if (matchedTokens.length === 0) return false
+  // Guard bare "to" in comparative/ratio phrasing (e.g. "ratio of Na to Cl" / "compare Na to Cl").
+  if (matchedTokens.every(tok => tok === 'to')) {
+    const prefixStart = firstStepStartIdx > 0 ? spans[Math.max(0, firstStepStartIdx - 4)]!.start : 0
+    const leadWindow = surface.slice(prefixStart, spans[firstStepStartIdx]!.start)
+    if (NON_SEQUENCED_TO_PREFIX_RE.test(leadWindow)) {
+      return false
+    }
+  }
+  return true
+}
+
+function matchesSequencedShortOrderedSteps(
+  surface: string,
+  spans: readonly TokenSpan[],
+  steps: readonly (readonly string[])[],
+  maxGapTokens: number,
+): boolean {
+  if (steps.length < 2 || spans.length < steps.length) return false
+  const tokens = spans.map(s => s.token)
+  const firstStep = steps[0]!
+  const stride = spans.length + 1
+
+  for (let start = 0; start <= spans.length - firstStep.length; start++) {
+    if (!matchStepTokensAt(tokens, start, firstStep)) continue
+    const leadCue = hasImmediateSequenceLeadCue(surface, spans, start)
+    const failed = new Set<number>()
+
+    const search = (stepIdx: number, prevEnd: number, hasSeqCue: boolean): boolean => {
+      if (stepIdx >= steps.length) return hasSeqCue
+      const stateKey = (stepIdx * stride + prevEnd) * 2 + (hasSeqCue ? 1 : 0)
+      if (failed.has(stateKey)) return false
+      const step = steps[stepIdx]!
+      const maxStart = Math.min(spans.length - step.length, prevEnd + maxGapTokens)
+      for (let pos = prevEnd; pos <= maxStart; pos++) {
+        if (!matchStepTokensAt(tokens, pos, step)) continue
+        const gapTokens = tokens.slice(prevEnd, pos)
+        const rawBridge = surface.slice(spans[prevEnd - 1]!.end, spans[pos]!.start)
+        const bridgeCue = hasSequenceBridgeCue(rawBridge, gapTokens, surface, spans, start)
+        if (!bridgeCue && (gapTokens.length > 2 || /[.!?;]/u.test(rawBridge))) {
+          continue
+        }
+        if (search(stepIdx + 1, pos + step.length, hasSeqCue || bridgeCue)) {
+          return true
+        }
+      }
+      failed.add(stateKey)
+      return false
+    }
+
+    if (search(1, start + firstStep.length, leadCue)) {
+      return true
+    }
+  }
+  return false
+}
+
 function matchHeldOutInText(text: string, matchers: readonly CompiledHeldOutMatcher[]): string | null {
   if (matchers.length === 0) return null
   const sym = normalizeSymbolPreserving(text)
   const tokens = tokenizeNormalized(text)
   const paddedTokens = tokens.length > 0 ? ` ${tokens.join(' ')} ` : ''
   const compactTokens = tokens.join('')
+  let tokenizedSpans: { readonly surface: string, readonly spans: readonly TokenSpan[] } | null = null
 
   for (const matcher of matchers) {
     if (matcher.symbolCompact && sym.compact.includes(matcher.symbolCompact)) {
@@ -744,6 +904,19 @@ function matchHeldOutInText(text: string, matchers: readonly CompiledHeldOutMatc
       && matchesOrderedTokenSteps(tokens, matcher.orderedStepTokens, MAX_ORDERED_STEP_GAP_TOKENS)
     ) {
       return matcher.raw.slice(0, 64)
+    }
+    if (matcher.sequencedShortStepTokens) {
+      tokenizedSpans ??= tokenizeNormalizedWithSpans(text)
+      if (
+        matchesSequencedShortOrderedSteps(
+          tokenizedSpans.surface,
+          tokenizedSpans.spans,
+          matcher.sequencedShortStepTokens,
+          MAX_SHORT_ORDERED_STEP_GAP_TOKENS,
+        )
+      ) {
+        return matcher.raw.slice(0, 64)
+      }
     }
     if (
       matcher.orderedStepCjk
