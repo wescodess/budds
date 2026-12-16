@@ -1937,6 +1937,118 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       excerpts: [phExcerpt],
       sources: [phSource],
     })).toMatchObject({ decision: 'pass', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: phMatchingMember,
+      ...phMatchingDigests,
+      excerpts: [phExcerpt],
+      sources: [phSource],
+    })).not.toBeNull()
+
+    // P1-A quantitative operand regression: pH > 8 and pH > 70 (plus flipped pH < 7) MUST reject in BOTH
+    // verifyKeyedSourceKey AND runKeyedMeasurementHarness even with authentic recomputed digests!
+    for (const mismatchedPhOption of [
+      'The enzyme remains active at pH < 7 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH > 8 inside alkaline cytosolic buffers.',
+      'The enzyme remains active at pH > 70 inside alkaline cytosolic buffers.',
+    ]) {
+      const mismatchedMember = {
+        ...phFlippedMember,
+        deliveredOptions: [
+          { optionId: 'srv_opt_1', text: mismatchedPhOption },
+          { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+        ],
+      }
+      const mismatchedDigests = await buildDigests(mismatchedMember)
+      expect(await verifyKeyedSourceKey({
+        member: mismatchedMember,
+        ...mismatchedDigests,
+        excerpts: [phExcerpt],
+        sources: [phSource],
+      })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+      expect(await runKeyedMeasurementHarness({
+        member: mismatchedMember,
+        ...mismatchedDigests,
+        excerpts: [phExcerpt],
+        sources: [phSource],
+      })).toBeNull()
+    }
+
+    // P1-A single-word subject & magnitude-specific verb grounding regression:
+    // Source: "Warming raises collision frequency inside the active thermal range."
+    const singleWordExcerptText = 'Warming raises collision frequency inside the active thermal range.'
+    const singleWordContentHash = await measurementDigest(singleWordExcerptText)
+    const singleWordExcerptDigest = await measurementDigest(singleWordExcerptText)
+    const singleWordSource = {
+      ...liveSource1,
+      _id: 'snap_live_single_word' as Id<'learnSourceSnapshots'>,
+      contentHash: singleWordContentHash,
+    } as Doc<'learnSourceSnapshots'>
+    const singleWordExcerpt = {
+      ...liveExcerpt1,
+      _id: 'ex_live_single_word' as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: singleWordSource._id,
+      excerpt: singleWordExcerptText,
+    } as Doc<'learnSourceExcerpts'>
+    const singleWordPinBase = {
+      ...pinBase1,
+      sourceSnapshotId: singleWordSource._id,
+      sourceContentHash: singleWordContentHash,
+      sourceExcerptId: singleWordExcerpt._id,
+      excerptDigest: singleWordExcerptDigest,
+    }
+    const singleWordSupport = { ...singleWordPinBase, supportDigest: await measurementDigest(singleWordPinBase) }
+    const singleWordPassMember = {
+      ...phFlippedMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'Warming increases collision frequency inside the active thermal range.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      claims: buildClaims(singleWordSupport),
+    }
+    const singleWordPassDigests = await buildDigests(singleWordPassMember)
+    expect(await verifyKeyedSourceKey({
+      member: singleWordPassMember,
+      ...singleWordPassDigests,
+      excerpts: [singleWordExcerpt],
+      sources: [singleWordSource],
+    })).toMatchObject({ decision: 'pass', coverage: 'complete' })
+    expect(await runKeyedMeasurementHarness({
+      member: singleWordPassMember,
+      ...singleWordPassDigests,
+      excerpts: [singleWordExcerpt],
+      sources: [singleWordSource],
+    })).not.toBeNull()
+
+    for (const badSingleWordOption of [
+      'Warming doubles collision frequency inside the active thermal range.',
+      'Warming multiplies collision frequency inside the active thermal range.',
+      'Warming maximizes collision frequency inside the active thermal range.',
+      'Warming minimizes collision frequency inside the active thermal range.',
+      'Warming halves collision frequency inside the active thermal range.',
+      'Warming increases collision frequency twofold inside the active thermal range.',
+      'It doubles collision frequency inside the active thermal range.',
+    ]) {
+      const badSingleWordMember = {
+        ...singleWordPassMember,
+        deliveredOptions: [
+          { optionId: 'srv_opt_1', text: badSingleWordOption },
+          { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+        ],
+      }
+      const badSingleWordDigests = await buildDigests(badSingleWordMember)
+      expect(await verifyKeyedSourceKey({
+        member: badSingleWordMember,
+        ...badSingleWordDigests,
+        excerpts: [singleWordExcerpt],
+        sources: [singleWordSource],
+      })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+      expect(await runKeyedMeasurementHarness({
+        member: badSingleWordMember,
+        ...badSingleWordDigests,
+        excerpts: [singleWordExcerpt],
+        sources: [singleWordSource],
+      })).toBeNull()
+    }
 
     // Positive control: original "increases" paraphrase still passes!
     expect(await verifyKeyedSourceKey({

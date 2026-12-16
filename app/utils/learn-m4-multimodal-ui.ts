@@ -473,7 +473,7 @@ export const multimodalSlideGuideEnvelopeSchema = z.object({
   }
 
   const declaredUrls = new Set(
-    guide.sourceDependencies.map(dep => normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase()),
+    guide.sourceDependencies.map(dep => normalizeCanonicalSourceUrl(dep.canonicalUrl)),
   )
   const seenSlideIds = new Set<string>()
   for (let i = 0; i < guide.slides.length; i++) {
@@ -488,7 +488,7 @@ export const multimodalSlideGuideEnvelopeSchema = z.object({
     seenSlideIds.add(slide.slideId)
     if (slide.citedSourceUrls) {
       for (let j = 0; j < slide.citedSourceUrls.length; j++) {
-        const normalized = normalizeCanonicalSourceUrl(slide.citedSourceUrls[j]!).toLowerCase()
+        const normalized = normalizeCanonicalSourceUrl(slide.citedSourceUrls[j]!)
         if (!declaredUrls.has(normalized)) {
           ctx.addIssue({
             code: 'custom',
@@ -2541,6 +2541,103 @@ export function projectSafeMaintenanceDrillDeck(
   }
 }
 
+export type SafeEligibleDrillItemsResult =
+  | { readonly status: 'ok', readonly itemsByCardId: ReadonlyMap<string, MultimodalDrillDeckItem> }
+  | { readonly status: 'disclosure_rejected', readonly message: string }
+  | { readonly status: 'invalid_envelope', readonly message: string }
+
+/**
+ * Verifies every live eligible maintenance drill candidate (unbounded by the 300s
+ * session queue duration cap, still bounded by server per-void limits) against
+ * Learn Standard #20, live canonical withdrawals, and Phase E mastery rung eligibility.
+ * Used to preserve an active capacity-limited drill session's membership across
+ * ordinary SM-2 refreshes without ever retaining withdrawn, suppressed, or ineligible cards.
+ */
+export function projectSafeEligibleMaintenanceDrillItems(
+  itemsInput: readonly unknown[] | null | undefined,
+  options: {
+    readonly nowMs: number
+    readonly withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string> | null
+  },
+): SafeEligibleDrillItemsResult {
+  const itemsByCardId = new Map<string, MultimodalDrillDeckItem>()
+  if (itemsInput === null || itemsInput === undefined || (Array.isArray(itemsInput) && itemsInput.length === 0)) {
+    return { status: 'ok', itemsByCardId }
+  }
+  if (!Array.isArray(itemsInput)) {
+    return { status: 'invalid_envelope', message: 'Eligible maintenance drill items must be a valid array.' }
+  }
+  try {
+    assertCombinedMultimodalStandard20Clean(itemsInput, 'Eligible maintenance drill items')
+  }
+  catch {
+    return {
+      status: 'disclosure_rejected',
+      message: 'This maintenance drill deck could not be verified for safe display and has been withheld.',
+    }
+  }
+
+  const withdrawnList = options.withdrawnCanonicalUrls ?? undefined
+  for (const item of itemsInput) {
+    let rawCard: unknown = item
+    let conceptLabel: string | null = null
+    let explanation: string | null = null
+    if (isDrillInputRecord(item)) {
+      const allowedKeys = new Set(['card', 'conceptLabel', 'explanation'])
+      for (const key of Object.keys(item)) {
+        if (!allowedKeys.has(key)) {
+          return { status: 'invalid_envelope', message: 'An eligible maintenance drill item contained an unsupported field.' }
+        }
+      }
+      rawCard = item.card
+      if (item.conceptLabel !== undefined) {
+        if (typeof item.conceptLabel !== 'string' || !isSafeMicroLabText(item.conceptLabel.trim()) || item.conceptLabel.trim().length === 0) {
+          return { status: 'invalid_envelope', message: 'A maintenance drill concept label is invalid.' }
+        }
+        conceptLabel = item.conceptLabel.trim()
+      }
+      if (item.explanation !== undefined) {
+        if (typeof item.explanation !== 'string' || !isSafeMicroLabText(item.explanation.trim()) || item.explanation.trim().length < 4) {
+          return { status: 'invalid_envelope', message: 'A maintenance drill explanation is invalid.' }
+        }
+        explanation = item.explanation.trim()
+      }
+    }
+
+    try {
+      const verified = projectPublicMaintenanceDrillCard(rawCard, {
+        nowMs: options.nowMs,
+        withdrawnCanonicalUrls: withdrawnList,
+      })
+      if (verified.availability !== 'available' || verified.prompt === null) {
+        continue
+      }
+      if (
+        !isMasteryRungEligibleForMaintenanceDrill(verified.masteryRung)
+        || !isConceptEligibleForMaintenanceDrill({
+          masteryRung: verified.masteryRung,
+          evidenceAvailability: 'available',
+          sourceDependencies: verified.sourceDependencies,
+        }, withdrawnList)
+      ) {
+        continue
+      }
+      if (!itemsByCardId.has(verified.cardId)) {
+        itemsByCardId.set(verified.cardId, {
+          card: verified,
+          conceptLabel: conceptLabel ?? formatConceptIdAsLabel(verified.conceptId),
+          explanation,
+        })
+      }
+    }
+    catch {
+      return { status: 'invalid_envelope', message: 'An eligible maintenance drill card definition is malformed.' }
+    }
+  }
+
+  return { status: 'ok', itemsByCardId }
+}
+
 // ============================================================================
 // Quota Evaluation, Chapter/Citation Mapping & SM-2 Helpers
 // ============================================================================
@@ -2828,12 +2925,12 @@ export function resolveCitationNumbers(
   if (!citedUrls || citedUrls.length === 0 || sourceDependencies.length === 0) return []
   const indexByNormalized = new Map<string, number>()
   sourceDependencies.forEach((dep, idx) => {
-    indexByNormalized.set(normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase(), idx + 1)
+    indexByNormalized.set(normalizeCanonicalSourceUrl(dep.canonicalUrl), idx + 1)
   })
   const resolved: number[] = []
   const seen = new Set<number>()
   for (const url of citedUrls) {
-    const num = indexByNormalized.get(normalizeCanonicalSourceUrl(url).toLowerCase())
+    const num = indexByNormalized.get(normalizeCanonicalSourceUrl(url))
     if (num !== undefined && !seen.has(num)) {
       seen.add(num)
       resolved.push(num)

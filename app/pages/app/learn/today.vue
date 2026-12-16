@@ -21,6 +21,7 @@ type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type TodayAssessmentState = {
   status?: string
   assessmentOpportunityId?: string
+  revision?: number
   phase?: string
   submissionId?: string | null
 }

@@ -60,6 +60,8 @@ export interface PhaseFTodayResultLike {
   readonly status?: string
   readonly learningVoidId?: string
   readonly sessionId?: string
+  readonly sessionRevision?: number
+  readonly sessionStatus?: string
   readonly objective?: {
     readonly id?: string
     readonly title: string
@@ -78,6 +80,7 @@ export interface PhaseFTodayResultLike {
     readonly state?: {
       readonly status?: string
       readonly assessmentOpportunityId?: string
+      readonly revision?: number
       readonly phase?: string
       readonly submissionId?: string | null
     } | null
@@ -119,6 +122,7 @@ export interface PhaseFTodayResultLike {
   readonly assessmentPurpose?: string
   readonly admittedChecks?: ReadonlyArray<{
     readonly assessmentOpportunityId: string
+    readonly ledgerRevision?: number
     readonly state?: string
     readonly destination: {
       readonly kind: string
@@ -282,9 +286,23 @@ function extractAuthoritativeOpportunityId(
   return null
 }
 
+function compactStablePart(part: string, maxLength: number): string {
+  const clean = part.replace(/[^A-Za-z0-9._:-]/gu, '_')
+  if (clean.length <= maxLength) return clean
+  if (maxLength <= 4) return clean.slice(0, maxLength)
+  const tailLen = Math.floor((maxLength - 1) / 2)
+  const headLen = maxLength - 1 - tailLen
+  return `${clean.slice(0, headLen)}_${clean.slice(-tailLen)}`
+}
+
 function toSafeStableKey(prefix: string, ...parts: readonly string[]): string {
-  const sanitized = parts
-    .map(part => part.replace(/[^A-Za-z0-9._:-]/gu, '_').slice(0, 40))
+  const nonEmpty = parts.filter(part => part.length > 0)
+  const budget = Math.max(8, 128 - prefix.length - 1)
+  const perPart = nonEmpty.length > 0
+    ? Math.max(8, Math.floor((budget - Math.max(0, nonEmpty.length - 1)) / nonEmpty.length))
+    : budget
+  const sanitized = nonEmpty
+    .map(part => compactStablePart(part, Math.min(40, perPart)))
     .filter(Boolean)
     .join(':')
   const raw = `${prefix}:${sanitized || 'today'}`.slice(0, 128)
@@ -322,16 +340,21 @@ export function createLearnM4PhaseFTodayBridge(
   const probedAssessment = shallowRef<ProbedAssessmentDescriptor | null>(null)
   const admittedWork = shallowRef<BridgeExecutionScope | null>(null)
   const submittedWork = shallowRef<(BridgeExecutionScope & { readonly submissionId: string }) | null>(null)
+  const deliveryGrantVersion = ref(0)
   let bridgeScope: EffectScope | null = null
   let disposed = false
   let scopeGeneration = 0
   let probeGeneration = 0
   let plannerLoadGeneration = 0
 
+  const assignedMilestoneKeys = new Set<string>()
   const frozenKeys = new Set<string>()
   const admittedKeys = new Set<string>()
   const submittedKeys = new Set<string>()
   const recordedExposureKeys = new Set<string>()
+  const scopedDecisionKeyByScope = new Map<string, string>()
+  const verifiedPinnedDecisionKeyByScope = new Map<string, string>()
+  const scopedFreezeVersion = ref(0)
 
   // Strictly require `result.status === 'ready'`, exact `candidate.studySessionId === result.sessionId`,
   // and matching available `learningVoidId`. If a retained session A differs from live result B,
@@ -351,6 +374,32 @@ export function createLearnM4PhaseFTodayBridge(
       ? extractAuthoritativeOpportunityId(matchedScope.value.row, matchedScope.value.candidate)
       : null,
   )
+  const assessmentDeliveryTriggerKey = computed<string | null>(() => {
+    const scope = matchedScope.value
+    const oppId = authoritativeOpportunityId.value
+    if (!scope || !oppId) return null
+    const rawState = scope.row.assessment?.state
+    const matchingState = rawState && (!rawState.assessmentOpportunityId || rawState.assessmentOpportunityId === oppId)
+      ? rawState
+      : null
+    const status = normalizeOptionalString(matchingState?.status) ?? ''
+    const phase = normalizeOptionalString(matchingState?.phase) ?? ''
+    const revision = typeof matchingState?.revision === 'number' && Number.isFinite(matchingState.revision)
+      ? String(matchingState.revision)
+      : ''
+    const matchingAdmission = scope.row.admittedChecks?.find(
+      admission => admission.assessmentOpportunityId === oppId,
+    )
+    const admissionState = normalizeOptionalString(matchingAdmission?.state) ?? ''
+    const admissionLedgerRev = typeof matchingAdmission?.ledgerRevision === 'number' && Number.isFinite(matchingAdmission.ledgerRevision)
+      ? String(matchingAdmission.ledgerRevision)
+      : ''
+    const sessionRev = typeof scope.row.sessionRevision === 'number' && Number.isFinite(scope.row.sessionRevision)
+      ? String(scope.row.sessionRevision)
+      : ''
+    const sessionStatus = normalizeOptionalString(scope.row.sessionStatus) ?? ''
+    return `${oppId}|${status}|${phase}|${revision}|${admissionState}|${admissionLedgerRev}|${sessionRev}|${sessionStatus}|${deliveryGrantVersion.value}`
+  })
 
   function captureExecutionScope(
     expectedOpportunityId: string,
@@ -384,10 +433,15 @@ export function createLearnM4PhaseFTodayBridge(
     probedAssessment.value = null
     admittedWork.value = null
     submittedWork.value = null
+    deliveryGrantVersion.value = 0
+    assignedMilestoneKeys.clear()
     frozenKeys.clear()
     admittedKeys.clear()
     submittedKeys.clear()
     recordedExposureKeys.clear()
+    scopedDecisionKeyByScope.clear()
+    verifiedPinnedDecisionKeyByScope.clear()
+    scopedFreezeVersion.value = 0
   }
 
   // ---- 1. Lazy gated Phase F Planner construction (ZERO planner code when flag is false) ----
@@ -416,24 +470,131 @@ export function createLearnM4PhaseFTodayBridge(
       })
   }
 
-  function findActiveDecision(planner: PhaseFPlannerController, objectiveId: string | null) {
+  function findObjectiveBootstrapCandidate(planner: PhaseFPlannerController, objectiveId: string | null) {
+    if (!objectiveId) return null
+    return planner.bootstrapCandidates.value.find(
+      candidate => String(candidate.objectiveId) === objectiveId,
+    ) ?? null
+  }
+
+  function findPinnedDecisionForActivity(
+    planner: PhaseFPlannerController,
+    objectiveId: string | null,
+    activityPinId: string | null,
+  ) {
+    if (!activityPinId) return null
     const available = planner.decisions.value.filter(
       decision => decision.availability === 'available' && !decision.supersededByDecisionKey,
     )
-    if (objectiveId) {
-      return available.find(decision => String(decision.objectiveId) === objectiveId) ?? null
-    }
-    return available[0] ?? null
+    const scoped = objectiveId
+      ? available.filter(decision => String(decision.objectiveId) === objectiveId)
+      : available
+    return scoped.find(decision => decision.originalActivityPinId === activityPinId) ?? null
   }
 
-  function findActiveAssignment(planner: PhaseFPlannerController, objectiveId: string | null) {
-    const available = planner.milestoneAssignments.value.filter(
-      assignment => assignment.availability === 'available',
+  function resolveScopedDecisionKey(
+    sessionId: string | null,
+    voidId: string | null,
+    opportunityId: string | null,
+  ): string | null {
+    if (!sessionId || !voidId) return null
+    const freezeScopePin = opportunityId ?? 'session'
+    return scopedDecisionKeyByScope.get(`${sessionId}:${voidId}:${freezeScopePin}`) ?? null
+  }
+
+  function findActiveDecision(
+    planner: PhaseFPlannerController,
+    objectiveId: string | null,
+    activityPinId: string | null,
+    options?: {
+      readonly allowSubmittedExactPin?: boolean
+      readonly scopedDecisionKey?: string | null
+    },
+  ) {
+    const available = planner.decisions.value.filter(
+      decision => decision.availability === 'available' && !decision.supersededByDecisionKey,
     )
-    if (objectiveId) {
-      return available.find(assignment => String(assignment.measurementObjectiveId) === objectiveId) ?? null
+    const scoped = objectiveId
+      ? available.filter(decision => String(decision.objectiveId) === objectiveId)
+      : available
+    if (activityPinId) {
+      const exactPin = scoped.find(
+        decision =>
+          decision.originalActivityPinId === activityPinId
+          && (options?.allowSubmittedExactPin === true || decision.workState !== 'submitted'),
+      )
+      if (exactPin) return exactPin
     }
-    return available[0] ?? null
+    const confirmedDecisionKey = options?.scopedDecisionKey ?? null
+    if (!confirmedDecisionKey) return null
+    return scoped.find(
+      decision =>
+        decision.decisionKey === confirmedDecisionKey
+        && decision.originalActivityPinId === null
+        && decision.workState === 'unstarted',
+    ) ?? null
+  }
+
+  function resolveVerifiedPinnedDecision(
+    planner: PhaseFPlannerController,
+    objectiveId: string | null,
+    originScope: BridgeExecutionScope,
+  ) {
+    const directMatch = findPinnedDecisionForActivity(planner, objectiveId, originScope.opportunityId)
+    if (directMatch) return directMatch
+
+    const scopeKey = `${originScope.sessionId}:${originScope.voidId}:${originScope.opportunityId}`
+    const confirmedDecisionKey = verifiedPinnedDecisionKeyByScope.get(scopeKey)
+    if (!confirmedDecisionKey) return null
+
+    const liveRow = planner.decisions.value.find(
+      decision => decision.decisionKey === confirmedDecisionKey,
+    )
+    if (
+      !liveRow
+      || liveRow.availability !== 'available'
+      || liveRow.supersededByDecisionKey
+      || (objectiveId && String(liveRow.objectiveId) !== objectiveId)
+      || (liveRow.originalActivityPinId !== null && liveRow.originalActivityPinId !== originScope.opportunityId)
+    ) {
+      return null
+    }
+    return liveRow
+  }
+
+  function findScopedAssignment(
+    planner: PhaseFPlannerController,
+    objectiveId: string | null,
+    bootstrapCandidate?: ReturnType<typeof findObjectiveBootstrapCandidate>,
+  ) {
+    const assignments = planner.milestoneAssignments.value
+    const candidate = bootstrapCandidate !== undefined
+      ? bootstrapCandidate
+      : findObjectiveBootstrapCandidate(planner, objectiveId)
+    const targetMilestoneRevisionId = normalizeOptionalString(candidate?.milestoneRevisionId)
+    const targetMilestoneId = candidate?.milestoneId ? String(candidate.milestoneId) : null
+
+    if (targetMilestoneRevisionId) {
+      const byRevision = assignments.find(
+        assignment => assignment.milestoneRevisionId === targetMilestoneRevisionId,
+      )
+      if (byRevision) return byRevision
+    }
+    if (targetMilestoneId) {
+      const byMilestone = assignments.find(
+        assignment => String(assignment.milestoneId) === targetMilestoneId,
+      )
+      if (byMilestone) return byMilestone
+    }
+    if (targetMilestoneRevisionId || targetMilestoneId) {
+      return null
+    }
+    if (objectiveId) {
+      return assignments.find(
+        assignment => String(assignment.measurementObjectiveId) === objectiveId,
+      ) ?? null
+    }
+    return assignments[0] ?? null
   }
 
   async function ensureDeliveredExposureRecorded(
@@ -445,8 +606,39 @@ export function createLearnM4PhaseFTodayBridge(
     const state = planner?.state.value
     if (!planner || !state || !planner.canRunSequencingActions.value) return
     if (String(state.learningVoidId) !== originScope.voidId) return
-    const assignment = findActiveAssignment(planner, currentObjectiveId.value)
+
+    const objectiveId = currentObjectiveId.value
+    const objectiveBootstrap = findObjectiveBootstrapCandidate(planner, objectiveId)
+    const assignment = findScopedAssignment(planner, objectiveId, objectiveBootstrap)
     if (!assignment) return
+
+    const verifiedDecision = resolveVerifiedPinnedDecision(planner, objectiveId, originScope)
+    const scopeKey = `${originScope.sessionId}:${originScope.voidId}:${originScope.opportunityId}`
+    const trackedDecisionKey = scopedDecisionKeyByScope.get(scopeKey) ?? null
+    const trackedDecision = trackedDecisionKey
+      ? (planner.decisions.value.find(decision => decision.decisionKey === trackedDecisionKey) ?? null)
+      : null
+
+    const assignmentSuppressed = assignment.availability === 'source_withdrawn_suppressed'
+    const bootstrapSuppressed = objectiveBootstrap?.availability === 'source_withdrawn_suppressed'
+    const decisionSuppressed = trackedDecision?.availability === 'source_withdrawn_suppressed'
+      || (
+        !verifiedDecision
+        && !objectiveBootstrap
+        && Boolean(objectiveId)
+        && planner.decisions.value.some(
+          decision =>
+            String(decision.objectiveId) === objectiveId
+            && !decision.supersededByDecisionKey
+            && decision.availability === 'source_withdrawn_suppressed',
+        )
+      )
+    const suppressed = assignmentSuppressed || bootstrapSuppressed || decisionSuppressed
+
+    if (!suppressed && state.capabilities.nextMovePlanner === true && !verifiedDecision) {
+      return
+    }
+
     const exposureKey = toSafeStableKey('exp', originScope.sessionId, originScope.opportunityId)
     const dedupKey = `${originScope.sessionId}:${originScope.voidId}:${exposureKey}`
     if (
@@ -457,14 +649,14 @@ export function createLearnM4PhaseFTodayBridge(
       return
     }
     recordedExposureKeys.add(dedupKey)
-    const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
-    const suppressed = planner.withdrawnSourceDetected.value === true
+    const linkedDecisionKey = verifiedDecision?.decisionKey
+      ?? (suppressed && trackedDecision ? trackedDecision.decisionKey : undefined)
     const result = await planner.recordDeliveredExposure({
       assignmentKey: assignment.assignmentKey,
-      ...(activeDecision ? { decisionKey: activeDecision.decisionKey } : {}),
+      ...(linkedDecisionKey ? { decisionKey: linkedDecisionKey } : {}),
       exposureKey,
       exposureStatus: suppressed ? 'withdrawn_suppressed' : 'delivered',
-      deliveredMove: suppressed ? null : (activeDecision?.plannedMove ?? 'held_out_transfer_check'),
+      deliveredMove: suppressed ? null : (verifiedDecision?.plannedMove ?? 'held_out_transfer_check'),
       recordedAtMs: state.evaluatedAtMs,
       outcomeWindowClosedAtMs: null,
     })
@@ -482,7 +674,19 @@ export function createLearnM4PhaseFTodayBridge(
     const planner = plannerRef.value
     const state = planner?.state.value
     if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
-    const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
+    const activeDecision = findActiveDecision(
+      planner,
+      currentObjectiveId.value,
+      originScope.opportunityId,
+      {
+        allowSubmittedExactPin: false,
+        scopedDecisionKey: resolveScopedDecisionKey(
+          originScope.sessionId,
+          originScope.voidId,
+          originScope.opportunityId,
+        ),
+      },
+    )
     if (
       activeDecision
       && activeDecision.workState === 'unstarted'
@@ -499,6 +703,18 @@ export function createLearnM4PhaseFTodayBridge(
         if (!isExecutionScopeCurrent(originScope, originGeneration)) return
         if (!res || res.ok !== true) {
           admittedKeys.delete(admitKey)
+        }
+        else {
+          const scopeKey = `${originScope.sessionId}:${originScope.voidId}:${originScope.opportunityId}`
+          scopedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
+          if (
+            'originalActivityPinId' in res
+            && res.originalActivityPinId === originScope.opportunityId
+            && 'decisionKey' in res
+            && res.decisionKey === activeDecision.decisionKey
+          ) {
+            verifiedPinnedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
+          }
         }
       }
     }
@@ -530,11 +746,24 @@ export function createLearnM4PhaseFTodayBridge(
     const planner = plannerRef.value
     const state = planner?.state.value
     if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
-    const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
+    const activeDecision = findActiveDecision(
+      planner,
+      currentObjectiveId.value,
+      originScope.opportunityId,
+      {
+        allowSubmittedExactPin: false,
+        scopedDecisionKey: resolveScopedDecisionKey(
+          originScope.sessionId,
+          originScope.voidId,
+          originScope.opportunityId,
+        ),
+      },
+    )
     if (activeDecision && planner.canRunNextMoveActions.value) {
       const submitKey = `${originScope.sessionId}:${originScope.voidId}:${activeDecision.decisionKey}:${submissionId}`
       if (!submittedKeys.has(submitKey)) {
         submittedKeys.add(submitKey)
+        const scopeKey = `${originScope.sessionId}:${originScope.voidId}:${originScope.opportunityId}`
         if (activeDecision.workState === 'unstarted') {
           const admitRes = await planner.evaluateOrAdvanceNextMoveDecision({
             decisionKey: activeDecision.decisionKey,
@@ -545,6 +774,15 @@ export function createLearnM4PhaseFTodayBridge(
           if (!admitRes || admitRes.ok !== true) {
             submittedKeys.delete(submitKey)
             return
+          }
+          scopedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
+          if (
+            'originalActivityPinId' in admitRes
+            && admitRes.originalActivityPinId === originScope.opportunityId
+            && 'decisionKey' in admitRes
+            && admitRes.decisionKey === activeDecision.decisionKey
+          ) {
+            verifiedPinnedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
           }
         }
         if (!isExecutionScopeCurrent(originScope, originGeneration)) return
@@ -557,6 +795,17 @@ export function createLearnM4PhaseFTodayBridge(
         if (!isExecutionScopeCurrent(originScope, originGeneration)) return
         if (!submitRes || submitRes.ok !== true) {
           submittedKeys.delete(submitKey)
+        }
+        else {
+          scopedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
+          if (
+            'originalActivityPinId' in submitRes
+            && submitRes.originalActivityPinId === originScope.opportunityId
+            && 'decisionKey' in submitRes
+            && submitRes.decisionKey === activeDecision.decisionKey
+          ) {
+            verifiedPinnedDecisionKeyByScope.set(scopeKey, activeDecision.decisionKey)
+          }
         }
       }
     }
@@ -588,8 +837,9 @@ export function createLearnM4PhaseFTodayBridge(
     await syncResponseSubmitted(originScope, originGeneration, submissionId)
   }
 
-  // Auto-freeze a planner decision when an explicit planner snapshot is supplied by a matched Today scope,
-  // and reconcile any already-admitted / submitted graded activity bound strictly to that exact scope & generation.
+  // Bootstrap Phase F milestone sequencing & next-move decisions strictly from authoritative
+  // server-derived `getPhaseFPlannerState().bootstrapCandidates`, and reconcile any already-admitted /
+  // submitted graded activity bound strictly to the exact matched scope & generation.
   if (LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED) {
     watch(
       [
@@ -597,15 +847,16 @@ export function createLearnM4PhaseFTodayBridge(
         () => plannerRef.value?.canRunSequencingActions.value ?? false,
         () => plannerRef.value?.decisions.value,
         () => plannerRef.value?.milestoneAssignments.value,
-        () => matchedScope.value?.row.phaseFPlanner?.snapshotJson ?? null,
+        () => plannerRef.value?.bootstrapCandidates.value,
         () => currentObjectiveId.value,
         () => currentSessionId.value,
         () => currentVoidId.value,
         () => authoritativeOpportunityId.value,
         () => admittedWork.value,
         () => submittedWork.value,
+        () => scopedFreezeVersion.value,
       ],
-      ([canNextMove, canSeq, _decisions, _assignments, snapshotJson, objectiveId, sessionId, voidId, currentOppId, admitted, submitted]) => {
+      ([canNextMove, canSeq, _decisions, _assignments, _bootstrapCandidates, objectiveId, sessionId, voidId, currentOppId, admitted, submitted]) => {
         if (disposed || !isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return
         const scope = matchedScope.value
         const planner = plannerRef.value
@@ -614,22 +865,76 @@ export function createLearnM4PhaseFTodayBridge(
         if (String(state.learningVoidId) !== voidId) return
 
         const capturedGeneration = scopeGeneration
-        const activeDecision = findActiveDecision(planner, objectiveId)
-        if (canNextMove && snapshotJson && objectiveId && !activeDecision) {
-          const freezeDedupKey = `${sessionId}:${voidId}:${objectiveId}`
-          if (!frozenKeys.has(freezeDedupKey)) {
-            frozenKeys.add(freezeDedupKey)
-            const idempotencyKey = normalizeOptionalString(scope.row.phaseFPlanner?.idempotencyKey)
-              ?? toSafeStableKey('today-freeze', sessionId, objectiveId)
-            const replacesDecisionKey = normalizeOptionalString(scope.row.phaseFPlanner?.replacesDecisionKey)
-            void planner.freezeNextMoveDecision({
-              objectiveId: objectiveId as Id<'learnObjectives'>,
-              idempotencyKey,
-              snapshotJson,
-              ...(replacesDecisionKey ? { replacesDecisionKey } : {}),
+        const objectiveBootstrap = findObjectiveBootstrapCandidate(planner, objectiveId)
+        const bootstrapCandidate = objectiveBootstrap?.availability === 'available' ? objectiveBootstrap : null
+        const activeAssignment = findScopedAssignment(planner, objectiveId, objectiveBootstrap)
+
+        if (
+          canSeq
+          && objectiveId
+          && !activeAssignment
+          && bootstrapCandidate
+          && bootstrapCandidate.milestoneId
+          && bootstrapCandidate.milestoneRevisionId
+        ) {
+          const assignDedupKey = `${sessionId}:${voidId}:${bootstrapCandidate.milestoneRevisionId}:${bootstrapCandidate.evidenceDigest}`
+          if (!assignedMilestoneKeys.has(assignDedupKey)) {
+            assignedMilestoneKeys.add(assignDedupKey)
+            void planner.assignMilestoneSequencing({
+              milestoneId: bootstrapCandidate.milestoneId,
+              milestoneRevisionId: bootstrapCandidate.milestoneRevisionId,
+              measurementObjectiveId: bootstrapCandidate.objectiveId,
+              preregistrationId: bootstrapCandidate.preregistrationId,
+              ...(bootstrapCandidate.sourceCanonicalUrls.length > 0
+                ? { sourceCanonicalUrls: [...bootstrapCandidate.sourceCanonicalUrls] }
+                : {}),
             }).then((res) => {
               if (disposed || scopeGeneration !== capturedGeneration) return
-              if (!res || res.ok !== true) {
+              if (res && 'reason' in res && res.reason === 'stale_epoch_discarded') {
+                assignedMilestoneKeys.delete(assignDedupKey)
+              }
+            })
+            return
+          }
+        }
+
+        const activeDecision = findActiveDecision(planner, objectiveId, currentOppId, {
+          allowSubmittedExactPin: true,
+          scopedDecisionKey: resolveScopedDecisionKey(sessionId, voidId, currentOppId),
+        })
+        if (
+          canNextMove
+          && objectiveId
+          && !activeDecision
+          && bootstrapCandidate
+          && bootstrapCandidate.snapshotJson
+        ) {
+          const freezeScopePin = currentOppId ?? 'session'
+          const freezeDedupKey = `${sessionId}:${voidId}:${objectiveId}:${freezeScopePin}:${bootstrapCandidate.evidenceDigest}`
+          if (!frozenKeys.has(freezeDedupKey)) {
+            frozenKeys.add(freezeDedupKey)
+            const idempotencyKey = toSafeStableKey(
+              'today-freeze',
+              sessionId,
+              freezeScopePin,
+              objectiveId,
+              bootstrapCandidate.evidenceDigest.slice(0, 16),
+            )
+            void planner.freezeNextMoveDecision({
+              objectiveId: bootstrapCandidate.objectiveId,
+              idempotencyKey,
+              snapshotJson: bootstrapCandidate.snapshotJson,
+              ...(bootstrapCandidate.teachingEpochBinding
+                ? { teachingEpochBinding: bootstrapCandidate.teachingEpochBinding }
+                : {}),
+            }).then((res) => {
+              if (disposed || scopeGeneration !== capturedGeneration) return
+              if (res && res.ok === true && 'decisionKey' in res && typeof res.decisionKey === 'string') {
+                scopedDecisionKeyByScope.set(`${sessionId}:${voidId}:${freezeScopePin}`, res.decisionKey)
+                scopedFreezeVersion.value += 1
+                return
+              }
+              if (res && 'reason' in res && res.reason === 'stale_epoch_discarded') {
                 frozenKeys.delete(freezeDedupKey)
               }
             })
@@ -757,6 +1062,9 @@ export function createLearnM4PhaseFTodayBridge(
 
   // When an authoritative assessmentOpportunityId exists on an exact matched scope without inline format metadata,
   // probe read-only `api.learnV2Assessments.getAssessment` to discover numeric/keyed Phase F items safely.
+  // Reactive key includes delivery state (`phase`, `revision`, `status`, admission ledger revision, grant bumps)
+  // so transitioning pre-grant (`unavailable`) -> granted (`test_open` / delivered) on the same opportunityId
+  // immediately re-triggers fresh discovery.
   if (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) {
     watch(
       [
@@ -767,10 +1075,19 @@ export function createLearnM4PhaseFTodayBridge(
         () => currentSessionId.value,
         () => currentVoidId.value,
         () => authoritativeOpportunityId.value,
+        () => assessmentDeliveryTriggerKey.value,
       ],
-      ([allowedNow, checkingNow, canvasLocked, hasInline, sessionId, voidId, oppId]) => {
+      ([allowedNow, checkingNow, canvasLocked, hasInline, sessionId, voidId, oppId, deliveryKey]) => {
         const capturedProbe = ++probeGeneration
-        probedAssessment.value = null
+        const keepExistingDuringRefresh = Boolean(
+          probedAssessment.value
+          && sessionId
+          && voidId
+          && oppId
+          && probedAssessment.value.sessionId === sessionId
+          && probedAssessment.value.voidId === voidId
+          && probedAssessment.value.assessmentOpportunityId === oppId,
+        )
         if (
           disposed
           || !import.meta.client
@@ -781,14 +1098,22 @@ export function createLearnM4PhaseFTodayBridge(
           || !sessionId
           || !voidId
           || !oppId
+          || !deliveryKey
           || !convexClient
           || typeof convexClient.query !== 'function'
         ) {
+          probedAssessment.value = null
           return
+        }
+        if (!keepExistingDuringRefresh) {
+          probedAssessment.value = null
         }
 
         const origin = captureExecutionScope(oppId)
-        if (!origin) return
+        if (!origin) {
+          probedAssessment.value = null
+          return
+        }
 
         const invokeQuery = convexClient.query.bind(convexClient)
         void (async () => {
@@ -825,6 +1150,7 @@ export function createLearnM4PhaseFTodayBridge(
                 format: 'single_choice',
                 deliveredOptions: raw.deliveredOptions,
               }
+              void notifyActivityAdmitted(origin.scope, origin.generation)
               return
             }
             probedAssessment.value = {
@@ -833,6 +1159,7 @@ export function createLearnM4PhaseFTodayBridge(
               assessmentOpportunityId: origin.scope.opportunityId,
               format: 'numeric',
             }
+            void notifyActivityAdmitted(origin.scope, origin.generation)
           }
           catch {
             if (capturedProbe === probeGeneration && isExecutionScopeCurrent(origin.scope, origin.generation)) {
@@ -866,6 +1193,7 @@ export function createLearnM4PhaseFTodayBridge(
         })
         if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
         if (isGrantedDeliveryResponse(raw)) {
+          deliveryGrantVersion.value += 1
           await notifyActivityAdmitted(origin.scope, origin.generation)
           if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
         }

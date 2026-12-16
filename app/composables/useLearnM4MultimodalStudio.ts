@@ -9,12 +9,13 @@ import {
   watch,
   type MaybeRefOrGetter,
 } from 'vue'
-import type {
-  AudioMilestoneQuotaInput,
-  PublicActiveViewingLesson,
-  PublicMilestoneLecture,
-  PublicOralTeachBackFeedback,
-  PublicOralTeachBackPrompt,
+import {
+  MAINTENANCE_DRILL_LIMITS,
+  type AudioMilestoneQuotaInput,
+  type PublicActiveViewingLesson,
+  type PublicMilestoneLecture,
+  type PublicOralTeachBackFeedback,
+  type PublicOralTeachBackPrompt,
 } from '#shared/learn-m4-multimodal-voids'
 import {
   MULTIMODAL_DEFAULT_MILESTONE_TITLE,
@@ -39,6 +40,7 @@ import {
   normalizeStudioWithdrawnUrlList,
   previewMaintenanceDrillSm2Options,
   projectSafeActiveViewingLesson,
+  projectSafeEligibleMaintenanceDrillItems,
   projectSafeMaintenanceDrillDeck,
   projectSafeMilestoneLecture,
   projectSafeOralTeachBackFeedback,
@@ -79,6 +81,7 @@ export interface UseLearnM4MultimodalStudioOptions {
   readonly slideGuide?: MaybeRefOrGetter<unknown>
   readonly activeViewingLesson?: MaybeRefOrGetter<unknown>
   readonly drillItems?: MaybeRefOrGetter<readonly unknown[] | null | undefined>
+  readonly liveEligibleDrillItems?: MaybeRefOrGetter<readonly unknown[] | null | undefined>
   readonly oralTeachBackPrompt?: MaybeRefOrGetter<unknown>
   readonly oralTeachBackFeedback?: MaybeRefOrGetter<unknown>
   readonly quotaInput?: MaybeRefOrGetter<AudioMilestoneQuotaInput | null | undefined>
@@ -118,23 +121,38 @@ function isValidPlaybackRate(value: number): value is MultimodalPlaybackRate {
   return (MULTIMODAL_PLAYBACK_RATES as readonly number[]).includes(value)
 }
 
+const CAPACITY_OR_SCHEDULE_EXCLUSION_REASONS = new Set<string>([
+  'duration_cap_exceeded',
+  'card_cap_exceeded',
+  'not_yet_due',
+])
+
+function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left.size !== right.size) return false
+  for (const value of left) {
+    if (!right.has(value)) return false
+  }
+  return true
+}
+
 function buildDrillDeckStructuralFingerprintInput(deck: PublicMultimodalDrillDeck) {
+  const nonCapacityExcludedReasons = deck.excludedReasons.filter(
+    entry => !CAPACITY_OR_SCHEDULE_EXCLUSION_REASONS.has(entry.reason),
+  )
   return {
     contractVersion: deck.contractVersion,
     awardsMastery: deck.awardsMastery,
     totalEstimatedSeconds: deck.totalEstimatedSeconds,
-    excludedCount: deck.excludedCount,
-    excludedReasons: deck.excludedReasons,
+    excludedReasons: nonCapacityExcludedReasons,
     withdrawnExcludedCount: deck.withdrawnExcludedCount,
     ineligibleRungExcludedCount: deck.ineligibleRungExcludedCount,
     // Ordered stable card identity, substantive content, and withdrawal/availability state only.
     // Excludes SM-2 schedule/progress fields (`dueAtMs`, `isOverdue`, `stabilityDays`,
-    // `easeFactor`, `repetitions`, `intervalDays`) and `deck.evaluatedAtMs` so schedule-only
-    // live Convex subscription refreshes (combined with `activeDrillCardOrder` preserving the
-    // active session's card order across same-card-set SM-2 re-sorts) preserve confirmed
-    // `cardIndex`, `drillComplete`, and `ratedCards`, while withdrawal, addition, removal,
-    // replacement, substantive content edits, or explicit `restartDrill()` reset and adopt
-    // the fresh `selectMaintenanceDrillQueue` order.
+    // `easeFactor`, `repetitions`, `intervalDays`), capacity-only exclusions, and
+    // `deck.evaluatedAtMs` so ordinary SM-2 refreshes (including capacity-limited queue
+    // rotation within an unchanged live eligible pool) preserve confirmed `cardIndex`,
+    // `drillComplete`, and `ratedCards`, while withdrawal, suppression, addition, removal,
+    // substantive content edits, or explicit `restartDrill()` reset and adopt the fresh queue.
     cards: deck.cards.map(item => ({
       conceptLabel: item.conceptLabel,
       explanation: item.explanation,
@@ -162,30 +180,67 @@ function buildDrillDeckStructuralFingerprintInput(deck: PublicMultimodalDrillDec
 function applyActiveDrillCardOrder(
   freshDeck: PublicMultimodalDrillDeck,
   activeOrder: readonly string[] | null,
+  liveEligibleByCardId: ReadonlyMap<string, MultimodalDrillDeckItem>,
+  previousEligibleCardIds: ReadonlySet<string>,
+  currentEligibleCardIds: ReadonlySet<string>,
 ): { readonly deck: PublicMultimodalDrillDeck, readonly preserved: boolean } {
-  if (!activeOrder || activeOrder.length === 0 || freshDeck.cards.length !== activeOrder.length) {
+  if (!activeOrder || activeOrder.length === 0 || activeOrder.length > MAINTENANCE_DRILL_LIMITS.defaultMaxCards) {
     return { deck: freshDeck, preserved: false }
   }
-  const byCardId = new Map<string, MultimodalDrillDeckItem>()
+  const freshByCardId = new Map<string, MultimodalDrillDeckItem>()
   for (const item of freshDeck.cards) {
-    if (byCardId.has(item.card.cardId)) {
+    if (freshByCardId.has(item.card.cardId)) {
       return { deck: freshDeck, preserved: false }
     }
-    byCardId.set(item.card.cardId, item)
+    freshByCardId.set(item.card.cardId, item)
   }
-  const orderedCards: MultimodalDrillDeckItem[] = []
+
+  // Never retain any card explicitly excluded for withdrawal, suppression, ineligibility, or unavailability.
+  const nonCapacityExcludedIds = new Set(
+    freshDeck.excludedReasons
+      .filter(entry => !CAPACITY_OR_SCHEDULE_EXCLUSION_REASONS.has(entry.reason))
+      .map(entry => entry.cardId),
+  )
   for (const cardId of activeOrder) {
-    const match = byCardId.get(cardId)
-    if (!match) {
+    if (nonCapacityExcludedIds.has(cardId)) {
       return { deck: freshDeck, preserved: false }
     }
-    byCardId.delete(cardId)
+  }
+
+  // Case 1: Exact same selected card set (e.g., 2-card SM-2 dueAtMs re-sort)
+  const sameSelectedCardSet = freshDeck.cards.length === activeOrder.length
+    && activeOrder.every(cardId => freshByCardId.has(cardId))
+
+  // Case 2: Capacity-limited SM-2 queue rotation within an unchanged live eligible pool
+  // (e.g., 3 eligible 120s cards under 300s limit rotating [A, B] -> [B, C] after rating A,
+  // while A and B are both still live, eligible, and non-withdrawn in `liveEligibleByCardId`).
+  const sameLiveEligiblePool = previousEligibleCardIds.size > 0
+    && sameStringSet(currentEligibleCardIds, previousEligibleCardIds)
+    && activeOrder.every(cardId => liveEligibleByCardId.has(cardId))
+
+  if (!sameSelectedCardSet && !sameLiveEligiblePool) {
+    return { deck: freshDeck, preserved: false }
+  }
+
+  const orderedCards: MultimodalDrillDeckItem[] = []
+  const seen = new Set<string>()
+  for (const cardId of activeOrder) {
+    if (seen.has(cardId)) {
+      return { deck: freshDeck, preserved: false }
+    }
+    const match = freshByCardId.get(cardId) ?? liveEligibleByCardId.get(cardId)
+    if (!match || match.card.availability !== 'available' || match.card.prompt === null) {
+      return { deck: freshDeck, preserved: false }
+    }
+    seen.add(cardId)
     orderedCards.push(match)
   }
+
   return {
     deck: {
       ...freshDeck,
       cards: orderedCards,
+      totalEstimatedSeconds: orderedCards.reduce((sum, item) => sum + item.card.estimatedSeconds, 0),
     },
     preserved: true,
   }
@@ -258,6 +313,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   let lastLifecycle: MultimodalStudioLifecycle = 'disabled'
   let lastRatedCardId: string | null = null
   let lastKnownDrillCardIds = new Set<string>()
+  let lastEligibleDrillCardIds = new Set<string>()
   let activeDrillCardOrder: string[] | null = null
 
   function getActiveMediaAdapter(): MultimodalAudioMediaAdapter | null {
@@ -408,6 +464,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     drillRatingRetryable.value = false
     lastRatedCardId = null
     lastKnownDrillCardIds = new Set()
+    lastEligibleDrillCardIds = new Set()
     activeDrillCardOrder = null
   }
 
@@ -463,6 +520,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     const rawSlideGuide = options.slideGuide ? toValue(options.slideGuide) : undefined
     const rawActiveViewing = options.activeViewingLesson ? toValue(options.activeViewingLesson) : undefined
     const rawDrillItems = options.drillItems ? toValue(options.drillItems) : undefined
+    const rawLiveEligibleDrillItems = options.liveEligibleDrillItems ? toValue(options.liveEligibleDrillItems) : undefined
     const rawOralPrompt = options.oralTeachBackPrompt ? toValue(options.oralTeachBackPrompt) : undefined
     const rawOralFeedback = options.oralTeachBackFeedback ? toValue(options.oralTeachBackFeedback) : undefined
     const rawQuotaInput = options.quotaInput ? toValue(options.quotaInput) : undefined
@@ -509,6 +567,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       rawOralPrompt,
       rawOralFeedback,
       ...(Array.isArray(rawDrillItems) ? rawDrillItems : []),
+      ...(Array.isArray(rawLiveEligibleDrillItems) ? rawLiveEligibleDrillItems : []),
     ]
 
     try {
@@ -568,6 +627,17 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       nowMs: resolveNowMs(),
       withdrawnCanonicalUrls: rawWithdrawn,
     })
+    const eligiblePoolSource = options.liveEligibleDrillItems !== undefined
+      ? rawLiveEligibleDrillItems
+      : rawDrillItems
+    const eligiblePoolResult = projectSafeEligibleMaintenanceDrillItems(eligiblePoolSource, {
+      nowMs: resolveNowMs(),
+      withdrawnCanonicalUrls: rawWithdrawn,
+    })
+    if (eligiblePoolResult.status === 'disclosure_rejected') {
+      failClosedUnavailable('disclosure_rejected', eligiblePoolResult.message)
+      return
+    }
     const oralPromptResult = projectSafeOralTeachBackPrompt(rawOralPrompt, rawWithdrawn)
     const oralFeedbackResult = projectSafeOralTeachBackFeedback(rawOralFeedback, rawWithdrawn)
 
@@ -653,11 +723,32 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     projectedActiveViewing.value = activeViewingResult.status === 'ready' ? activeViewingResult.data : null
     projectedSlideGuide.value = effectiveSlideGuideResult.status === 'ready' ? effectiveSlideGuideResult.data : null
     const freshDrillDeck = drillResult.status === 'ready' ? drillResult.data : null
+    const liveEligibleByCardId = new Map<string, MultimodalDrillDeckItem>()
+    if (eligiblePoolResult.status === 'ok') {
+      for (const [cardId, item] of eligiblePoolResult.itemsByCardId) {
+        liveEligibleByCardId.set(cardId, item)
+      }
+    }
+    if (freshDrillDeck) {
+      for (const item of freshDrillDeck.cards) {
+        liveEligibleByCardId.set(item.card.cardId, item)
+      }
+    }
+    const currentEligibleCardIds = new Set(liveEligibleByCardId.keys())
     const drillOrderResolution = freshDrillDeck
-      ? applyActiveDrillCardOrder(freshDrillDeck, activeDrillCardOrder)
+      ? applyActiveDrillCardOrder(
+          freshDrillDeck,
+          activeDrillCardOrder,
+          liveEligibleByCardId,
+          lastEligibleDrillCardIds,
+          currentEligibleCardIds,
+        )
       : null
     if (freshDrillDeck && drillOrderResolution && !drillOrderResolution.preserved) {
       activeDrillCardOrder = freshDrillDeck.cards.map(item => item.card.cardId)
+    }
+    if (freshDrillDeck) {
+      lastEligibleDrillCardIds = currentEligibleCardIds
     }
     projectedDrillDeck.value = drillOrderResolution ? drillOrderResolution.deck : null
     projectedOralPrompt.value = oralPromptResult.status === 'ready' ? oralPromptResult.data : null
@@ -846,6 +937,7 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
           projectedDrillDeck.value = freshDrillDeck
           activeDrillCardOrder = freshDrillDeck.cards.map(item => item.card.cardId)
           lastKnownDrillCardIds = new Set(activeDrillCardOrder)
+          lastEligibleDrillCardIds = currentEligibleCardIds
           if (drillOrderResolution?.preserved) {
             nextActiveFingerprint = computeMultimodalStudioFingerprint({
               mode: 'drill',
@@ -901,6 +993,11 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       () => {
         if (!toValue(options.enabled)) return '__disabled__'
         const raw = options.drillItems ? toValue(options.drillItems) : undefined
+        return !raw || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeMultimodalStudioFingerprint(raw)
+      },
+      () => {
+        if (!toValue(options.enabled)) return '__disabled__'
+        const raw = options.liveEligibleDrillItems ? toValue(options.liveEligibleDrillItems) : undefined
         return !raw || (Array.isArray(raw) && raw.length === 0) ? '__empty__' : computeMultimodalStudioFingerprint(raw)
       },
       () => {

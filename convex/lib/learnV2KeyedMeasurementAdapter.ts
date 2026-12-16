@@ -262,7 +262,7 @@ const INVARIANT_MODAL_OR_PAST = new Set([
   'became', 'remained', 'stayed', 'acted', 'caused', 'produced', 'yielded', 'generated',
   'formed', 'created', 'built', 'raised', 'lowered', 'increased', 'decreased', 'reduced',
   'elevated', 'diminished', 'boosted', 'augmented', 'heightened', 'intensified', 'escalated',
-  'climbed', 'surged', 'declined', 'lessened', 'dampened', 'halved', 'doubled', 'multiplied',
+  'climbed', 'surged', 'declined', 'lessened', 'dampened', 'halved', 'quartered', 'doubled', 'tripled', 'quadrupled', 'multiplied',
   'enriched', 'drove', 'powered', 'triggered', 'initiated', 'promoted', 'facilitated',
   'accelerated', 'quickened', 'hastened', 'sped', 'slowed', 'decelerated', 'retarded',
   'delayed', 'stalled', 'halted', 'stopped', 'blocked', 'prevented', 'inhibited',
@@ -310,9 +310,60 @@ const INVARIANT_MODAL_OR_PAST = new Set([
   'repelled', 'opened', 'closed', 'sealed', 'preceded', 'followed',
 ])
 
-const FINITE_VERB_RE = /\b(is|are|was|were|has|have|had|does|do|did|can|cannot|will|shall|may|might|must|should|would|could|becomes?|became|remains?|remained|stays?|stayed|acts?|acted|causes?|caused|produces?|produced|yields?|yielded|generates?|generated|forms?|formed|creates?|created|builds?|built|raises?|raised|lowers?|lowered|increases?|increased|decreases?|decreased|reduces?|reduced|elevates?|elevated|diminishes|diminish|diminished|boosts?|boosted|augments?|augmented|heightens?|heightened|intensifies|intensify|intensified|escalates?|escalated|climbs?|climbed|surges?|surged|declines?|declined|lessens?|lessened|dampens?|dampened|halves?|halved|doubles?|doubled|multiplies|multiply|multiplied|enriches|enrich|enriched|drives?|drove|powers?|powered|triggers?|triggered|initiates?|initiated|promotes?|promoted|facilitates?|facilitated|accelerates?|accelerated|quickens?|quickened|hastens?|hastened|speeds?|sped|slows?|slowed|decelerates?|decelerated|retards?|retarded|delays?|delayed|stalls?|stalled|halts?|halted|stops?|stopped|blocks?|blocked|prevents?|prevented|inhibits?|inhibited|suppresses|suppress|suppressed|disables?|disabled|prohibits?|prohibited|forbids?|forbade|eliminates?|eliminated|abolishes|abolish|abolished|obstructs?|obstructed|activates?|activated|stimulates?|stimulated|catalyzes?|catalyzed|binds?|bound|unbinds?|unbound|attaches|attach|attached|detaches|detach|detached|associates?|associated|dissociates?|dissociated|adheres?|adhered|disconnects?|disconnected|severs?|severed|disrupts?|disrupted|unfolds?|unfolded|folds?|folded|denatures?|denatured|stabilizes?|stabilized|destabilizes?|destabilized|strengthens?|strengthened|weakens?|weakened|undermines?|undermined|neutralizes?|neutralized|oxidizes?|oxidized|absorbs?|absorbed|gains?|gained|captures?|captured|releases?|released|loses?|lost|emits?|emitted|expels?|expelled|discharges?|discharged|sheds?|stores?|stored|transfers?|transferred|transports?|transported|carries|carry|carried|delivers?|delivered|converts?|converted|transforms?|transformed|shifts?|shifted|alters?|altered|modifies|modify|modified|changes?|changed|maintains?|maintained|keeps?|kept|upholds?|upheld|preserves?|preserved|protects?|protected|resists?|resisted|regulates?|regulated|controls?|controlled|governs?|governed|determines?|determined|depends?|depended|requires?|required|needs?|needed|uses?|used|consumes?|consumed|relies|rely|relied|limits?|limited|restricts?|restricted|constrains?|constrained|bounds?|bounded|enables?|enabled|allows?|allowed|permits?|permitted|supports?|supported|separates?|separated|divides?|divided|splits?|split|combines?|combined|merges?|merged|joins?|joined|links?|linked|connects?|connected|maps?|mapped|projects?|projected|minimizes?|minimized|maximizes?|maximized|optimizes?|optimized|approximates?|approximated|estimates?|estimated|measures?|measured|computed|computes?|calculates?|calculated|evaluates?|evaluated|scales?|scaled|varies|vary|varied|balances?|balanced|equals?|equaled|matches|match|matched|exceeds?|exceeded|falls?|fell|rises?|rose|drops?|dropped|grows?|grew|shrinks?|shrank|expands?|expanded|contracts?|contracted|converges?|converged|diverges?|diverged|propagates?|propagated|diffuses?|diffused|flows?|flowed|rotates?|rotated|oscillates?|oscillated|reflects?|reflected|refracts?|refracted|amplifies|amplify|amplified|attenuates?|attenuated|filters?|filtered|routes?|routed|encodes?|encoded|decodes?|decoded|compresses|compress|compressed|encrypts?|encrypted|decrypts?|decrypted|hashes|hash|hashed|indexes|index|indexed|caches?|cached|evicts?|evicted|retains?|retained|commits?|committed|isolates?|isolated|partitions?|partitioned|schedules?|scheduled|allocates?|allocated|synchronizes?|synchronized|replicates?|replicated|persists?|persisted|removes?|removed|clears?|cleared|replaces?|replaced|updates?|updated|inserts?|inserted|deletes?|deleted|appends?|appended|sorts?|sorted|searches|search|searched|traverses?|traversed|checks?|checked|validates?|validated|enforces?|enforced|guarantees?|guaranteed|ensures?|ensured|operates?|operated|functions?|functioned|behaves?|behaved|responds?|responded|adapts?|adapted|evolves?|evolved|mutates?|mutated|transcribes?|transcribed|translates?|translated|synthesizes?|synthesized|degrades?|degraded|hydrolyzes?|hydrolyzed|phosphorylates?|phosphorylated|dissolved|dissolves?|precipitates?|precipitated|conducts?|conducted|insulates?|insulated|induces?|induced|polarizes?|polarized|ionizes?|ionized|reacts?|reacted|interacts?|interacted|collides?|collided|interferes?|interfered|cancels?|canceled|cancelled|reinforces?|reinforced|dominates?|dominated|outweighs?|outweighed|offsets?|offset|compensates?|compensated|correlates?|correlated|corresponds?|corresponded|aligns?|aligned|couples?|coupled|decouples?|decoupled|mediates?|mediated|signals?|signaled|exchanges?|exchanged|depletes?|depleted|replenishes|replenish|replenished|accumulates?|accumulated|dissipates?|dissipated|conserves?|conserved|redistributes?|redistributed|concentrates?|concentrated|dilutes?|diluted|buffers?|buffered|modulates?|modulated|extends?|extended|lengthens?|lengthened|shortens?|shortened|widens?|widened|narrows?|narrowed|steepens?|steepened|flattens?|flattened|curves?|curved|bends?|bent|stretches|stretch|stretched|shears?|sheared|fractures?|fractured|melts?|melted|freezes?|froze|solidifies|solidify|solidified|boils?|boiled|condenses?|condensed|evaporates?|evaporated|sublimes?|sublimed|crystallizes?|crystallized|polymerizes?|polymerized|depolymerizes?|depolymerized|cleaves?|cleaved|ligates?|ligated|methylates?|methylated|acetylates?|acetylated|represses|repress|repressed|expresses|express|expressed|secretes?|secreted|ingests?|ingested|exports?|exported|imports?|imported|circulates?|circulated|pumps?|pumped|relaxes|relax|relaxed|fires?|fired|depolarizes?|depolarized|repolarizes?|repolarized|hyperpolarizes?|hyperpolarized|integrates?|integrated|differentiates?|differentiated|factorizes?|factorized|diagonalizes?|diagonalized|orthogonalizes?|orthogonalized|normalizes?|normalized|regularizes?|regularized|penalizes?|penalized|clusters?|clustered|classifies|classify|classified|predicts?|predicted|infers?|inferred|samples?|sampled|assigns?|assigned|resolves?|resolved|dispatches|dispatch|dispatched|forwards?|forwarded|broadcasts?|broadcast|throttles?|throttled|queues?|queued|locks?|locked|unlocks?|unlocked|acquires?|acquired|spawns?|spawned|terminates?|terminated|suspends?|suspended|resumes?|resumed|serializes?|serialized|parses?|parsed|renders?|rendered|hydrates?|hydrated|mounts?|mounted|observes?|observed|notifies|notify|notified|subscribes?|subscribed|publishes|publish|published|handles?|handled|catches|catch|caught|throws?|threw|retries|retry|retried|reverts?|reverted|migrates?|migrated|reverses?|reversed|inverts?|inverted|flips?|flipped|warms?|warmed|heats?|heated|cools?|cooled|chills?|chilled|attracts?|attracted|repels?|repelled|opens?|opened|closes?|closed|seals?|sealed|precedes?|preceded|follows?|followed)\b/giu
+const FINITE_VERB_RE = /\b(is|are|was|were|has|have|had|does|do|did|can|cannot|will|shall|may|might|must|should|would|could|becomes?|became|remains?|remained|stays?|stayed|acts?|acted|causes?|caused|produces?|produced|yields?|yielded|generates?|generated|forms?|formed|creates?|created|builds?|built|raises?|raised|lowers?|lowered|increases?|increased|decreases?|decreased|reduces?|reduced|elevates?|elevated|diminishes|diminish|diminished|boosts?|boosted|augments?|augmented|heightens?|heightened|intensifies|intensify|intensified|escalates?|escalated|climbs?|climbed|surges?|surged|declines?|declined|lessens?|lessened|dampens?|dampened|halves?|halved|quarters?|quartered|doubles?|doubled|triples?|tripled|quadruples?|quadrupled|multiplies|multiply|multiplied|enriches|enrich|enriched|drives?|drove|powers?|powered|triggers?|triggered|initiates?|initiated|promotes?|promoted|facilitates?|facilitated|accelerates?|accelerated|quickens?|quickened|hastens?|hastened|speeds?|sped|slows?|slowed|decelerates?|decelerated|retards?|retarded|delays?|delayed|stalls?|stalled|halts?|halted|stops?|stopped|blocks?|blocked|prevents?|prevented|inhibits?|inhibited|suppresses|suppress|suppressed|disables?|disabled|prohibits?|prohibited|forbids?|forbade|eliminates?|eliminated|abolishes|abolish|abolished|obstructs?|obstructed|activates?|activated|stimulates?|stimulated|catalyzes?|catalyzed|binds?|bound|unbinds?|unbound|attaches|attach|attached|detaches|detach|detached|associates?|associated|dissociates?|dissociated|adheres?|adhered|disconnects?|disconnected|severs?|severed|disrupts?|disrupted|unfolds?|unfolded|folds?|folded|denatures?|denatured|stabilizes?|stabilized|destabilizes?|destabilized|strengthens?|strengthened|weakens?|weakened|undermines?|undermined|neutralizes?|neutralized|oxidizes?|oxidized|absorbs?|absorbed|gains?|gained|captures?|captured|releases?|released|loses?|lost|emits?|emitted|expels?|expelled|discharges?|discharged|sheds?|stores?|stored|transfers?|transferred|transports?|transported|carries|carry|carried|delivers?|delivered|converts?|converted|transforms?|transformed|shifts?|shifted|alters?|altered|modifies|modify|modified|changes?|changed|maintains?|maintained|keeps?|kept|upholds?|upheld|preserves?|preserved|protects?|protected|resists?|resisted|regulates?|regulated|controls?|controlled|governs?|governed|determines?|determined|depends?|depended|requires?|required|needs?|needed|uses?|used|consumes?|consumed|relies|rely|relied|limits?|limited|restricts?|restricted|constrains?|constrained|bounds?|bounded|enables?|enabled|allows?|allowed|permits?|permitted|supports?|supported|separates?|separated|divides?|divided|splits?|split|combines?|combined|merges?|merged|joins?|joined|links?|linked|connects?|connected|maps?|mapped|projects?|projected|minimizes?|minimized|maximizes?|maximized|optimizes?|optimized|approximates?|approximated|estimates?|estimated|measures?|measured|computed|computes?|calculates?|calculated|evaluates?|evaluated|scales?|scaled|varies|vary|varied|balances?|balanced|equals?|equaled|matches|match|matched|exceeds?|exceeded|falls?|fell|rises?|rose|drops?|dropped|grows?|grew|shrinks?|shrank|expands?|expanded|contracts?|contracted|converges?|converged|diverges?|diverged|propagates?|propagated|diffuses?|diffused|flows?|flowed|rotates?|rotated|oscillates?|oscillated|reflects?|reflected|refracts?|refracted|amplifies|amplify|amplified|attenuates?|attenuated|filters?|filtered|routes?|routed|encodes?|encoded|decodes?|decoded|compresses|compress|compressed|encrypts?|encrypted|decrypts?|decrypted|hashes|hash|hashed|indexes|index|indexed|caches?|cached|evicts?|evicted|retains?|retained|commits?|committed|isolates?|isolated|partitions?|partitioned|schedules?|scheduled|allocates?|allocated|synchronizes?|synchronized|replicates?|replicated|persists?|persisted|removes?|removed|clears?|cleared|replaces?|replaced|updates?|updated|inserted|inserts?|deletes?|deleted|appends?|appended|sorts?|sorted|searches|search|searched|traverses?|traversed|checks?|checked|validates?|validated|enforces?|enforced|guarantees?|guaranteed|ensures?|ensured|operates?|operated|functions?|functioned|behaves?|behaved|responds?|responded|adapts?|adapted|evolves?|evolved|mutates?|mutated|transcribes?|transcribed|translates?|translated|synthesizes?|synthesized|degrades?|degraded|hydrolyzes?|hydrolyzed|phosphorylates?|phosphorylated|dissolved|dissolves?|precipitates?|precipitated|conducts?|conducted|insulates?|insulated|induces?|induced|polarizes?|polarized|ionizes?|ionized|reacts?|reacted|interacts?|interacted|collides?|collided|interferes?|interfered|cancels?|canceled|cancelled|reinforces?|reinforced|dominates?|dominated|outweighs?|outweighed|offsets?|offset|compensates?|compensated|correlates?|correlated|corresponds?|corresponded|aligns?|aligned|couples?|coupled|decouples?|decoupled|mediates?|mediated|signals?|signaled|exchanges?|exchanged|depletes?|depleted|replenishes|replenish|replenished|accumulates?|accumulated|dissipates?|dissipated|conserves?|conserved|redistributes?|redistributed|concentrates?|concentrated|dilutes?|diluted|buffers?|buffered|modulates?|modulated|extends?|extended|lengthens?|lengthened|shortens?|shortened|widens?|widened|narrows?|narrowed|steepens?|steepened|flattens?|flattened|curves?|curved|bends?|bent|stretches|stretch|stretched|shears?|sheared|fractures?|fractured|melts?|melted|freezes?|froze|solidifies|solidify|solidified|boils?|boiled|condenses?|condensed|evaporates?|evaporated|sublimes?|sublimed|crystallizes?|crystallized|polymerizes?|polymerized|depolymerizes?|depolymerized|cleaves?|cleaved|ligates?|ligated|methylates?|methylated|acetylates?|acetylated|represses|repress|repressed|expresses|express|expressed|secretes?|secreted|ingests?|ingested|exports?|exported|imports?|imported|circulates?|circulated|pumps?|pumped|relaxes|relax|relaxed|fires?|fired|depolarizes?|depolarized|repolarizes?|repolarized|hyperpolarized|hyperpolarizes?|integrates?|integrated|differentiates?|differentiated|factorizes?|factorized|diagonalizes?|diagonalized|orthogonalizes?|orthogonalized|normalizes?|normalized|regularizes?|regularized|penalizes?|penalized|clusters?|clustered|classifies|classify|classified|predicts?|predicted|infers?|inferred|samples?|sampled|assigns?|assigned|resolves?|resolved|dispatches|dispatch|dispatched|forwards?|forwarded|broadcasts?|broadcast|throttles?|throttled|queues?|queued|locks?|locked|unlocks?|unlocked|acquires?|acquired|spawns?|spawned|terminates?|terminated|suspends?|suspended|resumes?|resumed|serializes?|serialized|parses?|parsed|renders?|rendered|hydrates?|hydrated|mounts?|mounted|observes?|observed|notifies|notify|notified|subscribes?|subscribed|publishes|publish|published|handles?|handled|catches|catch|caught|throws?|threw|retries|retry|retried|reverts?|reverted|migrates?|migrated|reverses?|reversed|inverts?|inverted|flips?|flipped|warms?|warmed|heats?|heated|cools?|cooled|chills?|chilled|attracts?|attracted|repels?|repelled|opens?|opened|closes?|closed|seals?|sealed|precedes?|preceded|follows?|followed)\b/giu
 
 const SINGLE_FINITE_VERB_RE = new RegExp(`^(?:${FINITE_VERB_RE.source})$`, 'iu')
+
+const MAGNITUDE_SPECIFIC_CONCEPTS: Readonly<Record<string, string>> = {
+  double: 'double',
+  doubles: 'double',
+  doubled: 'double',
+  doubling: 'double',
+  twofold: 'double',
+  twice: 'double',
+  triple: 'triple',
+  triples: 'triple',
+  tripled: 'triple',
+  tripling: 'triple',
+  threefold: 'triple',
+  thrice: 'triple',
+  quadruple: 'quadruple',
+  quadruples: 'quadruple',
+  quadrupled: 'quadruple',
+  quadrupling: 'quadruple',
+  fourfold: 'quadruple',
+  multiply: 'multiply',
+  multiplies: 'multiply',
+  multiplied: 'multiply',
+  multiplying: 'multiply',
+  halve: 'halve',
+  halves: 'halve',
+  halved: 'halve',
+  halving: 'halve',
+  half: 'halve',
+  quarter: 'quarter',
+  quarters: 'quarter',
+  quartered: 'quarter',
+  quartering: 'quarter',
+  maximize: 'maximize',
+  maximizes: 'maximize',
+  maximized: 'maximize',
+  maximizing: 'maximize',
+  minimize: 'minimize',
+  minimizes: 'minimize',
+  minimized: 'minimize',
+  minimizing: 'minimize',
+}
+
+const SINGLE_WORD_SUBJECT_EXCLUDED = new Set([
+  ...CONTENT_STOPWORDS,
+  ...NEGATION_TOKEN_SET,
+  ...SUBJECT_DANGLING_TAIL,
+  ...LEADING_ADVERBS,
+  ...TRUE_AUXILIARIES,
+  'it', 'this', 'that', 'these', 'those', 'they', 'he', 'she', 'we', 'you', 'i',
+  'there', 'here', 'someone', 'something', 'anything', 'everything', 'everyone',
+])
 
 const IRREGULAR_VERB_LEMMAS: Readonly<Record<string, string>> = {
   is: 'be',
@@ -613,7 +664,7 @@ function extractContentTokens(text: string): string[] {
   const out: string[] = []
   for (const tok of rawTokens) {
     if (CONTENT_STOPWORDS.has(tok) || NEGATION_TOKEN_SET.has(tok)) continue
-    if (tok.length < 2) continue
+    if (tok.length < 2 && !/\d/u.test(tok)) continue
     out.push(stemToken(tok))
   }
   return out
@@ -622,6 +673,61 @@ function extractContentTokens(text: string): string[] {
 function extractRelationalOperatorSignature(text: string): string {
   const matches = text.match(/<=|>=|!=|==|[≤≥≠<>=]/gu)
   return matches ? matches.join(',') : ''
+}
+
+const QUANTITATIVE_OPERAND_RE = /(?:(?<![\p{L}\d])[-+−])?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+(?![\p{L}\d]))?(?:\/\d+(?:\.\d+)?)?(?:%|×|x(?![\p{L}\d]))?/giu
+
+function normalizeNumericCore(raw: string): string {
+  const cleaned = raw.replace(/−/gu, '-').replace(/^\+/u, '').replace(/,/gu, '').toLowerCase()
+  const parsed = Number(cleaned)
+  if (Number.isFinite(parsed) && Math.abs(parsed) <= Number.MAX_SAFE_INTEGER) {
+    return Object.is(parsed, -0) ? '0' : String(parsed)
+  }
+  return cleaned
+}
+
+export function extractQuantitativeOperands(text: string): string[] {
+  const normalized = text.normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '')
+  const matches = normalized.match(QUANTITATIVE_OPERAND_RE)
+  if (!matches || matches.length === 0) return []
+  const out = matches.map((raw) => {
+    const lower = raw.replace(/−/gu, '-').replace(/×/gu, 'x').toLowerCase()
+    let suffix = ''
+    let body = lower
+    if (body.endsWith('%')) {
+      suffix = '%'
+      body = body.slice(0, -1)
+    }
+    else if (body.endsWith('x')) {
+      suffix = 'x'
+      body = body.slice(0, -1)
+    }
+    if (body.includes('/')) {
+      const [num, den] = body.split('/')
+      return `${normalizeNumericCore(num!)}/${normalizeNumericCore(den!)}${suffix}`
+    }
+    return `${normalizeNumericCore(body)}${suffix}`
+  })
+  return out
+}
+
+function quantitativeOperandsEqual(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
+
+function collectMagnitudeSpecificConcepts(tokens: readonly string[]): Set<string> {
+  const concepts = new Set<string>()
+  for (const tok of tokens) {
+    const concept = MAGNITUDE_SPECIFIC_CONCEPTS[tok]
+    if (concept !== undefined) {
+      concepts.add(concept)
+    }
+  }
+  return concepts
 }
 
 function hasNegationCue(text: string): boolean {
@@ -774,6 +880,27 @@ function extractClauseLexicalVerbs(clause: string, prop: ParsedProposition | nul
   return out
 }
 
+function isLexicalVerbGrounded(
+  verb: string,
+  peerVerbs: readonly string[],
+  peerRawTokens: readonly string[],
+): boolean {
+  const clean = cleanWordAlpha(verb)
+  if (!clean) return true
+  const magConcept = MAGNITUDE_SPECIFIC_CONCEPTS[clean]
+  if (magConcept !== undefined) {
+    return peerVerbs.some(pv => MAGNITUDE_SPECIFIC_CONCEPTS[cleanWordAlpha(pv)] === magConcept)
+      || peerRawTokens.some(tok => MAGNITUDE_SPECIFIC_CONCEPTS[tok] === magConcept)
+  }
+  const matchedByLemma = peerVerbs.some(pv => verbsMatchLemma(clean, pv))
+    || peerRawTokens.some(tok => verbsMatchLemma(clean, tok))
+  if (matchedByLemma) return true
+  const verbPol = SEMANTIC_POLARITY_MAP.get(clean)
+  return verbPol !== undefined
+    && (peerVerbs.some(pv => verbsSharePolarity(clean, pv))
+      || peerRawTokens.some(tok => verbsSharePolarity(clean, tok)))
+}
+
 function verifyPredicateDirectionAndPolarity(input: {
   readonly cleanedOpt: string
   readonly optProp: ParsedProposition | null
@@ -784,7 +911,22 @@ function verifyPredicateDirectionAndPolarity(input: {
   const optRawTokens = tokenizeNormalized(cleanedOpt)
   const srcRawTokens = tokenizeNormalized(clause)
 
-  // (a) Check directional/relational polarity consistency across all semantic axes:
+  // (a) Exact bidirectional magnitude-specific multiplier/extremum concept matching:
+  // words like doubles/multiplies/maximizes/minimizes/halves/twice/twofold/half MUST
+  // match by exact concept in BOTH directions across all branches (never via generic
+  // magnitude_change polarity or bypassed when optProp/clauseProp is null).
+  const optMagConcepts = collectMagnitudeSpecificConcepts(optRawTokens)
+  const srcMagConcepts = collectMagnitudeSpecificConcepts(srcRawTokens)
+  if (optMagConcepts.size !== srcMagConcepts.size) {
+    return false
+  }
+  for (const concept of optMagConcepts) {
+    if (!srcMagConcepts.has(concept)) {
+      return false
+    }
+  }
+
+  // (b) Check directional/relational polarity consistency across all semantic axes:
   // every polarity-bearing token in the option must be attested with the exact same
   // (axis, sign) in the matched source clause, and never oppose a source polarity.
   const optPolarities = collectTokenPolarities(optRawTokens)
@@ -801,33 +943,20 @@ function verifyPredicateDirectionAndPolarity(input: {
     }
   }
 
-  // (b) Require main predicate verb grounding in BOTH directions so swapping an opposite
-  // or unmapped verb NEVER slips past on shared nouns alone.
+  // (c) Require bidirectional finite lexical verb grounding across ALL extracted lexical
+  // verbs (including when optProp or clauseProp is null, e.g. single-word subjects), so
+  // swapping an opposite, multiplier, or unmapped verb NEVER slips past on shared nouns alone.
   const srcVerbs = extractClauseLexicalVerbs(clause, clauseProp)
   const optVerbs = extractClauseLexicalVerbs(cleanedOpt, optProp)
 
-  if (optProp?.mainLexicalVerb) {
-    const optMain = optProp.mainLexicalVerb
-    const optMainPol = SEMANTIC_POLARITY_MAP.get(optMain)
-    const matchedByLemma = srcVerbs.some(sv => verbsMatchLemma(optMain, sv))
-      || srcRawTokens.some(tok => verbsMatchLemma(optMain, tok))
-    const matchedByPolarity = optMainPol !== undefined
-      && (srcVerbs.some(sv => verbsSharePolarity(optMain, sv))
-        || srcRawTokens.some(tok => verbsSharePolarity(optMain, tok)))
-    if (!matchedByLemma && !matchedByPolarity) {
+  for (const optVerb of optVerbs) {
+    if (!isLexicalVerbGrounded(optVerb, srcVerbs, srcRawTokens)) {
       return false
     }
   }
 
-  if (clauseProp?.mainLexicalVerb) {
-    const srcMain = clauseProp.mainLexicalVerb
-    const srcMainPol = SEMANTIC_POLARITY_MAP.get(srcMain)
-    const preservedByLemma = optVerbs.some(ov => verbsMatchLemma(srcMain, ov))
-      || optRawTokens.some(tok => verbsMatchLemma(srcMain, tok))
-    const preservedByPolarity = srcMainPol !== undefined
-      && (optVerbs.some(ov => verbsSharePolarity(srcMain, ov))
-        || optRawTokens.some(tok => verbsSharePolarity(srcMain, tok)))
-    if (!preservedByLemma && !preservedByPolarity) {
+  for (const srcVerb of srcVerbs) {
+    if (!isLexicalVerbGrounded(srcVerb, optVerbs, optRawTokens)) {
       return false
     }
   }
@@ -933,7 +1062,7 @@ function parseProposition(rawClause: string): ParsedProposition | null {
   let match: RegExpExecArray | null
   while ((match = FINITE_VERB_RE.exec(cleaned)) !== null) {
     const verbStart = match.index
-    if (verbStart < 8) continue
+    if (verbStart < 2) continue
     // A finite clause verb is never immediately terminated by a comma/semicolon/colon
     // (guards against noun/verb homonyms at the end of prepositional phrases like "thermal limit,").
     const afterVerbChar = cleaned[verbStart + match[0]!.length]
@@ -944,7 +1073,7 @@ function parseProposition(rawClause: string): ParsedProposition | null {
     // Pull leading adverbs/auxiliaries attached to the verb into the predicate.
     const subjectWords = rawSubject.split(/\s+/u)
     const pulledPrefix: string[] = []
-    while (subjectWords.length > 2) {
+    while (subjectWords.length > 1) {
       const last = subjectWords[subjectWords.length - 1]!.replace(/[,;:]+$/u, '').toLowerCase()
       if (!LEADING_AUXILIARY_OR_ADVERB.has(last)) break
       pulledPrefix.unshift(subjectWords.pop()!)
@@ -957,7 +1086,20 @@ function parseProposition(rawClause: string): ParsedProposition | null {
     rawSubject = rawSubject.replace(/[,;:]+$/u, '').trim()
     const subjWordTokens = tokenizeNormalized(rawSubject)
     const predWordTokens = tokenizeNormalized(rawPredicate)
-    if (subjWordTokens.length < 2 || rawSubject.length < 8 || rawSubject.length > 110) continue
+    if (subjWordTokens.length === 0 || rawSubject.length < 2 || rawSubject.length > 110) continue
+    if (subjWordTokens.length === 1) {
+      const onlySubj = subjWordTokens[0]!
+      if (
+        onlySubj.length < 2
+        || SINGLE_WORD_SUBJECT_EXCLUDED.has(onlySubj)
+        || SINGLE_FINITE_VERB_RE.test(onlySubj)
+      ) {
+        continue
+      }
+    }
+    else if (rawSubject.length < 8) {
+      continue
+    }
     if (predWordTokens.length < 3 || rawPredicate.length < 12 || rawPredicate.length > 160) continue
     const lastSubjToken = subjWordTokens[subjWordTokens.length - 1]!
     if (SUBJECT_DANGLING_TAIL.has(lastSubjToken)) continue
@@ -1073,6 +1215,8 @@ async function findEntailingSourceClause(
   const optAllTokens = extractContentTokens(cleanedOpt)
   if (optAllTokens.length < 3) return null
   const optNegated = hasNegationCue(cleanedOpt)
+  const optRelOps = extractRelationalOperatorSignature(cleanedOpt)
+  const optQuantOps = extractQuantitativeOperands(cleanedOpt)
 
   for (const excerpt of excerpts) {
     if (excerpt.rightsStatus !== 'permitted' || excerpt.evidencePurgedAt !== undefined || !excerpt.excerpt?.trim()) {
@@ -1084,9 +1228,11 @@ async function findEntailingSourceClause(
       const clauseAllTokens = extractContentTokens(clause)
       if (clauseAllTokens.length < 3) continue
 
-      const optRelOps = extractRelationalOperatorSignature(cleanedOpt)
       const clauseRelOps = extractRelationalOperatorSignature(clause)
       if (optRelOps !== clauseRelOps) continue
+
+      const clauseQuantOps = extractQuantitativeOperands(clause)
+      if (!quantitativeOperandsEqual(optQuantOps, clauseQuantOps)) continue
 
       const normClause = normalizeComparable(clause)
       let entailed = false
