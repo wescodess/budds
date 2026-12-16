@@ -33,6 +33,9 @@ export interface OrgByokDisplayPosture {
   readonly provider: ByokProvider; readonly keyId: string; readonly keyVersion: number; readonly status: OrgByokEnvelopeMetadata['status']
   readonly zdrVerified: boolean; readonly zdrVerifiedAtMs: number | null; readonly allowedModels: readonly string[]; readonly aadDescriptor: string
 }
+export type OrgInferenceRoutingPosture = OrgInferenceRoutingDecision | { readonly allowed: true; readonly reasonCode: Extract<OrgInferenceRoutingDecision, { readonly allowed: true }>['reasonCode']; readonly effectiveLane: OrgInferenceLane; readonly overrodeRequestedLane: boolean; readonly orgId: string; readonly provider: null; readonly keyId: null; readonly keyVersion: null; readonly model: null; readonly requireZeroDataRetention: boolean; readonly denyProviderDataCollection: boolean; readonly allowProviderFallback: false; readonly allowPayloadLogging: false; readonly allowGatewayCache: false }
+export type OrgScopedScimDeprovisionSummary = Extract<ScimDeprovisionDecision, { readonly ok: false }> | { readonly ok: true; readonly idempotencyKey: string; readonly orgId: string; readonly idempotentNoOp: boolean; readonly offboardedCount: number; readonly revokedSeatCount: number; readonly revokedBindingCount: number; readonly personalHistoryPreserved: true; readonly personalHistoryDeletedCount: 0 }
+export type OrgScopedPortabilitySummary = Extract<OrgOffboardingPortabilityResult, { readonly ok: false }> | { readonly ok: true; readonly trigger: 'org_member_offboarded' | 'personal_account_deleted'; readonly orgId: string; readonly immediateRevocations: Extract<OrgOffboardingPortabilityResult, { readonly ok: true }>['immediateRevocations']; readonly learnerPersonalMasteryPreserved: boolean; readonly orgOwnedRecordsPreservedUnderRetention: boolean; readonly orgOwnedAccessRevokedCount: number; readonly orgOwnedRetainedCount: number }
 
 const safeText = (min: number, max: number) => z.string().refine(isSafeOrgText, 'Unsafe text').refine(v => v === v.trim(), 'Text must be trimmed').refine(v => v.length >= min && v.length <= max, `Length ${min}..${max}`)
 const safeCohortLabel = (min: number, max: number) => safeText(min, max).refine(isSafeAnonymizedCohortLabel, 'Unsafe cohort label')
@@ -72,11 +75,11 @@ export interface UseLearnM5TeamsAcademiesOptions {
   readonly onCreatePrivateTrack?: (payload: { readonly orgId: string; readonly epoch: number }) => void; readonly onEditPrivateTrack?: (payload: { readonly orgId: string; readonly trackId: string; readonly epoch: number }) => void
   readonly onAdjustSeatCount?: (payload: { readonly orgId: string; readonly currentSeatLimit: number; readonly activeSeatCount: number; readonly epoch: number }) => void
   readonly onToggleMandatoryZdr?: (payload: { readonly orgId: string; readonly mandatoryZdr: boolean; readonly routingDecision: OrgInferenceRoutingDecision; readonly epoch: number }) => void
-  readonly onSubmitByokKey?: (payload: OrgByokWriteOnlySubmission) => void; readonly onVerifyZdrAttestation?: (payload: { readonly orgId: string; readonly routingDecision: OrgInferenceRoutingDecision; readonly epoch: number }) => void
+  readonly onSubmitByokKey?: (payload: OrgByokWriteOnlySubmission) => void; readonly onVerifyZdrAttestation?: (payload: { readonly orgId: string; readonly routingDecision: OrgInferenceRoutingPosture; readonly epoch: number }) => void
   readonly onRevokeByokKey?: (payload: { readonly orgId: string; readonly keyId: string; readonly epoch: number }) => void
   readonly onRotateScimToken?: (payload: { readonly orgId: string; readonly epoch: number }) => void; readonly onInspectIdpMetadata?: (payload: { readonly orgId: string; readonly idpIssuer: string; readonly epoch: number }) => void
   readonly onEvaluateSsoLink?: (decision: SsoIdentityLinkDecision) => void; readonly onEvaluateScimProvision?: (decision: ScimProvisionDecision) => void
-  readonly onEvaluateScimDeprovision?: (decision: ScimDeprovisionDecision) => void; readonly onEvaluatePortability?: (result: OrgOffboardingPortabilityResult) => void
+  readonly onEvaluateScimDeprovision?: (decision: OrgScopedScimDeprovisionSummary) => void; readonly onEvaluatePortability?: (result: OrgScopedPortabilitySummary) => void
 }
 
 const NO_PERMISSIONS: OrgScopePermissions = Object.freeze({ canReadCohortDashboard: false, canManageCohortDashboard: false, canReadPrivateTracks: false, canWritePrivateTracks: false, canReadSeats: false, canManageSeats: false, canReadByokConfig: false, canManageByokConfig: false, canReadSsoScim: false, canManageSsoScim: false })
@@ -167,14 +170,14 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
   const activeSeatCount = ref(0); const seatLimit = ref(0); const activeMonthlyCostCents = ref(0); const poolMonthlyCostCents = ref(0)
   const cohortDashboard = shallowRef<OrgCohortDashboardOutput | null>(null); const cohortViewState = ref<TeamsCohortViewState>('empty'); const selectedCohortSliceId = ref<string>('all')
   const privateTracks = shallowRef<readonly OrgPrivateTrackSummary[]>([]); const seatGroups = shallowRef<readonly OrgScimSeatGroupSummary[]>([])
-  const orgByokPosture = shallowRef<OrgByokDisplayPosture | null>(null); const effectiveMandatoryZdr = ref(false); const routingDecision = shallowRef<OrgInferenceRoutingDecision | null>(null)
+  const orgByokPosture = shallowRef<OrgByokDisplayPosture | null>(null); const effectiveMandatoryZdr = ref(false); const routingDecision = shallowRef<OrgInferenceRoutingPosture | null>(null)
   const ssoBindings = shallowRef<readonly OrgSsoIdentityBinding[]>([]); const ssoScimPosture = shallowRef<OrgSsoScimPostureSummary | null>(null)
   const lastSsoLinkDecision = shallowRef<SsoIdentityLinkDecision | null>(null); const lastScimProvisionDecision = shallowRef<ScimProvisionDecision | null>(null)
-  const lastScimDeprovisionDecision = shallowRef<ScimDeprovisionDecision | null>(null); const lastPortabilityResult = shallowRef<OrgOffboardingPortabilityResult | null>(null)
+  const lastScimDeprovisionDecision = shallowRef<OrgScopedScimDeprovisionSummary | null>(null); const lastPortabilityResult = shallowRef<OrgScopedPortabilitySummary | null>(null)
   const statusMessage = ref(''); const actionError = ref<string | null>(null); const liveAnnouncement = ref('')
   // Explicit identity/org latch survives disable -> re-enable so sign-out or org switches never resurrect prior state.
   const hadExplicitTenantContext = ref(false); const dismissedEmptyWelcome = ref(false)
-  let lastTenantKey = ''; let routingContext: { readonly requestedLane: OrgInferenceLane; readonly requestedModel: string; readonly orgCredential: OrgByokEnvelopeMetadata | null; readonly maxZdrVerificationAgeMs?: number } | null = null
+  let lastTenantKey = ''; let lastPrivKey = ''; let routingContext: { readonly requestedLane: OrgInferenceLane; readonly requestedModel: string; readonly orgCredential: OrgByokEnvelopeMetadata | null; readonly maxZdrVerificationAgeMs?: number } | null = null
 
   const readRawNowMs = (): unknown => toValue(options.nowMs)
   const resolveNowMs = (): number | null => { const raw = readRawNowMs(); return raw === undefined ? Date.now() : (isValidTimestampMs(raw) ? raw : null) }
@@ -183,15 +186,15 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
     if (tokenRaw !== undefined || orgRaw !== undefined) hadExplicitTenantContext.value = true
     return { tokenRaw, orgRaw, key: computeTeamsOpaqueFingerprint({ tokenRaw, orgRaw, latched: hadExplicitTenantContext.value }) }
   }
+  const clearPrivilegedPreviews = (): void => { lastSsoLinkDecision.value = null; lastScimProvisionDecision.value = null; lastScimDeprovisionDecision.value = null; lastPortabilityResult.value = null }
   function clearAllHydratedState(): void {
     activeOrganization.value = null; activeMembership.value = null; activeSeat.value = null; activeRole.value = null
     permissions.value = NO_PERMISSIONS; activeSeatCount.value = 0; seatLimit.value = 0; activeMonthlyCostCents.value = 0; poolMonthlyCostCents.value = 0
     cohortDashboard.value = null; cohortViewState.value = 'empty'; selectedCohortSliceId.value = 'all'
     privateTracks.value = []; seatGroups.value = []; orgByokPosture.value = null; effectiveMandatoryZdr.value = false
-    routingDecision.value = null; ssoBindings.value = []; ssoScimPosture.value = null
-    lastSsoLinkDecision.value = null; lastScimProvisionDecision.value = null; lastScimDeprovisionDecision.value = null; lastPortabilityResult.value = null
+    routingDecision.value = null; ssoBindings.value = []; ssoScimPosture.value = null; clearPrivilegedPreviews()
     statusMessage.value = ''; actionError.value = null; liveAnnouncement.value = ''
-    dismissedEmptyWelcome.value = false; routingContext = null
+    dismissedEmptyWelcome.value = false; lastPrivKey = ''; routingContext = null
   }
   const clearAlerts = (): void => { accessDecision.value = null; accessDeniedMessage.value = null; unavailableReason.value = null; unavailableMessage.value = null }
   const commitEpoch = (nextFp: string): void => { if (nextFp !== templateFingerprint.value || controllerEpoch.value === 0) { controllerEpoch.value += 1; templateFingerprint.value = nextFp } }
@@ -276,6 +279,7 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
     const rawMaxZdrAge = toValue(options.maxZdrVerificationAgeMs)
     const nextRoutingCtx = { requestedLane: effectiveLane, requestedModel, orgCredential: validatedCred, ...(rawMaxZdrAge !== undefined && rawMaxZdrAge !== null ? { maxZdrVerificationAgeMs: rawMaxZdrAge } : {}) }
     const nextRouting = resolveOrgInferenceRoutingPolicy({ orgId, orgStatus: org.status, mandatoryZdr, ...nextRoutingCtx, nowMs })
+    const exposedRouting: OrgInferenceRoutingPosture = !nextRouting.allowed || (scopePerms.canReadByokConfig && caps.orgByokZdr) ? nextRouting : Object.freeze({ allowed: true as const, reasonCode: nextRouting.reasonCode, effectiveLane: nextRouting.effectiveLane, overrodeRequestedLane: nextRouting.overrodeRequestedLane, orgId: nextRouting.orgId, provider: null, keyId: null, keyVersion: null, model: null, requireZeroDataRetention: nextRouting.requireZeroDataRetention, denyProviderDataCollection: nextRouting.denyProviderDataCollection, allowProviderFallback: false as const, allowPayloadLogging: false as const, allowGatewayCache: false as const })
     const nextByokPosture: OrgByokDisplayPosture | null = validatedCred && scopePerms.canReadByokConfig && caps.orgByokZdr
       ? Object.freeze({ provider: validatedCred.provider, keyId: validatedCred.keyId, keyVersion: validatedCred.keyVersion, status: validatedCred.status, zdrVerified: validatedCred.zdrVerified, zdrVerifiedAtMs: validatedCred.zdrVerifiedAtMs, allowedModels: Object.freeze([...(validatedCred.allowedModels ?? [])]), aadDescriptor: buildOrgByokAadDescriptor(validatedCred) })
       : null
@@ -287,25 +291,30 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
       if (caps.ssoScim && scopePerms.canReadSsoScim) validatedPosture = postureCheck.value
     }
 
-    const hydratedTracks = caps.orgPrivateTracks && scopePerms.canReadPrivateTracks ? tracksCheck.items : Object.freeze([])
-    const hydratedSeatGroups = scopePerms.canReadSeats ? groupsCheck.items : Object.freeze([])
-    const hydratedBindings = caps.ssoScim && scopePerms.canReadSsoScim ? bindingsCheck.items : Object.freeze([])
+    const hydratedTracks = caps.orgPrivateTracks && scopePerms.canReadPrivateTracks ? tracksCheck.items : Object.freeze([]); const hydratedSeatGroups = scopePerms.canReadSeats ? groupsCheck.items : Object.freeze([])
+    const hydratedBindings = caps.ssoScim && scopePerms.canReadSsoScim ? bindingsCheck.items : Object.freeze([]); const hydratedActiveSeats = scopePerms.canReadSeats ? resolvedActiveSeats : 0; const hydratedSeatLimit = scopePerms.canReadSeats ? org.seatLimit : 0
+    const nextPrivKey = `${orgId}|${entryDecision.role}|${checkingAccess}|${caps.ssoScim}|${caps.orgByokZdr}|${scopePerms.canManageSsoScim}|${scopePerms.canManageSeats}|${scopePerms.canReadSeats}|${scopePerms.canReadByokConfig}`
+    if (lastPrivKey !== '' && nextPrivKey !== lastPrivKey) { clearPrivilegedPreviews(); statusMessage.value = ''; actionError.value = null; liveAnnouncement.value = '' }
+    if (!caps.ssoScim || !scopePerms.canManageSsoScim) { lastSsoLinkDecision.value = null; lastScimProvisionDecision.value = null; lastScimDeprovisionDecision.value = null }
+    if (!scopePerms.canManageSsoScim && !scopePerms.canManageSeats) lastPortabilityResult.value = null
+    lastPrivKey = nextPrivKey
+
     clearAlerts(); accessDecision.value = entryDecision; activeOrganization.value = Object.freeze(org); activeMembership.value = Object.freeze(membership)
-    activeSeat.value = Object.freeze(seat); activeRole.value = entryDecision.role; permissions.value = scopePerms; routingContext = nextRoutingCtx
-    activeSeatCount.value = resolvedActiveSeats; seatLimit.value = org.seatLimit
+    activeSeat.value = Object.freeze(seat); activeRole.value = entryDecision.role; permissions.value = scopePerms; routingContext = scopePerms.canManageByokConfig && caps.orgByokZdr ? nextRoutingCtx : null
+    activeSeatCount.value = hydratedActiveSeats; seatLimit.value = hydratedSeatLimit
     activeMonthlyCostCents.value = scopePerms.canReadSeats ? computeOrgMonthlySeatCostCents(resolvedActiveSeats) : 0
     poolMonthlyCostCents.value = scopePerms.canReadSeats ? computeOrgMonthlySeatCostCents(org.seatLimit) : 0
     cohortDashboard.value = nextCohort; cohortViewState.value = nextCohortState
     if (nextCohort?.status !== 'published' || (selectedCohortSliceId.value !== 'all' && !nextCohort.filterSlices.some(s => s.sliceId === selectedCohortSliceId.value))) selectedCohortSliceId.value = 'all'
     privateTracks.value = hydratedTracks; seatGroups.value = hydratedSeatGroups; orgByokPosture.value = nextByokPosture
-    effectiveMandatoryZdr.value = mandatoryZdr; routingDecision.value = nextRouting; ssoBindings.value = hydratedBindings; ssoScimPosture.value = validatedPosture
+    effectiveMandatoryZdr.value = mandatoryZdr; routingDecision.value = exposedRouting; ssoBindings.value = hydratedBindings; ssoScimPosture.value = validatedPosture
 
-    const isEmpty = !dismissedEmptyWelcome.value && nextCohort === null && hydratedTracks.length === 0 && hydratedSeatGroups.length === 0 && resolvedActiveSeats === 0 && validatedCred === null
+    const isEmpty = !dismissedEmptyWelcome.value && nextCohort === null && hydratedTracks.length === 0 && hydratedSeatGroups.length === 0 && hydratedActiveSeats === 0 && nextByokPosture === null
     lifecycle.value = isEmpty ? 'empty' : (checkingAccess ? 'pending_access' : 'ready')
     commitEpoch(computeTeamsOpaqueFingerprint({
-      state: lifecycle.value, pane: activePane.value, checkingAccess, caps, tenantKey: tenant.key, orgId, role: entryDecision.role, resolvedActiveSeats, seatLimit: org.seatLimit,
+      state: lifecycle.value, pane: activePane.value, checkingAccess, caps, tenantKey: tenant.key, orgId, role: entryDecision.role, hydratedActiveSeats, hydratedSeatLimit,
       cohortStatus: nextCohort?.status ?? null, cohortReason: nextCohort?.reasonCode ?? null, selectedSlice: selectedCohortSliceId.value, trackCount: hydratedTracks.length,
-      groupCount: hydratedSeatGroups.length, mandatoryZdr, routingAllowed: nextRouting.allowed, routingReason: nextRouting.reasonCode, bindingCount: hydratedBindings.length, dismissedEmpty: dismissedEmptyWelcome.value,
+      groupCount: hydratedSeatGroups.length, mandatoryZdr, routingAllowed: exposedRouting.allowed, routingReason: exposedRouting.reasonCode, bindingCount: hydratedBindings.length, dismissedEmpty: dismissedEmptyWelcome.value,
     }))
   }
 
@@ -326,7 +335,7 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
   const gatedActionsDisabled = computed(() => !isEnabled.value || isCheckingAccess.value || lifecycle.value === 'access_denied' || lifecycle.value === 'unavailable')
   const zdrBlocked = computed(() => isEnabled.value && activeOrganization.value !== null && effectiveMandatoryZdr.value && routingDecision.value !== null && !routingDecision.value.allowed)
   const zdrBlockedReasonLabel = computed(() => (routingDecision.value && !routingDecision.value.allowed ? describeZdrDenyReason(routingDecision.value.reasonCode) : null))
-  const openSeatCount = computed(() => Math.max(0, seatLimit.value - activeSeatCount.value)); const seatUtilizationPercent = computed(() => (seatLimit.value > 0 ? Math.min(100, Math.round((activeSeatCount.value / seatLimit.value) * 100)) : 0))
+  const openSeatCount = computed(() => (permissions.value.canReadSeats ? Math.max(0, seatLimit.value - activeSeatCount.value) : 0)); const seatUtilizationPercent = computed<number | null>(() => (permissions.value.canReadSeats && seatLimit.value > 0 ? Math.min(100, Math.round((activeSeatCount.value / seatLimit.value) * 100)) : null))
   const selectedCohortSlice = computed<OrgCohortFilterSliceOutput | null>(() => (cohortDashboard.value?.status === 'published' && selectedCohortSliceId.value !== 'all' ? (cohortDashboard.value.filterSlices.find(s => s.sliceId === selectedCohortSliceId.value) ?? null) : null))
   const effectiveCohortStatus = computed<TeamsCohortViewState>(() => (cohortViewState.value === 'published' && selectedCohortSlice.value?.status === 'insufficient_data_suppressed' ? 'insufficient_data_suppressed' : cohortViewState.value))
   const exportCohortDisabled = computed(() => gatedActionsDisabled.value || !capabilities.value.anonymizedCohortDashboards || !permissions.value.canReadCohortDashboard || effectiveCohortStatus.value !== 'published' || cohortDashboard.value?.status !== 'published')
@@ -384,10 +393,10 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
     setNotice(`Submitted write-only AES-256-GCM Org BYOK key for ${parsedProvider.data}. Plaintext cleared immediately; ZDR enforcement stays fail-closed until server attestation confirms.`)
     options.onSubmitByokKey?.({ orgId: activeOrganization.value.orgId, provider: parsedProvider.data, plaintextKey: trimmedKey, allowedModels: Object.freeze(models), epoch: controllerEpoch.value }); return true
   }
-  const verifyZdrAttestation = (): OrgInferenceRoutingDecision | null => {
+  const verifyZdrAttestation = (): OrgInferenceRoutingPosture | null => {
     if (manageByokDisabled.value || !activeOrganization.value || !routingDecision.value) return null
     const decision = routingDecision.value
-    setNotice(decision.allowed ? `Provider ZDR attestation verified for ${decision.model} (${decision.provider ?? 'org_byok'}).` : `Re-checked ZDR attestation: ${describeZdrDenyReason(decision.reasonCode)} Remaining fail-closed.`)
+    setNotice(decision.allowed ? 'Org ZDR attestation verification requested — awaiting server confirmation.' : `Org ZDR attestation verification requested — awaiting server confirmation. ${describeZdrDenyReason(decision.reasonCode)} Remaining fail-closed.`)
     options.onVerifyZdrAttestation?.({ orgId: activeOrganization.value.orgId, routingDecision: decision, epoch: controllerEpoch.value }); return decision
   }
   const revokeOrgByokKey = (): boolean => {
@@ -409,15 +418,17 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
     const d: ScimProvisionDecision = hasMismatchedOrg(rawInput, activeOrganization.value.orgId) ? Object.freeze({ ok: false as const, reasonCode: 'cross_org_membership_mismatch' as const }) : evaluateScimProvision(rawInput)
     lastScimProvisionDecision.value = d; actionError.value = d.ok ? null : `SCIM provision rejected fail-closed (${d.reasonCode}).`; statusMessage.value = d.ok ? `SCIM transition verified: ${d.nextMembershipStatus} (${d.nextRole}).` : ''; liveAnnouncement.value = statusMessage.value || actionError.value || ''; options.onEvaluateScimProvision?.(d); return d
   }
-  const evaluateScimDeprovisionPreview = (rawInput: unknown): ScimDeprovisionDecision | null => {
+  const evaluateScimDeprovisionPreview = (rawInput: unknown): OrgScopedScimDeprovisionSummary | null => {
     if (manageSsoScimDisabled.value || !activeOrganization.value) return null
-    const d: ScimDeprovisionDecision = hasMismatchedOrg(rawInput, activeOrganization.value.orgId) ? Object.freeze({ ok: false as const, reasonCode: 'binding_tuple_mismatch' as const }) : evaluateScimDeprovision(rawInput)
-    lastScimDeprovisionDecision.value = d; actionError.value = d.ok ? null : `SCIM deprovision rejected fail-closed (${d.reasonCode}).`; statusMessage.value = d.ok ? `SCIM offboarding verified: org access revoked; ${d.retainedPersonalHistoryRecordCount} personal learning records preserved (0 deleted).` : ''; liveAnnouncement.value = statusMessage.value || actionError.value || ''; options.onEvaluateScimDeprovision?.(d); return d
+    const raw: ScimDeprovisionDecision = hasMismatchedOrg(rawInput, activeOrganization.value.orgId) ? Object.freeze({ ok: false as const, reasonCode: 'binding_tuple_mismatch' as const }) : evaluateScimDeprovision(rawInput)
+    const summary: OrgScopedScimDeprovisionSummary = raw.ok ? Object.freeze({ ok: true as const, idempotencyKey: raw.idempotencyKey, orgId: raw.orgId, idempotentNoOp: raw.idempotentNoOp, offboardedCount: raw.offboardedMembershipIds.length, revokedSeatCount: raw.revokedSeatIds.length, revokedBindingCount: raw.revokedBindingIds.length, personalHistoryPreserved: true as const, personalHistoryDeletedCount: 0 as const }) : Object.freeze({ ok: false as const, reasonCode: raw.reasonCode })
+    lastScimDeprovisionDecision.value = summary; actionError.value = summary.ok ? null : `SCIM deprovision rejected fail-closed (${summary.reasonCode}).`; statusMessage.value = summary.ok ? 'SCIM deprovision previewed — org access revoked; personal learning history preserved.' : ''; liveAnnouncement.value = statusMessage.value || actionError.value || ''; options.onEvaluateScimDeprovision?.(summary); return summary
   }
-  const evaluatePortabilityPreview = (rawInput: unknown): OrgOffboardingPortabilityResult | null => {
+  const evaluatePortabilityPreview = (rawInput: unknown): OrgScopedPortabilitySummary | null => {
     if (gatedActionsDisabled.value || !activeOrganization.value || (!permissions.value.canManageSsoScim && !permissions.value.canManageSeats)) return null
-    const r: OrgOffboardingPortabilityResult = hasMismatchedOrg(rawInput, activeOrganization.value.orgId) ? Object.freeze({ ok: false as const, reasonCode: 'invalid_offboarding_request' as const }) : evaluateOffboardingPortability(rawInput)
-    lastPortabilityResult.value = r; actionError.value = r.ok ? null : 'Offboarding portability check failed validation.'; statusMessage.value = r.ok ? (r.learnerPersonalMasteryPreserved ? 'Offboarding portability confirmed: org tracks/BYOK/SSO revoked while personal learning history stays intact.' : 'Account deletion boundary confirmed: org-owned records stay under org retention.') : ''; liveAnnouncement.value = statusMessage.value || actionError.value || ''; options.onEvaluatePortability?.(r); return r
+    const raw: OrgOffboardingPortabilityResult = hasMismatchedOrg(rawInput, activeOrganization.value.orgId) ? Object.freeze({ ok: false as const, reasonCode: 'invalid_offboarding_request' as const }) : evaluateOffboardingPortability(rawInput)
+    const summary: OrgScopedPortabilitySummary = raw.ok ? Object.freeze({ ok: true as const, trigger: raw.trigger, orgId: raw.orgId, immediateRevocations: raw.immediateRevocations, learnerPersonalMasteryPreserved: raw.learnerPersonalMasteryPreserved, orgOwnedRecordsPreservedUnderRetention: raw.orgOwnedRecordsPreservedUnderRetention, orgOwnedAccessRevokedCount: raw.recordOutcomes.filter(o => o.disposition === 'retained_by_org_access_revoked').length, orgOwnedRetainedCount: raw.recordOutcomes.filter(o => o.disposition === 'retained_by_org_access_revoked' || o.disposition === 'preserved_by_org_retention').length }) : Object.freeze({ ok: false as const, reasonCode: raw.reasonCode })
+    lastPortabilityResult.value = summary; actionError.value = summary.ok ? null : 'Offboarding portability check failed validation.'; statusMessage.value = summary.ok ? (summary.learnerPersonalMasteryPreserved ? 'Offboarding portability confirmed: org tracks/BYOK/SSO revoked while personal learning history stays intact.' : 'Account deletion boundary confirmed: org-owned records stay under org retention.') : ''; liveAnnouncement.value = statusMessage.value || actionError.value || ''; options.onEvaluatePortability?.(summary); return summary
   }
 
   return {

@@ -15,7 +15,7 @@ const baseId = useId(); const filterSelectRef = ref<HTMLSelectElement | null>(nu
 const ring = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background'
 const activeMetrics = computed(() => (props.dashboard?.status !== 'published' ? null : props.selectedSlice?.status === 'published' ? props.selectedSlice : props.dashboard.publishedPopulation))
 const pillLabel = computed(() => (props.effectiveStatus === 'published' ? `#564 verified (k >= ${props.minDistinctLearners})` : props.effectiveStatus === 'insufficient_data_suppressed' ? 'insufficient_data_suppressed' : props.effectiveStatus === 'disclosure_hold' ? '#564 disclosure hold' : props.effectiveStatus === 'capability_off' ? 'Telemetry disabled' : 'Awaiting cohort data'))
-const pillDotClass = computed(() => (props.effectiveStatus === 'published' ? 'bg-green-700 dark:bg-green-400' : props.effectiveStatus === 'disclosure_hold' ? 'bg-[var(--learn-focus-ring)] dark:bg-[var(--learn-attention)]' : 'bg-muted-foreground'))
+const pillDotClass = computed(() => (props.effectiveStatus === 'published' ? 'bg-[var(--learn-success)]' : props.effectiveStatus === 'disclosure_hold' ? 'bg-[var(--learn-focus-ring)] dark:bg-[var(--learn-attention)]' : 'bg-muted-foreground'))
 const clampPct = (v: number | null): string => `${v === null ? 0 : Math.min(100, Math.max(0, v))}%`
 async function handleClearSuppression(): Promise<void> { emit('reset-filter'); await nextTick(); filterSelectRef.value?.focus() }
 </script>
@@ -56,7 +56,7 @@ async function handleClearSuppression(): Promise<void> { emit('reset-filter'); a
         </div>
         <div class="flex min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-4 py-4">
           <span class="font-inter text-xs font-medium text-muted-foreground">30-day retained rate</span><span data-testid="teams-kpi-retained" class="font-dm-sans text-[32px] font-bold leading-tight tracking-tight tabular-nums text-foreground">{{ activeMetrics.retention30dRatePercent !== null ? `${Math.round(activeMetrics.retention30dRatePercent)}%` : '—' }}</span>
-          <div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-green-700 dark:bg-green-400" :style="{ width: clampPct(activeMetrics.retention30dRatePercent) }" /></div>
+          <div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-[var(--learn-success)]" :style="{ width: clampPct(activeMetrics.retention30dRatePercent) }" /></div>
           <span class="font-inter text-xs font-medium text-muted-foreground">Confirmed on delayed checks &gt;= 30 days · Cohort aggregate</span>
         </div>
       </div>
@@ -75,11 +75,11 @@ async function handleClearSuppression(): Promise<void> { emit('reset-filter'); a
                   <p class="text-sm font-medium text-foreground break-words [overflow-wrap:anywhere]">{{ cell.trackTitle }}</p>
                   <p class="font-inter text-xs font-medium tabular-nums text-muted-foreground">Completion {{ Math.round(cell.completionRatePercent) }}% · Anonymized aggregate</p>
                 </div>
-                <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span class="size-[7px] shrink-0 rounded-full bg-green-700 dark:bg-green-400" aria-hidden="true" /><span>#564 verified (k &gt;= {{ minDistinctLearners }})</span></span>
+                <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span class="size-[7px] shrink-0 rounded-full bg-[var(--learn-success)]" aria-hidden="true" /><span>#564 verified (k &gt;= {{ minDistinctLearners }})</span></span>
               </div>
               <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                 <div class="flex min-w-0 flex-col gap-1"><div class="flex items-baseline justify-between gap-2"><span class="font-inter text-xs font-medium text-muted-foreground">Independent</span><span class="text-sm font-medium tabular-nums text-foreground">{{ Math.round(cell.masteryRatePercent) }}%</span></div><div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-[var(--learn-focus-ring)] dark:bg-primary" :style="{ width: clampPct(cell.masteryRatePercent) }" /></div></div>
-                <div class="flex min-w-0 flex-col gap-1"><div class="flex items-baseline justify-between gap-2"><span class="font-inter text-xs font-medium text-muted-foreground">30-day retained</span><span class="text-sm font-medium tabular-nums text-foreground">{{ cell.retention30dRatePercent !== null ? `${Math.round(cell.retention30dRatePercent)}%` : '—' }}</span></div><div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-green-700 dark:bg-green-400" :style="{ width: clampPct(cell.retention30dRatePercent) }" /></div></div>
+                <div class="flex min-w-0 flex-col gap-1"><div class="flex items-baseline justify-between gap-2"><span class="font-inter text-xs font-medium text-muted-foreground">30-day retained</span><span class="text-sm font-medium tabular-nums text-foreground">{{ cell.retention30dRatePercent !== null ? `${Math.round(cell.retention30dRatePercent)}%` : '—' }}</span></div><div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-[var(--learn-success)]" :style="{ width: clampPct(cell.retention30dRatePercent) }" /></div></div>
               </div>
             </template>
             <template v-else>

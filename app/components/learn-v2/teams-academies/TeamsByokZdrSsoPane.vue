@@ -2,14 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { Lock } from '@lucide/vue'
 import type { ByokProvider } from '#shared/learn-m3-byok-crypto'
-import type { OrgInferenceRoutingDecision } from '#shared/learn-m5-teams-academies'
-import { formatTeamsUtcDate, type OrgByokDisplayPosture, type OrgSsoScimPostureSummary } from '~/composables/useLearnM5TeamsAcademies'
+import { formatTeamsUtcDate, type OrgByokDisplayPosture, type OrgInferenceRoutingPosture, type OrgSsoScimPostureSummary } from '~/composables/useLearnM5TeamsAcademies'
 
 // All boolean props are strictly required (G-08).
 const props = defineProps<{
   checkingAccess: boolean; canReadByok: boolean; manageByokDisabled: boolean; canReadSsoScim: boolean; manageSsoScimDisabled: boolean
   mandatoryZdr: boolean; zdrBlocked: boolean; byokCapabilityEnabled: boolean; ssoCapabilityEnabled: boolean; openKeyFormSignal: number
-  byokPosture: OrgByokDisplayPosture | null; routingDecision: OrgInferenceRoutingDecision | null; zdrBlockedReason: string | null
+  byokPosture: OrgByokDisplayPosture | null; routingDecision: OrgInferenceRoutingPosture | null; zdrBlockedReason: string | null
   ssoPosture: OrgSsoScimPostureSummary | null; ssoBindingsCount: number; allowedTenantDomains: readonly string[]; byokProviders: readonly ByokProvider[]
 }>()
 const emit = defineEmits<{
@@ -24,8 +23,8 @@ onBeforeUnmount(() => clearKeyInput())
 watch(() => props.manageByokDisabled, (disabled) => { if (disabled) { clearKeyInput(); showKeyForm.value = false } }, { flush: 'sync' })
 watch(() => props.openKeyFormSignal, async (n) => { if (n > 0 && !props.manageByokDisabled && props.canReadByok && props.byokCapabilityEnabled) { showKeyForm.value = true; await nextTick(); keyInputRef.value?.focus() } }, { immediate: true })
 
-const policyPill = computed(() => (props.zdrBlocked ? { dot: 'bg-destructive', text: 'ZDR blocked · Fail closed' } : props.byokPosture && props.mandatoryZdr ? { dot: 'bg-green-700 dark:bg-green-400', text: 'AES-256-GCM · ZDR enforced' } : { dot: 'bg-muted-foreground', text: 'Not configured' }))
-const vaultBadge = computed(() => (!props.canReadByok || !props.byokCapabilityEnabled ? { dot: 'bg-muted-foreground', text: 'Admin scope required' } : props.zdrBlocked ? { dot: 'bg-destructive', text: 'Verification missing' } : props.byokPosture?.status === 'active' && props.byokPosture.zdrVerified ? { dot: 'bg-green-700 dark:bg-green-400', text: 'Envelope verified' } : { dot: 'bg-muted-foreground', text: 'No key stored' }))
+const policyPill = computed(() => (props.zdrBlocked ? { dot: 'bg-destructive', text: 'ZDR blocked · Fail closed' } : !props.canReadByok || !props.byokCapabilityEnabled ? { dot: 'bg-muted-foreground', text: 'Admin scope required' } : props.byokPosture && props.mandatoryZdr ? { dot: 'bg-[var(--learn-success)]', text: 'AES-256-GCM · ZDR enforced' } : { dot: 'bg-muted-foreground', text: 'Not configured' }))
+const vaultBadge = computed(() => (!props.canReadByok || !props.byokCapabilityEnabled ? { dot: 'bg-muted-foreground', text: 'Admin scope required' } : props.zdrBlocked ? { dot: 'bg-destructive', text: 'Verification missing' } : props.byokPosture?.status === 'active' && props.byokPosture.zdrVerified ? { dot: 'bg-[var(--learn-success)]', text: 'Envelope verified' } : { dot: 'bg-muted-foreground', text: 'No key stored' }))
 const revokeDisabled = computed(() => props.manageByokDisabled || !props.byokPosture || props.byokPosture.status === 'revoked')
 async function openWriteOnlyKeyForm(): Promise<void> { if (!props.manageByokDisabled) { showKeyForm.value = true; await nextTick(); keyInputRef.value?.focus() } }
 function handleSubmitWriteOnlyKey(): void {
@@ -113,7 +112,7 @@ function handleCancelKeyForm(): void { clearKeyInput(); showKeyForm.value = fals
           <h3 class="font-dm-sans text-[15px] font-semibold text-foreground">Verified SSO &amp; SCIM 2.0 identity linking</h3>
           <p class="font-inter text-xs font-medium text-muted-foreground">Immutable external subject binding prevents account takeover and preserves learner portability.</p>
         </div>
-        <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span :class="`size-[7px] shrink-0 rounded-full ${canReadSsoScim && ssoCapabilityEnabled && ssoPosture ? 'bg-green-700 dark:bg-green-400' : 'bg-muted-foreground'}`" aria-hidden="true" /><span>{{ canReadSsoScim && ssoCapabilityEnabled && ssoPosture ? 'Verified binding' : 'Pending setup' }}</span></span>
+        <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span :class="`size-[7px] shrink-0 rounded-full ${canReadSsoScim && ssoCapabilityEnabled && ssoPosture ? 'bg-[var(--learn-success)]' : 'bg-muted-foreground'}`" aria-hidden="true" /><span>{{ canReadSsoScim && ssoCapabilityEnabled && ssoPosture ? 'Verified binding' : 'Pending setup' }}</span></span>
       </div>
 
       <template v-if="canReadSsoScim && ssoCapabilityEnabled">
@@ -123,7 +122,7 @@ function handleCancelKeyForm(): void { clearKeyInput(); showKeyForm.value = fals
         </div>
 
         <div class="flex flex-col gap-1.5 rounded-lg border border-border bg-background px-3.5 py-3">
-          <div class="flex items-center gap-2"><Lock class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Explicit user linking · Email auto-merge permanently disabled</span></div>
+          <div class="flex items-center gap-2"><Lock class="size-4 shrink-0 text-[var(--learn-success)]" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Explicit user linking · Email auto-merge permanently disabled</span></div>
           <p class="font-inter text-xs font-medium text-muted-foreground">Members bind their organization seat via immutable external subject (<span class="font-mono text-foreground">sub</span> / <span class="font-mono text-foreground">NameID</span>) after explicit consent. Matching email addresses never auto-merge accounts.</p>
         </div>
 

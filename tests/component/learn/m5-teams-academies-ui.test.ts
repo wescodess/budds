@@ -488,7 +488,7 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
       enabled: true, checkingAccess: false, capabilities: ALL_CAPS,
       authenticatedTokenIdentifier: INSTRUCTOR_TOKEN, requestedOrgId: ORG_A_ID,
       organization: makeOrg(), membership: makeMembership({ tokenIdentifier: INSTRUCTOR_TOKEN, role: 'org_instructor' }),
-      seat: makeSeat({ assignedTokenIdentifier: INSTRUCTOR_TOKEN }),
+      seat: makeSeat({ assignedTokenIdentifier: INSTRUCTOR_TOKEN }), activeSeatCount: 38,
       cohortDashboard: makeCohortDashboard(), privateTracks: makePrivateTracks(), seatGroups: makeSeatGroups(),
       orgCredential: makeCredential({ zdrVerified: false, zdrVerifiedAtMs: null }),
       ssoBindings: [makeSsoBinding()], ssoScimPosture: makeSsoPosture(), nowMs: NOW_MS,
@@ -500,6 +500,10 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(instructorCtrl.permissions.value.canManageByokConfig).toBe(false)
     expect(instructorCtrl.permissions.value.canReadSsoScim).toBe(false)
     expect(instructorCtrl.permissions.value.canReadSeats).toBe(false)
+    expect(instructorCtrl.activeSeatCount.value).toBe(0)
+    expect(instructorCtrl.seatLimit.value).toBe(0)
+    expect(instructorCtrl.openSeatCount.value).toBe(0)
+    expect(instructorCtrl.seatUtilizationPercent.value).toBeNull()
     expect(instructorCtrl.seatGroups.value).toEqual([])
     expect(instructorCtrl.activeMonthlyCostCents.value).toBe(0)
     expect(instructorCtrl.poolMonthlyCostCents.value).toBe(0)
@@ -509,6 +513,23 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     // Pinned ZDR fail-closed alert STILL surfaces for instructors because org AI sessions are blocked!
     expect(instructorCtrl.zdrBlocked.value).toBe(true)
     expect(instructorCtrl.manageByokDisabled.value).toBe(true)
+
+    // Instructor with valid verified orgCredential receives ONLY redacted routing posture (zero BYOK provider/keyId/keyVersion/model)
+    const instructorAllowedRoutingCtrl = useLearnM5TeamsAcademies({
+      enabled: true, checkingAccess: false, capabilities: ALL_CAPS,
+      authenticatedTokenIdentifier: INSTRUCTOR_TOKEN, requestedOrgId: ORG_A_ID,
+      organization: makeOrg(), membership: makeMembership({ tokenIdentifier: INSTRUCTOR_TOKEN, role: 'org_instructor' }),
+      seat: makeSeat({ assignedTokenIdentifier: INSTRUCTOR_TOKEN }), activeSeatCount: 38,
+      cohortDashboard: makeCohortDashboard(), privateTracks: makePrivateTracks(), seatGroups: makeSeatGroups(),
+      orgCredential: makeCredential(), ssoBindings: [makeSsoBinding()], ssoScimPosture: makeSsoPosture(), nowMs: NOW_MS,
+    })
+    expect(instructorAllowedRoutingCtrl.zdrBlocked.value).toBe(false)
+    expect(instructorAllowedRoutingCtrl.routingDecision.value).toMatchObject({
+      allowed: true, reasonCode: 'allowed_org_byok_mandatory_zdr',
+      provider: null, keyId: null, keyVersion: null, model: null,
+      requireZeroDataRetention: true, denyProviderDataCollection: true,
+      allowProviderFallback: false, allowPayloadLogging: false, allowGatewayCache: false,
+    })
 
     // Instructor with only unreadable seatGroups and zero readable tracks/cohort/seats/cred resolves to empty lifecycle
     const instructorEmptyCtrl = useLearnM5TeamsAcademies({
@@ -521,7 +542,7 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(instructorEmptyCtrl.lifecycle.value).toBe('empty')
     expect(instructorEmptyCtrl.seatGroups.value).toEqual([])
 
-    // org_learner entering on org_private_track targetRecord hydrates ONLY readable tracks — never cohortDashboard, seatGroups, billing totals, BYOK, or SSO/SCIM
+    // org_learner entering on org_private_track targetRecord hydrates ONLY readable tracks — never cohortDashboard, seat ratios, billing totals, BYOK metadata, or SSO/SCIM
     const learnerTarget: OrgTargetRecord = {
       recordId: 'trk-read-01', orgId: ORG_A_ID, ownershipClass: 'org_owned_instructional', resourceScope: 'org_private_track',
     }
@@ -540,14 +561,21 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(learnerCtrl.permissions.value.canReadSeats).toBe(false)
     expect(learnerCtrl.privateTracks.value.length).toBe(2)
     expect(learnerCtrl.cohortDashboard.value).toBeNull()
+    expect(learnerCtrl.activeSeatCount.value).toBe(0)
+    expect(learnerCtrl.seatLimit.value).toBe(0)
+    expect(learnerCtrl.seatUtilizationPercent.value).toBeNull()
     expect(learnerCtrl.seatGroups.value).toEqual([])
     expect(learnerCtrl.activeMonthlyCostCents.value).toBe(0)
     expect(learnerCtrl.poolMonthlyCostCents.value).toBe(0)
     expect(learnerCtrl.orgByokPosture.value).toBeNull()
+    expect(learnerCtrl.routingDecision.value).toMatchObject({
+      allowed: true, provider: null, keyId: null, keyVersion: null, model: null,
+      allowProviderFallback: false, allowPayloadLogging: false, allowGatewayCache: false,
+    })
     expect(learnerCtrl.ssoBindings.value).toEqual([])
     expect(learnerCtrl.ssoScimPosture.value).toBeNull()
 
-    // Mounted TeamsPrivateTracksSeatsPane renders explicit admin-scope notice instead of seatGroups or "No SCIM provisioning groups synced yet."
+    // Mounted desk hides seat counts/ratios, billing totals, and BYOK metadata in BOTH rail and tracks pane for non-admins
     for (const roleCase of [
       { token: INSTRUCTOR_TOKEN, role: 'org_instructor' as const, targetRecord: undefined },
       { token: LEARNER_TOKEN, role: 'org_learner' as const, targetRecord: learnerTarget },
@@ -559,13 +587,32 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
         seat: makeSeat({ assignedTokenIdentifier: roleCase.token }),
         targetRecord: roleCase.targetRecord,
       })
+      expect(roleWrapper.find('[data-testid="teams-rail-seat-admin-notice"]').exists(), roleCase.role).toBe(true)
+      expect(roleWrapper.find('[data-testid="teams-rail-seat-ratio"]').exists(), roleCase.role).toBe(false)
+      expect(roleWrapper.find('[data-testid="teams-rail-seat-meta"]').exists(), roleCase.role).toBe(false)
+      expect(roleWrapper.get('[data-testid="teams-rail-btn-policy"]').text(), roleCase.role).toContain('Admin scope · Governance policy')
+      expect(roleWrapper.get('[data-testid="teams-rail-btn-policy"]').text(), roleCase.role).not.toContain('SSO verified')
       expect(roleWrapper.find('[data-testid="teams-seat-groups-admin-notice"]').exists(), roleCase.role).toBe(true)
       expect(roleWrapper.find('[data-testid="teams-seat-group-grp-eng-01"]').exists(), roleCase.role).toBe(false)
       expect(roleWrapper.text(), roleCase.role).not.toContain('No SCIM provisioning groups synced yet.')
+      expect(roleWrapper.text(), roleCase.role).not.toContain('38 / 50')
+      expect(roleWrapper.text(), roleCase.role).not.toContain('38/50')
+      expect(roleWrapper.text(), roleCase.role).not.toContain('0 / 0')
       expect(roleWrapper.text(), roleCase.role).not.toContain('$1,450/mo')
       expect(roleWrapper.text(), roleCase.role).not.toContain('$1,102/mo')
+      expect(roleWrapper.html(), roleCase.role).not.toContain('org-byok-key-8f2a')
+      expect(roleWrapper.html(), roleCase.role).not.toContain('anthropic/claude-sonnet-4')
       roleWrapper.unmount()
     }
+
+    // Admin left-rail policySub reflects actual SSO posture presence (never says "SSO verified" when ssoScimPosture is null)
+    const adminNoSsoWrapper = mountDesk({ ssoScimPosture: null })
+    expect(adminNoSsoWrapper.get('[data-testid="teams-rail-btn-policy"]').text()).toContain('Mandatory ZDR on · SSO pending')
+    expect(adminNoSsoWrapper.get('[data-testid="teams-rail-btn-policy"]').text()).not.toContain('SSO verified')
+    adminNoSsoWrapper.unmount()
+    const adminWithSsoWrapper = mountDesk()
+    expect(adminWithSsoWrapper.get('[data-testid="teams-rail-btn-policy"]').text()).toContain('Mandatory ZDR on · SSO verified')
+    adminWithSsoWrapper.unmount()
   })
 
   it('enforces #564 k >= 5 disclosure control, formal multi-viewer hold, and Learn Standard #20 / PII isolation with zero leaked values', async () => {
@@ -775,14 +822,34 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     await nextTick()
     expect((orgSwitchWrapper.get('[data-testid="teams-byok-key-input"]').element as HTMLInputElement).value).toBe('')
     orgSwitchWrapper.unmount()
+
+    // 6. verifyZdrAttestation() NEVER reports verified solely from decision.allowed (e.g. mandatoryZdr: false, zdrVerified: false) (G-06)
+    const onVerify = vi.fn()
+    const stdRouteCtrl = useLearnM5TeamsAcademies({
+      enabled: true, checkingAccess: false, capabilities: ALL_CAPS,
+      authenticatedTokenIdentifier: ADMIN_TOKEN, requestedOrgId: ORG_A_ID,
+      organization: makeOrg({ mandatoryZdr: false }), membership: makeMembership(), seat: makeSeat(),
+      orgCredential: makeCredential({ zdrVerified: false, zdrVerifiedAtMs: null }), nowMs: NOW_MS,
+      onVerifyZdrAttestation: onVerify,
+    })
+    expect(stdRouteCtrl.routingDecision.value?.allowed).toBe(true)
+    expect(stdRouteCtrl.routingDecision.value?.reasonCode).toBe('allowed_org_byok_standard')
+    const verifyRes = stdRouteCtrl.verifyZdrAttestation()
+    expect(verifyRes?.allowed).toBe(true)
+    expect(onVerify).toHaveBeenCalledTimes(1)
+    expect(stdRouteCtrl.statusMessage.value).toBe('Org ZDR attestation verification requested — awaiting server confirmation.')
+    expect(stdRouteCtrl.statusMessage.value.toLowerCase()).not.toContain('attestation verified')
+    expect(stdRouteCtrl.liveAnnouncement.value.toLowerCase()).not.toContain('attestation verified')
   })
 
-  it('routes SSO/SCIM linking, provisioning, deprovisioning, and offboarding portability through real shared evaluators', () => {
+  it('projects org-scoped identifier-free SCIM/portability previews and wipes privileged state on same-principal org_admin -> org_instructor downgrade', async () => {
     const onSso = vi.fn(); const onProv = vi.fn(); const onDeprov = vi.fn(); const onPort = vi.fn()
+    const membershipRef = ref<OrgMembership>(makeMembership())
     const ctrl = useLearnM5TeamsAcademies({
       enabled: true, checkingAccess: false, capabilities: ALL_CAPS,
       authenticatedTokenIdentifier: ADMIN_TOKEN, requestedOrgId: ORG_A_ID,
-      organization: makeOrg(), membership: makeMembership(), seat: makeSeat(),
+      organization: makeOrg(), membership: membershipRef, seat: makeSeat(), activeSeatCount: 38,
+      seatGroups: makeSeatGroups(), orgCredential: makeCredential(),
       ssoBindings: [makeSsoBinding()], ssoScimPosture: makeSsoPosture(), nowMs: NOW_MS,
       onEvaluateSsoLink: onSso, onEvaluateScimProvision: onProv, onEvaluateScimDeprovision: onDeprov, onEvaluatePortability: onPort,
     })
@@ -823,8 +890,8 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(seatCapDeny?.ok).toBe(false)
     expect(!seatCapDeny?.ok && seatCapDeny?.reasonCode).toBe('seat_limit_exceeded')
 
-    // SCIM deprovision revokes org membership/seat/binding while preserving 100% personal learning history & other-org memberships
-    const deprov = ctrl.evaluateScimDeprovisionPreview({
+    // SCIM deprovision projects strict org-scoped, identifier-free summary (ZERO Org B IDs, ZERO individual history counts like 42)
+    const deprovInput = {
       idempotencyKey: 'scim-idem-0001', orgId: ORG_A_ID,
       verifiedBinding: { idpId: 'idp-okta-01', idpIssuer: IDP_ISSUER, protocol: 'oidc', externalSubject: '00u-learner-01' },
       canonicalTokenIdentifier: LEARNER_TOKEN,
@@ -836,39 +903,94 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
         makeSeat({ seatId: 'seat-l1', orgId: ORG_A_ID, assignedTokenIdentifier: LEARNER_TOKEN }),
         makeSeat({ seatId: 'seat-other', orgId: ORG_B_ID, assignedTokenIdentifier: LEARNER_TOKEN }),
       ],
-      ssoBindings: [makeSsoBinding({ bindingId: 'sso-l1', externalSubject: '00u-learner-01', canonicalTokenIdentifier: LEARNER_TOKEN })],
+      ssoBindings: [
+        makeSsoBinding({ bindingId: 'sso-l1', externalSubject: '00u-learner-01', canonicalTokenIdentifier: LEARNER_TOKEN }),
+        makeSsoBinding({ bindingId: 'sso-other', orgId: ORG_B_ID, externalSubject: '00u-other-org', canonicalTokenIdentifier: LEARNER_TOKEN }),
+      ],
       personalHistoryRecordCount: 42, nowMs: NOW_MS,
-    })
-    expect(deprov?.ok).toBe(true)
-    if (deprov?.ok) {
-      expect(deprov.offboardedMembershipIds).toEqual(['mem-l1'])
-      expect(deprov.revokedSeatIds).toEqual(['seat-l1'])
-      expect(deprov.revokedBindingIds).toEqual(['sso-l1'])
-      expect(deprov.preservedOtherOrgMembershipIds).toEqual(['mem-other'])
-      expect(deprov.personalHistoryPreserved).toBe(true)
-      expect(deprov.personalHistoryDeletedCount).toBe(0)
-      expect(deprov.retainedPersonalHistoryRecordCount).toBe(42)
     }
+    const deprov = ctrl.evaluateScimDeprovisionPreview(deprovInput)
+    expect(deprov).toEqual({
+      ok: true, idempotencyKey: 'scim-idem-0001', orgId: ORG_A_ID, idempotentNoOp: false,
+      offboardedCount: 1, revokedSeatCount: 1, revokedBindingCount: 1,
+      personalHistoryPreserved: true, personalHistoryDeletedCount: 0,
+    })
+    const deprovSerialized = JSON.stringify({ ret: deprov, state: ctrl.lastScimDeprovisionDecision.value, emitted: onDeprov.mock.calls[0]?.[0], status: ctrl.statusMessage.value, live: ctrl.liveAnnouncement.value })
+    for (const forbidden of ['mem-other', 'seat-other', 'sso-other', ORG_B_ID, 'mem-l1', 'seat-l1', 'sso-l1', '42', 'retainedPersonalHistoryRecordCount', 'preservedOtherOrg', 'updatedMemberships', 'updatedSeats', 'updatedSsoBindings']) {
+      expect(deprovSerialized, `must not leak ${forbidden}`).not.toContain(forbidden)
+    }
+    expect(ctrl.statusMessage.value).toBe('SCIM deprovision previewed — org access revoked; personal learning history preserved.')
 
-    // Offboarding portability check confirms personal_portable preserved while org_owned_instructional revoked
+    // Mounted desk DOM announcements also never expose Org B IDs or individual history count (42)
+    const mountedAdmin = mountDesk()
+    mountedAdmin.vm.controller.evaluateScimDeprovisionPreview(deprovInput)
+    await nextTick()
+    expect(mountedAdmin.get('[data-testid="teams-status-banner"]').text()).toBe('SCIM deprovision previewed — org access revoked; personal learning history preserved.')
+    expect(mountedAdmin.html()).not.toContain('mem-other')
+    expect(mountedAdmin.html()).not.toContain('seat-other')
+    expect(mountedAdmin.html()).not.toContain('sso-other')
+    expect(mountedAdmin.get('[data-testid="teams-live-region"]').text()).not.toContain('42')
+    mountedAdmin.unmount()
+
+    // Offboarding portability projects org-scoped counts only (ZERO other-org, other-learner, or personal record IDs)
     const portability = ctrl.evaluatePortabilityPreview({
       trigger: 'org_member_offboarded', orgId: ORG_A_ID, memberTokenIdentifier: LEARNER_TOKEN,
       records: [
         { recordId: 'rec-personal-1', ownershipClass: 'personal_portable', ownerOrgId: null, ownerTokenIdentifier: LEARNER_TOKEN },
+        { recordId: 'rec-other-learner-88', ownershipClass: 'personal_portable', ownerOrgId: null, ownerTokenIdentifier: INSTRUCTOR_TOKEN },
+        { recordId: 'rec-other-org-99', ownershipClass: 'org_owned_instructional', ownerOrgId: ORG_B_ID, ownerTokenIdentifier: null },
         { recordId: 'rec-org-1', ownershipClass: 'org_owned_instructional', ownerOrgId: ORG_A_ID, ownerTokenIdentifier: null },
       ],
     })
-    expect(portability?.ok).toBe(true)
-    if (portability?.ok) {
-      expect(portability.learnerPersonalMasteryPreserved).toBe(true)
-      expect(portability.immediateRevocations.orgPrivateTracks).toBe('revoked')
-      expect(portability.recordOutcomes[0]?.disposition).toBe('preserved_for_learner')
-      expect(portability.recordOutcomes[1]?.disposition).toBe('retained_by_org_access_revoked')
+    expect(portability).toEqual({
+      ok: true, trigger: 'org_member_offboarded', orgId: ORG_A_ID,
+      immediateRevocations: { orgPrivateTracks: 'revoked', orgCohortDashboards: 'revoked', orgByokZdr: 'revoked', orgSsoBinding: 'revoked', seatAllocation: 'revoked' },
+      learnerPersonalMasteryPreserved: true, orgOwnedRecordsPreservedUnderRetention: true,
+      orgOwnedAccessRevokedCount: 1, orgOwnedRetainedCount: 1,
+    })
+    const portSerialized = JSON.stringify({ ret: portability, state: ctrl.lastPortabilityResult.value, emitted: onPort.mock.calls[0]?.[0] })
+    for (const forbidden of ['rec-other-org-99', 'rec-other-learner-88', 'rec-personal-1', 'rec-org-1', ORG_B_ID]) {
+      expect(portSerialized, `portability must not leak ${forbidden}`).not.toContain(forbidden)
     }
     expect(onSso).toHaveBeenCalledTimes(3)
     expect(onProv).toHaveBeenCalledTimes(1)
     expect(onDeprov).toHaveBeenCalledTimes(1)
     expect(onPort).toHaveBeenCalledTimes(1)
+
+    // Pre-downgrade sanity: admin holds seat counts, full BYOK routing metadata, and all 4 privileged preview results
+    expect(ctrl.activeSeatCount.value).toBe(38)
+    expect(ctrl.seatLimit.value).toBe(50)
+    expect(ctrl.seatUtilizationPercent.value).toBe(76)
+    expect(ctrl.routingDecision.value).toMatchObject({ allowed: true, provider: 'openrouter', keyId: 'org-byok-key-8f2a', keyVersion: 3, model: 'anthropic/claude-sonnet-4' })
+    expect(ctrl.lastSsoLinkDecision.value).not.toBeNull()
+    expect(ctrl.lastScimProvisionDecision.value).not.toBeNull()
+    expect(ctrl.lastScimDeprovisionDecision.value).not.toBeNull()
+    expect(ctrl.lastPortabilityResult.value).not.toBeNull()
+
+    // Same-principal org_admin -> org_instructor downgrade immediately wipes seat counts, BYOK routing metadata, and privileged SCIM/SSO previews!
+    membershipRef.value = makeMembership({ role: 'org_instructor' })
+    expect(ctrl.activeRole.value).toBe('org_instructor')
+    expect(ctrl.activeSeatCount.value).toBe(0)
+    expect(ctrl.seatLimit.value).toBe(0)
+    expect(ctrl.openSeatCount.value).toBe(0)
+    expect(ctrl.seatUtilizationPercent.value).toBeNull()
+    expect(ctrl.activeMonthlyCostCents.value).toBe(0)
+    expect(ctrl.poolMonthlyCostCents.value).toBe(0)
+    expect(ctrl.seatGroups.value).toEqual([])
+    expect(ctrl.orgByokPosture.value).toBeNull()
+    expect(ctrl.ssoBindings.value).toEqual([])
+    expect(ctrl.ssoScimPosture.value).toBeNull()
+    expect(ctrl.routingDecision.value).toMatchObject({
+      allowed: true, provider: null, keyId: null, keyVersion: null, model: null,
+      requireZeroDataRetention: true, denyProviderDataCollection: true,
+      allowProviderFallback: false, allowPayloadLogging: false, allowGatewayCache: false,
+    })
+    expect(ctrl.lastSsoLinkDecision.value).toBeNull()
+    expect(ctrl.lastScimProvisionDecision.value).toBeNull()
+    expect(ctrl.lastScimDeprovisionDecision.value).toBeNull()
+    expect(ctrl.lastPortabilityResult.value).toBeNull()
+    expect(ctrl.statusMessage.value).toBe('')
+    expect(ctrl.liveAnnouncement.value).toBe('')
   })
 
   it('strictly disables ALL gated action CTAs while checkingAccess is true and preserves focus across transitions (G-06/G-08)', async () => {
@@ -923,6 +1045,7 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
       expect(src, `${file} 100vh/100dvh`).not.toMatch(/\b100d?vh\b/i)
       expect(src, `${file} optional boolean prop`).not.toMatch(/\?:\s*boolean\b/)
       expect(src, `${file} role="tablist"`).not.toContain('role="tablist"')
+      expect(src, `${file} literal Tailwind green/emerald`).not.toMatch(/\b(?:bg|text|border)-(?:green|emerald)-\d+\b/)
     }
     const fp = computeTeamsOpaqueFingerprint({ token: ADMIN_TOKEN, org: ORG_A_ID, subject: '00u8f9a1b2c3d4e5' })
     expect(fp).toMatch(/^tmfp_[0-9a-f]{32}$/)

@@ -39,7 +39,7 @@ const trackStatusLabel = (t: OrgPrivateTrackSummary): string => (t.status === 'p
             <p class="font-inter text-xs font-medium text-muted-foreground break-words [overflow-wrap:anywhere]"><span class="font-mono text-foreground">{{ track.slug }}</span> · {{ track.groundingLabel }} · {{ track.conceptCount }} {{ track.conceptCount === 1 ? 'concept' : 'concepts' }}</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span :class="`size-[7px] shrink-0 rounded-full ${track.cohortSuppressed || track.status !== 'published' ? 'bg-muted-foreground' : 'bg-green-700 dark:bg-green-400'}`" aria-hidden="true" /><span>{{ trackStatusLabel(track) }}</span></span>
+            <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span :class="`size-[7px] shrink-0 rounded-full ${track.cohortSuppressed || track.status !== 'published' ? 'bg-muted-foreground' : 'bg-[var(--learn-success)]'}`" aria-hidden="true" /><span>{{ trackStatusLabel(track) }}</span></span>
             <button type="button" :data-testid="`teams-edit-track-${track.trackId}`" :disabled="createTrackDisabled" :aria-disabled="createTrackDisabled ? 'true' : undefined" :class="`inline-flex min-h-11 min-w-11 items-center justify-center rounded-2xl border border-input bg-transparent px-3.5 py-2 text-[13px] font-medium text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 ${ring}`" @click="emit('edit-track', track.trackId)">Edit track</button>
           </div>
         </div>
@@ -50,7 +50,7 @@ const trackStatusLabel = (t: OrgPrivateTrackSummary): string => (t.status === 'p
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="min-w-0 flex-1">
           <h3 class="font-dm-sans text-[15px] font-semibold text-foreground">Seat allocation &amp; SCIM provisioning groups</h3>
-          <p data-testid="teams-seat-summary-line" class="font-inter text-xs font-medium tabular-nums text-muted-foreground">{{ canReadSeats ? `${activeSeatCount} / ${seatLimit} seats assigned · ${openSeatCount} open ${openSeatCount === 1 ? 'seat' : 'seats'} · $29/seat/mo (${poolMonthlyCostLabel} pool · ${activeMonthlyCostLabel} active)` : `${activeSeatCount} / ${seatLimit} seats assigned · Billing management requires org admin access` }}</p>
+          <p data-testid="teams-seat-summary-line" class="font-inter text-xs font-medium tabular-nums text-muted-foreground">{{ canReadSeats ? `${activeSeatCount} / ${seatLimit} seats assigned · ${openSeatCount} open ${openSeatCount === 1 ? 'seat' : 'seats'} · $29/seat/mo (${poolMonthlyCostLabel} pool · ${activeMonthlyCostLabel} active)` : 'Seat counts and billing administration require organization admin role.' }}</p>
         </div>
         <button type="button" data-testid="teams-adjust-seats-cta" :disabled="adjustSeatsDisabled" :aria-disabled="adjustSeatsDisabled ? 'true' : undefined" :class="`inline-flex min-h-11 min-w-11 items-center justify-center rounded-2xl border border-input bg-transparent px-3.5 py-2 text-[13px] font-medium text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 ${ring}`" @click="emit('adjust-seats')">Adjust seat count</button>
       </div>
@@ -66,7 +66,7 @@ const trackStatusLabel = (t: OrgPrivateTrackSummary): string => (t.status === 'p
         </div>
       </div>
       <div class="flex flex-col gap-1.5 rounded-lg border border-border bg-background px-3.5 py-3">
-        <div class="flex items-center gap-2"><ShieldCheck class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Org vs. personal mastery portability on offboarding</span></div>
+        <div class="flex items-center gap-2"><ShieldCheck class="size-4 shrink-0 text-[var(--learn-success)]" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Org vs. personal mastery portability on offboarding</span></div>
         <p class="font-inter text-xs font-medium text-muted-foreground">Removing a seat or deprovisioning a member via SCIM immediately revokes access to org-owned private tracks and org BYOK routing, while the learner's personal study history, FSRS schedules, and personal mastery stay intact and portable in their own Budds account.</p>
       </div>
     </div>

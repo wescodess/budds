@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import { AlertCircle, AlertTriangle, CheckCircle2, LoaderCircle, ShieldCheck } from '@lucide/vue'
-import type { OrgInferenceLane, OrgInferenceRoutingDecision, OrgOffboardingPortabilityResult, ScimDeprovisionDecision, ScimProvisionDecision, SsoIdentityLinkDecision } from '#shared/learn-m5-teams-academies'
-import { computeTeamsOpaqueFingerprint, formatOrgMonthlyUsd, useLearnM5TeamsAcademies, type OrgByokWriteOnlySubmission, type TeamsGovernancePane } from '~/composables/useLearnM5TeamsAcademies'
+import type { OrgInferenceLane, OrgInferenceRoutingDecision, ScimProvisionDecision, SsoIdentityLinkDecision } from '#shared/learn-m5-teams-academies'
+import { computeTeamsOpaqueFingerprint, formatOrgMonthlyUsd, useLearnM5TeamsAcademies, type OrgByokWriteOnlySubmission, type OrgInferenceRoutingPosture, type OrgScopedPortabilitySummary, type OrgScopedScimDeprovisionSummary, type TeamsGovernancePane } from '~/composables/useLearnM5TeamsAcademies'
 import TeamsByokZdrSsoPane from './TeamsByokZdrSsoPane.vue'
 import TeamsCohortMasteryPane from './TeamsCohortMasteryPane.vue'
 import TeamsPrivateTracksSeatsPane from './TeamsPrivateTracksSeatsPane.vue'
@@ -22,11 +22,11 @@ const emit = defineEmits<{
   'create-private-track': [payload: { readonly orgId: string; readonly epoch: number }]; 'edit-private-track': [payload: { readonly orgId: string; readonly trackId: string; readonly epoch: number }]
   'adjust-seat-count': [payload: { readonly orgId: string; readonly currentSeatLimit: number; readonly activeSeatCount: number; readonly epoch: number }]
   'toggle-mandatory-zdr': [payload: { readonly orgId: string; readonly mandatoryZdr: boolean; readonly routingDecision: OrgInferenceRoutingDecision; readonly epoch: number }]
-  'submit-byok-key': [payload: OrgByokWriteOnlySubmission]; 'verify-zdr-attestation': [payload: { readonly orgId: string; readonly routingDecision: OrgInferenceRoutingDecision; readonly epoch: number }]
+  'submit-byok-key': [payload: OrgByokWriteOnlySubmission]; 'verify-zdr-attestation': [payload: { readonly orgId: string; readonly routingDecision: OrgInferenceRoutingPosture; readonly epoch: number }]
   'revoke-byok-key': [payload: { readonly orgId: string; readonly keyId: string; readonly epoch: number }]; 'rotate-scim-token': [payload: { readonly orgId: string; readonly epoch: number }]
   'inspect-idp-metadata': [payload: { readonly orgId: string; readonly idpIssuer: string; readonly epoch: number }]
   'evaluate-sso-link': [decision: SsoIdentityLinkDecision]; 'evaluate-scim-provision': [decision: ScimProvisionDecision]
-  'evaluate-scim-deprovision': [decision: ScimDeprovisionDecision]; 'evaluate-portability': [result: OrgOffboardingPortabilityResult]
+  'evaluate-scim-deprovision': [decision: OrgScopedScimDeprovisionSummary]; 'evaluate-portability': [result: OrgScopedPortabilitySummary]
 }>()
 
 const baseId = useId(); const mobileRailOpen = ref(false); const openKeyFormSignal = ref(0)
@@ -57,20 +57,22 @@ const activeMonthlyCostLabel = computed(() => formatOrgMonthlyUsd(controller.act
 const poolMonthlyCostLabel = computed(() => formatOrgMonthlyUsd(controller.poolMonthlyCostCents.value))
 const activeSectionTitle = computed(() => (controller.lifecycle.value === 'empty' ? 'New workspace setup' : controller.activePane.value === 'mastery' ? 'Cohort mastery & retention' : controller.activePane.value === 'tracks' ? 'Private tracks & seats' : 'BYOK, ZDR & SSO/SCIM'))
 const railItems = computed(() => {
-  const dash = controller.cohortDashboard.value
+  const dash = controller.cohortDashboard.value; const perms = controller.permissions.value
   const masterySub = controller.effectiveCohortStatus.value === 'published' && dash?.status === 'published' ? `#564 verified · ${Math.round(dash.publishedPopulation.masteryRatePercent)}% independent` : controller.effectiveCohortStatus.value === 'insufficient_data_suppressed' ? '#564 withheld (k < 5)' : controller.effectiveCohortStatus.value === 'disclosure_hold' ? '#564 disclosure hold' : 'No cohort telemetry yet'
-  const masteryDot = controller.effectiveCohortStatus.value === 'published' ? 'bg-green-700 dark:bg-green-400' : controller.effectiveCohortStatus.value === 'disclosure_hold' ? 'bg-[var(--learn-focus-ring)] dark:bg-[var(--learn-attention)]' : 'bg-muted-foreground'
-  const policySub = controller.zdrBlocked.value ? 'ZDR blocked — key required' : controller.orgByokPosture.value && controller.effectiveMandatoryZdr.value ? 'Mandatory ZDR on · SSO verified' : 'BYOK & SSO pending setup'
-  const policyDot = controller.zdrBlocked.value ? 'bg-destructive' : controller.orgByokPosture.value && controller.effectiveMandatoryZdr.value ? 'bg-green-700 dark:bg-green-400' : 'bg-muted-foreground'
+  const masteryDot = controller.effectiveCohortStatus.value === 'published' ? 'bg-[var(--learn-success)]' : controller.effectiveCohortStatus.value === 'disclosure_hold' ? 'bg-[var(--learn-focus-ring)] dark:bg-[var(--learn-attention)]' : 'bg-muted-foreground'
+  const hasByokZdr = perms.canReadByokConfig && Boolean(controller.orgByokPosture.value?.zdrVerified) && controller.effectiveMandatoryZdr.value; const hasSso = perms.canReadSsoScim && controller.ssoScimPosture.value !== null
+  const policySub = controller.zdrBlocked.value ? 'ZDR blocked — key required' : !perms.canReadByokConfig && !perms.canReadSsoScim ? 'Admin scope · Governance policy' : hasByokZdr && hasSso ? 'Mandatory ZDR on · SSO verified' : hasByokZdr ? 'Mandatory ZDR on · SSO pending' : hasSso ? 'SSO verified · BYOK pending' : 'BYOK & SSO pending setup'
+  const policyDot = controller.zdrBlocked.value ? 'bg-destructive' : hasByokZdr ? 'bg-[var(--learn-success)]' : 'bg-muted-foreground'
+  const tracksSub = perms.canReadSeats ? `${controller.privateTracks.value.length} private ${controller.privateTracks.value.length === 1 ? 'track' : 'tracks'} · ${controller.activeSeatCount.value}/${controller.seatLimit.value} seats` : `${controller.privateTracks.value.length} private ${controller.privateTracks.value.length === 1 ? 'track' : 'tracks'} · Seats: admin scope`
   return [
     { id: 'mastery' as const, title: 'Cohort mastery & retention', sub: masterySub, dot: masteryDot },
-    { id: 'tracks' as const, title: 'Private tracks & seats', sub: `${controller.privateTracks.value.length} private ${controller.privateTracks.value.length === 1 ? 'track' : 'tracks'} · ${controller.activeSeatCount.value}/${controller.seatLimit.value} seats`, dot: 'bg-primary' },
+    { id: 'tracks' as const, title: 'Private tracks & seats', sub: tracksSub, dot: 'bg-primary' },
     { id: 'policy' as const, title: 'BYOK, ZDR & SSO/SCIM', sub: policySub, dot: policyDot },
   ]
 })
 
-const policyPaneKey = computed(() => computeTeamsOpaqueFingerprint({ orgId: controller.activeOrganization.value?.orgId ?? '', token: controller.activeMembership.value?.tokenIdentifier ?? '' }))
-watch(() => [controller.isEnabled.value, controller.activeOrganization.value?.orgId ?? '', controller.activeMembership.value?.tokenIdentifier ?? ''] as const, () => { openKeyFormSignal.value = 0; mobileRailOpen.value = false }, { flush: 'sync' })
+const policyPaneKey = computed(() => computeTeamsOpaqueFingerprint({ orgId: controller.activeOrganization.value?.orgId ?? '', token: controller.activeMembership.value?.tokenIdentifier ?? '', role: controller.activeRole.value ?? '' }))
+watch(() => [controller.isEnabled.value, controller.activeOrganization.value?.orgId ?? '', controller.activeMembership.value?.tokenIdentifier ?? '', controller.activeRole.value ?? ''] as const, () => { openKeyFormSignal.value = 0; mobileRailOpen.value = false }, { flush: 'sync' })
 
 async function selectPaneFromRail(pane: TeamsGovernancePane): Promise<void> {
   const wasMobileOpen = mobileRailOpen.value; openKeyFormSignal.value = 0; controller.setPane(pane); mobileRailOpen.value = false
@@ -127,9 +129,12 @@ defineExpose({ controller })
             <span data-testid="teams-org-slug" class="font-mono text-xs text-muted-foreground break-words [overflow-wrap:anywhere]">{{ controller.activeOrganization.value?.slug }}</span>
           </div>
           <div class="flex flex-col gap-2 rounded-xl border border-border bg-card p-3">
-            <div class="flex items-baseline justify-between gap-2"><span class="font-inter text-xs font-medium text-muted-foreground">Seat allocation</span><span data-testid="teams-rail-seat-ratio" class="font-inter text-xs font-medium tabular-nums text-foreground">{{ controller.activeSeatCount.value }} / {{ controller.seatLimit.value }} seats</span></div>
-            <div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-[var(--learn-focus-ring)] dark:bg-primary" :style="{ width: `${controller.seatUtilizationPercent.value}%` }" /></div>
-            <span data-testid="teams-rail-seat-meta" class="font-inter text-xs font-medium tabular-nums text-muted-foreground">{{ controller.permissions.value.canReadSeats ? `${controller.openSeatCount.value} open · ${poolMonthlyCostLabel} billed` : `${controller.openSeatCount.value} open seats` }}</span>
+            <template v-if="controller.permissions.value.canReadSeats">
+              <div class="flex items-baseline justify-between gap-2"><span class="font-inter text-xs font-medium text-muted-foreground">Seat allocation</span><span data-testid="teams-rail-seat-ratio" class="font-inter text-xs font-medium tabular-nums text-foreground">{{ controller.activeSeatCount.value }} / {{ controller.seatLimit.value }} seats</span></div>
+              <div class="h-2 w-full overflow-hidden rounded-full bg-foreground/12" aria-hidden="true"><div class="h-full rounded-full bg-[var(--learn-focus-ring)] dark:bg-primary" :style="{ width: `${controller.seatUtilizationPercent.value ?? 0}%` }" /></div>
+              <span data-testid="teams-rail-seat-meta" class="font-inter text-xs font-medium tabular-nums text-muted-foreground">{{ `${controller.openSeatCount.value} open · ${poolMonthlyCostLabel} billed` }}</span>
+            </template>
+            <template v-else><span class="font-inter text-xs font-medium text-muted-foreground">Seat allocation</span><span data-testid="teams-rail-seat-admin-notice" class="font-inter text-xs font-medium text-muted-foreground">Org admin role required to view seat counts and billing.</span></template>
           </div>
           <nav aria-label="Organization sections" class="flex flex-col gap-1 border-t border-border pt-3">
             <span class="px-2 pb-1 font-inter text-xs font-medium text-muted-foreground">Workspace sections</span>
@@ -139,7 +144,7 @@ defineExpose({ controller })
             </button>
           </nav>
           <div class="mt-auto flex flex-col gap-1.5 rounded-xl border border-border bg-card p-3">
-            <div class="flex items-center gap-2"><ShieldCheck class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Privacy &amp; portability charter</span></div>
+            <div class="flex items-center gap-2"><ShieldCheck class="size-4 shrink-0 text-[var(--learn-success)]" aria-hidden="true" /><span class="font-inter text-xs font-medium text-foreground">Privacy &amp; portability charter</span></div>
             <p class="font-inter text-xs font-medium text-muted-foreground">Aggregates enforce the #564 k &gt;= 5 privacy floor with zero learner identifiers. SCIM offboarding revokes org tracks without deleting personal study history.</p>
           </div>
         </div>
@@ -162,13 +167,13 @@ defineExpose({ controller })
           </div>
         </div>
 
-        <div v-if="controller.statusMessage.value" role="status" data-tone="neutral" data-testid="teams-status-banner" class="flex items-start gap-2.5 rounded-xl border border-border bg-card p-3.5"><CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" /><p class="font-inter text-xs font-medium text-foreground break-words">{{ controller.statusMessage.value }}</p></div>
+        <div v-if="controller.statusMessage.value" role="status" data-tone="neutral" data-testid="teams-status-banner" class="flex items-start gap-2.5 rounded-xl border border-border bg-card p-3.5"><CheckCircle2 class="mt-0.5 size-4 shrink-0 text-[var(--learn-success)]" aria-hidden="true" /><p class="font-inter text-xs font-medium text-foreground break-words">{{ controller.statusMessage.value }}</p></div>
         <div v-if="controller.actionError.value" role="alert" data-testid="teams-action-error" class="flex items-start gap-2.5 rounded-xl border border-destructive bg-card p-3.5"><AlertTriangle class="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" /><p class="font-inter text-xs font-medium text-foreground break-words">{{ controller.actionError.value }}</p></div>
 
         <div v-if="controller.lifecycle.value === 'empty'" data-testid="teams-empty-view" class="flex flex-col gap-4 rounded-xl border border-border bg-card px-6 py-7">
           <div class="flex flex-wrap items-center justify-between gap-2.5">
             <span class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground"><span class="size-[7px] shrink-0 rounded-full bg-muted-foreground" aria-hidden="true" /><span>New Teams &amp; Academies workspace</span></span>
-            <span class="font-inter text-xs font-medium tabular-nums text-muted-foreground">0 / {{ controller.seatLimit.value }} seats assigned · $29/seat/mo</span>
+            <span class="font-inter text-xs font-medium tabular-nums text-muted-foreground">{{ controller.permissions.value.canReadSeats ? `0 / ${controller.seatLimit.value} seats assigned · $29/seat/mo` : 'Seats & billing · Admin scope required' }}</span>
           </div>
           <div class="flex flex-col gap-1.5">
             <h2 ref="emptyHeadingRef" tabindex="-1" :class="`font-dm-sans text-[22px] font-bold text-foreground break-words [overflow-wrap:anywhere] ${ring}`">Set up {{ controller.activeOrganization.value?.displayName }}</h2>
@@ -176,7 +181,7 @@ defineExpose({ controller })
           </div>
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <div class="flex flex-col gap-1 rounded-lg border border-border bg-background px-3.5 py-3"><span class="font-inter text-xs font-medium text-foreground">1. Private tracks</span><p class="font-inter text-xs font-medium text-muted-foreground">No private tracks authored yet. Build on internal RFCs, handbooks, or OER sources.</p></div>
-            <div class="flex flex-col gap-1 rounded-lg border border-border bg-background px-3.5 py-3"><span class="font-inter text-xs font-medium text-foreground">2. Seats &amp; SCIM</span><p class="font-inter text-xs font-medium text-muted-foreground">{{ controller.seatLimit.value }} seats ready. Offboarded learners always keep their personal study history.</p></div>
+            <div class="flex flex-col gap-1 rounded-lg border border-border bg-background px-3.5 py-3"><span class="font-inter text-xs font-medium text-foreground">2. Seats &amp; SCIM</span><p class="font-inter text-xs font-medium text-muted-foreground">{{ controller.permissions.value.canReadSeats ? `${controller.seatLimit.value} seats ready. Offboarded learners always keep their personal study history.` : 'Seat allocation requires organization admin role. Offboarded learners always keep their personal study history.' }}</p></div>
             <div class="flex flex-col gap-1 rounded-lg border border-border bg-background px-3.5 py-3"><span class="font-inter text-xs font-medium text-foreground">3. BYOK &amp; Org ZDR</span><p class="font-inter text-xs font-medium text-muted-foreground">Not configured. Store an AES-256-GCM org key before enabling Mandatory ZDR.</p></div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
