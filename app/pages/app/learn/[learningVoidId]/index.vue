@@ -10,15 +10,37 @@ const router = useRouter()
 const id = computed(() => String(route.params.learningVoidId ?? ''))
 const rawSection = computed(() => String(route.query.section ?? 'overview'))
 const activeSection = computed<LearnWorkspaceSection>(() => ['overview', 'sources', 'map', 'plan', 'progress'].includes(rawSection.value) ? rawSection.value as LearnWorkspaceSection : 'overview')
-const journey = useLearnV2Journey(id)
+const journey = useLearnV2Journey(id, { calibrationProjection: true })
 const { allowed, checkingAccess, mission, readFailure, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults } = journey
 const missionPending = computed(() => 'missionPending' in journey ? Boolean(toValue(journey.missionPending)) : (!mission.value && !readFailure.value))
 const missionError = computed(() => ('missionError' in journey ? toValue(journey.missionError) : null) ?? null)
+const calibrationState = computed(() => ('calibrationState' in journey ? toValue(journey.calibrationState) : null) ?? null)
+const calibrationFallbackActive = computed(() => ('calibrationFallbackActive' in journey ? Boolean(toValue(journey.calibrationFallbackActive)) : false))
+const calibrationStatePending = computed(() => ('calibrationStatePending' in journey ? Boolean(toValue(journey.calibrationStatePending)) : false))
+const calibrationStateError = computed(() => ('calibrationStateError' in journey ? toValue(journey.calibrationStateError) : null) ?? null)
+const calibrationStateFailure = computed(() => ('calibrationStateFailure' in journey ? toValue(journey.calibrationStateFailure) : null) ?? null)
+const calibrationRecoveryStatus = computed<'calibration' | 'plan_review' | null>(() => {
+  if (isInvalidLearnDeepLinkParam(id.value) || mission.value || !calibrationState.value || calibrationStateFailure.value) return null
+  const status = calibrationState.value.learningVoid?.status
+  if (status === 'calibration') return 'calibration'
+  if (status === 'plan_review' && calibrationState.value.calibration?.completed === true) return 'plan_review'
+  return null
+})
+const effectiveReadFailure = computed(() => calibrationFallbackActive.value ? calibrationStateFailure.value : readFailure.value)
+const effectivePending = computed(() => calibrationFallbackActive.value ? calibrationStatePending.value : missionPending.value)
+const effectiveError = computed(() => {
+  if (calibrationFallbackActive.value) {
+    if (calibrationStateFailure.value?.reason === 'unavailable') return null
+    return calibrationStateError.value ?? (calibrationStateFailure.value?.retryable ? new Error('Could not load this study link.') : null)
+  }
+  if (readFailure.value?.reason === 'unavailable') return null
+  return missionError.value ?? (readFailure.value?.retryable ? new Error('Could not load this study link.') : null)
+})
 const deepLinkState = computed(() => resolveLearnDeepLinkState({
-  pending: missionPending.value,
-  hasRecord: Boolean(mission.value && snapshot.value),
-  pauseDenied: Boolean(readFailure.value && !readFailure.value.retryable),
-  error: missionError.value ?? (readFailure.value?.retryable ? new Error('Could not load this study link.') : null),
+  pending: effectivePending.value,
+  hasRecord: Boolean((mission.value && snapshot.value) || calibrationRecoveryStatus.value),
+  pauseDenied: Boolean(effectiveReadFailure.value && !effectiveReadFailure.value.retryable),
+  error: effectiveError.value,
   invalidParam: isInvalidLearnDeepLinkParam(id.value),
 }))
 const retryingRead = ref(false)
@@ -56,9 +78,20 @@ function nextAction() {
   <main>
     <section v-if="checkingAccess" class="mx-auto max-w-2xl p-6" aria-live="polite">Checking learning access…</section>
     <section v-else-if="!allowed" class="mx-auto max-w-2xl p-6">This learning experience is not available for this account.</section>
-    <section v-else-if="deepLinkState === 'paused' && readFailure" class="mx-auto max-w-2xl p-6"><LearnOpenCheckNotice :failure="readFailure" density="page" data-testid="learn-v2-workspace-read-paused" /></section>
+    <section v-else-if="deepLinkState === 'paused' && effectiveReadFailure" class="mx-auto max-w-2xl p-6"><LearnOpenCheckNotice :failure="effectiveReadFailure" density="page" data-testid="learn-v2-workspace-read-paused" /></section>
     <LearnDeepLinkRecovery v-else-if="deepLinkState === 'error'" mode="error" :retrying="retryingRead" data-testid="learn-v2-workspace-read-error" retry-test-id="learn-v2-workspace-read-retry" @retry="retryMissionRead" />
     <section v-else-if="deepLinkState === 'loading'" class="mx-auto max-w-2xl p-6" aria-live="polite">Loading learning workspace…</section>
+    <section v-else-if="deepLinkState === 'ready' && calibrationRecoveryStatus" aria-labelledby="learn-v2-workspace-calibration-recovery-title" class="mx-auto w-full max-w-2xl px-4 py-8 sm:px-6" data-testid="learn-v2-workspace-calibration-recovery">
+      <UiCard class="gap-3 p-5 shadow-none sm:p-6">
+        <p class="font-inter text-xs font-medium text-muted-foreground">{{ calibrationRecoveryStatus === 'plan_review' ? 'Study plan' : 'Calibration' }}</p>
+        <h1 id="learn-v2-workspace-calibration-recovery-title" class="font-dm-sans text-xl font-bold text-balance text-foreground">{{ calibrationRecoveryStatus === 'plan_review' ? 'Continue to study plan preview' : 'Continue calibration' }}</h1>
+        <p class="text-sm leading-relaxed text-pretty text-muted-foreground">{{ calibrationRecoveryStatus === 'plan_review' ? 'Full source workspace views are unavailable while a linked source is unavailable. Your surviving calibration is saved, and you can build or review your study plan preview directly.' : 'Full source workspace views are unavailable while a linked source is unavailable. You can still calibrate your remaining capabilities directly.' }}</p>
+        <div class="mt-2 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+          <NuxtLink :to="`/app/learn/${encodeURIComponent(id)}/calibration`" data-testid="learn-v2-workspace-open-calibration-recovery" class="inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-transparent focus-visible:outline-offset-2 focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background">{{ calibrationRecoveryStatus === 'plan_review' ? 'Continue to study plan preview' : 'Continue calibration' }}</NuxtLink>
+          <NuxtLink to="/app/learn" data-testid="learn-v2-workspace-back-to-hub" class="inline-flex min-h-11 items-center justify-center rounded-xl border border-input bg-background px-4 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-secondary motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-transparent focus-visible:outline-offset-2 focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background">Back to Learning Hub</NuxtLink>
+        </div>
+      </UiCard>
+    </section>
     <LearnDeepLinkRecovery v-else-if="deepLinkState === 'unavailable' || !snapshot" mode="unavailable" data-testid="learn-v2-workspace-unavailable" />
     <LearnV2MissionWorkspaceShell v-else :mission="snapshot" :active-section="activeSection" :readiness="readiness" @navigate="navigate" @act="nextAction">
       <template v-if="readFailure"><LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" class="mb-4" data-testid="learn-v2-workspace-sources-read-paused" /><div v-else role="alert" data-testid="learn-v2-workspace-sources-read-error" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive mb-4"><p>Could not load the sources for this workspace.</p><button type="button" data-testid="learn-v2-workspace-sources-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="journey.retryRead">Try again</button></div></template>

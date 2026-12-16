@@ -192,6 +192,14 @@ watch(() => userQuery.data.value?._id ? String(userQuery.data.value._id) : null,
   }
 }, { immediate: true })
 function openMission(id: string) { void router.push(`/app/learn/${id}`) }
+function continueMissionSetup(id: string) {
+  const target = hub.value.missions.find(item => item.id === id) ?? (hub.value.today?.id === id ? hub.value.today : null)
+  if (target?.nextAction.kind === 'calibrate' || target?.lifecycle === 'calibration') {
+    void router.push(`/app/learn/${encodeURIComponent(id)}/calibration`)
+    return
+  }
+  openMission(id)
+}
 function resumeDraft(id: string) { void router.push(`/app/learn/create?draftId=${encodeURIComponent(id)}`) }
 function openDiagnosticThread(threadId: string) {
   void router.push(learnVoidRoute(threadId))
@@ -356,7 +364,7 @@ async function selectThreadIntent(intent: Intent) {
       <section v-else-if="decisionHydrating || decisionLoadError" class="mx-auto max-w-2xl p-6" aria-live="polite" data-testid="learn-clarification-restore"><p>{{ decisionHydrating ? 'Restoring your saved clarification…' : decisionLoadError }}</p><UiButton v-if="decisionLoadError" type="button" class="mt-3 min-h-11" data-testid="learn-clarification-restore-retry" @click="restoreInitialDecision">Retry</UiButton></section>
       <LearnAdaptiveLearningHome v-else :busy="draftBusy" :server-error="draftError" :acknowledged-request-key="acknowledgedRequestKey" @start="createNeedDraft" @resume="openDiagnosticThread" />
     </template>
-    <LearnV2LearnHub v-else :snapshot="hub" @create="router.push('/app/learn/create')" @open-mission="openMission" @start-session="openMission" @continue-setup="openMission" @resume-draft="resumeDraft" />
+    <LearnV2LearnHub v-else :snapshot="hub" @create="router.push('/app/learn/create')" @open-mission="openMission" @start-session="openMission" @continue-setup="continueMissionSetup" @resume-draft="resumeDraft" />
     <nav v-if="!checkingAccess && !checkingAdaptiveAccess" aria-label="Existing learning routes" class="mx-auto w-full max-w-3xl px-4 pb-8 sm:px-6" data-testid="learn-legacy-handoffs">
       <h2 class="font-dm-sans text-lg font-semibold">Existing learning routes</h2>
       <p class="mt-1 text-sm text-muted-foreground">Your existing Voids remain available.</p>
