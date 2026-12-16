@@ -11,6 +11,7 @@ import {
   HAS_M5_CREATOR_TRACK_CAPABILITIES,
   LEARN_M5_CREATOR_TRACK_CAPABILITIES,
   assertCreatorTrackStandard20Clean,
+  assertOerLicenseConsistency,
   buildWithdrawnCanonicalUrlIndex,
   canonicalizeCreatorTrackJson,
   computeCreatorTrackCanonicalDigest,
@@ -367,11 +368,51 @@ describe('M5-02A budds.track.v1 schema, DAG, T0 rights & physical separation', (
     })
     expect(creatorTrackManifestSchema.safeParse(openStaxManifest).success).toBe(false)
 
-    // Rejects mismatched license URL
+    // Rejects mismatched license URL and mismatched licenseVersion in BOTH schema AND verifyCreatorTrackSourceRights
     const badLicenseUrl = buildValidManifest({
-      sources: [buildOerSource({ licenseId: 'CC0-1.0', licenseUrl: 'https://creativecommons.org/licenses/by/4.0/' })],
+      sources: [buildOerSource({ licenseId: 'CC0-1.0', licenseVersion: '1.0', licenseUrl: 'https://creativecommons.org/licenses/by/4.0/' })],
     })
     expect(creatorTrackManifestSchema.safeParse(badLicenseUrl).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(badLicenseUrl).t0Eligible).toBe(false)
+
+    const ccByMismatchedUrl = buildValidManifest({
+      sources: [buildOerSource({ licenseId: 'CC-BY-4.0', licenseVersion: '4.0', licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/' })],
+    })
+    expect(creatorTrackManifestSchema.safeParse(ccByMismatchedUrl).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(ccByMismatchedUrl).t0Eligible).toBe(false)
+
+    const ccByMismatchedVersion = buildValidManifest({
+      sources: [buildOerSource({ licenseId: 'CC-BY-4.0', licenseVersion: '3.0', licenseUrl: 'https://creativecommons.org/licenses/by/4.0/' })],
+    })
+    expect(creatorTrackManifestSchema.safeParse(ccByMismatchedVersion).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(ccByMismatchedVersion).t0Eligible).toBe(false)
+
+    const cc0MismatchedVersion = buildValidManifest({
+      sources: [buildOerSource({ licenseId: 'CC0-1.0', licenseVersion: '4.0', licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/' })],
+    })
+    expect(creatorTrackManifestSchema.safeParse(cc0MismatchedVersion).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(cc0MismatchedVersion).t0Eligible).toBe(false)
+
+    // Direct centralized helper assertions
+    expect(() => assertOerLicenseConsistency('CC-BY-4.0', '4.0', 'https://creativecommons.org/licenses/by/4.0/')).not.toThrow()
+    expect(() => assertOerLicenseConsistency('CC0-1.0', '1.0', 'https://creativecommons.org/publicdomain/zero/1.0/')).not.toThrow()
+    expect(() => assertOerLicenseConsistency('Public-Domain', '1.0', 'https://creativecommons.org/publicdomain/mark/1.0/')).not.toThrow()
+    expect(() => assertOerLicenseConsistency('CC-BY-4.0', '3.0', 'https://creativecommons.org/licenses/by/4.0/')).toThrow(LearnInputValidationError)
+    expect(() => assertOerLicenseConsistency('CC-BY-4.0', '4.0', 'https://creativecommons.org/publicdomain/zero/1.0/')).toThrow(LearnInputValidationError)
+    expect(() => assertOerLicenseConsistency('Budds-Creator-Original-1.0', '1.0', 'https://creativecommons.org/licenses/by/4.0/')).toThrow(LearnInputValidationError)
+
+    // #843 length alignment: valid draft with 355-char source attribution publishes cleanly into sourceDependencies (max 360)
+    const longAttribution = `${`Open Math Collective, Open Linear Algebra Foundations, CC-BY-4.0 — ${'adapted instructional reference notes '.repeat(8)}`.slice(0, 354).trimEnd()}.`
+    expect(longAttribution.length).toBeGreaterThan(300)
+    expect(longAttribution.length).toBeLessThanOrEqual(360)
+    const longAttrPublished = publishFixtureTrack({
+      trackId: 'track-long-attr-01',
+      manifest: buildValidManifest({
+        trackId: 'track-long-attr-01',
+        sources: [buildOerSource({ attribution: longAttribution })],
+      }),
+    })
+    expect(longAttrPublished.sourceDependencies[0]?.attribution).toBe(longAttribution)
 
     // Unverified material cannot claim provenanceTier T0
     const fakeT0 = buildValidManifest({
@@ -564,6 +605,14 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
 
+    // P1 #1: Fork publication without authoritative parentPublishedRevision fails closed
+    expect(() => publishCreatorTrackDraft(childDraft, {
+      revisionId: 'rev-no-parent-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_200,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })).toThrow(/requires authoritative parentPublishedRevision/)
+
     // P1-6: Mutating inherited attribution fields while keeping the same entryId fails closed in publish & schema!
     const mutatedInheritedDraft: CreatorTrackDraft = {
       ...childDraft,
@@ -581,6 +630,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       revisionNumber: 1,
       publishedAtMs: NOW_MS + 1_500,
       withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
     })).toThrow(/mutated immutable inherited attribution/)
 
     // Child creator edits manifest to completely replace the original OER source with a brand-new clean source
@@ -603,11 +653,75 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       },
     }
 
+    // P1 #1: Fork that replaces direct sources AND drops/omits inheritedSourceDependencies in draft fails closed before digesting
+    expect(() => publishCreatorTrackDraft({
+      ...editedChildDraft,
+      forkLineage: { ...editedChildDraft.forkLineage!, inheritedSourceDependencies: [] },
+    }, {
+      revisionId: 'rev-dropped-dep-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_600,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })).toThrow(/cannot omit inheritedSourceDependencies/)
+
+    // P1 #1: Fork that replaces inheritedSourceDependencies with unrelated dependency fails closed
+    expect(() => publishCreatorTrackDraft({
+      ...editedChildDraft,
+      forkLineage: {
+        ...editedChildDraft.forkLineage!,
+        inheritedSourceDependencies: [{
+          canonicalUrl: 'https://clean-oer.example.net/vectors/unit-1',
+          origin: 'oer_t0',
+          licenseId: 'CC-BY-4.0',
+          licenseVersion: '4.0',
+          attribution: 'Forged inherited dependency replacing parent dependency',
+          inheritedFromTrackId: rootRev.trackId,
+        }],
+      },
+    }, {
+      revisionId: 'rev-swapped-dep-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_700,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })).toThrow(/dropped inherited source dependency/)
+
+    // P1 #1: Forged parent IDs, forged rootRevisionId, or altered draft.forkLineage.inheritedAttributionChain fail closed
+    expect(() => publishCreatorTrackDraft({
+      ...editedChildDraft,
+      forkLineage: { ...editedChildDraft.forkLineage!, parentRevisionId: 'rev-forged-parent-99', rootRevisionId: 'rev-forged-parent-99' },
+    }, {
+      revisionId: 'rev-forged-parent-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_800,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })).toThrow(/mismatch against authoritative parentPublishedRevision/)
+
+    expect(() => publishCreatorTrackDraft({
+      ...editedChildDraft,
+      forkLineage: {
+        ...editedChildDraft.forkLineage!,
+        inheritedAttributionChain: editedChildDraft.forkLineage!.inheritedAttributionChain.map(entry => ({
+          ...entry,
+          attributionText: 'Altered inherited attribution inside draft forkLineage.',
+        })),
+      },
+    }, {
+      revisionId: 'rev-forged-lin-attr-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_900,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })).toThrow(/altered or omitted immutable inherited attribution/)
+
     const childRev = publishCreatorTrackDraft(editedChildDraft, {
       revisionId: 'rev-child-01',
       revisionNumber: 1,
       publishedAtMs: NOW_MS + 2_000,
       withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
     })
 
     // P1-6: Published revision schema also rejects mutated inherited attribution (even with same entryId & recomputed digest)
@@ -653,9 +767,38 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       revisionNumber: 1,
       publishedAtMs: NOW_MS + 4_000,
       withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: childRev,
     })
     expect(grandChildRev.forkLineage?.depth).toBe(2)
+    expect(grandChildRev.forkLineage?.rootRevisionId).toBe(rootRev.revisionId)
     expect(grandChildRev.forkLineage?.ancestorTrackIds).toEqual(['track-root-01', 'track-child-01'])
+
+    // #843 length alignment: deriveForkedTrackDraft clamps default fork title cleanly to <= 120 chars
+    const maxLenTitle = `Comprehensive Linear Algebra and Applied Matrix Systems ${'Foundations '.repeat(6).trim()}`.slice(0, 120)
+    expect(maxLenTitle.length).toBe(120)
+    const longTitleParent = publishFixtureTrack({
+      trackId: 'track-max-title-01',
+      manifest: buildValidManifest({ trackId: 'track-max-title-01', title: maxLenTitle }),
+    })
+    const clampedForkDraft = deriveForkedTrackDraft(longTitleParent, {
+      newDraftId: 'draft-max-title-fork',
+      newTrackId: 'track-max-title-fork',
+      newSlug: 'max-title-fork',
+      newCreatorDisplayName: 'Creator Fixture Six',
+      newCreatorHandle: 'creator-fixture-06',
+      ownerWorkspaceRef: 'ws-private-fixture-06',
+      updatedAtMs: NOW_MS + 3_200,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    expect(clampedForkDraft.manifest.title.length).toBeLessThanOrEqual(120)
+    expect(clampedForkDraft.manifest.title.endsWith(' (Fork)')).toBe(true)
+    expect(publishCreatorTrackDraft(clampedForkDraft, {
+      revisionId: 'rev-max-title-fork-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 3_300,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: longTitleParent,
+    }).manifest.title).toBe(clampedForkDraft.manifest.title)
 
     // P2: deriveForkedTrackDraft enforces scanOptions (e.g. heldOutTexts on parent/fork title)
     expect(() => deriveForkedTrackDraft(childRev, {
@@ -725,6 +868,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       revisionNumber: 2,
       publishedAtMs: NOW_MS + 5_000,
       withdrawalAuthority: withdrawnAuthority,
+      parentPublishedRevision: rootRev,
     })).toThrow(/canonically withdrawn/)
 
     // Tree cascade suppresses descendants while leaving unrelated clean tracks available
@@ -748,6 +892,94 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
     // P2: evaluateForkTreeWithdrawalCascade enforces explicit max node bound fail-closed
     expect(() => evaluateForkTreeWithdrawalCascade([rootRev, childRev, grandChildRev], COMPLETE_EMPTY_AUTHORITY, { maxNodes: 2 })).toThrow(/exceeds maximum/)
     expect(() => evaluateForkTreeWithdrawalCascade([rootRev], COMPLETE_EMPTY_AUTHORITY, { maxNodes: 0 })).toThrow(LearnInputValidationError)
+    // P1 #2: Withdrawn reading link appearing SOLELY in instructional summary or mediaDescription suppresses track & blocks publish
+    const withdrawnReadingUrl = 'https://reading.example.org/linear/withdrawn-chapter'
+    const readingWithdrawnAuth = completeAuthority([withdrawnReadingUrl])
+    const baseMaterial = buildValidManifest().instructionalMaterials[0]!
+
+    const summaryLinkDraft = buildValidDraft({
+      trackId: 'track-text-url-summary',
+      manifest: buildValidManifest({
+        trackId: 'track-text-url-summary',
+        instructionalMaterials: [{
+          ...baseMaterial,
+          summary: `Read the supplementary guide at ${withdrawnReadingUrl}. before plotting spans.`,
+        }],
+      }),
+    })
+    const summaryLinkRev = publishCreatorTrackDraft(summaryLinkDraft, {
+      revisionId: 'rev-text-url-summary-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    const summaryLinkRights = evaluateTrackAndForkRights(summaryLinkRev, readingWithdrawnAuth)
+    expect(summaryLinkRights.availability).toBe('source_withdrawn_suppressed')
+    expect(summaryLinkRights.allowed).toBe(false)
+    expect(summaryLinkRights.directWithdrawnCount).toBe(1)
+    const summaryLinkProj = projectPublicCreatorTrack(summaryLinkRev, { withdrawalAuthority: readingWithdrawnAuth })
+    expect(summaryLinkProj.availability).toBe('source_withdrawn_suppressed')
+    expect(summaryLinkProj.instructionalMaterials).toEqual([])
+    expect(JSON.stringify(summaryLinkProj)).not.toContain('reading.example.org')
+    expect(() => publishCreatorTrackDraft(summaryLinkDraft, {
+      revisionId: 'rev-text-url-summary-v2',
+      revisionNumber: 2,
+      publishedAtMs: NOW_MS + 1_000,
+      withdrawalAuthority: readingWithdrawnAuth,
+    })).toThrow(/canonically withdrawn/)
+
+    const mediaLinkDraft = buildValidDraft({
+      trackId: 'track-text-url-media',
+      manifest: buildValidManifest({
+        trackId: 'track-text-url-media',
+        instructionalMaterials: [{
+          ...baseMaterial,
+          mediaDescription: 'Diagram adapted from (HTTPS://READING.EXAMPLE.ORG:443/linear/withdrawn-chapter/?ref=fig2#top).',
+        }],
+      }),
+    })
+    const mediaLinkRev = publishCreatorTrackDraft(mediaLinkDraft, {
+      revisionId: 'rev-text-url-media-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    expect(evaluateTrackAndForkRights(mediaLinkRev, readingWithdrawnAuth).availability).toBe('source_withdrawn_suppressed')
+    const mediaLinkProj = projectPublicCreatorTrack(mediaLinkRev, { withdrawalAuthority: readingWithdrawnAuth })
+    expect(mediaLinkProj.availability).toBe('source_withdrawn_suppressed')
+    expect(JSON.stringify(mediaLinkProj)).not.toContain('reading.example.org')
+    const mediaLinkChildDraft = deriveForkedTrackDraft(mediaLinkRev, {
+      newDraftId: 'draft-text-url-child',
+      newTrackId: 'track-text-url-child',
+      newSlug: 'text-url-child',
+      newCreatorDisplayName: 'Creator Fixture Seven',
+      newCreatorHandle: 'creator-fixture-07',
+      ownerWorkspaceRef: 'ws-private-fixture-07',
+      updatedAtMs: NOW_MS + 500,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    const mediaLinkChildRev = publishCreatorTrackDraft({
+      ...mediaLinkChildDraft,
+      manifest: {
+        ...mediaLinkChildDraft.manifest,
+        instructionalMaterials: [{ ...baseMaterial, mediaDescription: 'Clean adapted diagram with no external URL.' }],
+      },
+    }, {
+      revisionId: 'rev-text-url-child-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 600,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: mediaLinkRev,
+    })
+    const textUrlCascade = evaluateForkTreeWithdrawalCascade([mediaLinkRev, mediaLinkChildRev], readingWithdrawnAuth)
+    expect(textUrlCascade.get('track-text-url-media')?.availability).toBe('source_withdrawn_suppressed')
+    expect(textUrlCascade.get('track-text-url-child')?.availability).toBe('source_withdrawn_suppressed')
+    expect(() => publishCreatorTrackDraft(mediaLinkDraft, {
+      revisionId: 'rev-text-url-media-v2',
+      revisionNumber: 2,
+      publishedAtMs: NOW_MS + 1_000,
+      withdrawalAuthority: readingWithdrawnAuth,
+    })).toThrow(/canonically withdrawn/)
   })
 
   test('P1-1: unavailable, incomplete_overflow, and missing withdrawalAuthority fail closed across EVERY entrypoint', () => {
@@ -839,6 +1071,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
         revisionNumber: 1,
         publishedAtMs: NOW_MS + depth * 1_000 + 500,
         withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+        parentPublishedRevision: current,
       })
     }
 
@@ -994,6 +1227,11 @@ describe('M5-02A Learn Standard #20 & private-boundary isolation', () => {
       { label: 'email', text: 'Contact creator at alice.teacher@example.org for notes.', kind: 'forbidden_pii_email' },
       { label: 'mailto', text: 'Reach support via mailto:help@example.org anytime.', kind: 'forbidden_pii_email' },
       { label: 'ipv4-loopback', text: 'Run local lab at 127.0.0.1 for demo data.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-sentence-period', text: 'For diagnostic output, inspect 192.168.1.5.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-parens', text: 'Inspect internal node (10.0.0.1) for sample metrics.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-comma', text: 'Connect to host 127.0.0.1, then check output logs.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-semicolon', text: 'Mirror host 172.16.0.9; verify routing table.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-exclaim', text: 'Do not expose internal server 192.168.1.5!', kind: 'forbidden_ip_address' },
       { label: 'ipv4-rfc1918', text: 'Connect to cluster node 10.0.0.1 or 192.168.1.5.', kind: 'forbidden_ip_address' },
       { label: 'ipv6-bracketed', text: 'Bind socket to [::1] for loopback testing.', kind: 'forbidden_ip_address' },
       { label: 'ipv6-prefixed', text: 'Link-local host fe80::1 or 2001:db8::1 example.', kind: 'forbidden_ip_address' },
@@ -1046,9 +1284,9 @@ describe('M5-02A Learn Standard #20 & private-boundary isolation', () => {
       }],
     })).success).toBe(false)
 
-    // Clean educational C++/version prose must NOT false-positive
+    // Clean educational C++/version prose (including sentence-ending semver and 5-part dotted numbers) must NOT false-positive
     const cleanEdu = buildValidManifest({
-      summary: 'Basic concepts of C++ std::vector, v2.0 notation, and matrix multiplication at 12:30 pace.',
+      summary: 'Release v2.1.0. Basic concepts of C++ std::vector, Section 1.2.3.4.5 notation, and matrix multiplication at 12:30 pace.',
     })
     expect(creatorTrackManifestSchema.safeParse(cleanEdu).success).toBe(true)
     expect(detectCreatorTrackStandard20Violation(cleanEdu)).toEqual([])

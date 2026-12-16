@@ -193,12 +193,13 @@ const isNonZeroSha256 = (d: string): boolean => SHA256_RE.test(d) && !ZERO_SHA25
 const addIssue = (ctx: z.RefinementCtx, path: (string | number)[], message: string): void => ctx.addIssue({ code: 'custom', path, message })
 const PRIVATE_HOST_SUFFIX_RE = /\.(?:localhost|local|internal|lan|corp|intranet|home\.arpa)$/u
 const EMAIL_OR_MAILTO_RE = /\bmailto\s*:|\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+/iu
-const IPV4_RE = /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])/u
+const IPV4_RE = /(?<![\d.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\.\d)(?!\d)/u
 const IPV6_BRACKETED_RE = /\[[0-9a-fA-F:.]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*(?:%[A-Za-z0-9._-]+)?\]/u
 const IPV6_FULL_RE = /(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?![0-9a-fA-F:])/u
 const IPV6_LOOPBACK_OR_MAPPED_RE = /(?<![A-Za-z0-9_:])::(?:1|[0-9a-fA-F]{0,4}\d[0-9a-fA-F]{0,3}(?::[0-9a-fA-F]{1,4})*|(?:ffff:)?(?:\d{1,3}\.){3}\d{1,3})(?![A-Za-z0-9_:])/iu
 const IPV6_PREFIXED_RE = /(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){1,6}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5})?(?![A-Za-z0-9_:])/gu
 const URL_IN_TEXT_RE = /\b(?:https?|ftp|ws|wss|file):\/\/[^\s"'<>)\]]+/giu
+const HTTP_URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s"'<>)\]]+/giu
 const BARE_PRIVATE_HOST_RE = /\blocalhost:\d{1,5}\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:localhost|local|internal|intranet|home\.arpa)\b/iu
 const SECRET_TOKEN_CASE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\bsk-(?:live|test|proj|ant|or-v1)?-?[A-Za-z0-9_-]{12,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE\s+KEY-----/u
 const SECRET_TOKEN_CI_RE = /\b(?:bearer\s+(?=[A-Za-z0-9._~+/-]*[\d._~+/-])[A-Za-z0-9._~+/-]{12,}=*|authorization\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/-]{12,}=*|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*['"]?[A-Za-z0-9._~+/-]{8,})/iu
@@ -218,6 +219,8 @@ function hasIpv6Address(text: string): string | null {
   }
   return null
 }
+
+const extractHttpUrlsFromText = (text: string): string[] => [...text.normalize('NFKC').replace(/\p{Cf}/gu, '').matchAll(HTTP_URL_IN_TEXT_RE)].map(m => m[0].replace(/[.,;:!?]+$/u, '')).filter(Boolean)
 
 function findPrivateOrCredentialedUrl(text: string): string | null {
   for (const m of text.matchAll(URL_IN_TEXT_RE)) {
@@ -269,10 +272,12 @@ const sourceAlias = z.string().min(5).max(64).regex(SOURCE_ALIAS_RE, 'sourceAlia
 const httpsUrl = z.string().refine(isValidCreatorTrackHttpsUrl, 'Must be valid public HTTPS URL')
 const sha256Hex = z.string().regex(SHA256_RE, 'Must be 64-char lowercase SHA-256 hex')
 
-const OER_LICENSE_URLS: Readonly<Record<CreatorTrackOerT0LicenseId, ReadonlySet<string>>> = Object.freeze({
-  'CC-BY-4.0': new Set(['https://creativecommons.org/licenses/by/4.0', 'https://creativecommons.org/licenses/by/4.0/']),
-  'CC0-1.0': new Set(['https://creativecommons.org/publicdomain/zero/1.0', 'https://creativecommons.org/publicdomain/zero/1.0/']),
-  'Public-Domain': new Set(['https://creativecommons.org/publicdomain/mark/1.0', 'https://creativecommons.org/publicdomain/mark/1.0/']),
+interface ApprovedLicenseSpec { readonly expectedVersion: string; readonly approvedUrls: ReadonlySet<string> | null }
+const APPROVED_LICENSE_SPECS: Readonly<Record<CreatorTrackOriginalLicenseId, ApprovedLicenseSpec>> = Object.freeze({
+  'CC-BY-4.0': Object.freeze({ expectedVersion: '4.0', approvedUrls: new Set(['https://creativecommons.org/licenses/by/4.0', 'https://creativecommons.org/licenses/by/4.0/']) }),
+  'CC0-1.0': Object.freeze({ expectedVersion: '1.0', approvedUrls: new Set(['https://creativecommons.org/publicdomain/zero/1.0', 'https://creativecommons.org/publicdomain/zero/1.0/']) }),
+  'Public-Domain': Object.freeze({ expectedVersion: '1.0', approvedUrls: new Set(['https://creativecommons.org/publicdomain/mark/1.0', 'https://creativecommons.org/publicdomain/mark/1.0/']) }),
+  'Budds-Creator-Original-1.0': Object.freeze({ expectedVersion: '1.0', approvedUrls: null }),
 })
 const FORBIDDEN_OER_CONTRADICTION_RE = /\b(?:cc[\s-]*by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|non[\s-]?commercial|cc[\s-]*by[\s-]*nd|no[\s-]?derivatives|cc[\s-]*by[\s-]*sa|share[\s-]?alike|gfdl|gnu\s+free\s+documentation\s+license|all\s+rights\s+reserved|openstax|mit\s+ocw|cs50[px]?|no[\s-]*ai|no[\s-]*llm|ai[\s-]+training[\s-]+prohibited)\b/iu
 const FORBIDDEN_LICENSE_VERSION_RE = /(?:^|[\s._/-])(?:nc|nd|sa|nc-sa|nc-nd|noncommercial|noderivatives|sharealike|gfdl)(?:$|[\s._/-])/iu
@@ -280,6 +285,24 @@ const hasOerContradiction = (text: string): boolean => FORBIDDEN_OER_CONTRADICTI
 const hasForbiddenLicenseVersion = (v: string): boolean => {
   const clean = v.replace(/\p{Cf}/gu, '')
   return FORBIDDEN_OER_CONTRADICTION_RE.test(clean) || FORBIDDEN_LICENSE_VERSION_RE.test(clean)
+}
+function assertLicenseVersionConsistency(licenseId: unknown, licenseVersion: unknown): ApprovedLicenseSpec {
+  if (typeof licenseId !== 'string' || !Object.hasOwn(APPROVED_LICENSE_SPECS, licenseId)) throw new LearnInputValidationError(`Unsupported licenseId "${String(licenseId)}"`)
+  const spec = APPROVED_LICENSE_SPECS[licenseId as CreatorTrackOriginalLicenseId]
+  if (typeof licenseVersion !== 'string' || hasForbiddenLicenseVersion(licenseVersion) || licenseVersion !== spec.expectedVersion) throw new LearnInputValidationError(`licenseVersion "${String(licenseVersion)}" does not match required version "${spec.expectedVersion}" for ${licenseId}`)
+  return spec
+}
+export function assertOerLicenseConsistency(licenseId: unknown, licenseVersion: unknown, licenseUrl: unknown): void {
+  const spec = assertLicenseVersionConsistency(licenseId, licenseVersion)
+  if (spec.approvedUrls === null) throw new LearnInputValidationError(`License "${String(licenseId)}" is not an approved T0 OER license`)
+  if (typeof licenseUrl !== 'string' || !spec.approvedUrls.has(licenseUrl.toLowerCase())) throw new LearnInputValidationError(`licenseUrl mismatch for ${String(licenseId)}`)
+}
+const checkLicenseInSchema = (ctx: z.RefinementCtx, check: () => unknown): void => {
+  try { check() }
+  catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    addIssue(ctx, [msg.includes('licenseUrl') ? 'licenseUrl' : msg.includes('licenseVersion') ? 'licenseVersion' : 'licenseId'], msg)
+  }
 }
 const isDisallowedOerHost = (rawUrl: string): boolean => {
   try { const h = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/u, ''); return h === 'openstax.org' || h.endsWith('.openstax.org') }
@@ -438,10 +461,10 @@ export function assertCreatorTrackStandard20Clean(payload: unknown, label = 'Cre
 export const creatorTrackSourceDependencySchema = z.object({
   canonicalUrl: httpsUrl, origin: z.enum(['oer_t0', 'original_work']),
   licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
-  attribution: publicText(4, 300), inheritedFromTrackId: stableId.nullable(),
+  attribution: publicText(4, 360), inheritedFromTrackId: stableId.nullable(),
 }).strict().superRefine((dep, ctx) => {
   if (isDisallowedOerHost(dep.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
-  if (hasForbiddenLicenseVersion(dep.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  checkLicenseInSchema(ctx, () => assertLicenseVersionConsistency(dep.licenseId, dep.licenseVersion))
   if (hasOerContradiction(dep.attribution)) addIssue(ctx, ['attribution'], 'attribution references NC/SA/ND/GFDL/AI-restricted terms')
 })
 export type CreatorTrackSourceDependency = z.infer<typeof creatorTrackSourceDependencySchema>
@@ -451,7 +474,7 @@ export const creatorTrackAttributionEntrySchema = z.object({
   licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
   attributionText: publicText(8, 360), sourceCanonicalUrls: z.array(httpsUrl).max(L.maxSources), inherited: z.boolean(),
 }).strict().superRefine((a, ctx) => {
-  if (hasForbiddenLicenseVersion(a.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  checkLicenseInSchema(ctx, () => assertLicenseVersionConsistency(a.licenseId, a.licenseVersion))
   if (hasOerContradiction(a.attributionText)) addIssue(ctx, ['attributionText'], 'attributionText references NC/SA/ND/GFDL/AI-restricted terms')
   a.sourceCanonicalUrls.forEach((u, i) => { if (isDisallowedOerHost(u)) addIssue(ctx, ['sourceCanonicalUrls', i], 'Disallowed commercial OER host') })
 })
@@ -465,9 +488,8 @@ const creatorTrackOerSourceSchema = z.object({
   rightsVerificationStatus: z.enum(['verified_t0', 'unverified_hold']), provenanceTier: z.enum(['T0', 'T1']),
   licenseEvidenceDigest: sha256Hex, snapshotContentDigest: sha256Hex.optional(), rightsDependent: z.literal(true),
 }).strict().superRefine((s, ctx) => {
-  if (!OER_LICENSE_URLS[s.licenseId].has(s.licenseUrl.toLowerCase())) addIssue(ctx, ['licenseUrl'], `licenseUrl mismatch for ${s.licenseId}`)
+  checkLicenseInSchema(ctx, () => assertOerLicenseConsistency(s.licenseId, s.licenseVersion, s.licenseUrl))
   if (isDisallowedOerHost(s.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
-  if (hasForbiddenLicenseVersion(s.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'OER licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
   for (const f of ['title', 'creator', 'publisher', 'attribution'] as const) {
     if (hasOerContradiction(s[f])) addIssue(ctx, [f], `OER ${f} references NC/SA/ND/GFDL/AI-restricted terms`)
   }
@@ -497,7 +519,7 @@ const creatorTrackOriginalSourceSchema = z.object({
     if (!s.rightsDependent) addIssue(ctx, ['rightsDependent'], 'URL-backed original work requires rightsDependent: true')
     if (isDisallowedOerHost(s.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
   }
-  if (hasForbiddenLicenseVersion(s.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  checkLicenseInSchema(ctx, () => assertLicenseVersionConsistency(s.licenseId, s.licenseVersion))
   for (const f of ['title', 'creator', 'attribution'] as const) {
     if (hasOerContradiction(s[f])) addIssue(ctx, [f], `original_work ${f} references NC/SA/ND/GFDL/AI-restricted terms`)
   }
@@ -640,16 +662,17 @@ export const creatorTrackManifestSchema = z.object({
 export type CreatorTrackManifest = z.infer<typeof creatorTrackManifestSchema>
 
 export const creatorTrackForkLineageSchema = z.object({
-  rootTrackId: stableId, rootRevisionNumber: revNum, parentTrackId: stableId, parentRevisionId: stableId, parentRevisionNumber: revNum,
+  rootTrackId: stableId, rootRevisionId: stableId, rootRevisionNumber: revNum, parentTrackId: stableId, parentRevisionId: stableId, parentRevisionNumber: revNum,
   ancestorTrackIds: z.array(stableId).min(1).max(L.maxForkDepth), depth: z.number().int().min(1).max(L.maxForkDepth),
   licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
   inheritedAttributionChain: z.array(creatorTrackAttributionEntrySchema).min(1).max(L.maxAttributionEntries),
   inheritedSourceDependencies: z.array(creatorTrackSourceDependencySchema).max(L.maxSourceDependencies),
 }).strict().superRefine((lin, ctx) => {
-  if (hasForbiddenLicenseVersion(lin.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  checkLicenseInSchema(ctx, () => assertLicenseVersionConsistency(lin.licenseId, lin.licenseVersion))
   if (lin.depth !== lin.ancestorTrackIds.length) addIssue(ctx, ['depth'], 'depth must equal ancestorTrackIds length')
   if (lin.ancestorTrackIds[0] !== lin.rootTrackId) addIssue(ctx, ['rootTrackId'], 'ancestorTrackIds[0] must match rootTrackId')
   if (lin.ancestorTrackIds[lin.ancestorTrackIds.length - 1] !== lin.parentTrackId) addIssue(ctx, ['parentTrackId'], 'Last ancestor must match parentTrackId')
+  if (lin.depth === 1 && (lin.rootRevisionId !== lin.parentRevisionId || lin.rootRevisionNumber !== lin.parentRevisionNumber)) addIssue(ctx, ['rootRevisionId'], 'Depth-1 fork rootRevisionId/Number must match parent')
   if (new Set(lin.ancestorTrackIds).size !== lin.ancestorTrackIds.length) addIssue(ctx, ['ancestorTrackIds'], 'Duplicate ancestor trackId (cycle detected)')
   const inheritedAttrIds = new Set<string>()
   lin.inheritedAttributionChain.forEach((e, i) => {
@@ -773,16 +796,18 @@ export function verifyCreatorTrackSourceRights(manifest: CreatorTrackManifest): 
   for (const s of manifest.sources) {
     const srcReasons: string[] = []
     if (s.rightsStatus !== 'permitted') srcReasons.push(`canonical rightsStatus "${String(s.rightsStatus ?? 'missing')}" is not "permitted"`)
-    if (typeof s.licenseVersion !== 'string' || hasForbiddenLicenseVersion(s.licenseVersion)) srcReasons.push('licenseVersion violates T0 OER policy')
     if (s.origin === 'oer_t0') {
+      try { assertOerLicenseConsistency(s.licenseId, s.licenseVersion, s.licenseUrl) }
+      catch (err) { srcReasons.push(err instanceof Error ? err.message : String(err)) }
       if (s.rightsVerificationStatus !== 'verified_t0' || s.provenanceTier !== 'T0' || s.rightsDependent !== true) srcReasons.push(`unverified status (${s.rightsVerificationStatus}/${s.provenanceTier})`)
       if (typeof s.canonicalUrl !== 'string' || !isValidCreatorTrackHttpsUrl(s.canonicalUrl) || isDisallowedOerHost(s.canonicalUrl)) srcReasons.push('disallowed or invalid canonicalUrl')
-      if (typeof s.licenseUrl !== 'string' || !OER_LICENSE_URLS[s.licenseId]?.has(s.licenseUrl.toLowerCase())) srcReasons.push('licenseUrl mismatch')
       if (typeof s.licenseEvidenceDigest !== 'string' || !isNonZeroSha256(s.licenseEvidenceDigest)) srcReasons.push('invalid licenseEvidenceDigest')
       if (typeof s.snapshotContentDigest !== 'string' || !isNonZeroSha256(s.snapshotContentDigest)) srcReasons.push('invalid snapshotContentDigest')
       for (const f of ['title', 'creator', 'publisher', 'attribution'] as const) if (typeof s[f] !== 'string' || hasOerContradiction(s[f])) srcReasons.push(`disallowed OER term in ${f}`)
     }
     else {
+      try { assertLicenseVersionConsistency(s.licenseId, s.licenseVersion) }
+      catch (err) { srcReasons.push(err instanceof Error ? err.message : String(err)) }
       if (s.rightsVerificationStatus !== 'verified_original' || s.provenanceTier !== 'T0' || s.originalWorkAuthorization?.declaration !== 'expressly_authorized_original') srcReasons.push(`unverified original status (${s.rightsVerificationStatus}/${s.provenanceTier})`)
       if (s.canonicalUrl !== null && (s.rightsDependent !== true || typeof s.canonicalUrl !== 'string' || !isValidCreatorTrackHttpsUrl(s.canonicalUrl) || isDisallowedOerHost(s.canonicalUrl))) srcReasons.push('disallowed or invalid original_work canonicalUrl')
       for (const f of ['title', 'creator', 'attribution'] as const) if (typeof s[f] !== 'string' || hasOerContradiction(s[f])) srcReasons.push(`disallowed rights term in ${f}`)
@@ -792,7 +817,8 @@ export function verifyCreatorTrackSourceRights(manifest: CreatorTrackManifest): 
     else { heldOut.push(s.sourceAlias); reasons.push(`Source "${s.sourceAlias}" held out of T0: ${srcReasons.join(', ')}`) }
   }
   for (const attr of manifest.attributionChain) {
-    if (typeof attr.licenseVersion !== 'string' || hasForbiddenLicenseVersion(attr.licenseVersion)) reasons.push(`Attribution "${attr.entryId}" has disallowed licenseVersion`)
+    try { assertLicenseVersionConsistency(attr.licenseId, attr.licenseVersion) }
+    catch (err) { reasons.push(`Attribution "${attr.entryId}": ${err instanceof Error ? err.message : String(err)}`) }
     if (typeof attr.attributionText !== 'string' || hasOerContradiction(attr.attributionText)) reasons.push(`Attribution "${attr.entryId}" references disallowed rights terms`)
     for (const u of attr.sourceCanonicalUrls) if (!isValidCreatorTrackHttpsUrl(u) || isDisallowedOerHost(u)) reasons.push(`Attribution "${attr.entryId}" references disallowed source URL`)
   }
@@ -831,17 +857,39 @@ export function evaluateTrackAndForkRights(
   const index = resolved.index
   const direct = new Set<string>(); const inherited = new Set<string>()
   const check = (url: string, isInherited: boolean): void => {
-    if (!isCanonicalSourceUrlWithdrawn(url, index)) return
-    const n = normalizeCanonicalSourceUrl(url).toLowerCase()
+    const candidates = /^http:\/\//iu.test(url) ? [url, `https://${url.slice(7)}`] : [url]
+    const matched = candidates.find(candidate => isCanonicalSourceUrlWithdrawn(candidate, index))
+    if (!matched) return
+    const n = normalizeCanonicalSourceUrl(matched).toLowerCase()
     if (isInherited) inherited.add(n)
     else direct.add(n)
   }
-  for (const s of rev.manifest.sources) if (s.canonicalUrl) check(s.canonicalUrl, false)
-  for (const a of rev.manifest.attributionChain) for (const u of a.sourceCanonicalUrls) check(u, a.inherited)
-  for (const d of rev.sourceDependencies) check(d.canonicalUrl, d.inheritedFromTrackId !== null)
+  const checkText = (text: string | null | undefined, isInherited: boolean): void => {
+    if (!text) return
+    for (const url of extractHttpUrlsFromText(text)) check(url, isInherited)
+  }
+  const m = rev.manifest
+  checkText(m.title, false); checkText(m.subtitle, false); checkText(m.summary, false); checkText(m.creatorDisplayName, false)
+  for (const lo of m.learningOutcomes) checkText(lo, false)
+  for (const ms of m.milestones) { checkText(ms.title, false); checkText(ms.description, false) }
+  for (const obj of m.objectives) { checkText(obj.title, false); checkText(obj.capability, false) }
+  for (const mat of m.instructionalMaterials) { checkText(mat.title, false); checkText(mat.summary, false); checkText(mat.mediaDescription, false) }
+  for (const s of m.sources) {
+    if (s.canonicalUrl) check(s.canonicalUrl, false)
+    checkText(s.title, false); checkText(s.creator, false); checkText(s.attribution, false)
+    checkText(s.origin === 'oer_t0' ? s.publisher : s.originalWorkAuthorization.authorAttestation, false)
+  }
+  for (const a of m.attributionChain) {
+    for (const u of a.sourceCanonicalUrls) check(u, a.inherited)
+    checkText(a.creatorDisplayName, a.inherited); checkText(a.attributionText, a.inherited)
+  }
+  for (const d of rev.sourceDependencies) { check(d.canonicalUrl, d.inheritedFromTrackId !== null); checkText(d.attribution, d.inheritedFromTrackId !== null) }
   if (rev.forkLineage) {
-    for (const d of rev.forkLineage.inheritedSourceDependencies) check(d.canonicalUrl, true)
-    for (const a of rev.forkLineage.inheritedAttributionChain) for (const u of a.sourceCanonicalUrls) check(u, true)
+    for (const d of rev.forkLineage.inheritedSourceDependencies) { check(d.canonicalUrl, true); checkText(d.attribution, true) }
+    for (const a of rev.forkLineage.inheritedAttributionChain) {
+      for (const u of a.sourceCanonicalUrls) check(u, true)
+      checkText(a.creatorDisplayName, true); checkText(a.attributionText, true)
+    }
   }
   const all = new Set<string>([...direct, ...inherited])
 
@@ -910,6 +958,14 @@ export interface DeriveForkDraftOptions {
   readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly scanOptions?: CreatorTrackStandard20ScanOptions
 }
 
+function buildDefaultForkTitle(parentTitle: string): string {
+  const suffix = ' (Fork)'
+  if (parentTitle.length + suffix.length <= 120) return `${parentTitle}${suffix}`
+  let maxBase = 120 - suffix.length
+  if (parentTitle.charCodeAt(maxBase - 1) >= 0xD800 && parentTitle.charCodeAt(maxBase - 1) <= 0xDBFF) maxBase--
+  return `${parentTitle.slice(0, maxBase).trimEnd()}${suffix}`
+}
+
 export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: DeriveForkDraftOptions): CreatorTrackDraft {
   const parent = validatePublishedCreatorTrackRevision(parentRevisionInput, options?.scanOptions)
   const parentRights = evaluateTrackAndForkRights(parent, options?.withdrawalAuthority, options?.scanOptions)
@@ -927,7 +983,8 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
 
   const primary = parent.manifest.sources[0]!
   const forkLineage: CreatorTrackForkLineage = {
-    rootTrackId: parent.forkLineage?.rootTrackId ?? parent.trackId, rootRevisionNumber: parent.forkLineage?.rootRevisionNumber ?? parent.revisionNumber,
+    rootTrackId: parent.forkLineage?.rootTrackId ?? parent.trackId, rootRevisionId: parent.forkLineage?.rootRevisionId ?? parent.revisionId,
+    rootRevisionNumber: parent.forkLineage?.rootRevisionNumber ?? parent.revisionNumber,
     parentTrackId: parent.trackId, parentRevisionId: parent.revisionId, parentRevisionNumber: parent.revisionNumber,
     ancestorTrackIds: nextAncestors, depth: nextDepth, licenseId: primary.licenseId, licenseVersion: primary.licenseVersion,
     inheritedAttributionChain: inheritedAttr, inheritedSourceDependencies: inheritedDeps,
@@ -941,7 +998,7 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
   const draft: CreatorTrackDraft = {
     status: 'draft', draftId: options.newDraftId, trackId: options.newTrackId, ownerWorkspaceRef: options.ownerWorkspaceRef,
     privateAuthorNotes: options.privateAuthorNotes ?? null, basePublishedRevisionNumber: null, forkLineage, updatedAtMs: options.updatedAtMs,
-    manifest: { ...parent.manifest, trackId: options.newTrackId, slug: options.newSlug, title: options.newTitle ?? `${parent.manifest.title} (Fork)`, creatorDisplayName: options.newCreatorDisplayName, creatorHandle: options.newCreatorHandle, attributionChain: [...inheritedAttr, selfAttr] },
+    manifest: { ...parent.manifest, trackId: options.newTrackId, slug: options.newSlug, title: options.newTitle ?? buildDefaultForkTitle(parent.manifest.title), creatorDisplayName: options.newCreatorDisplayName, creatorHandle: options.newCreatorHandle, attributionChain: [...inheritedAttr, selfAttr] },
   }
   assertCreatorTrackStandard20Clean(draft.manifest, 'Forked creator track manifest', options.scanOptions)
   assertCreatorTrackStandard20Clean(draft.forkLineage, 'Forked creator track lineage', options.scanOptions)
@@ -952,7 +1009,7 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
 
 export interface PublishDraftOptions {
   readonly revisionId: string; readonly revisionNumber: number; readonly publishedAtMs: number
-  readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly scanOptions?: CreatorTrackStandard20ScanOptions
+  readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly parentPublishedRevision?: unknown; readonly scanOptions?: CreatorTrackStandard20ScanOptions
 }
 
 export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDraftOptions): PublishedCreatorTrackRevision {
@@ -966,15 +1023,43 @@ export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDr
   if (!rights.t0Eligible) throw new LearnInputValidationError(`Draft cannot publish to T0: ${rights.reasons.join('; ')}`)
 
   let manifest = draft.manifest
+  let validatedParent: PublishedCreatorTrackRevision | null = null
   if (draft.forkLineage) {
+    if (options.parentPublishedRevision === undefined || options.parentPublishedRevision === null) throw new LearnInputValidationError('Fork publication requires authoritative parentPublishedRevision')
+    const parent = validatePublishedCreatorTrackRevision(options.parentPublishedRevision, options?.scanOptions)
+    validatedParent = parent
+    const lin = draft.forkLineage; const pLin = parent.forkLineage
+    const expRootTrack = pLin?.rootTrackId ?? parent.trackId; const expRootRevId = pLin?.rootRevisionId ?? parent.revisionId; const expRootRevNum = pLin?.rootRevisionNumber ?? parent.revisionNumber
+    const expDepth = (pLin?.depth ?? 0) + 1; const expAncestors = [...(pLin?.ancestorTrackIds ?? []), parent.trackId]
+    if (lin.parentTrackId !== parent.trackId || lin.parentRevisionId !== parent.revisionId || lin.parentRevisionNumber !== parent.revisionNumber) throw new LearnInputValidationError('Fork lineage parentTrackId/parentRevisionId/parentRevisionNumber mismatch against authoritative parentPublishedRevision')
+    if (lin.rootTrackId !== expRootTrack || lin.rootRevisionId !== expRootRevId || lin.rootRevisionNumber !== expRootRevNum) throw new LearnInputValidationError('Fork lineage rootTrackId/rootRevisionId/rootRevisionNumber mismatch against authoritative parentPublishedRevision')
+    if (expDepth > L.maxForkDepth || lin.depth !== expDepth || lin.ancestorTrackIds.length !== expAncestors.length || lin.ancestorTrackIds.some((id, i) => id !== expAncestors[i])) throw new LearnInputValidationError('Fork lineage depth or ancestorTrackIds mismatch against authoritative parentPublishedRevision')
+    if (parent.sourceDependencies.length > 0 && lin.inheritedSourceDependencies.length === 0) throw new LearnInputValidationError('Fork draft cannot omit inheritedSourceDependencies when parent revision has sourceDependencies')
+    const draftInheritedDeps = new Map<string, CreatorTrackSourceDependency>()
+    for (const dep of lin.inheritedSourceDependencies) {
+      const k = normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase()
+      if (draftInheritedDeps.has(k)) throw new LearnInputValidationError(`Duplicate inheritedSourceDependency "${dep.canonicalUrl}" in fork draft`)
+      draftInheritedDeps.set(k, dep)
+    }
+    for (const parentDep of parent.sourceDependencies) {
+      const normUrl = normalizeCanonicalSourceUrl(parentDep.canonicalUrl)
+      const actual = draftInheritedDeps.get(normUrl.toLowerCase())
+      if (!actual) throw new LearnInputValidationError(`Fork draft dropped inherited source dependency "${normUrl}" from parent revision`)
+      const expectedDep: CreatorTrackSourceDependency = { ...parentDep, canonicalUrl: normUrl, inheritedFromTrackId: parentDep.inheritedFromTrackId ?? parent.trackId }
+      if (canonicalizeCreatorTrackJson({ ...actual, canonicalUrl: normalizeCanonicalSourceUrl(actual.canonicalUrl) }) !== canonicalizeCreatorTrackJson(expectedDep)) throw new LearnInputValidationError(`Fork draft altered immutable inherited source dependency "${normUrl}"`)
+    }
+    for (const s of parent.manifest.sources) if (s.canonicalUrl !== null && !draftInheritedDeps.has(normalizeCanonicalSourceUrl(s.canonicalUrl).toLowerCase())) throw new LearnInputValidationError(`Fork draft dropped parent manifest source dependency "${s.canonicalUrl}"`)
+    const expectedInheritedAttr: CreatorTrackAttributionEntry[] = parent.manifest.attributionChain.map(e => ({ ...e, sourceCanonicalUrls: [...e.sourceCanonicalUrls], inherited: true }))
+    const draftLinAttrById = new Map(lin.inheritedAttributionChain.map(a => [a.entryId, a]))
+    if (lin.inheritedAttributionChain.length !== expectedInheritedAttr.length) throw new LearnInputValidationError('Fork draft inheritedAttributionChain does not match authoritative parentPublishedRevision')
     const existingById = new Map(manifest.attributionChain.map(a => [a.entryId, a]))
     const missing: CreatorTrackAttributionEntry[] = []
-    for (const expected of draft.forkLineage.inheritedAttributionChain) {
+    for (const expected of expectedInheritedAttr) {
+      const expectedJson = canonicalizeCreatorTrackJson(expected); const actualLin = draftLinAttrById.get(expected.entryId)
+      if (!actualLin || canonicalizeCreatorTrackJson(actualLin) !== expectedJson) throw new LearnInputValidationError(`Fork draft altered or omitted immutable inherited attribution entry "${expected.entryId}"`)
       const existing = existingById.get(expected.entryId)
       if (!existing) missing.push(expected)
-      else if (canonicalizeCreatorTrackJson(existing) !== canonicalizeCreatorTrackJson(expected)) {
-        throw new LearnInputValidationError(`Fork mutated immutable inherited attribution entry "${expected.entryId}"`)
-      }
+      else if (canonicalizeCreatorTrackJson(existing) !== expectedJson) throw new LearnInputValidationError(`Fork mutated immutable inherited attribution entry "${expected.entryId}"`)
     }
     if (missing.length > 0) {
       const combined = [...missing, ...manifest.attributionChain]
@@ -993,15 +1078,10 @@ export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDr
     canonicalDigest, manifest, forkLineage: draft.forkLineage, sourceDependencies, suppressedReason: null,
   }, options?.scanOptions)
   const evalRights = evaluateTrackAndForkRights(validated, options?.withdrawalAuthority, options?.scanOptions)
-  if (evalRights.availability === 'withdrawal_authority_unavailable') {
-    throw new LearnInputValidationError('Cannot publish creator track: withdrawal_authority_unavailable (live canonical withdrawal authority is unavailable or incomplete)')
-  }
-  if (evalRights.availability === 'source_withdrawn_suppressed') {
-    throw new LearnInputValidationError('Cannot publish creator track: one or more direct or inherited sources are canonically withdrawn')
-  }
-  if (evalRights.availability !== 'available') {
-    throw new LearnInputValidationError(`Cannot publish creator track: ${evalRights.availability}`)
-  }
+  const parentRights = validatedParent ? evaluateTrackAndForkRights(validatedParent, options?.withdrawalAuthority, options?.scanOptions) : null
+  if (evalRights.availability === 'withdrawal_authority_unavailable' || parentRights?.availability === 'withdrawal_authority_unavailable') throw new LearnInputValidationError('Cannot publish creator track: withdrawal_authority_unavailable (live canonical withdrawal authority is unavailable or incomplete)')
+  if (evalRights.availability === 'source_withdrawn_suppressed' || parentRights?.availability === 'source_withdrawn_suppressed') throw new LearnInputValidationError('Cannot publish creator track: one or more direct or inherited sources are canonically withdrawn')
+  if (evalRights.availability !== 'available' || (parentRights && parentRights.availability !== 'available')) throw new LearnInputValidationError(`Cannot publish creator track: ${evalRights.availability !== 'available' ? evalRights.availability : parentRights!.availability}`)
   return deepFreeze(validated)
 }
 
