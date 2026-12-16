@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { M3_LEARN_STANDARD_20_FORBIDDEN_KEYS } from './learn-m3-harness-mcp'
 import { LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS } from './learn-v2-measurement-report-policy'
 import {
   HAS_M5_TEAMS_CAPABILITIES,
@@ -31,6 +32,8 @@ import {
   isLearnM5TeamsCapabilityEnabled,
   isOrgZdrProviderModelSupported,
   isSafeAnonymizedCohortLabel,
+  isSafeOpaqueDashboardKey,
+  opaqueDashboardKeySchema,
   orgByokEnvelopeMetadataSchema,
   orgCohortDashboardInputSchema,
   orgMembershipSchema,
@@ -123,6 +126,55 @@ function makeOrgCredential(overrides: Partial<OrgByokEnvelopeMetadata> = {}): Or
 }
 
 function makeDashboardInput(overrides: Partial<OrgCohortDashboardInput> = {}): OrgCohortDashboardInput {
+  const filterSlices = overrides.filterSlices ?? [
+    {
+      sliceId: 'slice-eng',
+      label: 'Engineering',
+      partitionId: 'part-dept',
+      partitionRelation: 'disjoint_of_published_population' as const,
+      distinctLearnerCount: 12,
+      masteryRatePercent: 79.0,
+      retention30dRatePercent: 71.0,
+      activeWeeklyRatePercent: 88.0,
+    },
+    {
+      sliceId: 'slice-ops',
+      label: 'Operations',
+      partitionId: 'part-dept',
+      partitionRelation: 'disjoint_of_published_population' as const,
+      distinctLearnerCount: 8,
+      masteryRatePercent: 67.5,
+      retention30dRatePercent: 64.0,
+      activeWeeklyRatePercent: 80.5,
+    },
+  ]
+  const trackCells = overrides.trackCells ?? [
+    {
+      trackId: 'track-sql',
+      trackTitle: 'SQL Foundations',
+      partitionId: 'part-tracks',
+      partitionRelation: 'disjoint_of_published_population' as const,
+      distinctLearnerCount: 15,
+      masteryRatePercent: 82.0,
+      retention30dRatePercent: 76.0,
+      completionRatePercent: 90.0,
+    },
+    {
+      trackId: 'track-sec',
+      trackTitle: 'Security Basics',
+      partitionId: 'part-tracks',
+      partitionRelation: 'disjoint_of_published_population' as const,
+      distinctLearnerCount: 5,
+      masteryRatePercent: 60.0,
+      retention30dRatePercent: null,
+      completionRatePercent: 72.0,
+    },
+  ]
+  const approvedFilterSliceLabels = overrides.approvedFilterSliceLabels
+    ?? Object.fromEntries(filterSlices.map(s => [s.sliceId, s.label]))
+  const approvedTrackTitles = overrides.approvedTrackTitles
+    ?? Object.fromEntries(trackCells.map(c => [c.trackId, c.trackTitle]))
+
   return {
     orgId: 'org-fixture-01',
     cohortId: 'cohort-fixture-01',
@@ -135,42 +187,10 @@ function makeDashboardInput(overrides: Partial<OrgCohortDashboardInput> = {}): O
       activeWeeklyRatePercent: 85.0,
       medianSessionsCompleted: 9,
     },
-    filterSlices: [
-      {
-        sliceId: 'slice-eng',
-        label: 'Engineering',
-        distinctLearnerCount: 12,
-        masteryRatePercent: 79.0,
-        retention30dRatePercent: 71.0,
-        activeWeeklyRatePercent: 88.0,
-      },
-      {
-        sliceId: 'slice-ops',
-        label: 'Operations',
-        distinctLearnerCount: 8,
-        masteryRatePercent: 67.5,
-        retention30dRatePercent: 64.0,
-        activeWeeklyRatePercent: 80.5,
-      },
-    ],
-    trackCells: [
-      {
-        trackId: 'track-sql',
-        trackTitle: 'SQL Foundations',
-        distinctLearnerCount: 15,
-        masteryRatePercent: 82.0,
-        retention30dRatePercent: 76.0,
-        completionRatePercent: 90.0,
-      },
-      {
-        trackId: 'track-sec',
-        trackTitle: 'Security Basics',
-        distinctLearnerCount: 5,
-        masteryRatePercent: 60.0,
-        retention30dRatePercent: null,
-        completionRatePercent: 72.0,
-      },
-    ],
+    approvedFilterSliceLabels,
+    approvedTrackTitles,
+    filterSlices,
+    trackCells,
     ...overrides,
   }
 }
@@ -551,6 +571,8 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
         {
           sliceId: 'slice-large-complement-unsafe',
           label: 'Large Unsafe Complement',
+          partitionId: 'part-dept',
+          partitionRelation: 'disjoint_of_published_population',
           distinctLearnerCount: 9,
           masteryRatePercent: 81,
           retention30dRatePercent: 70,
@@ -559,6 +581,8 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
         {
           sliceId: 'slice-safe',
           label: 'Safe Half',
+          partitionId: 'part-region',
+          partitionRelation: 'disjoint_of_published_population',
           distinctLearnerCount: 6,
           masteryRatePercent: 72,
           retention30dRatePercent: 62,
@@ -569,6 +593,8 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
         {
           trackId: 'track-unsafe-complement',
           trackTitle: 'Near-Full Track',
+          partitionId: 'part-tracks',
+          partitionRelation: 'disjoint_of_published_population',
           distinctLearnerCount: 10,
           masteryRatePercent: 88,
           retention30dRatePercent: 80,
@@ -578,22 +604,25 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     }))
     expect(directComplement.status).toBe('published')
     if (directComplement.status !== 'published') throw new Error('expected published')
-    const suppressedSlice = directComplement.filterSlices.find(s => s.sliceId === 'slice-large-complement-unsafe')!
+    const suppressedSlice = directComplement.filterSlices[0]!
     expect(suppressedSlice).toEqual({
-      sliceId: 'slice-large-complement-unsafe',
+      sliceId: 'slice-suppressed-1',
       status: 'insufficient_data_suppressed',
     })
     expect('label' in suppressedSlice).toBe(false)
     expect('distinctLearnerCount' in suppressedSlice).toBe(false)
     expect('masteryRatePercent' in suppressedSlice).toBe(false)
+    expect(JSON.stringify(directComplement)).not.toContain('slice-large-complement-unsafe')
+    expect(directComplement.filterSlices[1]).toMatchObject({ sliceId: 'slice-safe', status: 'published', distinctLearnerCount: 6 })
 
     const suppressedTrack = directComplement.trackCells[0]!
     expect(suppressedTrack).toEqual({
-      trackId: 'track-unsafe-complement',
+      trackId: 'track-suppressed-1',
       status: 'insufficient_data_suppressed',
     })
     expect('trackTitle' in suppressedTrack).toBe(false)
     expect('completionRatePercent' in suppressedTrack).toBe(false)
+    expect(JSON.stringify(directComplement)).not.toContain('track-unsafe-complement')
   })
 
   it('applies secondary complementary suppression across sibling partition slices so summing published slices cannot isolate < 5 learners', () => {
@@ -609,9 +638,9 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
         medianSessionsCompleted: 6,
       },
       filterSlices: [
-        { sliceId: 'slice-a', label: 'Group A', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
-        { sliceId: 'slice-b', label: 'Group B', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
-        { sliceId: 'slice-c', label: 'Group C', distinctLearnerCount: 3, masteryRatePercent: 65, retention30dRatePercent: 55, activeWeeklyRatePercent: 75 },
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+        { sliceId: 'slice-c', label: 'Group C', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 65, retention30dRatePercent: 55, activeWeeklyRatePercent: 75 },
       ],
       trackCells: [],
     }))
@@ -621,39 +650,40 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     expect(publishedSlices).toHaveLength(1)
     const publishedSum = publishedSlices.reduce((acc, s) => acc + s.distinctLearnerCount, 0)
     expect(15 - publishedSum).toBeGreaterThanOrEqual(ORG_COHORT_MIN_DISTINCT_LEARNERS)
-    expect(result.filterSlices.find(s => s.sliceId === 'slice-c')?.status).toBe('insufficient_data_suppressed')
+    expect(result.filterSlices[2]).toEqual({ sliceId: 'slice-suppressed-3', status: 'insufficient_data_suppressed' })
+    expect(JSON.stringify(result)).not.toContain('slice-c')
   })
 
-  it('closes parentDistinctLearnerCount spoofing and unlisted small partition remainder differencing (#564)', () => {
+  it('closes parentDistinctLearnerCount spoofing, cross-bucket parent splitting, inconsistent sum > parentTotal, and mixed partition relations (#564)', () => {
     // Case 1: cohort=20, pop=20, slice={19, parent:19} -> must be suppressed (complement 20 - 19 = 1 < 5)
     const spoofedEqualParent = projectAnonymizedCohortDashboard(makeDashboardInput({
       cohortTotalDistinctLearners: 20,
       publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
-      filterSlices: [{ sliceId: 'slice-spoof-19', label: 'Subset A', distinctLearnerCount: 19, parentDistinctLearnerCount: 19, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
+      filterSlices: [{ sliceId: 'slice-spoof-19', label: 'Subset A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 19, parentDistinctLearnerCount: 19, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
       trackCells: [],
     }))
     expect(spoofedEqualParent.status).toBe('published')
     if (spoofedEqualParent.status !== 'published') throw new Error('expected published')
-    expect(spoofedEqualParent.filterSlices[0]).toEqual({ sliceId: 'slice-spoof-19', status: 'insufficient_data_suppressed' })
+    expect(spoofedEqualParent.filterSlices[0]).toEqual({ sliceId: 'slice-suppressed-1', status: 'insufficient_data_suppressed' })
 
     // Case 2: cohort=25, pop=20, slice={19, parent:25} -> must be suppressed (parent > pop AND 20 - 19 = 1 < 5)
     const spoofedCohortParent = projectAnonymizedCohortDashboard(makeDashboardInput({
       cohortTotalDistinctLearners: 25,
       publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
-      filterSlices: [{ sliceId: 'slice-spoof-25', label: 'Subset B', distinctLearnerCount: 19, parentDistinctLearnerCount: 25, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
+      filterSlices: [{ sliceId: 'slice-spoof-25', label: 'Subset B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 19, parentDistinctLearnerCount: 25, masteryRatePercent: 76, retention30dRatePercent: 66, activeWeeklyRatePercent: 86 }],
       trackCells: [],
     }))
     expect(spoofedCohortParent.status).toBe('published')
     if (spoofedCohortParent.status !== 'published') throw new Error('expected published')
-    expect(spoofedCohortParent.filterSlices[0]).toEqual({ sliceId: 'slice-spoof-25', status: 'insufficient_data_suppressed' })
+    expect(spoofedCohortParent.filterSlices[0]).toEqual({ sliceId: 'slice-suppressed-1', status: 'insufficient_data_suppressed' })
 
     // Case 3: cohort=15, pop=15, slices=[6, 6] (unlisted 3-learner remainder) -> complementary suppression triggered
     const unlistedRemainder = projectAnonymizedCohortDashboard(makeDashboardInput({
       cohortTotalDistinctLearners: 15,
       publishedPopulation: { distinctLearnerCount: 15, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80, medianSessionsCompleted: 6 },
       filterSlices: [
-        { sliceId: 'slice-a', label: 'Group A', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
-        { sliceId: 'slice-b', label: 'Group B', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
       ],
       trackCells: [],
     }))
@@ -662,6 +692,165 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     const publishedSlices = unlistedRemainder.filterSlices.filter(s => s.status === 'published')
     expect(publishedSlices).toHaveLength(1)
     expect(15 - publishedSlices[0]!.distinctLearnerCount).toBeGreaterThanOrEqual(ORG_COHORT_MIN_DISTINCT_LEARNERS)
+
+    // Case 4 (P1 #2): 15-learner population with two 6-learner slices splitting parentDistinctLearnerCount (6 vs 15)
+    // Must still reconcile cross-bucket against publishedPopulation (15) & cohortTotal (15) so 15 - 6 - 6 = 3 is NOT exposed!
+    const splitParentBuckets = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 15,
+      publishedPopulation: { distinctLearnerCount: 15, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80, medianSessionsCompleted: 6 },
+      filterSlices: [
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 6, parentDistinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 6, parentDistinctLearnerCount: 15, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+      ],
+      trackCells: [],
+    }))
+    expect(splitParentBuckets.status).toBe('published')
+    if (splitParentBuckets.status !== 'published') throw new Error('expected published')
+    const splitPublished = splitParentBuckets.filterSlices.filter(s => s.status === 'published')
+    expect(splitPublished).toHaveLength(1)
+    expect(15 - splitPublished[0]!.distinctLearnerCount).toBeGreaterThanOrEqual(ORG_COHORT_MIN_DISTINCT_LEARNERS)
+
+    // Case 5 (P1 #2): sum > publishedTotal / parentTotal in disjoint partition -> fail-closed (suppress ALL in partition, never skip!)
+    const overSumPopulation = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 15,
+      publishedPopulation: { distinctLearnerCount: 15, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80, medianSessionsCompleted: 6 },
+      filterSlices: [
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 10, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 10, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+      ],
+      trackCells: [],
+    }))
+    expect(overSumPopulation.status).toBe('published')
+    if (overSumPopulation.status !== 'published') throw new Error('expected published')
+    expect(overSumPopulation.filterSlices).toEqual([
+      { sliceId: 'slice-suppressed-1', status: 'insufficient_data_suppressed' },
+      { sliceId: 'slice-suppressed-2', status: 'insufficient_data_suppressed' },
+    ])
+
+    const overSumDeclaredParent = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 20,
+      publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
+      filterSlices: [
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 7, parentDistinctLearnerCount: 12, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'disjoint_of_declared_parent', distinctLearnerCount: 7, parentDistinctLearnerCount: 12, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+      ],
+      trackCells: [],
+    }))
+    expect(overSumDeclaredParent.status).toBe('published')
+    if (overSumDeclaredParent.status !== 'published') throw new Error('expected published')
+    expect(overSumDeclaredParent.filterSlices.every(s => s.status === 'insufficient_data_suppressed')).toBe(true)
+
+    // Case 6 (P1 #2): ambiguous/mixed partitionRelation inside same partitionId -> fail-closed (suppress ALL)
+    const mixedRelation = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 15,
+      publishedPopulation: { distinctLearnerCount: 15, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80, medianSessionsCompleted: 6 },
+      filterSlices: [
+        { sliceId: 'slice-a', label: 'Group A', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 6, masteryRatePercent: 71, retention30dRatePercent: 61, activeWeeklyRatePercent: 81 },
+        { sliceId: 'slice-b', label: 'Group B', partitionId: 'part-dept', partitionRelation: 'independent_overlap', distinctLearnerCount: 6, masteryRatePercent: 72, retention30dRatePercent: 62, activeWeeklyRatePercent: 82 },
+      ],
+      trackCells: [],
+    }))
+    expect(mixedRelation.status).toBe('published')
+    if (mixedRelation.status !== 'published') throw new Error('expected published')
+    expect(mixedRelation.filterSlices.every(s => s.status === 'insufficient_data_suppressed')).toBe(true)
+
+    // Case 7: explicit independent_overlap tracks with overlapping enrollment (sum > population) still publish when each cell is disclosure-safe
+    const overlapTracks = projectAnonymizedCohortDashboard(makeDashboardInput({
+      cohortTotalDistinctLearners: 20,
+      publishedPopulation: { distinctLearnerCount: 20, masteryRatePercent: 75, retention30dRatePercent: 65, activeWeeklyRatePercent: 85, medianSessionsCompleted: 7 },
+      filterSlices: [],
+      trackCells: [
+        { trackId: 'track-sql', trackTitle: 'SQL Foundations', partitionId: 'part-tracks', partitionRelation: 'independent_overlap', distinctLearnerCount: 15, masteryRatePercent: 80, retention30dRatePercent: 70, completionRatePercent: 90 },
+        { trackId: 'track-sec', trackTitle: 'Security Basics', partitionId: 'part-tracks', partitionRelation: 'independent_overlap', distinctLearnerCount: 12, masteryRatePercent: 74, retention30dRatePercent: 64, completionRatePercent: 85 },
+      ],
+    }))
+    expect(overlapTracks.status).toBe('published')
+    if (overlapTracks.status !== 'published') throw new Error('expected published')
+    expect(overlapTracks.trackCells.every(c => c.status === 'published')).toBe(true)
+  })
+
+  it('requires server-approved aggregate labels and opaque dashboard-specific keys, rejecting personal names and learner-token IDs in published and suppressed outputs', () => {
+    expect(isSafeOpaqueDashboardKey('slice-eng')).toBe(true)
+    expect(isSafeOpaqueDashboardKey('track-sql-01')).toBe(true)
+    for (const badKey of [
+      'learner-01',
+      'user_alice',
+      'student-42',
+      'slice-learner-01',
+      'track-user_alice',
+      'Alice Johnson',
+      'Alice_Johnson',
+      'alice@acme.example',
+      'https://acme.example/u1',
+      'issuer.example|learner-01',
+      '550e8400-e29b-41d4-a716-446655440000',
+      '550e8400e29b41d4a716446655440000',
+      '__proto__',
+    ]) {
+      expect(isSafeOpaqueDashboardKey(badKey)).toBe(false)
+      expect(opaqueDashboardKeySchema.safeParse(badKey).success).toBe(false)
+    }
+
+    // Personal name ("Alice Johnson") or any unapproved aggregate label fails closed with unapproved_export_label
+    // on BOTH publishable (>= 5) and small (< 5) slices/tracks — never leaking into published OR suppressed output!
+    const personalNameSlice = projectAnonymizedCohortDashboard(makeDashboardInput({
+      approvedFilterSliceLabels: { 'slice-eng': 'Engineering', 'slice-ops': 'Operations' },
+      filterSlices: [
+        { sliceId: 'slice-eng', label: 'Alice Johnson', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 12, masteryRatePercent: 79, retention30dRatePercent: 71, activeWeeklyRatePercent: 88 },
+      ],
+    }))
+    expect(personalNameSlice).toMatchObject({
+      status: 'disclosure_hold',
+      reasonCode: 'unapproved_export_label',
+      publishedPopulation: null,
+      filterSlices: [],
+      trackCells: [],
+    })
+    expect(JSON.stringify(personalNameSlice)).not.toContain('Alice Johnson')
+
+    const personalNameSuppressedAttempt = projectAnonymizedCohortDashboard(makeDashboardInput({
+      approvedFilterSliceLabels: { 'slice-eng': 'Engineering' },
+      filterSlices: [
+        { sliceId: 'slice-unlisted', label: 'Alice Johnson', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80 },
+      ],
+    }))
+    expect(personalNameSuppressedAttempt).toMatchObject({ status: 'disclosure_hold', reasonCode: 'unapproved_export_label' })
+    expect(JSON.stringify(personalNameSuppressedAttempt)).not.toContain('Alice Johnson')
+
+    const unapprovedTrackTitle = projectAnonymizedCohortDashboard(makeDashboardInput({
+      approvedTrackTitles: { 'track-sql': 'SQL Foundations' },
+      trackCells: [
+        { trackId: 'track-sql', trackTitle: 'Alice Johnson Private Plan', partitionId: 'part-tracks', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 15, masteryRatePercent: 82, retention30dRatePercent: 76, completionRatePercent: 90 },
+      ],
+    }))
+    expect(unapprovedTrackTitle).toMatchObject({ status: 'disclosure_hold', reasonCode: 'unapproved_export_label' })
+    expect(JSON.stringify(unapprovedTrackTitle)).not.toContain('Alice Johnson')
+
+    // Learner-token IDs ("learner-01", "user_alice") as sliceId/trackId/cohortId fail closed and never appear in published OR suppressed outputs
+    for (const tokenKey of ['learner-01', 'user_alice', 'slice-learner-01', 'alice-johnson']) {
+      const badSliceKey = projectAnonymizedCohortDashboard({
+        ...makeDashboardInput(),
+        approvedFilterSliceLabels: { [tokenKey]: 'Engineering' },
+        filterSlices: [{ sliceId: tokenKey, label: 'Engineering', partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80 }],
+      })
+      expect(badSliceKey).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', filterSlices: [], trackCells: [] })
+      expect(JSON.stringify(badSliceKey)).not.toContain(tokenKey)
+
+      const badTrackKey = projectAnonymizedCohortDashboard({
+        ...makeDashboardInput(),
+        approvedTrackTitles: { [tokenKey]: 'SQL Foundations' },
+        trackCells: [{ trackId: tokenKey, trackTitle: 'SQL Foundations', partitionId: 'part-tracks', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, completionRatePercent: 80 }],
+      })
+      expect(badTrackKey).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', filterSlices: [], trackCells: [] })
+      expect(JSON.stringify(badTrackKey)).not.toContain(tokenKey)
+
+      const badCohortKey = projectAnonymizedCohortDashboard({
+        ...makeDashboardInput(),
+        cohortId: tokenKey,
+      })
+      expect(badCohortKey).toMatchObject({ status: 'disclosure_hold', cohortId: null, reasonCode: 'invalid_dashboard_input', filterSlices: [], trackCells: [] })
+      expect(JSON.stringify(badCohortKey)).not.toContain(tokenKey)
+    }
   })
 
   it('rejects emails, URLs, IPv4/IPv6 addresses, and learner identifier tokens in cohort slice labels and track titles', () => {
@@ -681,24 +870,31 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
       '2001:0db8:85a3:0000:0000:8a2e:0370:7334',
       'issuer.example|learner-01',
       'Track learner-01',
+      'user_alice',
       '550e8400-e29b-41d4-a716-446655440000',
     ]) {
       expect(isSafeAnonymizedCohortLabel(unsafeLabel)).toBe(false)
       const sliceAttempt = projectAnonymizedCohortDashboard(makeDashboardInput({
-        filterSlices: [{ sliceId: 'slice-bad', label: unsafeLabel, distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80 }],
+        filterSlices: [{ sliceId: 'slice-bad', label: unsafeLabel, partitionId: 'part-dept', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, activeWeeklyRatePercent: 80 }],
       }))
       expect(sliceAttempt).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', publishedPopulation: null, filterSlices: [], trackCells: [] })
 
       const trackAttempt = projectAnonymizedCohortDashboard(makeDashboardInput({
-        trackCells: [{ trackId: 'track-bad', trackTitle: unsafeLabel, distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, completionRatePercent: 80 }],
+        trackCells: [{ trackId: 'track-bad', trackTitle: unsafeLabel, partitionId: 'part-tracks', partitionRelation: 'disjoint_of_published_population', distinctLearnerCount: 3, masteryRatePercent: 70, retention30dRatePercent: 60, completionRatePercent: 80 }],
       }))
       expect(trackAttempt).toMatchObject({ status: 'disclosure_hold', reasonCode: 'invalid_dashboard_input', publishedPopulation: null, filterSlices: [], trackCells: [] })
     }
   })
 
   it('fails closed with learn20_forbidden_field when cohort analytics payloads contain Learn Standard #20 assessment keys', () => {
+    for (const key of M3_LEARN_STANDARD_20_FORBIDDEN_KEYS) {
+      expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain(key)
+    }
     expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('answerKey')
     expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('rubricCriteria')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('rubricSnapshot')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('criteria')
+    expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('criterionWeights')
     expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('criterionResults')
     expect(ORG_COHORT_FORBIDDEN_LEARN20_KEYS).toContain('heldOutPrompt')
     expect(containsLearn20ForbiddenKeys(makeDashboardInput())).toBe(false)
@@ -706,6 +902,9 @@ describe('M5-03A anonymized cohort dashboard & #564 disclosure control', () => {
     for (const forbiddenPayload of [
       { ...makeDashboardInput(), answerKey: 'B' },
       { ...makeDashboardInput(), nested: { rubric_criteria: ['cite primary source'] } },
+      { ...makeDashboardInput(), nested: { rubricSnapshot: { version: 2 } } },
+      { ...makeDashboardInput(), nested: { criteria: ['explain tradeoffs'] } },
+      { ...makeDashboardInput(), nested: { criterionWeights: { accuracy: 0.6 } } },
       { ...makeDashboardInput(), nested: { criterionResults: [{ passed: true }] } },
       { ...makeDashboardInput(), nested: { 'held-out-prompt': 'hidden prompt' } },
       { ...makeDashboardInput(), nested: { scoringPrompt: 'score 0..4', rubricVersion: 'v2' } },
@@ -1063,23 +1262,55 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     })
   })
 
-  it('runs idempotent SCIM provisioning and strictly org-scoped SCIM deprovisioning with seat & terminal-state safety', () => {
+  it('runs idempotent SCIM provisioning, seat reassignment, and strictly org-scoped SCIM deprovisioning with complete 5-tuple binding enforcement', () => {
+    const defaultVerifiedBinding = {
+      idpId: 'idp-fixture-01',
+      idpIssuer: DEFAULT_IDP_ISSUER,
+      protocol: 'oidc' as const,
+      externalSubject: 'subj-fixture-01',
+    }
     const baseProv = {
       idempotencyKey: 'op-01',
       transitionType: 'provision' as const,
       orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
+      verifiedBinding: defaultVerifiedBinding,
       canonicalTokenIdentifier: 'issuer.example|learner-01',
       targetRole: 'org_learner' as const,
       existingMembership: null as OrgMembership | null,
       allocatedSeat: null as OrgSeatAllocation | null,
+      existingSsoBindings: [] as OrgSsoIdentityBinding[],
       activeOrgSeatCount: 10,
       orgSeatLimit: 25,
       nowMs: BASE_NOW_MS,
     }
 
     expect(evaluateScimProvision({ ...baseProv, activeOrgSeatCount: 25 })).toEqual({ ok: false, reasonCode: 'seat_limit_exceeded' })
+
+    // P1 #3: SCIM provision validates exact (orgId, idpId, idpIssuer, protocol, externalSubject) against active bindings
+    expect(evaluateScimProvision({
+      ...baseProv,
+      verifiedBinding: { ...defaultVerifiedBinding, idpIssuer: 'https://new-idp.example' },
+      existingSsoBindings: [makeSsoBinding({ idpIssuer: 'https://old-idp.example', protocol: 'oidc' })],
+    })).toEqual({ ok: false, reasonCode: 'binding_issuer_mismatch' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      verifiedBinding: { ...defaultVerifiedBinding, protocol: 'oidc' },
+      existingSsoBindings: [makeSsoBinding({ protocol: 'saml2' })],
+    })).toEqual({ ok: false, reasonCode: 'binding_protocol_mismatch' })
+
+    expect(evaluateScimProvision({
+      ...baseProv,
+      verifiedBinding: { ...defaultVerifiedBinding, protocol: 'saml2' },
+      existingSsoBindings: [makeSsoBinding({ protocol: 'oidc' })],
+    })).toEqual({ ok: false, reasonCode: 'binding_protocol_mismatch' })
+
+    // Revoked old-issuer/protocol binding does NOT block provisioning under the new issuer/protocol
+    expect(evaluateScimProvision({
+      ...baseProv,
+      verifiedBinding: { ...defaultVerifiedBinding, idpIssuer: 'https://new-idp.example', protocol: 'saml2' },
+      existingSsoBindings: [makeSsoBinding({ idpIssuer: 'https://old-idp.example', protocol: 'oidc', status: 'revoked', revokedAtMs: BASE_NOW_MS - 1_000 })],
+    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active' })
 
     // Cross-learner allocatedSeat, revoked seat, and expired seat fail closed
     expect(evaluateScimProvision({
@@ -1120,30 +1351,87 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       ...baseProv,
       existingMembership: makeMembership({ status: 'suspended', seatId: 'seat-stale-01' }),
       allocatedSeat: null,
-    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: null })
+    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: null, seatReassignedFrom: null })
 
     expect(evaluateScimProvision({
       ...baseProv,
       existingMembership: makeMembership({ status: 'suspended', seatId: 'seat-stale-01' }),
       allocatedSeat: makeSeat({ seatId: 'seat-fresh-02', status: 'unassigned', assignedTokenIdentifier: null, expiresAtMs: null }),
-    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: 'seat-fresh-02' })
+    })).toMatchObject({ ok: true, idempotentNoOp: false, nextMembershipStatus: 'active', seatId: 'seat-fresh-02', seatReassignedFrom: null })
 
+    // P2 #4: Unchanged live seat returns idempotentNoOp: true; replacement seat returns idempotentNoOp: false with new seatId & seatReassignedFrom
     const idempotentProv = evaluateScimProvision({
       ...baseProv,
       idempotencyKey: 'op-02',
       existingMembership: makeMembership(),
       allocatedSeat: makeSeat(),
+      existingSsoBindings: [makeSsoBinding()],
       activeOrgSeatCount: 25,
     })
-    expect(idempotentProv).toMatchObject({ ok: true, idempotentNoOp: true, nextMembershipStatus: 'active', nextRole: 'org_learner' })
+    expect(idempotentProv).toEqual({
+      ok: true,
+      idempotencyKey: 'op-02',
+      orgId: 'org-fixture-01',
+      idempotentNoOp: true,
+      nextMembershipStatus: 'active',
+      nextRole: 'org_learner',
+      seatId: 'seat-fixture-01',
+      seatReassignedFrom: null,
+    })
 
-    // Deprovision org-fixture-01 while learner is ALSO an active member of org-fixture-02 with 42 personal records
-    // AND a stale suspended membership references a seat recycled to learner-02 (must NOT revoke learner-02's seat!)
+    const replacementSeat = makeSeat({ seatId: 'seat-replacement-02' })
+    const reassignedProv = evaluateScimProvision({
+      ...baseProv,
+      idempotencyKey: 'op-05',
+      existingMembership: makeMembership({ seatId: 'seat-fixture-01' }),
+      allocatedSeat: replacementSeat,
+      existingSsoBindings: [makeSsoBinding()],
+      activeOrgSeatCount: 25,
+    })
+    expect(reassignedProv).toEqual({
+      ok: true,
+      idempotencyKey: 'op-05',
+      orgId: 'org-fixture-01',
+      idempotentNoOp: false,
+      nextMembershipStatus: 'active',
+      nextRole: 'org_learner',
+      seatId: 'seat-replacement-02',
+      seatReassignedFrom: 'seat-fixture-01',
+    })
+    if (!reassignedProv.ok) throw new Error('expected ok')
+    expect(evaluateOrgTenantAccess({
+      authenticatedTokenIdentifier: 'issuer.example|learner-01',
+      requestedOrgId: 'org-fixture-01',
+      action: 'read',
+      organization: makeOrg(),
+      membership: makeMembership({ seatId: reassignedProv.seatId }),
+      seat: replacementSeat,
+      targetRecord: makeTargetRecord(),
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: true, reasonCode: 'allowed', seatId: 'seat-replacement-02' })
+    expect(evaluateOrgTenantAccess({
+      authenticatedTokenIdentifier: 'issuer.example|learner-01',
+      requestedOrgId: 'org-fixture-01',
+      action: 'read',
+      organization: makeOrg(),
+      membership: makeMembership({ seatId: 'seat-fixture-01' }),
+      seat: replacementSeat,
+      targetRecord: makeTargetRecord(),
+      nowMs: BASE_NOW_MS,
+    })).toMatchObject({ allowed: false, reasonCode: 'seat_missing' })
+
+    // Deprovision org-fixture-01 while learner is ALSO an active member of org-fixture-02 with 42 personal records,
+    // a stale suspended membership references a seat recycled to learner-02, AND an IdP issuer/protocol transition
+    // has active new-issuer and saml2 bindings in the SAME org (must NOT be revoked together!)
     const deprovInput = {
       idempotencyKey: 'op-03',
       orgId: 'org-fixture-01',
-      idpId: 'idp-fixture-01',
-      externalSubject: 'subj-fixture-01',
+      verifiedBinding: {
+        idpId: 'idp-fixture-01',
+        idpIssuer: 'https://old-idp.example',
+        protocol: 'oidc' as const,
+        externalSubject: 'subj-fixture-01',
+      },
       canonicalTokenIdentifier: 'issuer.example|learner-01',
       memberships: [
         makeMembership({ membershipId: 'mem-org1', orgId: 'org-fixture-01', seatId: 'seat-org1' }),
@@ -1156,7 +1444,9 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
         makeSeat({ seatId: 'seat-org2', orgId: 'org-fixture-02' }),
       ],
       ssoBindings: [
-        makeSsoBinding({ bindingId: 'bind-org1', orgId: 'org-fixture-01' }),
+        makeSsoBinding({ bindingId: 'bind-org1-old-oidc', orgId: 'org-fixture-01', idpIssuer: 'https://old-idp.example', protocol: 'oidc' }),
+        makeSsoBinding({ bindingId: 'bind-org1-new-issuer', orgId: 'org-fixture-01', idpIssuer: 'https://new-idp.example', protocol: 'oidc' }),
+        makeSsoBinding({ bindingId: 'bind-org1-old-saml2', orgId: 'org-fixture-01', idpIssuer: 'https://old-idp.example', protocol: 'saml2' }),
         makeSsoBinding({ bindingId: 'bind-org2', orgId: 'org-fixture-02', idpId: 'idp-fixture-02', externalSubject: 'subj-fixture-02' }),
       ],
       personalHistoryRecordCount: 42,
@@ -1169,7 +1459,7 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     expect(first.idempotentNoOp).toBe(false)
     expect(first.offboardedMembershipIds).toEqual(['mem-org1', 'mem-org1-stale'])
     expect(first.revokedSeatIds).toEqual(['seat-org1'])
-    expect(first.revokedBindingIds).toEqual(['bind-org1'])
+    expect(first.revokedBindingIds).toEqual(['bind-org1-old-oidc'])
     expect(first.preservedOtherOrgMembershipIds).toEqual(['mem-org2'])
     expect(first.preservedOtherOrgSeatIds).toEqual(['seat-org2'])
     expect(first.preservedOtherOrgBindingIds).toEqual(['bind-org2'])
@@ -1177,11 +1467,14 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
     expect(first.personalHistoryDeletedCount).toBe(0)
     expect(first.retainedPersonalHistoryRecordCount).toBe(42)
 
-    // Recycled seat belonging to learner-02 AND Org 2 membership/seat/binding remain active untouched
+    // Recycled seat belonging to learner-02, different-issuer/protocol same-org bindings, AND Org 2 remain active untouched
     expect(first.updatedSeats.find(s => s.seatId === 'seat-recycled-other')?.status).toBe('active')
     expect(first.updatedSeats.find(s => s.seatId === 'seat-recycled-other')?.assignedTokenIdentifier).toBe('issuer.example|learner-02')
     expect(first.updatedMemberships.find(m => m.membershipId === 'mem-org2')?.status).toBe('active')
     expect(first.updatedSeats.find(s => s.seatId === 'seat-org2')?.status).toBe('active')
+    expect(first.updatedSsoBindings.find(b => b.bindingId === 'bind-org1-old-oidc')?.status).toBe('revoked')
+    expect(first.updatedSsoBindings.find(b => b.bindingId === 'bind-org1-new-issuer')?.status).toBe('active')
+    expect(first.updatedSsoBindings.find(b => b.bindingId === 'bind-org1-old-saml2')?.status).toBe('active')
     expect(first.updatedSsoBindings.find(b => b.bindingId === 'bind-org2')?.status).toBe('active')
 
     // Replay is idempotent

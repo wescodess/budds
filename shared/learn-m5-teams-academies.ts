@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { BYOK_PROVIDERS, type ByokProvider } from './learn-m3-byok-crypto'
+import { M3_LEARN_STANDARD_20_FORBIDDEN_KEYS } from './learn-m3-harness-mcp'
 import { LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS } from './learn-v2-measurement-report-policy'
 
 /**
@@ -74,6 +75,8 @@ export const ORG_SSO_BINDING_STATUSES = Object.freeze(['active', 'revoked'] as c
 export type OrgSsoBindingStatus = typeof ORG_SSO_BINDING_STATUSES[number]
 export const ORG_SCIM_TRANSITION_TYPES = Object.freeze(['provision', 'update_role', 'suspend', 'deprovision'] as const)
 export type OrgScimTransitionType = typeof ORG_SCIM_TRANSITION_TYPES[number]
+export const ORG_COHORT_PARTITION_RELATIONS = Object.freeze(['disjoint_of_published_population', 'disjoint_of_declared_parent', 'independent_overlap'] as const)
+export type OrgCohortPartitionRelation = typeof ORG_COHORT_PARTITION_RELATIONS[number]
 
 const ORG_ID_RE = /^[a-z0-9][a-z0-9._:-]{1,63}$/u
 const ORG_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
@@ -94,7 +97,11 @@ const COHORT_LABEL_IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|
 const COHORT_LABEL_IPV6_COMPRESSED_RE = /(?:^|[^\w])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?(?=$|[^\w])/iu
 const COHORT_LABEL_IPV6_FULL_RE = /\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b/iu
 const COHORT_LABEL_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu
-const COHORT_LABEL_LEARNER_TOKEN_RE = /\b(?:learner|user|member|student|subj|subject|principal|tok|token|uid|usr|acct)[_:-][A-Za-z0-9._-]{2,}\b/iu
+const COHORT_LABEL_LEARNER_TOKEN_RE = /\b(?:learner|user|member|student|subj|subject|principal|tok|token|uid|usr|acct)[_:-][A-Za-z0-9._-]{1,}\b/iu
+const OPAQUE_DASHBOARD_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/u
+const OPAQUE_KEY_HEX32_RE = /^[0-9a-f]{32}$/u
+const OPAQUE_KEY_IDENTITY_TOKEN_RE = /(?:^|[_-])(?:learner|user|usr|member|mbr|student|stu|person|indiv|individual|subj|subject|principal|tok|token|uid|acct|account|email|mail|name|handle|profile)(?:[_-]|[0-9]|$)/u
+const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
 function hasControlOrFormatChar(value: string): boolean {
   if (/\p{Cf}/u.test(value)) return true
@@ -111,25 +118,18 @@ export function isSafeOrgText(value: string): boolean {
 
 export function isSafeAnonymizedCohortLabel(value: string): boolean {
   if (!isSafeOrgText(value) || value.includes('@') || value.includes('|')) return false
-  return !COHORT_LABEL_URI_SCHEME_RE.test(value)
-    && !COHORT_LABEL_IPV4_RE.test(value)
-    && !COHORT_LABEL_IPV6_COMPRESSED_RE.test(value)
-    && !COHORT_LABEL_IPV6_FULL_RE.test(value)
-    && !COHORT_LABEL_UUID_RE.test(value)
-    && !COHORT_LABEL_LEARNER_TOKEN_RE.test(value)
+  return !COHORT_LABEL_URI_SCHEME_RE.test(value) && !COHORT_LABEL_IPV4_RE.test(value) && !COHORT_LABEL_IPV6_COMPRESSED_RE.test(value)
+    && !COHORT_LABEL_IPV6_FULL_RE.test(value) && !COHORT_LABEL_UUID_RE.test(value) && !COHORT_LABEL_LEARNER_TOKEN_RE.test(value)
 }
 
-function safeDisplayTextSchema(min: number, max: number) {
-  return z.string().refine(isSafeOrgText, 'Unsafe text').refine(v => v === v.trim(), 'Text must be trimmed').refine(v => v.length >= min && v.length <= max, `Text length must be ${min}..${max}`)
+export function isSafeOpaqueDashboardKey(value: string): boolean {
+  return typeof value === 'string' && OPAQUE_DASHBOARD_KEY_RE.test(value) && !PROTOTYPE_KEY_SET.has(value)
+    && !COHORT_LABEL_UUID_RE.test(value) && !OPAQUE_KEY_HEX32_RE.test(value) && !OPAQUE_KEY_IDENTITY_TOKEN_RE.test(value)
 }
 
-function safeAnonymizedCohortLabelSchema(min: number, max: number) {
-  return safeDisplayTextSchema(min, max).refine(isSafeAnonymizedCohortLabel, 'Cohort label must not contain PII, URIs, IPs, or learner tokens')
-}
-
-function addIssue(ctx: z.RefinementCtx, path: (string | number)[], message: string): void {
-  ctx.addIssue({ code: 'custom', path, message })
-}
+const safeDisplayTextSchema = (min: number, max: number) => z.string().refine(isSafeOrgText, 'Unsafe text').refine(v => v === v.trim(), 'Text must be trimmed').refine(v => v.length >= min && v.length <= max, `Text length must be ${min}..${max}`)
+const safeAnonymizedCohortLabelSchema = (min: number, max: number) => safeDisplayTextSchema(min, max).refine(isSafeAnonymizedCohortLabel, 'Cohort label must not contain PII, URIs, IPs, or learner tokens')
+const addIssue = (ctx: z.RefinementCtx, path: (string | number)[], message: string): void => { ctx.addIssue({ code: 'custom', path, message }) }
 
 const timestampMsSchema = z.number().refine(Number.isSafeInteger, 'Safe integer required').refine(v => v >= 1, 'Timestamp >= 1')
 const nonNegSafeIntSchema = z.number().refine(Number.isSafeInteger, 'Safe integer required').refine(v => v >= 0, 'Count >= 0')
@@ -138,6 +138,11 @@ const percentSchema = z.number().refine(Number.isFinite, 'Finite number required
 export const orgIdSchema = z.string().regex(ORG_ID_RE, 'Invalid orgId').refine(isSafeOrgText, 'Unsafe orgId')
 export const orgSlugSchema = z.string().min(2).max(64).regex(ORG_SLUG_RE, 'Invalid orgSlug')
 export const stableEntityIdSchema = z.string().regex(STABLE_ENTITY_ID_RE, 'Invalid entity ID').refine(isSafeOrgText, 'Unsafe ID')
+export const opaqueDashboardKeySchema = z.string().refine(isSafeOpaqueDashboardKey, 'Invalid opaque dashboard key')
+export const dashboardCohortKeySchema = opaqueDashboardKeySchema.refine(v => /^cohort[_-]/u.test(v), 'cohortId must use opaque cohort-* prefix')
+export const dashboardSliceKeySchema = opaqueDashboardKeySchema.refine(v => /^slice[_-]/u.test(v) && !/^slice[_-]suppressed[_-]/u.test(v), 'sliceId must use opaque slice-* prefix')
+export const dashboardTrackKeySchema = opaqueDashboardKeySchema.refine(v => /^track[_-]/u.test(v) && !/^track[_-]suppressed[_-]/u.test(v), 'trackId must use opaque track-* prefix')
+export const dashboardPartitionKeySchema = opaqueDashboardKeySchema.refine(v => /^(?:part|partition)[_-]/u.test(v), 'partitionId must use opaque part-* prefix')
 export const tokenIdentifierSchema = z.string().regex(TOKEN_IDENTIFIER_RE, 'Invalid tokenIdentifier').refine(isSafeOrgText, 'Unsafe tokenIdentifier')
 export const externalSubjectSchema = z.string().regex(EXTERNAL_SUBJECT_RE, 'Invalid externalSubject').refine(isSafeOrgText, 'Unsafe externalSubject')
 export const idpIssuerSchema = z.string().min(4).max(256).regex(IDP_ISSUER_RE, 'Invalid idpIssuer').refine(isSafeOrgText, 'Unsafe idpIssuer')
@@ -157,6 +162,7 @@ export const orgInferenceLaneSchema = z.enum(ORG_INFERENCE_LANES)
 export const orgSsoProtocolSchema = z.enum(ORG_SSO_PROTOCOLS)
 export const orgSsoBindingStatusSchema = z.enum(ORG_SSO_BINDING_STATUSES)
 export const orgScimTransitionTypeSchema = z.enum(ORG_SCIM_TRANSITION_TYPES)
+export const orgCohortPartitionRelationSchema = z.enum(ORG_COHORT_PARTITION_RELATIONS)
 
 // 3. Tenant Isolation, Seats ($29/seat/mo) & Offboarding Portability
 const ADMIN_ROLES = Object.freeze(['org_owner', 'org_admin'] as const)
@@ -330,35 +336,18 @@ export function evaluateOffboardingPortability(rawInput: unknown): OrgOffboardin
   const { trigger, orgId, memberTokenIdentifier, records } = parsed.data
   const recordOutcomes: OrgOffboardingRecordOutcome[] = records.map((record) => {
     if (record.ownershipClass === 'personal_portable') {
-      if (record.ownerTokenIdentifier !== memberTokenIdentifier) {
-        return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: 'unaffected_other_learner' as const, learnerRetainsAccess: false, orgRetainsRecord: false })
-      }
+      if (record.ownerTokenIdentifier !== memberTokenIdentifier) return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: 'unaffected_other_learner' as const, learnerRetainsAccess: false, orgRetainsRecord: false })
       const preserved = trigger === 'org_member_offboarded'
-      return Object.freeze({
-        recordId: record.recordId, ownershipClass: record.ownershipClass,
-        disposition: preserved ? 'preserved_for_learner' as const : 'deleted_with_personal_account' as const,
-        learnerRetainsAccess: preserved, orgRetainsRecord: false,
-      })
+      return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: preserved ? 'preserved_for_learner' as const : 'deleted_with_personal_account' as const, learnerRetainsAccess: preserved, orgRetainsRecord: false })
     }
-    if (record.ownerOrgId !== orgId) {
-      return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: 'unaffected_other_org' as const, learnerRetainsAccess: false, orgRetainsRecord: true })
-    }
-    return Object.freeze({
-      recordId: record.recordId, ownershipClass: record.ownershipClass,
-      disposition: trigger === 'org_member_offboarded' ? 'retained_by_org_access_revoked' as const : 'preserved_by_org_retention' as const,
-      learnerRetainsAccess: false, orgRetainsRecord: true,
-    })
+    if (record.ownerOrgId !== orgId) return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: 'unaffected_other_org' as const, learnerRetainsAccess: false, orgRetainsRecord: true })
+    return Object.freeze({ recordId: record.recordId, ownershipClass: record.ownershipClass, disposition: trigger === 'org_member_offboarded' ? 'retained_by_org_access_revoked' as const : 'preserved_by_org_retention' as const, learnerRetainsAccess: false, orgRetainsRecord: true })
   })
 
   return Object.freeze({
     ok: true as const, trigger, orgId,
-    immediateRevocations: Object.freeze({
-      orgPrivateTracks: 'revoked' as const, orgCohortDashboards: 'revoked' as const,
-      orgByokZdr: 'revoked' as const, orgSsoBinding: 'revoked' as const, seatAllocation: 'revoked' as const,
-    }),
-    learnerPersonalMasteryPreserved: trigger === 'org_member_offboarded',
-    orgOwnedRecordsPreservedUnderRetention: true,
-    recordOutcomes: Object.freeze(recordOutcomes),
+    immediateRevocations: Object.freeze({ orgPrivateTracks: 'revoked' as const, orgCohortDashboards: 'revoked' as const, orgByokZdr: 'revoked' as const, orgSsoBinding: 'revoked' as const, seatAllocation: 'revoked' as const }),
+    learnerPersonalMasteryPreserved: trigger === 'org_member_offboarded', orgOwnedRecordsPreservedUnderRetention: true, recordOutcomes: Object.freeze(recordOutcomes),
   })
 }
 
@@ -368,9 +357,7 @@ export const ORG_COHORT_FORBIDDEN_INDIVIDUAL_KEYS = Object.freeze([
   'subjectId', 'externalSubject', 'learners', 'participants', 'members', 'rows', 'learnerRows', 'individualScores', 'perLearner',
 ] as const)
 export const ORG_COHORT_FORBIDDEN_LEARN20_KEYS = Object.freeze([
-  'answerKey', 'expectedAnswer', 'expectedAnswers', 'rubric', 'rubricCriteria', 'gradingCriteria', 'criterionResults',
-  'heldOutPrompt', 'heldOutPrompts', 'scoringPrompt', 'referenceSolution', 'modelAnswer', 'rubricVersion',
-  'scorerVersion', 'gradingRubric', 'correctAnswer', 'solutionKey',
+  ...new Set([...M3_LEARN_STANDARD_20_FORBIDDEN_KEYS, 'expectedAnswers', 'heldOutPrompts', 'referenceSolution', 'rubricVersion', 'scorerVersion', 'gradingRubric', 'solutionKey']),
 ] as const)
 
 const FORBIDDEN_INDIVIDUAL_KEY_SET: ReadonlySet<string> = new Set(ORG_COHORT_FORBIDDEN_INDIVIDUAL_KEYS.map(k => k.toLowerCase()))
@@ -391,9 +378,7 @@ function containsNormalizedForbiddenKey(payload: unknown, forbiddenSet: Readonly
       }
       return false
     }
-    finally {
-      ancestors.delete(node)
-    }
+    finally { ancestors.delete(node) }
   }
   return walk(payload, 0)
 }
@@ -408,23 +393,29 @@ export const orgCohortPopulationMetricsSchema = z.object({
 }).strict()
 export type OrgCohortPopulationMetrics = z.infer<typeof orgCohortPopulationMetricsSchema>
 
+const requireDeclaredParentIfNeeded = (d: { partitionRelation: OrgCohortPartitionRelation, parentDistinctLearnerCount?: number }, ctx: z.RefinementCtx) => {
+  if (d.partitionRelation === 'disjoint_of_declared_parent' && d.parentDistinctLearnerCount === undefined) addIssue(ctx, ['parentDistinctLearnerCount'], 'disjoint_of_declared_parent requires parentDistinctLearnerCount')
+}
+
 export const orgCohortFilterSliceInputSchema = z.object({
-  sliceId: stableEntityIdSchema, label: safeAnonymizedCohortLabelSchema(1, 96), distinctLearnerCount: nonNegSafeIntSchema,
-  masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(),
-  activeWeeklyRatePercent: percentSchema, parentDistinctLearnerCount: nonNegSafeIntSchema.optional(),
-}).strict()
+  sliceId: dashboardSliceKeySchema, label: safeAnonymizedCohortLabelSchema(1, 96), partitionId: dashboardPartitionKeySchema,
+  partitionRelation: orgCohortPartitionRelationSchema, distinctLearnerCount: nonNegSafeIntSchema, masteryRatePercent: percentSchema,
+  retention30dRatePercent: percentSchema.nullable(), activeWeeklyRatePercent: percentSchema, parentDistinctLearnerCount: nonNegSafeIntSchema.optional(),
+}).strict().superRefine(requireDeclaredParentIfNeeded)
 export type OrgCohortFilterSliceInput = z.infer<typeof orgCohortFilterSliceInputSchema>
 
 export const orgCohortTrackCellInputSchema = z.object({
-  trackId: stableEntityIdSchema, trackTitle: safeAnonymizedCohortLabelSchema(1, 120), distinctLearnerCount: nonNegSafeIntSchema,
-  masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(),
-  completionRatePercent: percentSchema, parentDistinctLearnerCount: nonNegSafeIntSchema.optional(),
-}).strict()
+  trackId: dashboardTrackKeySchema, trackTitle: safeAnonymizedCohortLabelSchema(1, 120), partitionId: dashboardPartitionKeySchema,
+  partitionRelation: orgCohortPartitionRelationSchema, distinctLearnerCount: nonNegSafeIntSchema, masteryRatePercent: percentSchema,
+  retention30dRatePercent: percentSchema.nullable(), completionRatePercent: percentSchema, parentDistinctLearnerCount: nonNegSafeIntSchema.optional(),
+}).strict().superRefine(requireDeclaredParentIfNeeded)
 export type OrgCohortTrackCellInput = z.infer<typeof orgCohortTrackCellInputSchema>
 
 export const orgCohortDashboardInputSchema = z.object({
-  orgId: orgIdSchema, cohortId: stableEntityIdSchema, formalMultiViewerDisclosureApproved: z.boolean(),
+  orgId: orgIdSchema, cohortId: dashboardCohortKeySchema, formalMultiViewerDisclosureApproved: z.boolean(),
   cohortTotalDistinctLearners: nonNegSafeIntSchema, publishedPopulation: orgCohortPopulationMetricsSchema,
+  approvedFilterSliceLabels: z.record(dashboardSliceKeySchema, safeAnonymizedCohortLabelSchema(1, 96)).refine(r => Object.keys(r).length <= 64, 'Too many approvedFilterSliceLabels'),
+  approvedTrackTitles: z.record(dashboardTrackKeySchema, safeAnonymizedCohortLabelSchema(1, 120)).refine(r => Object.keys(r).length <= 128, 'Too many approvedTrackTitles'),
   filterSlices: z.array(orgCohortFilterSliceInputSchema).max(32), trackCells: z.array(orgCohortTrackCellInputSchema).max(64),
 }).strict().superRefine((d, ctx) => {
   const seenSlices = new Set<string>()
@@ -434,100 +425,99 @@ export const orgCohortDashboardInputSchema = z.object({
 })
 export type OrgCohortDashboardInput = z.infer<typeof orgCohortDashboardInputSchema>
 
+const suppressedSliceKeySchema = z.string().regex(/^slice-suppressed-[1-9]\d*$/u, 'Suppressed sliceId must be opaque positional key')
+const suppressedTrackKeySchema = z.string().regex(/^track-suppressed-[1-9]\d*$/u, 'Suppressed trackId must be opaque positional key')
+
 export const orgCohortFilterSliceOutputSchema = z.discriminatedUnion('status', [
-  z.object({
-    sliceId: stableEntityIdSchema, label: safeAnonymizedCohortLabelSchema(1, 96), status: z.literal('published'),
-    distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS),
-    masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(), activeWeeklyRatePercent: percentSchema,
-  }).strict(),
-  z.object({ sliceId: stableEntityIdSchema, status: z.literal('insufficient_data_suppressed') }).strict(),
+  z.object({ sliceId: dashboardSliceKeySchema, label: safeAnonymizedCohortLabelSchema(1, 96), status: z.literal('published'), distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS), masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(), activeWeeklyRatePercent: percentSchema }).strict(),
+  z.object({ sliceId: suppressedSliceKeySchema, status: z.literal('insufficient_data_suppressed') }).strict(),
 ])
 export type OrgCohortFilterSliceOutput = z.infer<typeof orgCohortFilterSliceOutputSchema>
 
 export const orgCohortTrackCellOutputSchema = z.discriminatedUnion('status', [
-  z.object({
-    trackId: stableEntityIdSchema, trackTitle: safeAnonymizedCohortLabelSchema(1, 120), status: z.literal('published'),
-    distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS),
-    masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(), completionRatePercent: percentSchema,
-  }).strict(),
-  z.object({ trackId: stableEntityIdSchema, status: z.literal('insufficient_data_suppressed') }).strict(),
+  z.object({ trackId: dashboardTrackKeySchema, trackTitle: safeAnonymizedCohortLabelSchema(1, 120), status: z.literal('published'), distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS), masteryRatePercent: percentSchema, retention30dRatePercent: percentSchema.nullable(), completionRatePercent: percentSchema }).strict(),
+  z.object({ trackId: suppressedTrackKeySchema, status: z.literal('insufficient_data_suppressed') }).strict(),
 ])
 export type OrgCohortTrackCellOutput = z.infer<typeof orgCohortTrackCellOutputSchema>
 
 export const orgCohortDashboardOutputSchema = z.discriminatedUnion('status', [
-  z.object({
-    status: z.literal('published'), orgId: orgIdSchema, cohortId: stableEntityIdSchema,
-    reasonCode: z.literal('published_k_anonymity_verified'), minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS),
-    publishedPopulation: orgCohortPopulationMetricsSchema.extend({ distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS) }).strict(),
-    filterSlices: z.array(orgCohortFilterSliceOutputSchema), trackCells: z.array(orgCohortTrackCellOutputSchema),
-  }).strict(),
-  z.object({
-    status: z.literal('insufficient_data_suppressed'), orgId: orgIdSchema, cohortId: stableEntityIdSchema,
-    reasonCode: z.enum(['below_k_anonymity_or_complement_floor', 'inconsistent_cohort_cardinality']),
-    minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS),
-    publishedPopulation: z.null(), filterSlices: z.tuple([]), trackCells: z.tuple([]),
-  }).strict(),
-  z.object({
-    status: z.literal('disclosure_hold'), orgId: orgIdSchema.nullable(), cohortId: stableEntityIdSchema.nullable(),
-    reasonCode: z.enum(['formal_multi_viewer_disclosure_not_approved', 'invalid_dashboard_input', 'individual_learner_fields_forbidden', 'learn20_forbidden_field']),
-    minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS),
-    publishedPopulation: z.null(), filterSlices: z.tuple([]), trackCells: z.tuple([]),
-  }).strict(),
+  z.object({ status: z.literal('published'), orgId: orgIdSchema, cohortId: dashboardCohortKeySchema, reasonCode: z.literal('published_k_anonymity_verified'), minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS), publishedPopulation: orgCohortPopulationMetricsSchema.extend({ distinctLearnerCount: z.number().int().min(ORG_COHORT_MIN_DISTINCT_LEARNERS) }).strict(), filterSlices: z.array(orgCohortFilterSliceOutputSchema), trackCells: z.array(orgCohortTrackCellOutputSchema) }).strict(),
+  z.object({ status: z.literal('insufficient_data_suppressed'), orgId: orgIdSchema, cohortId: dashboardCohortKeySchema, reasonCode: z.enum(['below_k_anonymity_or_complement_floor', 'inconsistent_cohort_cardinality']), minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS), publishedPopulation: z.null(), filterSlices: z.tuple([]), trackCells: z.tuple([]) }).strict(),
+  z.object({ status: z.literal('disclosure_hold'), orgId: orgIdSchema.nullable(), cohortId: dashboardCohortKeySchema.nullable(), reasonCode: z.enum(['formal_multi_viewer_disclosure_not_approved', 'invalid_dashboard_input', 'individual_learner_fields_forbidden', 'learn20_forbidden_field', 'unapproved_export_label']), minDistinctLearners: z.literal(ORG_COHORT_MIN_DISTINCT_LEARNERS), publishedPopulation: z.null(), filterSlices: z.tuple([]), trackCells: z.tuple([]) }).strict(),
 ])
 export type OrgCohortDashboardOutput = z.infer<typeof orgCohortDashboardOutputSchema>
 
-/**
- * Verifies primary `k >= 5` AND complementary suppression (`complement === 0 || complement >= 5`)
- * so differencing any slice/cell against its parent population cannot isolate `1..4` learners.
- */
+/** Verifies primary `k >= 5` AND complementary suppression (`complement === 0 || complement >= 5`). */
 export function isCohortGroupDisclosureSafe(distinctLearnerCount: number, parentDistinctLearnerCount: number): boolean {
   if (!Number.isSafeInteger(distinctLearnerCount) || !Number.isSafeInteger(parentDistinctLearnerCount)) return false
-  if (parentDistinctLearnerCount < ORG_COHORT_MIN_DISTINCT_LEARNERS) return false
-  if (distinctLearnerCount < ORG_COHORT_MIN_DISTINCT_LEARNERS || distinctLearnerCount > parentDistinctLearnerCount) return false
+  if (parentDistinctLearnerCount < ORG_COHORT_MIN_DISTINCT_LEARNERS || distinctLearnerCount < ORG_COHORT_MIN_DISTINCT_LEARNERS || distinctLearnerCount > parentDistinctLearnerCount) return false
   const complementCount = parentDistinctLearnerCount - distinctLearnerCount
   return complementCount === 0 || complementCount >= ORG_COHORT_MIN_DISTINCT_LEARNERS
 }
 
-interface PartitionableItem { readonly id: string, readonly distinctLearnerCount: number, readonly parentDistinctLearnerCount: number }
+interface PartitionableItem { readonly id: string, readonly partitionId: string, readonly partitionRelation: OrgCohortPartitionRelation, readonly distinctLearnerCount: number, readonly declaredParentDistinctLearnerCount: number | undefined }
+const isUnsafeResidual = (total: number, sum: number): boolean => sum > 0 && (total - sum < 0 || (total - sum > 0 && total - sum < ORG_COHORT_MIN_DISTINCT_LEARNERS))
+const sortSuppressionCandidates = (items: readonly PartitionableItem[]): PartitionableItem[] => [...items].sort((a, b) => a.distinctLearnerCount - b.distinctLearnerCount || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+const sumCounts = (items: readonly PartitionableItem[]): number => items.reduce((acc, item) => acc + item.distinctLearnerCount, 0)
 
 function resolvePartitionSuppressionSet(items: readonly PartitionableItem[], publishedTotal: number, cohortTotal: number): ReadonlySet<string> {
   const suppressed = new Set<string>()
-  const groupsByParent = new Map<number, PartitionableItem[]>()
-
+  const byPartition = new Map<string, PartitionableItem[]>()
   for (const item of items) {
-    const parentSafe = item.parentDistinctLearnerCount <= publishedTotal
-      && isCohortGroupDisclosureSafe(item.parentDistinctLearnerCount, publishedTotal)
-      && isCohortGroupDisclosureSafe(item.parentDistinctLearnerCount, cohortTotal)
-    const itemSafe = parentSafe
-      && isCohortGroupDisclosureSafe(item.distinctLearnerCount, item.parentDistinctLearnerCount)
-      && isCohortGroupDisclosureSafe(item.distinctLearnerCount, publishedTotal)
-      && isCohortGroupDisclosureSafe(item.distinctLearnerCount, cohortTotal)
-    if (!itemSafe) suppressed.add(item.id)
-    const bucket = groupsByParent.get(item.parentDistinctLearnerCount) ?? []
+    const bucket = byPartition.get(item.partitionId) ?? []
     bucket.push(item)
-    groupsByParent.set(item.parentDistinctLearnerCount, bucket)
+    byPartition.set(item.partitionId, bucket)
+    const effectiveParent = item.declaredParentDistinctLearnerCount ?? publishedTotal
+    const relationConsistent = item.partitionRelation !== 'disjoint_of_published_population' || item.declaredParentDistinctLearnerCount === undefined || item.declaredParentDistinctLearnerCount === publishedTotal
+    const itemSafe = relationConsistent && effectiveParent <= publishedTotal
+      && isCohortGroupDisclosureSafe(effectiveParent, publishedTotal) && isCohortGroupDisclosureSafe(effectiveParent, cohortTotal)
+      && isCohortGroupDisclosureSafe(item.distinctLearnerCount, effectiveParent) && isCohortGroupDisclosureSafe(item.distinctLearnerCount, publishedTotal) && isCohortGroupDisclosureSafe(item.distinctLearnerCount, cohortTotal)
+    if (!itemSafe) suppressed.add(item.id)
   }
 
-  for (const [parentTotal, groupItems] of groupsByParent.entries()) {
-    const published = groupItems.filter(item => !suppressed.has(item.id)).sort((a, b) => a.distinctLearnerCount - b.distinctLearnerCount || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    let sum = published.reduce((acc, item) => acc + item.distinctLearnerCount, 0)
-    if (sum > parentTotal) continue
-    for (const victim of published) {
-      const residual = parentTotal - sum
-      if (sum === 0 || residual === 0 || residual >= ORG_COHORT_MIN_DISTINCT_LEARNERS) break
-      suppressed.add(victim.id)
-      sum -= victim.distinctLearnerCount
+  for (const groupItems of byPartition.values()) {
+    const suppressAll = () => { for (const item of groupItems) suppressed.add(item.id) }
+    const relations = new Set(groupItems.map(item => item.partitionRelation))
+    if (relations.size !== 1) { suppressAll(); continue }
+    const relation = groupItems[0]!.partitionRelation
+    if (relation === 'independent_overlap') continue
+    if (sumCounts(groupItems) > publishedTotal || sumCounts(groupItems) > cohortTotal) { suppressAll(); continue }
+
+    const declaredParents = new Map<number, PartitionableItem[]>()
+    let inconsistent = false
+    for (const item of groupItems) {
+      if (relation === 'disjoint_of_published_population' && item.declaredParentDistinctLearnerCount !== undefined && item.declaredParentDistinctLearnerCount !== publishedTotal) { inconsistent = true; break }
+      if (item.declaredParentDistinctLearnerCount !== undefined) {
+        const sub = declaredParents.get(item.declaredParentDistinctLearnerCount) ?? []
+        sub.push(item)
+        declaredParents.set(item.declaredParentDistinctLearnerCount, sub)
+      }
+    }
+    if (inconsistent || [...declaredParents.entries()].some(([parentTotal, sub]) => sumCounts(sub) > parentTotal)) { suppressAll(); continue }
+
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [parentTotal, subItems] of declaredParents.entries()) {
+        const active = sortSuppressionCandidates(subItems.filter(item => !suppressed.has(item.id)))
+        let sum = sumCounts(active)
+        if (sum > parentTotal) { suppressAll(); changed = false; break }
+        for (const victim of active) { if (!isUnsafeResidual(parentTotal, sum)) break; suppressed.add(victim.id); sum -= victim.distinctLearnerCount; changed = true }
+      }
+      const activeAll = sortSuppressionCandidates(groupItems.filter(item => !suppressed.has(item.id)))
+      let totalSum = sumCounts(activeAll)
+      if (totalSum > publishedTotal || totalSum > cohortTotal) { suppressAll(); break }
+      for (const victim of activeAll) { if (!isUnsafeResidual(publishedTotal, totalSum) && !isUnsafeResidual(cohortTotal, totalSum)) break; suppressed.add(victim.id); totalSum -= victim.distinctLearnerCount; changed = true }
     }
   }
   return suppressed
 }
 
-function emptyDashboard(status: 'disclosure_hold' | 'insufficient_data_suppressed', reasonCode: string, orgId: string | null = null, cohortId: string | null = null): OrgCohortDashboardOutput {
-  return Object.freeze({
-    status, orgId, cohortId, reasonCode, minDistinctLearners: ORG_COHORT_MIN_DISTINCT_LEARNERS,
-    publishedPopulation: null, filterSlices: Object.freeze([]), trackCells: Object.freeze([]),
-  }) as OrgCohortDashboardOutput
-}
+const emptyDashboard = (status: 'disclosure_hold' | 'insufficient_data_suppressed', reasonCode: string, orgId: string | null = null, cohortId: string | null = null): OrgCohortDashboardOutput => Object.freeze({
+  status, orgId, cohortId, reasonCode, minDistinctLearners: ORG_COHORT_MIN_DISTINCT_LEARNERS, publishedPopulation: null, filterSlices: Object.freeze([]), trackCells: Object.freeze([]),
+}) as OrgCohortDashboardOutput
+
+const hasApprovedAggregateLabel = (registry: Record<string, string>, key: string, expectedLabel: string): boolean => Object.prototype.hasOwnProperty.call(registry, key) && registry[key] === expectedLabel && isSafeAnonymizedCohortLabel(registry[key]!)
 
 export function projectAnonymizedCohortDashboard(rawInput: unknown): OrgCohortDashboardOutput {
   if (containsLearn20ForbiddenKeys(rawInput)) return emptyDashboard('disclosure_hold', 'learn20_forbidden_field')
@@ -537,40 +527,28 @@ export function projectAnonymizedCohortDashboard(rawInput: unknown): OrgCohortDa
 
   const input = parsed.data
   if (input.formalMultiViewerDisclosureApproved !== true) return emptyDashboard('disclosure_hold', 'formal_multi_viewer_disclosure_not_approved', input.orgId, input.cohortId)
+  if (input.filterSlices.some(s => !hasApprovedAggregateLabel(input.approvedFilterSliceLabels, s.sliceId, s.label)) || input.trackCells.some(c => !hasApprovedAggregateLabel(input.approvedTrackTitles, c.trackId, c.trackTitle))) return emptyDashboard('disclosure_hold', 'unapproved_export_label', input.orgId, input.cohortId)
   if (input.publishedPopulation.distinctLearnerCount > input.cohortTotalDistinctLearners) return emptyDashboard('insufficient_data_suppressed', 'inconsistent_cohort_cardinality', input.orgId, input.cohortId)
   if (!isCohortGroupDisclosureSafe(input.publishedPopulation.distinctLearnerCount, input.cohortTotalDistinctLearners)) return emptyDashboard('insufficient_data_suppressed', 'below_k_anonymity_or_complement_floor', input.orgId, input.cohortId)
 
   const publishedTotal = input.publishedPopulation.distinctLearnerCount
-  const suppressedSlices = resolvePartitionSuppressionSet(
-    input.filterSlices.map(s => ({ id: s.sliceId, distinctLearnerCount: s.distinctLearnerCount, parentDistinctLearnerCount: s.parentDistinctLearnerCount ?? publishedTotal })),
-    publishedTotal, input.cohortTotalDistinctLearners,
-  )
-  const suppressedTracks = resolvePartitionSuppressionSet(
-    input.trackCells.map(c => ({ id: c.trackId, distinctLearnerCount: c.distinctLearnerCount, parentDistinctLearnerCount: c.parentDistinctLearnerCount ?? publishedTotal })),
-    publishedTotal, input.cohortTotalDistinctLearners,
-  )
+  const suppressedSlices = resolvePartitionSuppressionSet(input.filterSlices.map(s => ({ id: s.sliceId, partitionId: s.partitionId, partitionRelation: s.partitionRelation, distinctLearnerCount: s.distinctLearnerCount, declaredParentDistinctLearnerCount: s.parentDistinctLearnerCount })), publishedTotal, input.cohortTotalDistinctLearners)
+  const suppressedTracks = resolvePartitionSuppressionSet(input.trackCells.map(c => ({ id: c.trackId, partitionId: c.partitionId, partitionRelation: c.partitionRelation, distinctLearnerCount: c.distinctLearnerCount, declaredParentDistinctLearnerCount: c.parentDistinctLearnerCount })), publishedTotal, input.cohortTotalDistinctLearners)
 
-  const filterSlices: OrgCohortFilterSliceOutput[] = input.filterSlices.map(s => (
+  const filterSlices: OrgCohortFilterSliceOutput[] = input.filterSlices.map((s, idx) => (
     suppressedSlices.has(s.sliceId)
-      ? Object.freeze({ sliceId: s.sliceId, status: 'insufficient_data_suppressed' as const })
-      : Object.freeze({
-        sliceId: s.sliceId, label: s.label, status: 'published' as const, distinctLearnerCount: s.distinctLearnerCount,
-        masteryRatePercent: s.masteryRatePercent, retention30dRatePercent: s.retention30dRatePercent, activeWeeklyRatePercent: s.activeWeeklyRatePercent,
-      })
+      ? Object.freeze({ sliceId: `slice-suppressed-${idx + 1}`, status: 'insufficient_data_suppressed' as const })
+      : Object.freeze({ sliceId: s.sliceId, label: input.approvedFilterSliceLabels[s.sliceId]!, status: 'published' as const, distinctLearnerCount: s.distinctLearnerCount, masteryRatePercent: s.masteryRatePercent, retention30dRatePercent: s.retention30dRatePercent, activeWeeklyRatePercent: s.activeWeeklyRatePercent })
   ))
-  const trackCells: OrgCohortTrackCellOutput[] = input.trackCells.map(c => (
+  const trackCells: OrgCohortTrackCellOutput[] = input.trackCells.map((c, idx) => (
     suppressedTracks.has(c.trackId)
-      ? Object.freeze({ trackId: c.trackId, status: 'insufficient_data_suppressed' as const })
-      : Object.freeze({
-        trackId: c.trackId, trackTitle: c.trackTitle, status: 'published' as const, distinctLearnerCount: c.distinctLearnerCount,
-        masteryRatePercent: c.masteryRatePercent, retention30dRatePercent: c.retention30dRatePercent, completionRatePercent: c.completionRatePercent,
-      })
+      ? Object.freeze({ trackId: `track-suppressed-${idx + 1}`, status: 'insufficient_data_suppressed' as const })
+      : Object.freeze({ trackId: c.trackId, trackTitle: input.approvedTrackTitles[c.trackId]!, status: 'published' as const, distinctLearnerCount: c.distinctLearnerCount, masteryRatePercent: c.masteryRatePercent, retention30dRatePercent: c.retention30dRatePercent, completionRatePercent: c.completionRatePercent })
   ))
 
   return Object.freeze(orgCohortDashboardOutputSchema.parse({
-    status: 'published', orgId: input.orgId, cohortId: input.cohortId,
-    reasonCode: 'published_k_anonymity_verified', minDistinctLearners: ORG_COHORT_MIN_DISTINCT_LEARNERS,
-    publishedPopulation: { ...input.publishedPopulation }, filterSlices, trackCells,
+    status: 'published', orgId: input.orgId, cohortId: input.cohortId, reasonCode: 'published_k_anonymity_verified',
+    minDistinctLearners: ORG_COHORT_MIN_DISTINCT_LEARNERS, publishedPopulation: { ...input.publishedPopulation }, filterSlices, trackCells,
   }))
 }
 
@@ -709,17 +687,12 @@ export const orgSsoIdentityBindingSchema = z.object({
 export type OrgSsoIdentityBinding = z.infer<typeof orgSsoIdentityBindingSchema>
 
 export const ssoIdentityLinkInputSchema = z.object({
-  orgId: orgIdSchema, idpId: stableEntityIdSchema, idpIssuer: idpIssuerSchema,
-  externalSubject: externalSubjectSchema, protocol: orgSsoProtocolSchema,
+  orgId: orgIdSchema, idpId: stableEntityIdSchema, idpIssuer: idpIssuerSchema, externalSubject: externalSubjectSchema, protocol: orgSsoProtocolSchema,
   verifiedEmail: z.string().max(254).regex(SIMPLE_EMAIL_RE, 'Invalid verified email').refine(isSafeOrgText, 'Unsafe email'),
-  verifiedEmailDomain: tenantDomainSchema,
-  allowedTenantDomains: z.array(tenantDomainSchema).min(1).max(32),
-  authenticatedPersonalTokenIdentifier: tokenIdentifierSchema.nullable(),
-  explicitLinkAuthorized: z.boolean(),
-  explicitReauthorizeRevokedSubject: z.boolean().optional(),
-  existingBindingsForTuple: z.array(orgSsoIdentityBindingSchema).max(16),
-  existingPersonalAccountMatchedByEmailOnly: z.boolean(),
-  nowMs: timestampMsSchema,
+  verifiedEmailDomain: tenantDomainSchema, allowedTenantDomains: z.array(tenantDomainSchema).min(1).max(32),
+  authenticatedPersonalTokenIdentifier: tokenIdentifierSchema.nullable(), explicitLinkAuthorized: z.boolean(),
+  explicitReauthorizeRevokedSubject: z.boolean().optional(), existingBindingsForTuple: z.array(orgSsoIdentityBindingSchema).max(16),
+  existingPersonalAccountMatchedByEmailOnly: z.boolean(), nowMs: timestampMsSchema,
 }).strict()
 export type SsoIdentityLinkInput = z.infer<typeof ssoIdentityLinkInputSchema>
 
@@ -792,11 +765,17 @@ export function evaluateSsoIdentityLink(rawInput: unknown): SsoIdentityLinkDecis
   return allow('provision_new_account_and_bind', 'new_verified_sso_binding', null, null)
 }
 
+export const scimVerifiedIdentityTupleSchema = z.object({
+  idpId: stableEntityIdSchema, idpIssuer: idpIssuerSchema, protocol: orgSsoProtocolSchema, externalSubject: externalSubjectSchema,
+}).strict()
+export type ScimVerifiedIdentityTuple = z.infer<typeof scimVerifiedIdentityTupleSchema>
+
 export const scimProvisionInputSchema = z.object({
   idempotencyKey: stableEntityIdSchema, transitionType: z.enum(['provision', 'update_role', 'suspend']),
-  orgId: orgIdSchema, idpId: stableEntityIdSchema, externalSubject: externalSubjectSchema,
+  orgId: orgIdSchema, verifiedBinding: scimVerifiedIdentityTupleSchema,
   canonicalTokenIdentifier: tokenIdentifierSchema, targetRole: orgRoleSchema,
   existingMembership: orgMembershipSchema.nullable(), allocatedSeat: orgSeatAllocationSchema.nullable(),
+  existingSsoBindings: z.array(orgSsoIdentityBindingSchema).max(64),
   activeOrgSeatCount: nonNegSafeIntSchema, orgSeatLimit: z.number().int().min(1).max(ORG_MAX_SEAT_LIMIT), nowMs: timestampMsSchema,
 }).strict()
 export type ScimProvisionInput = z.infer<typeof scimProvisionInputSchema>
@@ -804,12 +783,14 @@ export type ScimProvisionInput = z.infer<typeof scimProvisionInputSchema>
 export type ScimProvisionDecision =
   | {
     readonly ok: true, readonly idempotencyKey: string, readonly orgId: string, readonly idempotentNoOp: boolean
-    readonly nextMembershipStatus: 'active' | 'suspended', readonly nextRole: OrgRole, readonly seatId: string | null
+    readonly nextMembershipStatus: 'active' | 'suspended', readonly nextRole: OrgRole
+    readonly seatId: string | null, readonly seatReassignedFrom: string | null
   }
   | {
     readonly ok: false
     readonly reasonCode:
       | 'invalid_scim_provision_request' | 'cross_org_membership_mismatch' | 'principal_mismatch'
+      | 'binding_tuple_mismatch' | 'binding_issuer_mismatch' | 'binding_protocol_mismatch' | 'ambiguous_duplicate_external_subject'
       | 'seat_limit_exceeded' | 'seat_cross_org_mismatch' | 'seat_principal_mismatch'
       | 'seat_revoked' | 'seat_expired' | 'membership_missing_for_update' | 'membership_terminal_state'
   }
@@ -819,11 +800,23 @@ export function evaluateScimProvision(rawInput: unknown): ScimProvisionDecision 
   if (!parsed.success) return Object.freeze({ ok: false as const, reasonCode: 'invalid_scim_provision_request' as const })
 
   const {
-    idempotencyKey, transitionType, orgId, canonicalTokenIdentifier, targetRole,
-    existingMembership, allocatedSeat, activeOrgSeatCount, orgSeatLimit, nowMs,
+    idempotencyKey, transitionType, orgId, verifiedBinding, canonicalTokenIdentifier, targetRole,
+    existingMembership, allocatedSeat, existingSsoBindings, activeOrgSeatCount, orgSeatLimit, nowMs,
   } = parsed.data
   const fail = (reasonCode: Extract<ScimProvisionDecision, { ok: false }>['reasonCode']): ScimProvisionDecision => Object.freeze({ ok: false as const, reasonCode })
-  const succeed = (idempotentNoOp: boolean, nextMembershipStatus: 'active' | 'suspended', nextRole: OrgRole, seatId: string | null): ScimProvisionDecision => Object.freeze({ ok: true as const, idempotencyKey, orgId, idempotentNoOp, nextMembershipStatus, nextRole, seatId })
+  const succeed = (idempotentNoOp: boolean, nextMembershipStatus: 'active' | 'suspended', nextRole: OrgRole, seatId: string | null, seatReassignedFrom: string | null): ScimProvisionDecision => Object.freeze({ ok: true as const, idempotencyKey, orgId, idempotentNoOp, nextMembershipStatus, nextRole, seatId, seatReassignedFrom })
+
+  let matchingActiveBindings = 0
+  for (const b of existingSsoBindings) {
+    if (b.orgId !== orgId) return fail('binding_tuple_mismatch')
+    if (b.status !== 'active' || b.externalSubject !== verifiedBinding.externalSubject) continue
+    if (b.idpId !== verifiedBinding.idpId) return fail('binding_tuple_mismatch')
+    if (b.idpIssuer !== verifiedBinding.idpIssuer) return fail('binding_issuer_mismatch')
+    if (b.protocol !== verifiedBinding.protocol) return fail('binding_protocol_mismatch')
+    if (b.canonicalTokenIdentifier !== canonicalTokenIdentifier) return fail('principal_mismatch')
+    matchingActiveBindings += 1
+  }
+  if (matchingActiveBindings > 1) return fail('ambiguous_duplicate_external_subject')
 
   if (existingMembership !== null) {
     if (existingMembership.orgId !== orgId) return fail('cross_org_membership_mismatch')
@@ -839,23 +832,27 @@ export function evaluateScimProvision(rawInput: unknown): ScimProvisionDecision 
   if (transitionType === 'suspend') {
     if (existingMembership === null) return fail('membership_missing_for_update')
     if (existingMembership.status === 'offboarded' || existingMembership.status === 'revoked') return fail('membership_terminal_state')
-    return succeed(existingMembership.status === 'suspended', 'suspended', existingMembership.role, existingMembership.seatId)
+    return succeed(existingMembership.status === 'suspended', 'suspended', existingMembership.role, existingMembership.seatId, null)
   }
   if (transitionType === 'update_role') {
     if (existingMembership === null || existingMembership.status !== 'active') return fail('membership_missing_for_update')
-    return succeed(existingMembership.role === targetRole, 'active', targetRole, existingMembership.seatId)
-  }
-  if (existingMembership !== null && existingMembership.status === 'active' && existingMembership.role === targetRole && existingMembership.seatId !== null) {
-    return succeed(true, 'active', targetRole, existingMembership.seatId)
+    const resolvedSeatId = allocatedSeat?.seatId ?? existingMembership.seatId
+    const reassignedFrom = existingMembership.seatId !== null && resolvedSeatId !== null && resolvedSeatId !== existingMembership.seatId ? existingMembership.seatId : null
+    return succeed(existingMembership.role === targetRole && reassignedFrom === null, 'active', targetRole, resolvedSeatId, reassignedFrom)
   }
   const activeExistingSeatId = existingMembership !== null && existingMembership.status === 'active' ? existingMembership.seatId : null
+  const resolvedSeatId = allocatedSeat?.seatId ?? activeExistingSeatId
+  const reassignedFrom = activeExistingSeatId !== null && resolvedSeatId !== null && resolvedSeatId !== activeExistingSeatId ? activeExistingSeatId : null
+  if (existingMembership !== null && existingMembership.status === 'active' && existingMembership.role === targetRole && activeExistingSeatId !== null && resolvedSeatId === activeExistingSeatId) {
+    return succeed(true, 'active', targetRole, activeExistingSeatId, null)
+  }
   if (activeExistingSeatId === null && activeOrgSeatCount >= orgSeatLimit) return fail('seat_limit_exceeded')
-  return succeed(false, 'active', targetRole, allocatedSeat?.seatId ?? activeExistingSeatId)
+  return succeed(false, 'active', targetRole, resolvedSeatId, reassignedFrom)
 }
 
 export const scimDeprovisionInputSchema = z.object({
-  idempotencyKey: stableEntityIdSchema, orgId: orgIdSchema, idpId: stableEntityIdSchema,
-  externalSubject: externalSubjectSchema, canonicalTokenIdentifier: tokenIdentifierSchema,
+  idempotencyKey: stableEntityIdSchema, orgId: orgIdSchema, verifiedBinding: scimVerifiedIdentityTupleSchema,
+  canonicalTokenIdentifier: tokenIdentifierSchema,
   memberships: z.array(orgMembershipSchema).max(64), seats: z.array(orgSeatAllocationSchema).max(64),
   ssoBindings: z.array(orgSsoIdentityBindingSchema).max(64),
   personalHistoryRecordCount: nonNegSafeIntSchema, nowMs: timestampMsSchema,
@@ -877,7 +874,7 @@ export function evaluateScimDeprovision(rawInput: unknown): ScimDeprovisionDecis
   if (!parsed.success) return Object.freeze({ ok: false as const, reasonCode: 'invalid_scim_deprovision_request' as const })
 
   const {
-    idempotencyKey, orgId, idpId, externalSubject, canonicalTokenIdentifier,
+    idempotencyKey, orgId, verifiedBinding, canonicalTokenIdentifier,
     memberships, seats, ssoBindings, personalHistoryRecordCount, nowMs,
   } = parsed.data
 
@@ -887,10 +884,7 @@ export function evaluateScimDeprovision(rawInput: unknown): ScimDeprovisionDecis
   let changed = false
 
   const updatedMemberships: OrgMembership[] = memberships.map((m) => {
-    if (m.orgId !== orgId || m.tokenIdentifier !== canonicalTokenIdentifier) {
-      if (m.orgId !== orgId && m.tokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgMembershipIds.push(m.membershipId)
-      return Object.freeze({ ...m })
-    }
+    if (m.orgId !== orgId || m.tokenIdentifier !== canonicalTokenIdentifier) { if (m.orgId !== orgId && m.tokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgMembershipIds.push(m.membershipId); return Object.freeze({ ...m }) }
     if (m.status === 'offboarded' || m.status === 'revoked') return Object.freeze({ ...m })
     if (m.seatId !== null) targetSeatIds.add(m.seatId)
     changed = true
@@ -903,10 +897,7 @@ export function evaluateScimDeprovision(rawInput: unknown): ScimDeprovisionDecis
   const updatedSeats: OrgSeatAllocation[] = seats.map((s) => {
     const ownedByOtherPrincipal = s.assignedTokenIdentifier !== null && s.assignedTokenIdentifier !== canonicalTokenIdentifier
     const isTarget = s.orgId === orgId && !ownedByOtherPrincipal && (s.assignedTokenIdentifier === canonicalTokenIdentifier || targetSeatIds.has(s.seatId))
-    if (!isTarget) {
-      if (s.orgId !== orgId && s.assignedTokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgSeatIds.push(s.seatId)
-      return Object.freeze({ ...s })
-    }
+    if (!isTarget) { if (s.orgId !== orgId && s.assignedTokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgSeatIds.push(s.seatId); return Object.freeze({ ...s }) }
     if (s.status === 'revoked') return Object.freeze({ ...s })
     changed = true
     revokedSeatIds.push(s.seatId)
@@ -916,11 +907,9 @@ export function evaluateScimDeprovision(rawInput: unknown): ScimDeprovisionDecis
   const revokedBindingIds: string[] = []
   const preservedOtherOrgBindingIds: string[] = []
   const updatedSsoBindings: OrgSsoIdentityBinding[] = ssoBindings.map((b) => {
-    const isTarget = b.orgId === orgId && b.idpId === idpId && b.externalSubject === externalSubject && b.canonicalTokenIdentifier === canonicalTokenIdentifier
-    if (!isTarget) {
-      if (b.orgId !== orgId && b.canonicalTokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgBindingIds.push(b.bindingId)
-      return Object.freeze({ ...b })
-    }
+    const isTarget = b.orgId === orgId && b.idpId === verifiedBinding.idpId && b.idpIssuer === verifiedBinding.idpIssuer
+      && b.protocol === verifiedBinding.protocol && b.externalSubject === verifiedBinding.externalSubject && b.canonicalTokenIdentifier === canonicalTokenIdentifier
+    if (!isTarget) { if (b.orgId !== orgId && b.canonicalTokenIdentifier === canonicalTokenIdentifier) preservedOtherOrgBindingIds.push(b.bindingId); return Object.freeze({ ...b }) }
     if (b.status === 'revoked') return Object.freeze({ ...b })
     changed = true
     revokedBindingIds.push(b.bindingId)
