@@ -826,4 +826,52 @@ describe('M5-02B-UI Stage 0 fail-closed regressions (authority, cascade/validato
     wrapper.vm.controller.toggleJsonPreview()
     expect(wrapper.vm.controller.showJsonPreview.value).toBe(false)
   })
+
+  it('preserves direct falsy literal inputs (nowMs: NaN / 0, publishedRevisions: false, withdrawnCanonicalUrls: "", draft: false)', () => {
+    // 1. Direct literal nowMs: Number.NaN must fail closed even on a free public track
+    const nanCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [buildPublished()], withdrawalAuthority: EMPTY_AUTH,
+      nowMs: Number.NaN,
+    })
+    expect(nanCtrl.activeEnrollment.value?.eligible).toBe(false)
+    expect(nanCtrl.activeEnrollment.value?.reason).toBe('billing_unavailable')
+    expect(nanCtrl.publishDisabled.value).toBe(true)
+
+    // 2. Direct literal nowMs: 0 is a valid non-negative safe integer timestamp
+    const zeroCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      draft: buildDraft(), withdrawalAuthority: EMPTY_AUTH,
+      initialMode: 'publish_review', nowMs: 0,
+    })
+    expect(zeroCtrl.lifecycle.value).toBe('ready')
+    expect(zeroCtrl.publishDisabled.value).toBe(false)
+
+    // 3. Direct falsy malformed publishedRevisions / withdrawnCanonicalUrls / draft must fail closed
+    const badRevCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: false as unknown as PublishedCreatorTrackRevision[],
+      withdrawalAuthority: EMPTY_AUTH, nowMs: NOW_MS,
+    })
+    expect(badRevCtrl.lifecycle.value).toBe('unavailable')
+    expect(badRevCtrl.unavailableReason.value).toBe('invalid_envelope')
+
+    const badUrlCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      publishedRevisions: [buildPublished()],
+      withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
+      withdrawnCanonicalUrls: '' as unknown as string[],
+      nowMs: NOW_MS,
+    })
+    expect(badUrlCtrl.lifecycle.value).toBe('unavailable')
+    expect(badUrlCtrl.unavailableReason.value).toBe('withdrawal_authority_unavailable')
+
+    const badDraftCtrl = useLearnM5CreatorTracks({
+      enabled: true, checkingAccess: false, capabilities: ENABLED_CAPS,
+      draft: false as unknown as CreatorTrackDraft,
+      withdrawalAuthority: EMPTY_AUTH, nowMs: NOW_MS,
+    })
+    expect(badDraftCtrl.lifecycle.value).toBe('unavailable')
+    expect(badDraftCtrl.unavailableReason.value).toBe('invalid_envelope')
+  })
 })

@@ -164,11 +164,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   let localEnrolledIds = new Set<string>(); let localDraftOverride: CreatorTrackDraft | null = null
   let replacementDraftActive = false; let lastExternalDraftFp = ''; let draftCounter = 0
 
-  const readRawNowMs = (): unknown => (options.nowMs ? toValue(options.nowMs) : undefined)
+  const readRawNowMs = (): unknown => toValue(options.nowMs)
   const resolveAuthoritativeNowMs = (): number | null => { const r = readRawNowMs(); return typeof r === 'number' && Number.isSafeInteger(r) && r >= 0 ? r : null }
   const resolveDraftNowMs = (): number | null => { const a = resolveAuthoritativeNowMs(); return a !== null ? a : readRawNowMs() === undefined ? Date.now() : null }
   const resolveIdentity = (): CreatorTrackIdentity => options.creatorIdentity ? (toValue(options.creatorIdentity) ?? DEFAULT_IDENTITY) : DEFAULT_IDENTITY
-  const currentAuthority = (): CanonicalWithdrawalAuthority => resolveAuthority(options.withdrawalAuthority ? toValue(options.withdrawalAuthority) : undefined, options.withdrawnCanonicalUrls ? toValue(options.withdrawnCanonicalUrls) : undefined)
+  const currentAuthority = (): CanonicalWithdrawalAuthority => resolveAuthority(toValue(options.withdrawalAuthority), toValue(options.withdrawnCanonicalUrls))
   function clearContentRefs(wipeCatalog: boolean): void {
     if (wipeCatalog) { projectedCatalog.value = []; enrolledTrackIds.value = []; selectedTrackId.value = null; validatedRevisionsById = new Map(); localPublishedRevisions = []; localEnrolledIds = new Set(); replacementDraftActive = false }
     activeTrack.value = null; activeEnrollment.value = null; workingDraft.value = null; draftRights.value = null
@@ -205,11 +205,11 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
     if (authority.status !== 'complete') { failClosedUnavailable('withdrawal_authority_unavailable', CREATOR_TRACK_WITHDRAWAL_AUTHORITY_UNAVAILABLE_NOTICE, checkingAccess, caps); return }
     const withdrawnIndex = buildWithdrawnCanonicalUrlIndex(collectRawUrlList(authority.withdrawnCanonicalUrls))
 
-    const rawExternalDraft = options.draft ? toValue(options.draft) : undefined
+    const rawExternalDraft = toValue(options.draft)
     const extDraftFp = rawExternalDraft == null ? '__none__' : computeCreatorTrackFingerprint(rawExternalDraft)
     if (extDraftFp !== lastExternalDraftFp) { lastExternalDraftFp = extDraftFp; localDraftOverride = null; replacementDraftActive = false }
     const failInvalid = (msg = 'Published track payload could not be validated against budds.track.v1 and has been withheld.') => failClosedUnavailable('invalid_envelope', msg, checkingAccess, caps)
-    const rawRevisions = options.publishedRevisions ? toValue(options.publishedRevisions) : undefined
+    const rawRevisions = toValue(options.publishedRevisions)
     if (rawRevisions != null && !Array.isArray(rawRevisions)) { failInvalid(); return }
     const mergedRawRevisions: unknown[] = [...(rawRevisions ?? [])]
     for (const loc of localPublishedRevisions) {
@@ -303,8 +303,8 @@ export function useLearnM5CreatorTracks(options: UseLearnM5CreatorTracksOptions)
   watch([
     () => Boolean(toValue(options.enabled)), () => Boolean(toValue(options.checkingAccess)), () => activeMode.value,
     () => computeCreatorTrackFingerprint(resolveCapabilities(options.capabilities ? toValue(options.capabilities) : undefined)),
-    () => fpOrTag(options.publishedRevisions ? () => toValue(options.publishedRevisions) : undefined),
-    () => fpOrTag(options.draft ? () => toValue(options.draft) : undefined),
+    () => fpOrTag(() => toValue(options.publishedRevisions)),
+    () => fpOrTag(() => toValue(options.draft)),
     () => (toValue(options.enabled) ? computeCreatorTrackFingerprint(currentAuthority()) : '__disabled__'),
     () => fpOrTag(options.enrolledTrackIds ? () => toValue(options.enrolledTrackIds) : undefined),
     () => fpOrTag(options.purchaseEntitlements ? () => toValue(options.purchaseEntitlements) : undefined),
