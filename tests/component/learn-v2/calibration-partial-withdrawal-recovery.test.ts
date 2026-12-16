@@ -111,13 +111,17 @@ async function mountCalibrationPage(route = '/app/learn/void_cs/calibration') {
 }
 
 function makeCalibrationState(attempts: Array<{ _id: string, objectiveId: string, attemptedAt: number }> = [], overrides?: {
+  voidId?: string
+  status?: string
   voidRevision?: number
+  blueprintId?: string
   blueprintRecordRevision?: number
+  completed?: boolean
   objectives?: Array<{ _id: string, order: number, title: string, capability: string, coverage?: string, calibratable: boolean }>
 }) {
   return {
-    learningVoid: { _id: 'void_cs', status: 'calibration', revision: overrides?.voidRevision ?? 2 },
-    currentBlueprint: { _id: 'bp_cs', status: 'accepted', revision: 1, recordRevision: overrides?.blueprintRecordRevision ?? 4 },
+    learningVoid: { _id: overrides?.voidId ?? 'void_cs', status: overrides?.status ?? 'calibration', revision: overrides?.voidRevision ?? 2 },
+    currentBlueprint: { _id: overrides?.blueprintId ?? 'bp_cs', status: 'accepted', revision: 1, recordRevision: overrides?.blueprintRecordRevision ?? 4 },
     objectives: overrides?.objectives ?? [
       { _id: 'obj_1', order: 0, title: 'Discrete Induction', capability: 'Withdrawn discrete math capability 1', coverage: 'strong', calibratable: false },
       { _id: 'obj_2', order: 1, title: 'Graph Invariants', capability: 'Withdrawn discrete math capability 2', coverage: 'strong', calibratable: false },
@@ -127,7 +131,7 @@ function makeCalibrationState(attempts: Array<{ _id: string, objectiveId: string
     ],
     calibration: {
       attempts: [...attempts],
-      completed: false,
+      completed: overrides?.completed ?? false,
     },
   }
 }
@@ -230,8 +234,30 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     expect((completeBtn.element as HTMLButtonElement).disabled).toBe(false)
     expect(document.activeElement).toBe(completeBtn.element)
 
+    mutationResolver = async (name) => {
+      if (name === 'learnV2MapCalibration:completeCalibration') {
+        pushQueryUpdate('learnV2Journey:getCalibrationState', {
+          kind: 'value',
+          value: makeCalibrationState(attempts, { status: 'plan_review', voidRevision: 3, completed: true }),
+        })
+        return { _id: 'void_cs', status: 'plan_review', revision: 3 }
+      }
+      if (name === 'learnV2Plans:createPlanPreview') {
+        return { _id: 'plan_rev_1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] }
+      }
+      if (name === 'learnV2Plans:acceptPlanPreview') {
+        pushQueryUpdate('learnV2Journey:getCalibrationState', {
+          kind: 'value',
+          value: makeCalibrationState(attempts, { status: 'scheduled', voidRevision: 4, completed: true }),
+        })
+        return { _id: 'plan_rev_1', status: 'accepted', revision: 1, recordRevision: 2, feasibility: 'feasible', reasonCodes: [] }
+      }
+      return { ok: true }
+    }
+
     await completeBtn.trigger('click')
     await flushPromises()
+    await nextTick()
     expect(mutationCalls).toHaveLength(1)
     expect(mutationCalls[0]).toMatchObject({
       name: 'learnV2MapCalibration:completeCalibration',
@@ -241,7 +267,42 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
         expectedVoidRevision: 2,
       },
     })
-    expect(pushedRoutes).toEqual(['/app/learn/void_cs?section=plan'])
+    // Must stay on safe content-redacted completion handoff rather than routing into unavailable workspace
+    expect(pushedRoutes).toEqual([])
+    expect(wrapper.find('[data-testid="learn-v2-calibration-completed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-submit"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-complete"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="learn-v2-calibration-back-link"]').attributes('href')).toBe('/app/learn')
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-editor"]').exists()).toBe(true)
+
+    // Learner can build and accept a plan preview cleanly from the settled completion view
+    await wrapper.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[1]).toMatchObject({
+      name: 'learnV2Plans:createPlanPreview',
+      args: {
+        learningVoidId: 'void_cs',
+        blueprintRevisionId: 'bp_cs',
+        expectedVoidRevision: 3,
+        expectedBlueprintRecordRevision: 4,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-preview-ready"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[2]).toMatchObject({
+      name: 'learnV2Plans:acceptPlanPreview',
+      args: {
+        studyPlanRevisionId: 'plan_rev_1',
+        expectedVoidRevision: 3,
+        expectedPlanRecordRevision: 1,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="learn-v2-calibration-back-to-hub"]').attributes('href')).toBe('/app/learn')
     wrapper.unmount()
   })
 
@@ -279,7 +340,23 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       })
       return { status: 'ok', contract: CONTRACT, attempt: { attemptId: 'att_3', result: 'provisionally_known', replayed: false } }
     }
-    mutationResolver = async () => ({ status: 'ok', contract: CONTRACT, learningVoid: { _id: 'void_cs', status: 'plan_review', revision: 6 } })
+    mutationResolver = async (name) => {
+      if (name === 'learnV2Teaching:completeCalibration') {
+        pushQueryUpdate('learnV2Teaching:getCalibrationState', {
+          kind: 'value',
+          value: {
+            status: 'available',
+            contract: CONTRACT,
+            calibrationState: makeCalibrationState(attempts, { status: 'plan_review', voidRevision: 6, blueprintRecordRevision: 6, completed: true }),
+          },
+        })
+        return { status: 'ok', contract: CONTRACT, learningVoid: { _id: 'void_cs', status: 'plan_review', revision: 6 } }
+      }
+      if (name === 'learnV2Teaching:createPlanPreview') {
+        return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] } }
+      }
+      return { status: 'ok', contract: CONTRACT }
+    }
 
     const wrapper = await mountCalibrationPage()
     await vi.waitFor(() => expect(wrapper.text()).toContain('Surviving priority queue capability 5'))
@@ -303,6 +380,7 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
 
     await wrapper.get('[data-testid="learn-v2-calibration-complete"]').trigger('click')
     await flushPromises()
+    await nextTick()
     expect(mutationCalls[0]).toMatchObject({
       name: 'learnV2Teaching:completeCalibration',
       args: {
@@ -312,7 +390,23 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
         expectedVoidRevision: 5,
       },
     })
-    expect(pushedRoutes).toEqual(['/app/learn/void_cs?section=plan'])
+    expect(pushedRoutes).toEqual([])
+    expect(wrapper.find('[data-testid="learn-v2-calibration-completed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="learn-v2-calibration-complete"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[1]).toMatchObject({
+      name: 'learnV2Teaching:createPlanPreview',
+      args: {
+        contract: CONTRACT,
+        learningVoidId: 'void_cs',
+        blueprintRevisionId: 'bp_cs',
+        expectedVoidRevision: 6,
+        expectedBlueprintRecordRevision: 6,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-preview-ready"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -401,5 +495,124 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     expect(wrapper.text()).toContain('This learning experience is not available for this account.')
     expect([...activeListeners].filter(listener => listener.name === 'learnV2Journey:getCalibrationState')).toHaveLength(0)
     wrapper.unmount()
+  })
+
+  it('synchronously clears populated draft and confidence when withdrawal swaps objective, access is revoked/regranted, or void route changes', async () => {
+    const initialObjectives = [
+      { _id: 'obj_1', order: 0, title: 'Discrete Induction', capability: 'Discrete math capability 1', coverage: 'strong', calibratable: true },
+      { _id: 'obj_3', order: 2, title: 'Asymptotic Bounds', capability: 'Surviving algorithm analysis capability 3', coverage: 'strong', calibratable: true },
+      { _id: 'obj_4', order: 3, title: 'Recursion Trees', capability: 'Surviving recursion design capability 4', coverage: 'strong', calibratable: true },
+      { _id: 'obj_5', order: 4, title: 'Heap Operations', capability: 'Surviving priority queue capability 5', coverage: 'strong', calibratable: true },
+    ]
+    let currentState = makeCalibrationState([], { objectives: initialObjectives })
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return { kind: 'value', value: currentState }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const wrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Discrete math capability 1'))
+
+    // Populate response and non-default confidence while drafting obj_1
+    const textarea = wrapper.get('[data-testid="learn-v2-calibration-response"]')
+    const confidenceSelect = wrapper.get('select')
+    await textarea.setValue('Base case holds for n = 0; inductive step assumes P(k) -> P(k+1).')
+    await confidenceSelect.setValue('5')
+    expect((textarea.element as HTMLTextAreaElement).value).toContain('Base case holds')
+    expect((confidenceSelect.element as HTMLSelectElement).value).toBe('5')
+
+    // Source withdrawal removes obj_1 and swaps target to obj_3 -> draft and confidence reset synchronously
+    currentState = makeCalibrationState([], {
+      objectives: initialObjectives.map(item => item._id === 'obj_1' ? { ...item, calibratable: false } : item),
+    })
+    pushQueryUpdate('learnV2Journey:getCalibrationState', { kind: 'value', value: currentState })
+    await nextTick()
+    expect(wrapper.text()).toContain('Surviving algorithm analysis capability 3')
+    expect((wrapper.get('[data-testid="learn-v2-calibration-response"]').element as HTMLTextAreaElement).value).toBe('')
+    expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('3')
+    expect((wrapper.get('[data-testid="learn-v2-calibration-submit"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(actionCalls).toHaveLength(0)
+
+    // Populate draft on obj_3, then revoke and regrant access -> draft does not survive access loss
+    await wrapper.get('[data-testid="learn-v2-calibration-response"]').setValue('Draft before access loss')
+    await wrapper.get('select').setValue('5')
+    allowed.value = false
+    await nextTick()
+    expect(wrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+    allowed.value = true
+    await flushPromises()
+    await nextTick()
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(true))
+    expect((wrapper.get('[data-testid="learn-v2-calibration-response"]').element as HTMLTextAreaElement).value).toBe('')
+    expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('3')
+
+    // Populate draft, then switch route learningVoidId -> draft resets synchronously
+    await wrapper.get('[data-testid="learn-v2-calibration-response"]').setValue('Draft on void_cs before switching route')
+    await wrapper.get('select').setValue('4')
+    currentState = makeCalibrationState([], { voidId: 'void_other', blueprintId: 'bp_other' })
+    routeState.params.learningVoidId = 'void_other'
+    await flushPromises()
+    await nextTick()
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(true))
+    expect((wrapper.get('[data-testid="learn-v2-calibration-response"]').element as HTMLTextAreaElement).value).toBe('')
+    expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('3')
+    wrapper.unmount()
+  })
+
+  it('suppresses calibration commands when reopening an already-completed void in both fallback and live-mission modes', async () => {
+    const completedAttempts = [
+      { _id: 'att_1', objectiveId: 'obj_3', attemptedAt: 1_800_000_000_000 },
+      { _id: 'att_2', objectiveId: 'obj_4', attemptedAt: 1_800_000_000_001 },
+      { _id: 'att_3', objectiveId: 'obj_5', attemptedAt: 1_800_000_000_002 },
+    ]
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return { kind: 'value', value: makeCalibrationState(completedAttempts, { status: 'plan_review', voidRevision: 3, completed: true }) }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const fallbackWrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(fallbackWrapper.find('[data-testid="learn-v2-calibration-completed"]').exists()).toBe(true))
+    expect(fallbackWrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+    expect(fallbackWrapper.find('[data-testid="learn-v2-calibration-submit"]').exists()).toBe(false)
+    expect(fallbackWrapper.find('[data-testid="learn-v2-calibration-complete"]').exists()).toBe(false)
+    expect(fallbackWrapper.find('[data-testid="learn-v2-calibration-plan-editor"]').exists()).toBe(true)
+    expect(fallbackWrapper.get('[data-testid="learn-v2-calibration-back-link"]').attributes('href')).toBe('/app/learn')
+    fallbackWrapper.unmount()
+
+    // Live mission reopened after completion routes cleanly to workspace plan without exposing calibration commands
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return {
+          kind: 'value',
+          value: {
+            learningVoid: { _id: 'void_cs', status: 'plan_review', revision: 3 },
+            currentBlueprint: { _id: 'bp_cs', status: 'accepted', revision: 1, recordRevision: 4 },
+            map: { milestones: [], objectives: [] },
+            sources: { items: [], counts: { accepted: 1 } },
+            calibration: { attempts: completedAttempts, completed: true },
+          },
+        }
+      }
+      return { kind: 'value', value: null }
+    }
+
+    const liveWrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(liveWrapper.find('[data-testid="learn-v2-calibration-completed"]').exists()).toBe(true))
+    expect(liveWrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+    expect(liveWrapper.find('[data-testid="learn-v2-calibration-submit"]').exists()).toBe(false)
+    expect(liveWrapper.find('[data-testid="learn-v2-calibration-complete"]').exists()).toBe(false)
+    expect(liveWrapper.get('[data-testid="learn-v2-calibration-open-plan"]').attributes('href')).toBe('/app/learn/void_cs?section=plan')
+    expect(liveWrapper.get('[data-testid="learn-v2-calibration-back-link"]').attributes('href')).toBe('/app/learn/void_cs')
+    liveWrapper.unmount()
   })
 })

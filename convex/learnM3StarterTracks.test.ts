@@ -1710,6 +1710,53 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     })
     expect(afterComplete!.calibration.completed).toBe(true)
     expect(scanStarterTrackStandard20(afterComplete).ok).toBe(true)
+
+    // 4. Plan handoff via createPlanPreview + acceptPlanPreview succeeds using only `getCalibrationState` pins
+    // while `getMission` remains fail-closed unavailable on the withdrawn source.
+    const planPreview = await asLearner.mutation(api.learnV2Plans.createPlanPreview, {
+      learningVoidId: afterComplete!.learningVoid._id,
+      blueprintRevisionId: afterComplete!.currentBlueprint._id,
+      expectedVoidRevision: afterComplete!.learningVoid.revision,
+      expectedBlueprintRecordRevision: afterComplete!.currentBlueprint.recordRevision,
+      idempotencyKey: 'cs-foundations-cal-proj-plan-preview',
+      schedulingInput: {
+        version: 'learn-v2.schedule-input.v1',
+        timezone: 'America/Toronto',
+        startLocalDate: '2026-12-16',
+        targetLocalDate: null,
+        sessionMinutes: 60,
+        availability: [
+          { weekday: 1, start: '18:00', end: '20:00' },
+          { weekday: 3, start: '18:00', end: '20:00' },
+          { weekday: 6, start: '10:00', end: '12:00' },
+        ],
+        blackoutDates: [],
+        reviewIntervalsDays: [1, 3],
+        minRestMinutes: 720,
+      },
+    })
+    expect(planPreview).toMatchObject({
+      status: 'draft',
+      feasibility: 'feasible',
+    })
+    const acceptedPlan = await asLearner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: (planPreview as { _id: Id<'studyPlanRevisions'> })._id,
+      expectedVoidRevision: afterComplete!.learningVoid.revision,
+      expectedPlanRecordRevision: (planPreview as { recordRevision: number }).recordRevision,
+      idempotencyKey: 'cs-foundations-cal-proj-plan-accept',
+    })
+    expect(acceptedPlan).toMatchObject({
+      status: 'accepted',
+    })
+    const afterPlanAccept = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(afterPlanAccept).not.toBeNull()
+    expect(afterPlanAccept!.learningVoid.status).toBe('scheduled')
+    expect(afterPlanAccept!.calibration.completed).toBe(true)
+    await expect(asLearner.query(api.learnV2Journey.getMission, {
+      learningVoidId: enrolled.learningVoidId,
+    })).rejects.toThrow(/unavailable/)
   })
 
   test('fails closed on learnV2Journey.getCalibrationState for access, foreign owner, invalid/archived void, open check, < 3 surviving objectives, and treatment mirror', async () => {

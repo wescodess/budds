@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onScopeDispose, toValue } from 'vue'
+import { nextTick, onScopeDispose, toValue, watch } from 'vue'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
+import type { LearnScheduleInput } from '~/types/learn-v2-journey'
 import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 
 const route = useRoute()
@@ -12,10 +13,14 @@ const confidence = ref(3)
 const responseInput = ref<HTMLTextAreaElement | null>(null)
 const completeButton = ref<{ $el?: HTMLElement } | HTMLElement | null>(null)
 let submitGeneration = 0
+let contextGeneration = 0
+let inFlightObjectiveId: string | null = null
 let disposed = false
 onScopeDispose(() => {
   disposed = true
+  contextGeneration += 1
   submitGeneration += 1
+  inFlightObjectiveId = null
 })
 
 const { allowed, checkingAccess, busy, error, mission, readFailure } = journey
@@ -81,25 +86,78 @@ const calibratableObjectives = computed<Array<{ id: string, title: string, capab
       coverage: item.coverage ?? 'strong',
     }))
 })
+const activeRecord = computed(() => mission.value ?? calibrationState.value)
+const activeBlueprintId = computed(() => String(activeRecord.value?.currentBlueprint?._id ?? ''))
+const activeLifecycleStatus = computed(() => String(activeRecord.value?.learningVoid?.status ?? ''))
+const activeScopeKey = computed(() => `${id.value}:${activeBlueprintId.value}`)
+const localCompletedScopeKey = ref<string | null>(null)
+const planPreviewReceipt = ref<{ _id: string, status: string, revision: number, recordRevision: number, feasibility?: string, reasonCodes: string[] } | null>(null)
+const planAccepted = ref(false)
+const editingFallbackPlan = ref(false)
+const calibrationCompleted = computed(() => Boolean(
+  activeRecord.value?.calibration?.completed
+  || (activeLifecycleStatus.value && activeLifecycleStatus.value !== 'calibration')
+  || (localCompletedScopeKey.value && localCompletedScopeKey.value === activeScopeKey.value),
+))
+const canBuildFallbackPlan = computed(() => !mission.value && calibrationCompleted.value && (!activeLifecycleStatus.value || activeLifecycleStatus.value === 'plan_review'))
+const planAlreadyScheduled = computed(() => planAccepted.value || ['scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value))
 const remainingCalibratableObjectives = computed(() => calibratableObjectives.value.filter(item => !attemptedIds.value.has(item.id)))
 const achievableUniqueCount = computed(() => attemptCount.value + remainingCalibratableObjectives.value.length)
 const objective = computed(() => {
+  if (calibrationCompleted.value) return null
   if (!mission.value && achievableUniqueCount.value < 3) return null
   return remainingCalibratableObjectives.value[0] ?? null
 })
-const canFinish = computed(() => attemptCount.value >= 3 && attemptCount.value <= 7)
+const canFinish = computed(() => !calibrationCompleted.value && attemptCount.value >= 3 && attemptCount.value <= 7)
+
+watch(
+  () => objective.value?.id ?? '',
+  (_nextObjectiveId, previousObjectiveId) => {
+    response.value = ''
+    confidence.value = 3
+    if (!inFlightObjectiveId || inFlightObjectiveId !== previousObjectiveId) {
+      submitGeneration += 1
+    }
+  },
+  { flush: 'sync' },
+)
+watch(
+  [id, activeBlueprintId, allowed],
+  () => {
+    contextGeneration += 1
+    submitGeneration += 1
+    inFlightObjectiveId = null
+    response.value = ''
+    confidence.value = 3
+    localCompletedScopeKey.value = null
+    planPreviewReceipt.value = null
+    planAccepted.value = false
+    editingFallbackPlan.value = false
+  },
+  { flush: 'sync' },
+)
+
 async function submit() {
-  if (!objective.value || !response.value.trim() || busy.value || checkingAccess.value || attemptCount.value >= 7) return
+  if (calibrationCompleted.value || !objective.value || !response.value.trim() || busy.value || checkingAccess.value || attemptCount.value >= 7) return
+  const targetObjectiveId = objective.value.id
+  const currentContext = contextGeneration
   const current = ++submitGeneration
-  await journey.submitCalibrationAttempt(objective.value.id, response.value, confidence.value)
-  if (disposed || current !== submitGeneration) return
+  inFlightObjectiveId = targetObjectiveId
+  try {
+    await journey.submitCalibrationAttempt(targetObjectiveId, response.value, confidence.value)
+  }
+  finally {
+    if (inFlightObjectiveId === targetObjectiveId) inFlightObjectiveId = null
+  }
+  if (disposed || currentContext !== contextGeneration || current !== submitGeneration) return
   response.value = ''
+  confidence.value = 3
   await nextTick()
-  if (disposed || current !== submitGeneration) return
+  if (disposed || currentContext !== contextGeneration || current !== submitGeneration) return
   if (objective.value) {
     responseInput.value?.focus()
   }
-  else {
+  else if (!calibrationCompleted.value) {
     const target = completeButton.value
     const element = target instanceof HTMLElement
       ? target
@@ -108,9 +166,58 @@ async function submit() {
   }
 }
 async function finish() {
-  if (!canFinish.value || busy.value || checkingAccess.value) return
+  if (calibrationCompleted.value || !canFinish.value || busy.value || checkingAccess.value) return
+  const hadLiveMission = Boolean(mission.value)
+  const currentScope = activeScopeKey.value
+  const currentContext = contextGeneration
   await journey.completeCalibration()
-  if (!disposed) await router.push(`/app/learn/${id.value}?section=plan`)
+  if (disposed || currentContext !== contextGeneration) return
+  if (hadLiveMission && mission.value) {
+    await router.push(`/app/learn/${id.value}?section=plan`)
+    return
+  }
+  localCompletedScopeKey.value = currentScope
+  editingFallbackPlan.value = false
+}
+async function saveFallbackPlan(input: LearnScheduleInput) {
+  if (!canBuildFallbackPlan.value || busy.value || checkingAccess.value) return
+  const current = ++submitGeneration
+  try {
+    const receipt = await journey.createPlanPreview(input)
+    if (disposed || current !== submitGeneration || !receipt || typeof receipt !== 'object' || !('_id' in receipt)) return
+    const record = receipt as { _id: unknown, status?: unknown, revision?: unknown, recordRevision?: unknown, feasibility?: unknown, reasonCodes?: unknown }
+    planPreviewReceipt.value = {
+      _id: String(record._id),
+      status: String(record.status ?? 'draft'),
+      revision: Number(record.revision ?? 1),
+      recordRevision: Number(record.recordRevision ?? 1),
+      feasibility: typeof record.feasibility === 'string' ? record.feasibility : undefined,
+      reasonCodes: Array.isArray(record.reasonCodes) ? record.reasonCodes.filter((code): code is string => typeof code === 'string') : [],
+    }
+    editingFallbackPlan.value = false
+  }
+  catch {
+    // The journey composable retains the actionable error for the editor.
+  }
+}
+async function acceptFallbackPlan() {
+  if (!planPreviewReceipt.value || planPreviewReceipt.value.feasibility !== 'feasible' || busy.value || checkingAccess.value) return
+  const current = ++submitGeneration
+  try {
+    await journey.acceptPlanPreviewReceipt(planPreviewReceipt.value)
+    if (disposed || current !== submitGeneration) return
+    planAccepted.value = true
+  }
+  catch {
+    // The journey composable retains the actionable error.
+  }
+}
+function cancelFallbackPlan() {
+  if (planPreviewReceipt.value) {
+    editingFallbackPlan.value = false
+    return
+  }
+  void router.push('/app/learn')
 }
 </script>
 
@@ -139,12 +246,44 @@ async function finish() {
       data-testid="learn-v2-calibration-unavailable"
     />
     <div v-else class="mx-auto max-w-2xl px-4 py-8">
-      <NuxtLink :to="`/app/learn/${id}`" class="text-sm text-muted-foreground hover:text-foreground">← Back to workspace</NuxtLink>
+      <NuxtLink :to="mission ? `/app/learn/${id}` : '/app/learn'" data-testid="learn-v2-calibration-back-link" class="text-sm text-muted-foreground hover:text-foreground">{{ mission ? '← Back to workspace' : '← Back to Learning Hub' }}</NuxtLink>
       <section class="mt-6">
         <p class="font-inter text-xs uppercase tracking-wide text-primary">Calibration</p>
-        <h1 class="mt-1 font-dm-sans text-2xl font-bold">Find your starting point</h1>
+        <h1 class="mt-1 font-dm-sans text-2xl font-bold">{{ calibrationCompleted ? 'Calibration complete' : 'Find your starting point' }}</h1>
         <p class="mt-2 text-sm text-muted-foreground">Cold attempts tailor the plan. They cannot award retained mastery.</p>
-        <UiCard v-if="objective" class="mt-6 p-5">
+        <UiCard v-if="calibrationCompleted" class="mt-6 p-5" data-testid="learn-v2-calibration-completed">
+          <template v-if="mission">
+            <h2 class="font-dm-sans text-lg font-semibold">Ready for your study plan</h2>
+            <p class="mt-2 text-sm text-muted-foreground">{{ attemptCount }} cold {{ attemptCount === 1 ? 'attempt' : 'attempts' }} recorded. Calibration is complete.</p>
+            <NuxtLink :to="`/app/learn/${id}?section=plan`" data-testid="learn-v2-calibration-open-plan" class="mt-4 inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Continue to study plan</NuxtLink>
+          </template>
+          <template v-else>
+            <h2 class="font-dm-sans text-lg font-semibold">{{ planAlreadyScheduled ? 'Study plan scheduled' : 'Surviving calibration saved' }}</h2>
+            <p class="mt-2 text-sm text-muted-foreground">{{ attemptCount }} surviving cold {{ attemptCount === 1 ? 'attempt' : 'attempts' }} recorded. Full source workspace views remain unavailable while a linked source is unavailable.</p>
+            <div v-if="planAlreadyScheduled" class="mt-4 space-y-3" data-testid="learn-v2-calibration-plan-accepted">
+              <p class="text-sm text-muted-foreground">Your study plan is accepted and ready from your Learning Hub.</p>
+              <NuxtLink to="/app/learn" data-testid="learn-v2-calibration-back-to-hub" class="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Open Learning Hub</NuxtLink>
+            </div>
+            <div v-else-if="canBuildFallbackPlan" class="mt-4">
+              <div v-if="planPreviewReceipt && !editingFallbackPlan" class="space-y-3" data-testid="learn-v2-calibration-plan-preview-ready">
+                <p class="text-sm font-medium">{{ planPreviewReceipt.feasibility === 'feasible' ? 'Your study plan preview is feasible.' : 'Your study plan preview needs an adjustment.' }}</p>
+                <p v-if="planPreviewReceipt.reasonCodes.length > 0" class="text-xs text-muted-foreground">{{ planPreviewReceipt.reasonCodes.join(', ') }}</p>
+                <div class="flex flex-wrap items-center gap-3">
+                  <UiButton v-if="planPreviewReceipt.feasibility === 'feasible'" data-testid="learn-v2-calibration-accept-plan" :disabled="busy || checkingAccess" @click="acceptFallbackPlan">Accept study plan</UiButton>
+                  <UiButton variant="outline" data-testid="learn-v2-calibration-adjust-plan" :disabled="busy || checkingAccess" @click="editingFallbackPlan = true">Adjust schedule</UiButton>
+                  <NuxtLink to="/app/learn" data-testid="learn-v2-calibration-back-to-hub" class="text-sm text-muted-foreground hover:text-foreground">Back to Learning Hub</NuxtLink>
+                </div>
+              </div>
+              <div v-else data-testid="learn-v2-calibration-plan-editor">
+                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" submit-label="Build plan preview" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
+              </div>
+            </div>
+            <div v-else class="mt-4">
+              <NuxtLink to="/app/learn" data-testid="learn-v2-calibration-back-to-hub" class="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Back to Learning Hub</NuxtLink>
+            </div>
+          </template>
+        </UiCard>
+        <UiCard v-else-if="objective" class="mt-6 p-5">
           <p class="text-sm text-muted-foreground">{{ attemptCount }} of 3–7 unique capabilities completed</p>
           <h2 class="mt-2 font-dm-sans text-lg font-semibold">{{ objective.capability }}</h2>
           <textarea ref="responseInput" v-model="response" data-testid="learn-v2-calibration-response" rows="6" class="mt-4 w-full rounded-lg border border-input bg-background p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" placeholder="Write your best answer before seeing any teaching…" />
