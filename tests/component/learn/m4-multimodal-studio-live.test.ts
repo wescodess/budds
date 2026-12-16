@@ -1,5 +1,5 @@
 import { nextTick, ref } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FunctionReference } from 'convex/server'
 import type { Id } from '~~/convex/_generated/dataModel'
@@ -553,5 +553,272 @@ describe('useLearnM4MultimodalStudioLive — live Convex connector & G-01/G-06/G
     expect(live.studio.authorizedAudioUrl.value).toBeNull()
     expect(live.conceptLabCacheEntries.value[0]?.availability).toBe('source_withdrawn_suppressed')
     expect(live.conceptLabCacheEntries.value[0]?.template).toBeNull()
+  })
+
+  it('Finding #7: awaits server confirmation before advancing/completing drill cards and wipes hydrated state on { enabled: false }, withdrawn refusal, or thrown access refusal', async () => {
+    m4LiveFlag.enabled = true
+
+    const refusalCases = [
+      {
+        label: 'mutation returns { enabled: false }',
+        rejectWith: null as Error | null,
+        resolveWith: { ok: false, enabled: false, reason: 'multimodal_studio_disabled' },
+        expectedReason: 'multimodal_studio_disabled',
+      },
+      {
+        label: 'mutation returns source_withdrawn_suppressed',
+        rejectWith: null as Error | null,
+        resolveWith: { ok: false, enabled: true, reason: 'source_withdrawn_suppressed' },
+        expectedReason: 'source_withdrawn_suppressed',
+      },
+      {
+        label: 'mutation throws access refusal error',
+        rejectWith: Object.assign(new Error('Multimodal Studio resource access denied'), { name: 'LearnAccessError' }),
+        resolveWith: null,
+        expectedReason: 'mutation_failed',
+      },
+    ] as const
+
+    for (const refusalCase of refusalCases) {
+      let resolveMutation!: (value: unknown) => void
+      let rejectMutation!: (error: unknown) => void
+      const subscriptions: MockSubscription[] = []
+      const mutationCalls: Array<{ ref: FunctionReference<'mutation'>, args: Record<string, unknown> }> = []
+      const onDrillRated = vi.fn()
+
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: (mutationRef, args) => {
+          mutationCalls.push({ ref: mutationRef, args })
+          return new Promise((resolve, reject) => {
+            resolveMutation = resolve
+            rejectMutation = reject
+          })
+        },
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+        onDrillRated,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot())
+      await nextTick()
+
+      // Mount Folio wired to the SINGLE live Studio controller (Finding #6 + #7)
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+      expect(wrapper.vm.controller).toBe(live.studio)
+      expect(wrapper.get('[data-testid="multimodal-drill-counter"]').text()).toContain('Card 1 of 1')
+
+      // Reveal last card and click Good -> MUST stay unadvanced & pending while in-flight!
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await nextTick()
+
+      expect(mutationCalls).toHaveLength(1)
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.drillComplete.value).toBe(false)
+      expect(wrapper.find('[data-testid="multimodal-drill-submitting"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Next review dates updated')
+
+      // Settle server refusal -> MUST NOT advance/complete and MUST immediately wipe ALL hydrated state!
+      if (refusalCase.rejectWith) {
+        rejectMutation(refusalCase.rejectWith)
+      }
+      else {
+        resolveMutation(refusalCase.resolveWith)
+      }
+      await flushPromises()
+      await nextTick()
+
+      expect(live.liveState.value, refusalCase.label).toBeNull()
+      expect(live.studio.lifecycle.value, refusalCase.label).toBe('disabled')
+      expect(live.studio.projectedLecture.value, refusalCase.label).toBeNull()
+      expect(live.studio.projectedSlideGuide.value, refusalCase.label).toBeNull()
+      expect(live.studio.projectedDrillDeck.value, refusalCase.label).toBeNull()
+      expect(live.studio.drillComplete.value, refusalCase.label).toBe(false)
+      expect(live.studio.cardIndex.value, refusalCase.label).toBe(0)
+      expect(live.studio.ratedCards.value, refusalCase.label).toEqual({})
+      expect(live.conceptLabCacheEntries.value, refusalCase.label).toEqual([])
+      expect(live.audioQuota.value, refusalCase.label).toBeNull()
+      expect(live.lastMutationReason.value, refusalCase.label).toBe(refusalCase.expectedReason)
+      expect(onDrillRated, refusalCase.label).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists(), refusalCase.label).toBe(false)
+      expect(wrapper.find('[data-testid="multimodal-quiet-void-folio"]').exists(), refusalCase.label).toBe(false)
+      expect(wrapper.text(), refusalCase.label).not.toContain('Next review dates updated')
+
+      wrapper.unmount()
+    }
+  })
+
+  it('Finding #7: ordinary transient error preserves hydrated state and retry without claiming completion, then completes on confirmed retry', async () => {
+    m4LiveFlag.enabled = true
+    const subscriptions: MockSubscription[] = []
+    let attempt = 0
+    const onDrillRated = vi.fn()
+
+    const client: LiveMultimodalConvexClientLike = {
+      onUpdate: (queryRef, args, onNext, onError) => {
+        const sub: MockSubscription = {
+          queryRef,
+          args,
+          onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+          onError,
+          unsubscribed: false,
+        }
+        subscriptions.push(sub)
+        return () => { sub.unsubscribed = true }
+      },
+      mutation: async () => {
+        attempt += 1
+        if (attempt === 1) {
+          throw new Error('503 Service Unavailable')
+        }
+        return { ok: true, enabled: true, awardsMastery: false }
+      },
+    }
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      initialMode: 'drill',
+      convexClient: client,
+      onDrillRated,
+    })
+
+    subscriptions[0]!.onNext(buildLiveServerSnapshot())
+    await nextTick()
+
+    const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+      props: {
+        enabled: live.studio.isEnabled.value,
+        checkingAccess: false,
+        showBackAction: true,
+        studioController: live.studio,
+      },
+    })
+
+    await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+    await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    // First attempt failed transiently -> state stays hydrated, card stays revealed/unadvanced, error shown!
+    expect(attempt).toBe(1)
+    expect(live.liveState.value).not.toBeNull()
+    expect(live.studio.lifecycle.value).toBe('ready')
+    expect(live.studio.cardIndex.value).toBe(0)
+    expect(live.studio.cardRevealed.value).toBe(true)
+    expect(live.studio.drillComplete.value).toBe(false)
+    expect(live.studio.drillRatingRetryable.value).toBe(true)
+    expect(wrapper.get('[data-testid="multimodal-drill-rating-error"]').text()).toContain('503 Service Unavailable')
+    expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(false)
+    expect(onDrillRated).not.toHaveBeenCalled()
+
+    // Retry rating -> server confirms { ok: true } -> NOW advances and shows completion!
+    await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(attempt).toBe(2)
+    expect(live.studio.drillRatingError.value).toBeNull()
+    expect(live.studio.drillComplete.value).toBe(true)
+    expect(wrapper.get('[data-testid="multimodal-drill-complete"]').text()).toContain('Maintenance check finished')
+    expect(onDrillRated).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
+
+  it('Finding #7: serializes rapid concurrent rating writes strictly FIFO and discards queued writes after refusal wipe', async () => {
+    m4LiveFlag.enabled = true
+    const subscriptions: MockSubscription[] = []
+    const events: string[] = []
+    const resolvers: Array<(value: unknown) => void> = []
+
+    const client: LiveMultimodalConvexClientLike = {
+      onUpdate: (queryRef, args, onNext, onError) => {
+        const sub: MockSubscription = {
+          queryRef,
+          args,
+          onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+          onError,
+          unsubscribed: false,
+        }
+        subscriptions.push(sub)
+        return () => { sub.unsubscribed = true }
+      },
+      mutation: (_ref, args) => {
+        const label = `q=${String(args.quality)}`
+        events.push(`start:${label}`)
+        return new Promise((resolve) => {
+          resolvers.push((val) => {
+            events.push(`end:${label}`)
+            resolve(val)
+          })
+        })
+      },
+    }
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: client,
+    })
+
+    subscriptions[0]!.onNext(buildLiveServerSnapshot())
+    await nextTick()
+
+    // Fire 2 rapid concurrent mutations -> Mutation 2 MUST NOT start until Mutation 1 settles!
+    const firstPromise = live.submitDrillRating('drill-live-1', 'good')
+    const secondPromise = live.submitDrillRating('drill-live-1', 'easy')
+    expect(live.submittingMutation.value).toBe(true)
+    expect(events).toEqual(['start:q=4'])
+    expect(resolvers).toHaveLength(1)
+
+    // Resolve first cleanly -> second starts immediately in FIFO order
+    resolvers[0]!({ ok: true, enabled: true, awardsMastery: false })
+    expect(await firstPromise).toEqual({ ok: true, enabled: true, awardsMastery: false })
+    await Promise.resolve()
+    expect(events).toEqual(['start:q=4', 'end:q=4', 'start:q=5'])
+    expect(live.submittingMutation.value).toBe(true)
+
+    // Queue a 3rd mutation behind the 2nd, then have the 2nd return { enabled: false } refusal!
+    const thirdPromise = live.submitDrillRating('drill-live-1', 'again')
+    resolvers[1]!({ ok: false, enabled: false, reason: 'multimodal_studio_disabled' })
+
+    expect(await secondPromise).toEqual({ ok: false, enabled: false, reason: 'multimodal_studio_disabled' })
+    expect(await thirdPromise).toEqual({ ok: false, reason: 'stale_epoch_discarded' })
+    // 3rd mutation NEVER touched Convex after refusal wipe!
+    expect(events).toEqual(['start:q=4', 'end:q=4', 'start:q=5', 'end:q=5'])
+    expect(live.liveState.value).toBeNull()
+    expect(live.submittingMutation.value).toBe(false)
   })
 })

@@ -57,6 +57,70 @@ const LIVE_RATING_TO_SM2_QUALITY: Readonly<Record<MultimodalSm2RatingId, 1 | 4 |
 const normalizeOptionalId = (value: unknown): string | null => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null)
 const toLiveErrorMessage = (cause: unknown): string => (cause instanceof Error && cause.message.trim().length > 0 ? cause.message : 'Multimodal Studio sync failed.')
 
+const DEFINITIVE_STUDIO_REFUSAL_REASONS: ReadonlySet<string> = new Set([
+  'multimodal_studio_disabled',
+  'source_withdrawn_suppressed',
+  'access_denied',
+  'access_pending_or_denied',
+  'unauthorized',
+  'unauthenticated',
+  'forbidden',
+  'entitlement_denied',
+  'pilot_access_revoked',
+  'account_deleted',
+  'account_deletion_active',
+])
+
+const DEFINITIVE_STUDIO_REFUSAL_ERROR_RE = /(?:learnaccesserror|learn\s*v2\s*access\s*denied|resource\s+access\s+denied|access\s+denied|authentication\s+required|unauthenticated|unauthorized|forbidden|pilot\s+access\s+revoked|entitlement\s+(?:denied|revoked|required)|canonical\s+(?:source\s+)?authority\s+(?:denied|revoked)|cannot\s+pin\s+denied|owner\s+user\s+record\s+is\s+required|account\s+deletion\s+is\s+active|source[\s_-]*withdrawn|withdrawn[\s_-]*suppressed|multimodal_studio_disabled|capability\s+disabled|does\s+not\s+match\s+owning|does\s+not\s+belong\s+to\s+owned)/i
+
+export type MultimodalLiveFailureKind = 'refusal' | 'transient'
+
+export function classifyMultimodalLiveError(cause: unknown): MultimodalLiveFailureKind {
+  if (cause && typeof cause === 'object') {
+    const rec = cause as {
+      name?: unknown
+      statusCode?: unknown
+      status?: unknown
+      code?: unknown
+      data?: unknown
+    }
+    if (rec.name === 'LearnAccessError') return 'refusal'
+    if (rec.statusCode === 401 || rec.statusCode === 403 || rec.status === 401 || rec.status === 403) {
+      return 'refusal'
+    }
+    const code = typeof rec.code === 'string' ? rec.code.toLowerCase() : ''
+    if (code === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(code)) return 'refusal'
+    if (typeof rec.data === 'string') {
+      const normalizedData = rec.data.toLowerCase()
+      if (normalizedData === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(normalizedData)) {
+        return 'refusal'
+      }
+    }
+    if (rec.data && typeof rec.data === 'object') {
+      const dataRec = rec.data as { code?: unknown, reason?: unknown }
+      for (const field of [dataRec.code, dataRec.reason]) {
+        if (typeof field === 'string') {
+          const lower = field.toLowerCase()
+          if (lower === 'disabled' || DEFINITIVE_STUDIO_REFUSAL_REASONS.has(lower)) return 'refusal'
+        }
+      }
+    }
+  }
+  const message = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''
+  return DEFINITIVE_STUDIO_REFUSAL_ERROR_RE.test(message) ? 'refusal' : 'transient'
+}
+
+function isDefinitiveStudioRefusalResult(
+  result: { readonly ok?: boolean, readonly enabled?: boolean, readonly reason?: string } | null | undefined,
+): boolean {
+  if (!result) return false
+  if (result.enabled === false) return true
+  if (result.ok === false && typeof result.reason === 'string' && DEFINITIVE_STUDIO_REFUSAL_REASONS.has(result.reason)) {
+    return true
+  }
+  return false
+}
+
 /** Opt-in live Convex connector gated by `isLearnM4MultimodalStudioBackendEnabled()`, `allowed`, and `!checkingAccess`. */
 export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStudioLiveOptions) {
   const defaultAccess = options.allowed === undefined || options.checkingAccess === undefined ? useLearnV2Access() : null
@@ -69,6 +133,7 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   const liveState = shallowRef<MultimodalStudioLiveStateDto | null>(null)
   const liveStatus = ref<'idle' | 'pending' | 'ready' | 'error'>('idle')
   const liveError = ref<string | null>(null)
+  const serverRefused = ref(false)
   const submittingMutation = ref(false)
   const lastMutationReason = ref<string | null>(null)
   const lastMutationError = ref<string | null>(null)
@@ -76,6 +141,8 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   let unsubscribe: (() => void) | undefined
   let subscriptionEpoch = 0
   let mutationEpoch = 0
+  let activeMutationCount = 0
+  let mutationQueueTail: Promise<void> | null = null
   let disposed = false
   let objectiveIdByCardId = new Map<string, Id<'learnObjectives'>>()
 
@@ -86,9 +153,21 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   const isCheckingAccess = computed(() => Boolean(toValue(checkingAccessSource)))
   const canSubscribe = computed(() => backendEnabled.value && isAllowed.value && !isCheckingAccess.value && resolvedVoidId.value !== null)
 
+  function wipeHydratedStateForRefusal(reason: string, errorMessage: string | null = null): void {
+    mutationEpoch += 1
+    activeMutationCount = 0
+    submittingMutation.value = false
+    liveState.value = null
+    objectiveIdByCardId = new Map()
+    serverRefused.value = true
+    lastMutationReason.value = reason
+    lastMutationError.value = errorMessage
+  }
+
   function teardownSubscriptionAndWipe(): void {
     subscriptionEpoch += 1
     mutationEpoch += 1
+    activeMutationCount = 0
     if (unsubscribe) {
       try { unsubscribe() }
       catch { /* ignore teardown errors */ }
@@ -97,6 +176,7 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
     liveState.value = null
     liveStatus.value = 'idle'
     liveError.value = null
+    serverRefused.value = false
     submittingMutation.value = false
     lastMutationReason.value = null
     lastMutationError.value = null
@@ -104,7 +184,19 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   }
 
   function applyServerState(next: MultimodalStudioLiveStateDto | null): void {
-    if (!next || next.enabled !== true) { liveState.value = null; objectiveIdByCardId = new Map(); return }
+    const enabledField = next && typeof next === 'object' ? (next as { enabled?: unknown }).enabled : undefined
+    if (!next || enabledField !== true) {
+      mutationEpoch += 1
+      activeMutationCount = 0
+      submittingMutation.value = false
+      liveState.value = null
+      objectiveIdByCardId = new Map()
+      if (enabledField === false) {
+        serverRefused.value = true
+      }
+      return
+    }
+    serverRefused.value = false
     const nextMap = new Map<string, Id<'learnObjectives'>>()
     for (const item of next.maintenanceDrillItems) nextMap.set(item.card.cardId, item.objectiveId)
     objectiveIdByCardId = nextMap
@@ -112,8 +204,14 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   }
 
   function recordSyncError(cause: unknown): void {
+    mutationEpoch += 1
+    activeMutationCount = 0
+    submittingMutation.value = false
     liveState.value = null
     objectiveIdByCardId = new Map()
+    if (classifyMultimodalLiveError(cause) === 'refusal') {
+      serverRefused.value = true
+    }
     liveError.value = toLiveErrorMessage(cause)
     liveStatus.value = 'error'
   }
@@ -142,7 +240,7 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
   watch([() => backendEnabled.value, () => isAllowed.value, () => isCheckingAccess.value, () => resolvedVoidId.value, () => resolvedBlueprintRevisionId.value], () => syncSubscription(), { immediate: true, flush: 'sync' })
   if (getCurrentScope()) onScopeDispose(() => { disposed = true; teardownSubscriptionAndWipe() })
 
-  const effectiveEnabled = computed(() => backendEnabled.value && (isAllowed.value || isCheckingAccess.value))
+  const effectiveEnabled = computed(() => backendEnabled.value && !serverRefused.value && (isAllowed.value || isCheckingAccess.value))
   const effectiveCheckingAccess = computed(() => isCheckingAccess.value || (canSubscribe.value && liveStatus.value === 'pending'))
   const mappedDrillItems = computed(() => {
     const state = liveState.value
@@ -175,10 +273,35 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
     }))
   })
 
-  async function runGuardedMutation<TResult extends { readonly ok?: boolean, readonly reason?: string }>(
+  function enqueueSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const prevTail = mutationQueueTail
+    let releaseCurrent!: () => void
+    const currentTail = new Promise<void>((resolve) => {
+      releaseCurrent = resolve
+    })
+    mutationQueueTail = currentTail
+
+    const execute = async (): Promise<T> => {
+      if (prevTail) {
+        await prevTail
+      }
+      try {
+        return await task()
+      }
+      finally {
+        if (mutationQueueTail === currentTail) {
+          mutationQueueTail = null
+        }
+        releaseCurrent()
+      }
+    }
+    return execute()
+  }
+
+  async function runGuardedMutation<TResult extends { readonly ok?: boolean, readonly enabled?: boolean, readonly reason?: string }>(
     mutationRef: FunctionReference<'mutation'>, args: Record<string, unknown>,
   ): Promise<TResult | { readonly ok: false, readonly reason: string }> {
-    if (!canSubscribe.value || effectiveCheckingAccess.value) {
+    if (!canSubscribe.value || effectiveCheckingAccess.value || serverRefused.value) {
       const reason = !backendEnabled.value ? 'multimodal_studio_disabled' : 'access_pending_or_denied'
       lastMutationReason.value = reason
       return { ok: false, reason }
@@ -187,21 +310,65 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
       lastMutationReason.value = 'convex_client_unavailable'
       return { ok: false, reason: 'convex_client_unavailable' }
     }
+
+    const invokeMutation = injectedClient.mutation.bind(injectedClient)
     const capturedEpoch = mutationEpoch
+    activeMutationCount += 1
     submittingMutation.value = true
-    lastMutationError.value = null
-    lastMutationReason.value = null
-    try {
-      const result = await injectedClient.mutation<TResult>(mutationRef, args)
-      if (disposed || capturedEpoch !== mutationEpoch) return { ok: false, reason: 'stale_epoch_discarded' }
-      if (result && result.ok === false && typeof result.reason === 'string') lastMutationReason.value = result.reason
-      return result
-    }
-    catch (cause) {
-      if (!disposed && capturedEpoch === mutationEpoch) { lastMutationError.value = toLiveErrorMessage(cause); lastMutationReason.value = 'mutation_failed' }
-      return { ok: false, reason: 'mutation_failed' }
-    }
-    finally { if (!disposed && capturedEpoch === mutationEpoch) submittingMutation.value = false }
+
+    return await enqueueSerialized(async () => {
+      try {
+        if (disposed || capturedEpoch !== mutationEpoch) {
+          return { ok: false, reason: 'stale_epoch_discarded' }
+        }
+        if (!canSubscribe.value || effectiveCheckingAccess.value || serverRefused.value || !liveState.value) {
+          const reason = !backendEnabled.value
+            ? 'multimodal_studio_disabled'
+            : (!liveState.value ? 'studio_state_unavailable' : 'access_pending_or_denied')
+          lastMutationReason.value = reason
+          return { ok: false, reason }
+        }
+
+        lastMutationError.value = null
+        lastMutationReason.value = null
+
+        const result = await invokeMutation<TResult>(mutationRef, args)
+        if (disposed || capturedEpoch !== mutationEpoch) {
+          return { ok: false, reason: 'stale_epoch_discarded' }
+        }
+        if (isDefinitiveStudioRefusalResult(result)) {
+          const reason = typeof result?.reason === 'string' ? result.reason : 'multimodal_studio_disabled'
+          wipeHydratedStateForRefusal(reason, null)
+          return result
+        }
+        if (result && result.ok === false && typeof result.reason === 'string') {
+          lastMutationReason.value = result.reason
+        }
+        return result
+      }
+      catch (cause) {
+        if (disposed || capturedEpoch !== mutationEpoch) {
+          return { ok: false, reason: 'stale_epoch_discarded' }
+        }
+        const message = toLiveErrorMessage(cause)
+        if (classifyMultimodalLiveError(cause) === 'refusal') {
+          wipeHydratedStateForRefusal('mutation_failed', message)
+        }
+        else {
+          lastMutationError.value = message
+          lastMutationReason.value = 'mutation_failed'
+        }
+        return { ok: false, reason: 'mutation_failed' }
+      }
+      finally {
+        if (!disposed && capturedEpoch === mutationEpoch) {
+          activeMutationCount = Math.max(0, activeMutationCount - 1)
+          if (activeMutationCount === 0) {
+            submittingMutation.value = false
+          }
+        }
+      }
+    })
   }
 
   async function runScopedMutation(mutationRef: FunctionReference<'mutation'>, extraArgs: Record<string, unknown>) {
@@ -225,8 +392,25 @@ export function useLearnM4MultimodalStudioLive(options: UseLearnM4MultimodalStud
     oralTeachBackFeedback: () => liveState.value?.oralTeachBackFeedback ?? null, quotaInput: () => liveState.value?.quotaInput ?? null,
     subjectTitle: () => liveState.value?.subjectTitle ?? null, milestoneTitle: () => liveState.value?.milestoneTitle ?? null,
     initialMode: options.initialMode, nowMs: () => liveState.value?.evaluatedAtMs, playbackTickMs: options.playbackTickMs,
-    mediaAdapter: options.mediaAdapter, onModeChange: options.onModeChange,
-    onDrillRated: (event) => { options.onDrillRated?.(event); void submitDrillRating(event.cardId, event.rating) },
+    mediaAdapter: options.mediaAdapter, onModeChange: options.onModeChange, onDrillRated: options.onDrillRated,
+    confirmDrillRating: async (event) => {
+      const result = await submitDrillRating(event.cardId, event.rating)
+      if (result && result.ok === true) {
+        return { ok: true }
+      }
+      const reason = result && typeof result.reason === 'string' ? result.reason : 'mutation_failed'
+      const refused = isDefinitiveStudioRefusalResult(result as { ok?: boolean, enabled?: boolean, reason?: string })
+        || serverRefused.value
+        || reason === 'stale_epoch_discarded'
+      return {
+        ok: false,
+        reason,
+        message: refused
+          ? undefined
+          : (lastMutationError.value ?? 'Could not save this review rating. Please try again.'),
+        retryable: !refused,
+      }
+    },
   })
 
   return {

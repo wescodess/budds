@@ -6,3 +6,7 @@ export const LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED = false as const
 export const CodeSandboxQuietVoidSheetEntry: Component | null = LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED
   ? defineAsyncComponent(() => import('~/components/learn-v2/microlabs/CodeSandboxQuietVoidSheet.vue'))
   : null
+
+export const loadLearnM4CodeSandboxTemplates = LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED
+  ? () => import('#shared/learn-m4-wasm-sandbox')
+  : null

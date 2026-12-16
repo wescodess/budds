@@ -67,6 +67,10 @@ import {
   type PublicMultimodalSlideGuide,
 } from '~/utils/learn-m4-multimodal-ui'
 
+export type MultimodalDrillRatingConfirmResult =
+  | { readonly ok: true, readonly summaryNote?: string }
+  | { readonly ok: false, readonly reason: string, readonly message?: string, readonly retryable?: boolean }
+
 export interface UseLearnM4MultimodalStudioOptions {
   readonly enabled: MaybeRefOrGetter<boolean>
   readonly checkingAccess: MaybeRefOrGetter<boolean>
@@ -85,6 +89,7 @@ export interface UseLearnM4MultimodalStudioOptions {
   readonly nowMs?: MaybeRefOrGetter<number | undefined>
   readonly playbackTickMs?: number
   readonly mediaAdapter?: MultimodalAudioMediaAdapter | null
+  readonly confirmDrillRating?: (event: MultimodalDrillRatedEvent) => Promise<MultimodalDrillRatingConfirmResult>
   readonly onModeChange?: (mode: MultimodalStudioMode) => void
   readonly onDrillRated?: (event: MultimodalDrillRatedEvent) => void
 }
@@ -162,6 +167,11 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   const cardRevealed = ref(false)
   const ratedCards = ref<Record<string, MultimodalDrillRatedEvent>>({})
   const lastRatingNote = ref('')
+  const drillSubmitting = ref(false)
+  const pendingDrillRating = ref<MultimodalSm2RatingId | null>(null)
+  const drillRatingError = ref<string | null>(null)
+  const drillRatingRetryable = ref(false)
+  let drillRatingGeneration = 0
 
   let boundAudioElement: HTMLAudioElement | null = null
   let boundElementAdapter: MultimodalAudioMediaAdapter | null = null
@@ -313,10 +323,15 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
   }
 
   function resetDrillInteractiveState(): void {
+    drillRatingGeneration += 1
     cardIndex.value = 0
     cardRevealed.value = false
     ratedCards.value = {}
     lastRatingNote.value = ''
+    drillSubmitting.value = false
+    pendingDrillRating.value = null
+    drillRatingError.value = null
+    drillRatingRetryable.value = false
     lastRatedCardId = null
     lastKnownDrillCardIds = new Set()
   }
@@ -612,6 +627,11 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
       const lastRatedWithdrawn = lastRatedCardId !== null && !availableCardIds.has(lastRatedCardId)
       if (prunedAny || anyDeckCardRemoved || lastRatedWithdrawn) {
+        drillRatingGeneration += 1
+        drillSubmitting.value = false
+        pendingDrillRating.value = null
+        drillRatingError.value = null
+        drillRatingRetryable.value = false
         lastRatingNote.value = ''
         liveAnnouncement.value = ''
         cardRevealed.value = false
@@ -912,6 +932,13 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     if (nextMode !== 'audio') {
       stopPlayback({ clearSrc: true })
     }
+    if (nextMode !== 'drill') {
+      drillRatingGeneration += 1
+      drillSubmitting.value = false
+      pendingDrillRating.value = null
+      drillRatingError.value = null
+      drillRatingRetryable.value = false
+    }
     highlightedCitation.value = null
     citationsOpen.value = false
     liveAnnouncement.value = ''
@@ -1087,47 +1114,139 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
 
   // ---- Artifact 3: Maintenance Drill actions ----
   function revealDrillCard(): void {
-    if (controlsDisabled.value || activeMode.value !== 'drill' || !activeDrillItem.value) return
+    if (controlsDisabled.value || activeMode.value !== 'drill' || !activeDrillItem.value || drillSubmitting.value) return
     if (cardRevealed.value) return
+    drillRatingError.value = null
+    drillRatingRetryable.value = false
     cardRevealed.value = true
     liveAnnouncement.value = `Explanation revealed for ${activeDrillItem.value.conceptLabel}.`
   }
 
-  function rateDrillCard(rating: MultimodalSm2RatingId): MultimodalDrillRatedEvent | null {
-    if (controlsDisabled.value || activeMode.value !== 'drill') return null
-    const deck = projectedDrillDeck.value
-    const currentItem = activeDrillItem.value
-    if (!deck || !currentItem || !cardRevealed.value) return null
-
-    const event = applyMaintenanceDrillRating(currentItem, rating, resolveNowMs())
+  function commitDrillRatingSuccess(
+    deck: PublicMultimodalDrillDeck,
+    currentItem: MultimodalDrillDeckItem,
+    event: MultimodalDrillRatedEvent,
+    summaryNoteOverride?: string,
+  ): MultimodalDrillRatedEvent {
+    const resolvedNote = summaryNoteOverride && summaryNoteOverride.trim().length > 0
+      ? summaryNoteOverride.trim()
+      : event.summaryNote
+    const committedEvent: MultimodalDrillRatedEvent = resolvedNote === event.summaryNote
+      ? event
+      : { ...event, summaryNote: resolvedNote }
     ratedCards.value = {
       ...ratedCards.value,
-      [currentItem.card.cardId]: event,
+      [currentItem.card.cardId]: committedEvent,
     }
     lastRatedCardId = currentItem.card.cardId
-    lastRatingNote.value = event.summaryNote
+    lastRatingNote.value = committedEvent.summaryNote
+    drillRatingError.value = null
+    drillRatingRetryable.value = false
     cardRevealed.value = false
 
     if (cardIndex.value < deck.cards.length - 1) {
       cardIndex.value += 1
       const nextCard = deck.cards[cardIndex.value]
-      liveAnnouncement.value = `${event.summaryNote}. Next card ${cardIndex.value + 1} of ${deck.cards.length}: ${nextCard?.conceptLabel ?? ''}.`
+      liveAnnouncement.value = `${committedEvent.summaryNote}. Next card ${cardIndex.value + 1} of ${deck.cards.length}: ${nextCard?.conceptLabel ?? ''}.`
     }
     else {
       cardIndex.value = deck.cards.length
-      liveAnnouncement.value = `${event.summaryNote}. Maintenance check finished.`
+      liveAnnouncement.value = `${committedEvent.summaryNote}. Maintenance check finished.`
     }
 
-    options.onDrillRated?.(event)
-    return event
+    options.onDrillRated?.(committedEvent)
+    return committedEvent
+  }
+
+  function rateDrillCard(
+    rating: MultimodalSm2RatingId,
+  ): MultimodalDrillRatedEvent | Promise<MultimodalDrillRatedEvent | null> | null {
+    if (controlsDisabled.value || activeMode.value !== 'drill' || drillSubmitting.value) return null
+    const deck = projectedDrillDeck.value
+    const currentItem = activeDrillItem.value
+    if (!deck || !currentItem || !cardRevealed.value) return null
+
+    const event = applyMaintenanceDrillRating(currentItem, rating, resolveNowMs())
+
+    if (!options.confirmDrillRating) {
+      return commitDrillRatingSuccess(deck, currentItem, event)
+    }
+
+    const capturedEpoch = controllerEpoch.value
+    const capturedGeneration = ++drillRatingGeneration
+    const capturedCardId = currentItem.card.cardId
+    const capturedCardIndex = cardIndex.value
+
+    drillSubmitting.value = true
+    pendingDrillRating.value = rating
+    drillRatingError.value = null
+    drillRatingRetryable.value = false
+    liveAnnouncement.value = 'Saving review schedule…'
+
+    const isStillCurrent = (): boolean =>
+      controllerEpoch.value === capturedEpoch
+      && drillRatingGeneration === capturedGeneration
+      && lifecycle.value === 'ready'
+      && activeMode.value === 'drill'
+
+    return (async (): Promise<MultimodalDrillRatedEvent | null> => {
+      try {
+        const result = await options.confirmDrillRating!(event)
+        if (!isStillCurrent()) return null
+
+        const liveDeck = projectedDrillDeck.value
+        const liveCard = liveDeck?.cards[capturedCardIndex]
+        if (!liveDeck || !liveCard || liveCard.card.cardId !== capturedCardId) {
+          return null
+        }
+
+        if (result.ok) {
+          drillSubmitting.value = false
+          pendingDrillRating.value = null
+          return commitDrillRatingSuccess(liveDeck, liveCard, event, result.summaryNote)
+        }
+
+        const fallbackMessage = 'Could not save this review rating. Please try again.'
+        drillSubmitting.value = false
+        pendingDrillRating.value = null
+        drillRatingError.value = result.message && result.message.trim().length > 0
+          ? result.message.trim()
+          : fallbackMessage
+        drillRatingRetryable.value = result.retryable !== false
+        liveAnnouncement.value = drillRatingError.value
+        return null
+      }
+      catch (cause) {
+        if (!isStillCurrent()) return null
+        const message = cause instanceof Error && cause.message.trim().length > 0
+          ? cause.message.trim()
+          : 'Could not save this review rating. Please try again.'
+        drillSubmitting.value = false
+        pendingDrillRating.value = null
+        drillRatingError.value = message
+        drillRatingRetryable.value = true
+        liveAnnouncement.value = message
+        return null
+      }
+      finally {
+        if (controllerEpoch.value === capturedEpoch && drillRatingGeneration === capturedGeneration) {
+          drillSubmitting.value = false
+          pendingDrillRating.value = null
+        }
+      }
+    })()
   }
 
   function restartDrill(): void {
-    if (controlsDisabled.value || activeMode.value !== 'drill' || !projectedDrillDeck.value) return
+    if (controlsDisabled.value || drillSubmitting.value || activeMode.value !== 'drill' || !projectedDrillDeck.value) return
+    drillRatingGeneration += 1
     cardIndex.value = 0
     cardRevealed.value = false
     ratedCards.value = {}
     lastRatingNote.value = ''
+    drillRatingError.value = null
+    drillRatingRetryable.value = false
+    pendingDrillRating.value = null
     lastRatedCardId = null
     liveAnnouncement.value = 'Maintenance drill restarted at card 1.'
   }
@@ -1183,6 +1302,10 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     cardRevealed: readonly(cardRevealed),
     ratedCards: readonly(ratedCards),
     lastRatingNote: readonly(lastRatingNote),
+    drillSubmitting: readonly(drillSubmitting),
+    pendingDrillRating: readonly(pendingDrillRating),
+    drillRatingError: readonly(drillRatingError),
+    drillRatingRetryable: readonly(drillRatingRetryable),
     activeDrillSm2Options,
     // Actions
     setMode,
@@ -1207,3 +1330,5 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
     restartDrill,
   }
 }
+
+export type LearnM4MultimodalStudioController = ReturnType<typeof useLearnM4MultimodalStudio>

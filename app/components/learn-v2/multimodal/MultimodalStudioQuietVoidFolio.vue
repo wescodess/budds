@@ -11,7 +11,11 @@ import {
   ShieldAlert,
 } from '@lucide/vue'
 import type { AudioMilestoneQuotaInput } from '#shared/learn-m4-multimodal-voids'
-import { useLearnM4MultimodalStudio } from '~/composables/useLearnM4MultimodalStudio'
+import {
+  useLearnM4MultimodalStudio,
+  type LearnM4MultimodalStudioController,
+  type MultimodalDrillRatingConfirmResult,
+} from '~/composables/useLearnM4MultimodalStudio'
 import {
   MULTIMODAL_DEFAULT_MILESTONE_TITLE,
   MULTIMODAL_FOOTER_NOTE,
@@ -19,6 +23,7 @@ import {
   type MultimodalAudioChapterInput,
   type MultimodalAudioMediaAdapter,
   type MultimodalDrillRatedEvent,
+  type MultimodalSm2RatingId,
   type MultimodalStudioMode,
 } from '~/utils/learn-m4-multimodal-ui'
 import MultimodalAudioBriefPane from './MultimodalAudioBriefPane.vue'
@@ -45,6 +50,8 @@ const props = defineProps<{
   nowMs?: number
   playbackTickMs?: number
   mediaAdapter?: MultimodalAudioMediaAdapter | null
+  studioController?: LearnM4MultimodalStudioController | null
+  confirmDrillRating?: (event: MultimodalDrillRatedEvent) => Promise<MultimodalDrillRatingConfirmResult>
 }>()
 
 const emit = defineEmits<{
@@ -62,7 +69,7 @@ const folioRootRef = ref<HTMLElement | null>(null)
 const mainHeadingRef = ref<HTMLHeadingElement | null>(null)
 const suppressedHeadingRef = ref<HTMLHeadingElement | null>(null)
 
-const controller = useLearnM4MultimodalStudio({
+const controller: LearnM4MultimodalStudioController = props.studioController ?? useLearnM4MultimodalStudio({
   enabled: () => props.enabled,
   checkingAccess: () => props.checkingAccess,
   audioLecture: () => props.audioLecture,
@@ -80,9 +87,29 @@ const controller = useLearnM4MultimodalStudio({
   nowMs: () => props.nowMs,
   playbackTickMs: props.playbackTickMs,
   mediaAdapter: props.mediaAdapter,
+  confirmDrillRating: props.confirmDrillRating,
   onModeChange: mode => emit('mode-change', mode),
   onDrillRated: payload => emit('drill-rated', payload),
 })
+
+const effectiveCheckingAccess = computed(() =>
+  props.checkingAccess || controller.lifecycle.value === 'pending_access',
+)
+
+function handleModeSelect(mode: MultimodalStudioMode): void {
+  const previousMode = controller.activeMode.value
+  controller.setMode(mode)
+  if (props.studioController && controller.activeMode.value !== previousMode) {
+    emit('mode-change', controller.activeMode.value)
+  }
+}
+
+async function handleRateDrillCard(rating: MultimodalSm2RatingId): Promise<void> {
+  const confirmed = await controller.rateDrillCard(rating)
+  if (props.studioController && confirmed) {
+    emit('drill-rated', confirmed)
+  }
+}
 
 const focusRingClass = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background'
 
@@ -158,7 +185,7 @@ watch(
 )
 
 function handleBackToSession(): void {
-  if (props.checkingAccess || controller.lifecycle.value === 'suppressed') return
+  if (effectiveCheckingAccess.value || controller.lifecycle.value === 'suppressed') return
   emit('back-to-session')
 }
 
@@ -221,8 +248,8 @@ defineExpose({
           v-if="showBackAction && controller.lifecycle.value !== 'suppressed'"
           type="button"
           data-testid="multimodal-back-button"
-          :disabled="checkingAccess"
-          :aria-disabled="checkingAccess ? 'true' : undefined"
+          :disabled="effectiveCheckingAccess"
+          :aria-disabled="effectiveCheckingAccess ? 'true' : undefined"
           :class="`inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 py-2 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:pointer-events-none disabled:opacity-50 ${focusRingClass}`"
           @click="handleBackToSession"
         >
@@ -297,7 +324,7 @@ defineExpose({
               ? 'border-primary bg-background font-semibold text-foreground'
               : 'border-transparent font-medium text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
           } ${focusRingClass}`"
-          @click="controller.setMode(mode.id)"
+          @click="handleModeSelect(mode.id)"
         >
           <Headphones
             v-if="mode.id === 'audio'"
@@ -445,7 +472,7 @@ defineExpose({
           :duration-seconds="controller.lectureDurationSeconds.value"
           :playback-rate="controller.playbackRate.value"
           :is-playing="controller.isPlaying.value"
-          :checking-access="checkingAccess"
+          :checking-access="effectiveCheckingAccess"
           :controls-disabled="controller.controlsDisabled.value"
           :playback-disabled="controller.audioPlaybackDisabled.value"
           :authorized-audio-url="controller.authorizedAudioUrl.value"
@@ -474,7 +501,7 @@ defineExpose({
           :guide="controller.projectedSlideGuide.value"
           :slide-index="controller.slideIndex.value"
           :text-fallback-only="controller.textFallbackOnly.value"
-          :checking-access="checkingAccess"
+          :checking-access="effectiveCheckingAccess"
           :controls-disabled="controller.controlsDisabled.value"
           :provenance-meta="controller.activeProvenanceMeta.value"
           :highlighted-citation="controller.highlightedCitation.value"
@@ -498,11 +525,14 @@ defineExpose({
           :sm2-options="controller.activeDrillSm2Options.value"
           :rated-count="ratedCardsCount"
           :last-rating-note="controller.lastRatingNote.value"
-          :checking-access="checkingAccess"
+          :checking-access="effectiveCheckingAccess"
           :controls-disabled="controller.controlsDisabled.value"
+          :submitting-rating="controller.drillSubmitting.value"
+          :rating-error="controller.drillRatingError.value"
+          :rating-retryable="controller.drillRatingRetryable.value"
           :provenance-meta="controller.activeProvenanceMeta.value"
           @reveal-card="controller.revealDrillCard()"
-          @rate-card="controller.rateDrillCard($event)"
+          @rate-card="handleRateDrillCard($event)"
           @restart-drill="controller.restartDrill()"
         />
 

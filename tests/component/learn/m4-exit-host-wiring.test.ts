@@ -1,0 +1,1096 @@
+import { computed, defineComponent, h, markRaw, nextTick, provide, reactive, ref, type Ref } from 'vue'
+import { flushPromises } from '@vue/test-utils'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
+import { getFunctionName, type FunctionReference } from 'convex/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Id } from '~~/convex/_generated/dataModel'
+import {
+  HAS_M4_PHASE_F_CAPABILITIES,
+  LEARN_M4_PHASE_F_CAPABILITIES,
+  LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+  LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+} from '~~/shared/learn-m4-phase-f-planner'
+import {
+  LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+  buildConceptMicroLabCacheKey,
+  evaluateAudioMilestoneQuota,
+  projectCachedConceptMicroLab,
+  projectPublicActiveViewingLesson,
+  projectPublicMaintenanceDrillCard,
+  projectPublicMilestoneLecture,
+  selectMaintenanceDrillQueue,
+  type M3BillingEntitlementSnapshot,
+} from '~~/shared/learn-m4-multimodal-voids'
+import {
+  LEARN_M4_MICROLAB_CONTRACT_VERSION,
+  MICROLAB_T0_PROVENANCE_LABEL,
+  getDeclarativeMicroLabTemplateById,
+} from '~~/shared/learn-m4-microlabs'
+import {
+  LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED,
+  loadLearnM4PhaseFPlanner,
+} from '~/lib/learn-m4-phase-f-planner-entry'
+import {
+  LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED,
+  MultimodalStudioQuietVoidFolioEntry,
+  loadLearnM4MultimodalStudioLive,
+} from '~/lib/learn-m4-multimodal-entry'
+import {
+  LEARN_M4_MICROLAB_ENTRY_ENABLED,
+  MicroLabQuietVoidSheetEntry,
+  loadLearnM4MicroLabTemplates,
+} from '~/lib/learn-m4-microlab-entry'
+import {
+  LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED,
+  CodeSandboxQuietVoidSheetEntry,
+  loadLearnM4CodeSandboxTemplates,
+} from '~/lib/learn-m4-code-sandbox-entry'
+import {
+  LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED,
+  PhaseFGradedActivityEntry as TreeShakenPhaseFEntry,
+} from '~/lib/learn-phase-f-graded-activity-entry'
+import PhaseFGradedActivityEntry from '~/components/learn-v2/graded-activities/PhaseFGradedActivityEntry.vue'
+import MultimodalStudioQuietVoidFolio from '~/components/learn-v2/multimodal/MultimodalStudioQuietVoidFolio.vue'
+import MicroLabQuietVoidSheet from '~/components/learn-v2/microlabs/MicroLabQuietVoidSheet.vue'
+import CodeSandboxQuietVoidSheet from '~/components/learn-v2/microlabs/CodeSandboxQuietVoidSheet.vue'
+import {
+  LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION,
+  LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+  LEARN_V2_POST_SEAL_TEACHING_VERSION,
+} from '~~/shared/learn-v2-assessment-disclosure'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '~~/shared/learn-v2-responses'
+import { LEARN_PHASE_F_PUBLIC_API_VERSION } from '~/utils/learn-phase-f-graded-activity'
+
+const hoistedFlags = vi.hoisted(() => ({
+  phaseFNextMove: false,
+  phaseFSequencing: false,
+  multimodalStudioBackend: false,
+}))
+
+vi.mock('#shared/learn-m4-phase-f-planner', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~~/shared/learn-m4-phase-f-planner')>()
+  return {
+    ...actual,
+    get HAS_M4_PHASE_F_CAPABILITIES() {
+      return hoistedFlags.phaseFNextMove || hoistedFlags.phaseFSequencing
+    },
+    get LEARN_M4_PHASE_F_CAPABILITIES() {
+      return Object.freeze({
+        nextMovePlanner: hoistedFlags.phaseFNextMove,
+        milestoneSequencingExperiment: hoistedFlags.phaseFSequencing,
+      })
+    },
+    isPhaseFNextMovePlannerEnabled: () => hoistedFlags.phaseFNextMove,
+    isPhaseFMilestoneSequencingExperimentEnabled: () => hoistedFlags.phaseFSequencing,
+  }
+})
+
+vi.mock('#shared/learn-m4-multimodal-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~~/shared/learn-m4-multimodal-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M4_MULTIMODAL_CAPABILITIES() {
+      return hoistedFlags.multimodalStudioBackend
+    },
+    get LEARN_M4_MULTIMODAL_CAPABILITIES() {
+      return Object.freeze({
+        studioBackend: hoistedFlags.multimodalStudioBackend,
+        audioMilestoneLectures: hoistedFlags.multimodalStudioBackend,
+        oralTeachBack: hoistedFlags.multimodalStudioBackend,
+        maintenanceDrills: hoistedFlags.multimodalStudioBackend,
+        activeViewingVideo: hoistedFlags.multimodalStudioBackend,
+        conceptLabCache: hoistedFlags.multimodalStudioBackend,
+      })
+    },
+    isLearnM4MultimodalStudioBackendEnabled: () => hoistedFlags.multimodalStudioBackend,
+  }
+})
+
+const BASE_NOW_MS = 1_765_800_000_000
+const VOID_ID = 'void_m4_host_1' as Id<'learningVoids'>
+const REV_ID = 'rev_m4_host_1' as Id<'learnBlueprintRevisions'>
+const OBJ_ID = 'obj_m4_host_1' as Id<'learnObjectives'>
+const OPP_ID = 'opp_m4_phase_f_1'
+const GRANT_ID = 'grant_m4_phase_f_1'
+const SUB_ID = 'sub_m4_phase_f_1'
+const PROMPT_DIGEST = `sha256:${'d'.repeat(64)}`
+const SOURCE_URL = 'https://openstax.org/details/books/introductory-statistics-2e'
+
+const routeState = reactive({
+  params: { learningVoidId: VOID_ID as string } as Record<string, string>,
+  query: {} as Record<string, string | undefined>,
+})
+
+const allowedRef = ref(true)
+const checkingAccessRef = ref(false)
+const treatmentContractRef = ref<'learn-v2.teaching.v1' | null>(null)
+const todayQueryDataRef = ref<Record<string, unknown> | null>(null)
+const navigateToSpy = vi.fn()
+
+const journeyState = reactive({
+  mission: null as Record<string, unknown> | null,
+  readFailure: null as { reason: string, retryable: boolean } | null,
+  snapshot: null as Record<string, unknown> | null,
+  sources: [] as Array<Record<string, unknown>>,
+  objectives: [] as Array<Record<string, unknown>>,
+  readiness: [] as Array<Record<string, unknown>>,
+  plan: null as Record<string, unknown> | null,
+})
+
+mockNuxtImport('useRoute', () => () => routeState)
+mockNuxtImport('useLearnV2Access', () => () => ({
+  allowed: computed(() => allowedRef.value),
+  checkingAccess: computed(() => checkingAccessRef.value),
+  treatmentContract: treatmentContractRef as Ref<'learn-v2.teaching.v1' | null>,
+}))
+mockNuxtImport('useConvexQuery', () => () => ({
+  data: todayQueryDataRef,
+  pending: ref(false),
+  error: ref(null),
+  refresh: async () => {},
+}))
+mockNuxtImport('useConvexMutation', () => () => ({
+  mutate: vi.fn(async () => ({})),
+}))
+mockNuxtImport('useConvexAction', () => () => ({
+  mutate: vi.fn(async () => ({})),
+}))
+mockNuxtImport('navigateTo', () => (...args: unknown[]) => navigateToSpy(...args))
+mockNuxtImport('useLearnV2Journey', () => () => ({
+  allowed: computed(() => allowedRef.value),
+  checkingAccess: computed(() => checkingAccessRef.value),
+  mission: computed(() => journeyState.mission),
+  missionPending: computed(() => false),
+  missionError: computed(() => null),
+  readFailure: computed(() => journeyState.readFailure),
+  snapshot: computed(() => journeyState.snapshot),
+  sources: computed(() => journeyState.sources),
+  objectives: computed(() => journeyState.objectives),
+  readiness: computed(() => journeyState.readiness),
+  plan: computed(() => journeyState.plan),
+  busy: ref(false),
+  error: ref<string | null>(null),
+  generation: ref(null),
+  generationIsActive: ref(false),
+  canResearch: ref(true),
+  researching: ref(false),
+  researchResults: ref([]),
+  retryRead: vi.fn(async () => {}),
+  planInput: vi.fn(() => ({})),
+  editPlanPreview: vi.fn(async () => {}),
+  createPlanPreview: vi.fn(async () => {}),
+  acceptPlan: vi.fn(async () => {}),
+  researchPublicSources: vi.fn(async () => {}),
+  acceptSource: vi.fn(async () => {}),
+  prepareSource: vi.fn(async () => {}),
+  rejectSource: vi.fn(async () => {}),
+  addUrlSource: vi.fn(async () => {}),
+  startMapGeneration: vi.fn(async () => {}),
+  editLearningMap: vi.fn(async () => ({ ok: true })),
+  acceptLearningMap: vi.fn(async () => {}),
+}))
+
+function buildStudioEntitlement(): M3BillingEntitlementSnapshot {
+  return {
+    policyVersion: 'learn-v2.m3-billing.v1',
+    effectiveTier: 'studio',
+    displayName: 'Studio',
+    subscriptionStatus: 'active',
+    reason: 'paid_active',
+    isPaidActive: true,
+    provider: 'stripe',
+    billingInterval: 'monthly',
+    cancelAtPeriodEnd: false,
+    currentPeriodEndAt: BASE_NOW_MS + 30 * 86_400_000,
+    evaluatedAt: BASE_NOW_MS,
+    maxActiveSubjects: null,
+    effectivePortfolioSubjectCeiling: 64,
+    dailyHostedTutorTurns: 300,
+    allowedHarnessLanes: ['web_open_weight', 'budds_bridge', 'remote_mcp', 'byok_openrouter'],
+    managedFrontierReasoningAllowed: true,
+    audioOverviewsAllowed: true,
+    oralDefensePacksAllowed: true,
+  }
+}
+
+function buildLiveStudioSnapshot() {
+  const lecture = projectPublicMilestoneLecture({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'audio_milestone_lecture',
+    lectureId: 'lec-host-1',
+    subjectId: 'subj-prob',
+    milestoneId: 'ms-bayes',
+    title: 'Prior Odds in Practice',
+    summary: 'Two-host synthesis explaining how prior odds shape screening outcomes.',
+    conceptIds: ['base-rate-dominance'],
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [{ canonicalUrl: SOURCE_URL, license: 'CC-BY-4.0', attribution: 'OpenStax Intro Stats 2e' }],
+    targetDurationMinutes: 5,
+    hostFormat: 'two_host_grounded',
+    awardsMastery: false,
+    audioUrl: 'https://media.budds.example.org/audio/host-1.mp3',
+    transcriptSegments: [
+      { segmentIndex: 0, speaker: 'host_a', startSeconds: 0, endSeconds: 150, text: 'Rare base rates produce many false positives.', citedSourceUrls: [SOURCE_URL] },
+      { segmentIndex: 1, speaker: 'host_b', startSeconds: 150, endSeconds: 300, text: 'Odds form makes likelihood ratio updates transparent.', citedSourceUrls: [SOURCE_URL] },
+    ],
+  }, [])
+
+  const activeViewing = projectPublicActiveViewingLesson({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'active_viewing_video',
+    lessonId: 'vid-host-1',
+    title: 'Visualizing Likelihood Ratios',
+    conceptIds: ['base-rate-dominance'],
+    videoUrl: 'https://media.budds.example.org/video/host-1.mp4',
+    durationSeconds: 180,
+    captionTrack: { language: 'en', cues: [{ startSeconds: 0, endSeconds: 90, text: 'Scale the prevalence area.' }] },
+    accessibleTranscript: 'Scale the prevalence area by sensitivity and false-positive rate.',
+    preWatchPredictionPrompt: 'Predict whether false alarms exceed true positives.',
+    takeawaysPrompt: 'Summarize the specificity effect.',
+    uncertaintyPrompt: 'Note one independence assumption.',
+    freshTransferPrompt: 'Apply to a two-stage screening test.',
+    textOnlyFallbackSummary: 'Text-only summary of likelihood ratio updates.',
+    provenanceTier: 'T0',
+    rightsDependent: true,
+    sourceDependencies: [{ canonicalUrl: SOURCE_URL, license: 'CC-BY-4.0', attribution: 'OpenStax Intro Stats 2e' }],
+    awardsMastery: false,
+  }, [])
+
+  const rawCard = {
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'maintenance_drill' as const,
+    cardId: 'drill-host-1',
+    conceptId: 'base-rate-dominance',
+    masteryRung: 'retained',
+    evidenceAvailability: 'available' as const,
+    prompt: 'How do prior odds combine with the likelihood ratio?',
+    estimatedSeconds: 40,
+    dueAtMs: BASE_NOW_MS - 1_000,
+    stabilityDays: 6,
+    easeFactor: 2.5,
+    repetitions: 2,
+    intervalDays: 6,
+    provenanceTier: 'T0' as const,
+    rightsDependent: true,
+    sourceDependencies: [{ canonicalUrl: SOURCE_URL, license: 'CC-BY-4.0', attribution: 'OpenStax Intro Stats 2e' }],
+    awardsMastery: false as const,
+  }
+  const drillQueue = selectMaintenanceDrillQueue([rawCard], { nowMs: BASE_NOW_MS, withdrawnCanonicalUrls: [] })
+  const projectedCard = projectPublicMaintenanceDrillCard(rawCard, { nowMs: BASE_NOW_MS, withdrawnCanonicalUrls: [] })
+
+  const digest = 'b'.repeat(64)
+  const baseTemplate = structuredClone(getDeclarativeMicroLabTemplateById('bfs-queue-traversal')!)
+  const cacheEntry = projectCachedConceptMicroLab({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'concept_lab_cache',
+    cacheKey: buildConceptMicroLabCacheKey({
+      conceptSlug: 'cs-graph-bfs-traversal',
+      engineKind: 'algorithm_stepper',
+      schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+      sourceDigest: digest,
+    }),
+    conceptSlug: 'cs-graph-bfs-traversal',
+    engineKind: 'algorithm_stepper',
+    schemaVersion: LEARN_M4_MICROLAB_CONTRACT_VERSION,
+    sourceDigest: digest,
+    cachedAtMs: BASE_NOW_MS,
+    awardsMastery: false,
+    template: {
+      ...baseTemplate,
+      title: 'Cached BFS Queue Explorer',
+      provenanceTier: 'T0',
+      provenanceLabel: MICROLAB_T0_PROVENANCE_LABEL,
+      rightsDependent: true,
+      sourceDependencies: [{ canonicalUrl: SOURCE_URL, license: 'CC-BY-4.0', attribution: 'OpenStax Intro Stats 2e' }],
+    },
+  }, [])
+
+  const quotaInput = {
+    entitlement: buildStudioEntitlement(),
+    requestedDurationMinutes: 5,
+    studioIncludedMinutesLimit: 120,
+    studioMinutesUsedThisPeriod: 10,
+    mediaPackRemainingMinutes: 0,
+  }
+
+  return {
+    enabled: true as const,
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    learningVoidId: VOID_ID,
+    blueprintRevisionId: REV_ID,
+    subjectTitle: 'Probability & Inference',
+    milestoneTitle: lecture.title,
+    awardsMastery: false as const,
+    evaluatedAtMs: BASE_NOW_MS,
+    withdrawnSourceDetected: false,
+    audioLecture: lecture,
+    audioLectures: [lecture],
+    activeViewingLesson: activeViewing,
+    activeViewingLessons: [activeViewing],
+    oralTeachBackPrompt: null,
+    oralTeachBackPrompts: [],
+    oralTeachBackFeedback: null,
+    oralTeachBackFeedbackHistory: [],
+    maintenanceDrillQueue: drillQueue,
+    maintenanceDrillItems: [{
+      card: projectedCard,
+      objectiveId: OBJ_ID,
+      conceptLabel: 'Base-Rate Dominance',
+      explanation: 'Multiply prior odds by the likelihood ratio to obtain posterior odds.',
+    }],
+    conceptLabCacheEntries: [cacheEntry],
+    quotaInput,
+    audioQuota: evaluateAudioMilestoneQuota(quotaInput),
+  }
+}
+
+function seedReadyVoidJourney(): void {
+  journeyState.mission = {
+    learningVoid: { _id: VOID_ID, title: 'Probability & Inference', status: 'active', revision: 2 },
+    currentBlueprint: { _id: REV_ID, status: 'accepted', revision: 1, recordRevision: 3 },
+    sources: { counts: { accepted: 1 }, items: [] },
+    map: { milestones: [], objectives: [] },
+    plan: { sessions: [] },
+  }
+  journeyState.readFailure = null
+  journeyState.snapshot = {
+    id: VOID_ID,
+    title: 'Probability & Inference',
+    folderName: 'Statistics',
+    lifecycle: 'active',
+    nextAction: { kind: 'start_session', label: 'Start next session', detail: 'Your next session is ready.' },
+    mastery: { retained: 1, independent: 1, learning: 0, needsReview: 0, total: 2 },
+  }
+  journeyState.sources = []
+  journeyState.objectives = []
+  journeyState.readiness = []
+  journeyState.plan = null
+}
+
+async function flushHostAsync(ticks = 4): Promise<void> {
+  for (let i = 0; i < ticks; i++) {
+    await flushPromises()
+    await nextTick()
+  }
+}
+
+beforeEach(() => {
+  hoistedFlags.phaseFNextMove = false
+  hoistedFlags.phaseFSequencing = false
+  hoistedFlags.multimodalStudioBackend = false
+  allowedRef.value = true
+  checkingAccessRef.value = false
+  treatmentContractRef.value = null
+  todayQueryDataRef.value = null
+  routeState.params.learningVoidId = VOID_ID
+  routeState.query = {}
+  navigateToSpy.mockReset()
+  seedReadyVoidJourney()
+})
+
+afterEach(() => {
+  hoistedFlags.phaseFNextMove = false
+  hoistedFlags.phaseFSequencing = false
+  hoistedFlags.multimodalStudioBackend = false
+  vi.doUnmock('~/lib/learn-phase-f-graded-activity-entry')
+  vi.doUnmock('~/lib/learn-m4-phase-f-planner-entry')
+  vi.doUnmock('~/lib/learn-m4-multimodal-entry')
+  vi.doUnmock('~/lib/learn-m4-microlab-entry')
+  vi.doUnmock('~/lib/learn-m4-code-sandbox-entry')
+  vi.resetModules()
+  document.body.innerHTML = ''
+})
+
+describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
+  describe('Default-off capability lock & zero off-mode leakage (G-07)', () => {
+    it('keeps all M4/Phase F entry flags strictly literal false and locked to shared capabilities', () => {
+      expect(LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED).toBe(false)
+      expect(TreeShakenPhaseFEntry).toBeNull()
+      expect(LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED).toBe(false)
+      expect(LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED).toBe(HAS_M4_PHASE_F_CAPABILITIES)
+      expect(LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED).toBe(
+        LEARN_M4_PHASE_F_CAPABILITIES.nextMovePlanner || LEARN_M4_PHASE_F_CAPABILITIES.milestoneSequencingExperiment,
+      )
+      expect(loadLearnM4PhaseFPlanner).toBeNull()
+
+      expect(LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED).toBe(false)
+      expect(MultimodalStudioQuietVoidFolioEntry).toBeNull()
+      expect(loadLearnM4MultimodalStudioLive).toBeNull()
+
+      expect(LEARN_M4_MICROLAB_ENTRY_ENABLED).toBe(false)
+      expect(MicroLabQuietVoidSheetEntry).toBeNull()
+      expect(loadLearnM4MicroLabTemplates).toBeNull()
+
+      expect(LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED).toBe(false)
+      expect(CodeSandboxQuietVoidSheetEntry).toBeNull()
+      expect(loadLearnM4CodeSandboxTemplates).toBeNull()
+    })
+
+    it('keeps today.vue 100% unchanged when default-off even if a Phase F payload is present', async () => {
+      const subscribedQueries: string[] = []
+      const stubConvex = {
+        query: vi.fn(async () => null),
+        mutation: vi.fn(async () => ({})),
+        action: vi.fn(async () => ({})),
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>) => {
+          subscribedQueries.push(getFunctionName(refFn))
+          return vi.fn()
+        }),
+      }
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_off_1',
+        sessionRevision: 1,
+        content: { revision: 1 },
+        plan: { recordRevision: 1, blueprintRevisionId: REV_ID, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_ID, title: 'Enzyme reaction kinetics', estimatedMinutes: 15 },
+        scheduledStartAt: BASE_NOW_MS,
+        timezone: 'UTC',
+        phaseFGradedActivity: {
+          enabled: true,
+          format: 'numeric',
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+        },
+      }
+
+      const TodayPage = (await import('~/pages/app/learn/today.vue')).default
+      const Host = defineComponent({
+        setup() {
+          provide(CONVEX_INJECTION_KEY, stubConvex as never)
+          return () => h(TodayPage)
+        },
+      })
+      const wrapper = await mountSuspended(Host, {
+        global: {
+          stubs: {
+            LearnV2CalendarProjectionCard: true,
+            LearnV2MeasurementTodayChecks: true,
+            LearnV2TodayPlanNotice: true,
+          },
+        },
+      })
+      await flushHostAsync()
+
+      expect(wrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+      expect(subscribedQueries.filter(name => name.includes('learnM4PhaseFPlanner'))).toHaveLength(0)
+      wrapper.unmount()
+    })
+
+    it('keeps [learningVoidId]/index.vue 100% free of M4 Studio/Micro-Lab/Code-Sandbox DOM and subscriptions when default-off', async () => {
+      const subscribedQueries: string[] = []
+      const stubConvex = {
+        query: vi.fn(async () => null),
+        mutation: vi.fn(async () => ({})),
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>) => {
+          subscribedQueries.push(getFunctionName(refFn))
+          return vi.fn()
+        }),
+      }
+
+      const VoidPage = (await import('~/pages/app/learn/[learningVoidId]/index.vue')).default
+      const Host = defineComponent({
+        setup() {
+          provide(CONVEX_INJECTION_KEY, stubConvex as never)
+          return () => h(VoidPage)
+        },
+      })
+      const wrapper = await mountSuspended(Host)
+      await flushHostAsync()
+
+      expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-void-m4-studio-host"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-void-m4-microlab-host"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-void-m4-code-sandbox-host"]').exists()).toBe(false)
+      expect(subscribedQueries.filter(name => name.includes('learnM4MultimodalStudio'))).toHaveLength(0)
+      wrapper.unmount()
+    })
+  })
+
+  describe('Finding #4: today.vue Phase F Graded Activity + useLearnM4PhaseFPlanner host wiring', () => {
+    it('drives Phase F graded activity bench and Planner freeze -> admission -> submission -> exposure end-to-end from real today.vue without stubbing TodaySession', async () => {
+      hoistedFlags.phaseFNextMove = true
+      hoistedFlags.phaseFSequencing = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      vi.doMock('~/lib/learn-m4-phase-f-planner-entry', () => ({
+        LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED: true,
+        loadLearnM4PhaseFPlanner: () => import('~/composables/useLearnM4PhaseFPlanner'),
+      }))
+
+      let assessmentPhase: 'ready' | 'test_open' | 'submitted_sealed' | 'scored_pass' = 'ready'
+      let assessmentRevision = 1
+      let submittedSubmissionId: string | null = null
+      let plannerWorkState: 'unstarted' | 'admitted' | 'submitted' = 'unstarted'
+      const plannerListeners: Array<(payload: unknown) => void> = []
+      const plannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+      const assessmentMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+
+      const deliveredOptions = [
+        { optionId: 'opt_denatures', text: 'The enzyme loses its folded active site above 55 °C.' },
+        { optionId: 'opt_freezes', text: 'The substrate turns into a solid crystal above 55 °C.' },
+      ]
+
+      const pushPlannerState = (hasDecision: boolean) => {
+        const snapshot = {
+          enabled: true,
+          capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+          policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+          analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+          learningVoidId: VOID_ID,
+          blueprintRevisionId: REV_ID,
+          withdrawnSourceDetected: false,
+          awardsMastery: false,
+          evaluatedAtMs: BASE_NOW_MS,
+          decisions: hasDecision
+            ? [{
+                decisionId: 'dec_today_1',
+                decisionKey: 'pfd_today_1',
+                objectiveId: OBJ_ID,
+                policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+                snapshotDigest: 'c'.repeat(64),
+                workState: plannerWorkState,
+                plannedMove: 'held_out_transfer_check',
+                reasonCode: 'independent_ready',
+                availability: 'available',
+                decision: null,
+                pointOfUse: null,
+                replay: null,
+                originalActivityPinId: plannerWorkState === 'unstarted' ? null : OPP_ID,
+                originalSubmissionPinId: plannerWorkState === 'submitted' ? SUB_ID : null,
+                awardsMastery: false,
+                revision: 1,
+                createdAt: BASE_NOW_MS,
+                updatedAt: BASE_NOW_MS,
+              }]
+            : [],
+          milestoneAssignments: [{
+            assignmentId: 'assign_today_1',
+            assignmentKey: 'mseq_today_1',
+            milestoneId: 'ms_1',
+            milestoneRevisionId: 'mrev:rev_m4_host_1:ms_1',
+            measurementObjectiveId: OBJ_ID,
+            analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+            arm: 'adaptive',
+            rootAssignmentKey: 'mseq_today_1',
+            availability: 'available',
+            assignment: null,
+            awardsMastery: false,
+            revision: 1,
+            createdAt: BASE_NOW_MS,
+            updatedAt: BASE_NOW_MS,
+          }],
+          deliveredExposures: [],
+        }
+        for (const listener of plannerListeners) {
+          listener(snapshot)
+        }
+      }
+
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            plannerListeners.push(onNext)
+            queueMicrotask(() => pushPlannerState(false))
+          }
+          return vi.fn()
+        }),
+        query: vi.fn(async (refFn: FunctionReference<'query'>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnV2Assessments:getAssessmentState') {
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'available',
+              assessmentOpportunityId: OPP_ID,
+              revision: assessmentRevision,
+              phase: assessmentPhase,
+              submissionId: submittedSubmissionId,
+              capabilities: {
+                version: LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION,
+                status: 'available',
+                canDeliver: assessmentPhase === 'ready',
+                canSubmit: assessmentPhase === 'test_open',
+                canRequestAssistance: false,
+                canTeachSeparateCase: false,
+                canReadFeedback: assessmentPhase === 'scored_pass',
+                reasonCodes: [],
+              },
+            }
+          }
+          if (name === 'learnV2Assessments:getAssessment') {
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: OPP_ID,
+              deliveryGrantId: GRANT_ID,
+              identity: {
+                kind: 'measurement',
+                itemId: 'item_m4_today_1',
+                itemRevision: 1,
+                promptDigest: PROMPT_DIGEST,
+              },
+              phase: assessmentPhase,
+              prompt: 'Why does reaction rate drop sharply above 55 °C?',
+              declaredStimulus: 'Two enzymes are compared at 40 °C and 55 °C under excess substrate.',
+              instructions: 'Select the best explanation from the delivered options.',
+              responseSpec: { kind: 'keyed', version: 'response.v1', maxSelections: 1 },
+              deliveredOptions,
+            }
+          }
+          if (name === 'learnV2Responses:getResponseState') {
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'available',
+              target: { assessmentOpportunityId: OPP_ID },
+              revision: 3,
+              state: 'accepted',
+              work: {
+                version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+                submissionId: SUB_ID,
+                acceptedAt: BASE_NOW_MS,
+                excludedByEvidence: false,
+                currentEligibility: 'eligible',
+                body: { bodyAvailability: 'available', payload: { kind: 'keyed', keys: ['opt_denatures'] } },
+                result: {
+                  attemptId: 'att_today_1',
+                  scorePercent: 100,
+                  thresholdPercent: 80,
+                  scoreCommittedAt: BASE_NOW_MS + 1000,
+                  feedbackCodes: ['pass'],
+                },
+              },
+            }
+          }
+          if (name === 'learnV2Assessments:getPostSealTeaching') {
+            return {
+              version: LEARN_V2_POST_SEAL_TEACHING_VERSION,
+              status: 'available',
+              feedback: { tier: 'T0', summary: 'Thermal denaturation disrupts the active site.', citations: [] },
+              lesson: null,
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name.startsWith('learnM4PhaseFPlanner:')) {
+            plannerMutations.push({ name, args })
+            if (name === 'learnM4PhaseFPlanner:freezeNextMoveDecision') {
+              pushPlannerState(true)
+              return { ok: true, enabled: true, decisionKey: 'pfd_today_1', workState: 'unstarted' }
+            }
+            if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
+              if (args.targetWorkState === 'admitted') plannerWorkState = 'admitted'
+              if (args.targetWorkState === 'submitted') plannerWorkState = 'submitted'
+              pushPlannerState(true)
+              return { ok: true, enabled: true, decisionKey: 'pfd_today_1', workState: plannerWorkState }
+            }
+            if (name === 'learnM4PhaseFPlanner:recordDeliveredExposure') {
+              return { ok: true, enabled: true, exposureKey: args.exposureKey, exposureStatus: args.exposureStatus }
+            }
+          }
+          assessmentMutations.push({ name, args })
+          if (name === 'learnV2Assessments:grantAssessmentDelivery') {
+            assessmentPhase = 'test_open'
+            assessmentRevision = 2
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'granted',
+              assessmentOpportunityId: OPP_ID,
+              deliveryGrantId: GRANT_ID,
+              revision: 2,
+              phase: 'test_open',
+            }
+          }
+          if (name === 'learnV2Mastery:acceptMasterySubmission') {
+            assessmentPhase = 'submitted_sealed'
+            assessmentRevision = 3
+            submittedSubmissionId = SUB_ID
+            return {
+              kind: 'accepted',
+              version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+              target: { assessmentOpportunityId: OPP_ID },
+              submissionId: SUB_ID,
+              acceptedAt: BASE_NOW_MS,
+              revision: 3,
+              phase: 'submitted_sealed',
+              bodyAvailability: 'available',
+            }
+          }
+          return { ok: true }
+        }),
+        action: vi.fn(async (refFn: FunctionReference<'action'>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnV2Mastery:scoreMasterySubmission') {
+            assessmentPhase = 'scored_pass'
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'scored',
+              submissionId: SUB_ID,
+              result: {
+                attemptId: 'att_today_1',
+                scorePercent: 100,
+                thresholdPercent: 80,
+                scoreCommittedAt: BASE_NOW_MS + 1000,
+                feedbackCodes: ['pass'],
+              },
+            }
+          }
+          return null
+        }),
+      }
+
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_today_phase_f',
+        sessionRevision: 1,
+        content: { revision: 2 },
+        plan: { recordRevision: 3, blueprintRevisionId: REV_ID, blueprintRecordRevision: 4 },
+        objective: { id: OBJ_ID, title: 'Enzyme temperature stability', estimatedMinutes: 12 },
+        scheduledStartAt: BASE_NOW_MS,
+        timezone: 'UTC',
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_ID, phase: 'ready', submissionId: null },
+        },
+        phaseFGradedActivity: {
+          enabled: true,
+          format: 'single_choice',
+          assessmentOpportunityId: OPP_ID,
+          opportunityMode: 'standard',
+          subjectTitle: 'Biology 201',
+          activityTitle: 'Thermal Denaturation Check',
+          deliveredOptions,
+        },
+        phaseFPlanner: {
+          snapshotJson: JSON.stringify({ snapshotVersion: 'v1' }),
+        },
+      }
+
+      const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
+      const TodayPage = (await import('~/pages/app/learn/today.vue')).default
+      const Host = defineComponent({
+        setup() {
+          provide(FreshConvexKey, convexClient as never)
+          return () => h(TodayPage)
+        },
+      })
+      const wrapper = await mountSuspended(Host, {
+        global: {
+          stubs: {
+            LearnV2CalendarProjectionCard: true,
+            LearnV2MeasurementTodayChecks: true,
+            LearnV2TodayPlanNotice: true,
+          },
+        },
+      })
+      await flushHostAsync(8)
+
+      // 1. Real TodayPage -> real TodaySession -> real PhaseFGradedActivityEntry rendered with delivered options!
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
+        expect(wrapper.get('[data-testid="phase-f-choice-option-A"]').text()).toContain('loses its folded active site')
+        // 2. Planner automatically subscribed, froze decision, admitted activity, and recorded delivered exposure!
+        expect(plannerMutations.some(call => call.name === 'learnM4PhaseFPlanner:freezeNextMoveDecision')).toBe(true)
+        expect(plannerMutations.some(
+          call => call.name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision'
+            && call.args.targetWorkState === 'admitted'
+            && call.args.originalActivityPinId === OPP_ID,
+        )).toBe(true)
+        expect(plannerMutations.some(
+          call => call.name === 'learnM4PhaseFPlanner:recordDeliveredExposure'
+            && call.args.assignmentKey === 'mseq_today_1'
+            && call.args.exposureStatus === 'delivered',
+        )).toBe(true)
+      }, { timeout: 5_000, interval: 20 })
+
+      // 3. Learner selects option and submits -> real acceptMasterySubmission + Planner advances to submitted!
+      await wrapper.get('[data-testid="phase-f-choice-option-A"] input').trigger('change')
+      await wrapper.get('[data-testid="phase-f-submit-button"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(assessmentMutations.some(call => call.name === 'learnV2Mastery:acceptMasterySubmission')).toBe(true)
+        expect(plannerMutations.some(
+          call => call.name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision'
+            && call.args.targetWorkState === 'submitted'
+            && call.args.originalActivityPinId === OPP_ID
+            && call.args.originalSubmissionPinId === SUB_ID,
+        )).toBe(true)
+      }, { timeout: 5_000, interval: 20 })
+
+      // 4. Access revocation wipes hydrated bench immediately
+      allowedRef.value = false
+      await flushHostAsync(3)
+      expect(wrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-today-denied"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    }, 30_000)
+
+    it('probes authoritative getAssessment in today.vue for numeric opportunities and fails closed for bounded_rubric opportunities', async () => {
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+
+      let responseSpecKind: 'numeric' | 'bounded_rubric' = 'bounded_rubric'
+
+      const convexClient = {
+        onUpdate: vi.fn(() => vi.fn()),
+        query: vi.fn(async (refFn: FunctionReference<'query'>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnV2Assessments:getAssessment') {
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: OPP_ID,
+              deliveryGrantId: GRANT_ID,
+              identity: {
+                kind: 'measurement',
+                itemId: 'item_m4_probe_1',
+                itemRevision: 1,
+                promptDigest: PROMPT_DIGEST,
+              },
+              phase: 'test_open',
+              prompt: 'Compute the average reaction rate over 6 minutes.',
+              declaredStimulus: 'Concentration rises from 14.0 mmol/L to 38.0 mmol/L over 6 minutes.',
+              instructions: 'Enter the finite numeric rate in the declared unit.',
+              responseSpec: responseSpecKind === 'numeric'
+                ? { kind: 'numeric', version: 'response.v1', unit: 'mmol/L per min' }
+                : { kind: 'bounded_rubric', version: 'response.v1', maxCodeUnits: 12000 },
+            }
+          }
+          if (name === 'learnV2Assessments:getAssessmentState') {
+            return {
+              version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+              status: 'available',
+              assessmentOpportunityId: OPP_ID,
+              revision: 2,
+              phase: 'test_open',
+              submissionId: null,
+              capabilities: {
+                version: LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION,
+                status: 'available',
+                canDeliver: false,
+                canSubmit: true,
+                canRequestAssistance: false,
+                canTeachSeparateCase: false,
+                canReadFeedback: false,
+                reasonCodes: [],
+              },
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async () => ({ ok: true })),
+        action: vi.fn(async () => ({})),
+      }
+
+      // Case 1: bounded_rubric MUST stay on ordinary TodaySession (never divert to Phase F bench)
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_ID,
+        sessionId: 'sess_probe_1',
+        sessionRevision: 1,
+        content: { revision: 1 },
+        plan: { recordRevision: 1, blueprintRevisionId: REV_ID, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_ID, title: 'Reaction rate analysis', estimatedMinutes: 10 },
+        scheduledStartAt: BASE_NOW_MS,
+        timezone: 'UTC',
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_ID, phase: 'test_open', submissionId: null },
+        },
+      }
+
+      const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
+      const TodayPage = (await import('~/pages/app/learn/today.vue')).default
+      const Host = defineComponent({
+        setup() {
+          provide(FreshConvexKey, convexClient as never)
+          return () => h(TodayPage)
+        },
+      })
+      const boundedWrapper = await mountSuspended(Host, {
+        global: {
+          stubs: {
+            LearnV2CalendarProjectionCard: true,
+            LearnV2MeasurementTodayChecks: true,
+            LearnV2TodayPlanNotice: true,
+          },
+        },
+      })
+      await flushHostAsync(6)
+      expect(boundedWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(false)
+      expect(boundedWrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(true)
+      boundedWrapper.unmount()
+
+      // Case 2: numeric opportunity discovered via read-only getAssessment mounts Phase F bench!
+      responseSpecKind = 'numeric'
+      const numericWrapper = await mountSuspended(Host, {
+        global: {
+          stubs: {
+            LearnV2CalendarProjectionCard: true,
+            LearnV2MeasurementTodayChecks: true,
+            LearnV2TodayPlanNotice: true,
+          },
+        },
+      })
+      await flushHostAsync(6)
+      expect(numericWrapper.find('[data-testid="phase-f-study-bench"]').exists()).toBe(true)
+      expect(numericWrapper.find('[data-testid="phase-f-numeric-input"]').exists()).toBe(true)
+      numericWrapper.unmount()
+    }, 30_000)
+  })
+
+  describe('Finding #6: [learningVoidId]/index.vue M4 Void production host journey', () => {
+    it('mounts and drives live Multimodal Studio (single controller), cached Micro-Lab, and approved Code Sandbox from real Void workspace and wipes on refusal/revocation', async () => {
+      hoistedFlags.multimodalStudioBackend = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-m4-multimodal-entry', () => ({
+        LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED: true,
+        MultimodalStudioQuietVoidFolioEntry: markRaw(MultimodalStudioQuietVoidFolio),
+        loadLearnM4MultimodalStudioLive: () => import('~/composables/useLearnM4MultimodalStudioLive'),
+      }))
+      vi.doMock('~/lib/learn-m4-microlab-entry', () => ({
+        LEARN_M4_MICROLAB_ENTRY_ENABLED: true,
+        MicroLabQuietVoidSheetEntry: markRaw(MicroLabQuietVoidSheet),
+        loadLearnM4MicroLabTemplates: () => import('#shared/learn-m4-microlabs'),
+      }))
+      vi.doMock('~/lib/learn-m4-code-sandbox-entry', () => ({
+        LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED: true,
+        CodeSandboxQuietVoidSheetEntry: markRaw(CodeSandboxQuietVoidSheet),
+        loadLearnM4CodeSandboxTemplates: () => import('#shared/learn-m4-wasm-sandbox'),
+      }))
+
+      const studioListeners: Array<(payload: unknown) => void> = []
+      const studioMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnM4MultimodalStudio:getMultimodalStudioState') {
+            studioListeners.push(onNext)
+            queueMicrotask(() => onNext(buildLiveStudioSnapshot()))
+          }
+          return vi.fn()
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          studioMutations.push({ name, args })
+          return { ok: true, enabled: true, awardsMastery: false }
+        }),
+      }
+
+      const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
+      const VoidPage = (await import('~/pages/app/learn/[learningVoidId]/index.vue')).default
+      const Host = defineComponent({
+        setup() {
+          provide(FreshConvexKey, convexClient as never)
+          return () => h(VoidPage)
+        },
+      })
+      checkingAccessRef.value = true
+      const wrapper = await mountSuspended(Host, { attachTo: document.body })
+      await flushHostAsync(4)
+
+      // 1. Pending access fails closed completely (G-05): zero M4 shelf/hosts and zero live Studio subscriptions
+      expect(wrapper.text()).toContain('Checking learning access')
+      expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(false)
+      expect(studioListeners).toHaveLength(0)
+
+      // Access resolves -> quiet M4 launcher shelf renders all three gated entry buttons & live Studio subscribes
+      checkingAccessRef.value = false
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(true)
+        expect(studioListeners).toHaveLength(1)
+        expect(wrapper.get('[data-testid="learn-v2-open-multimodal-studio"]').attributes('disabled')).toBeUndefined()
+        expect(wrapper.get('[data-testid="learn-v2-open-microlab"]').attributes('disabled')).toBeUndefined()
+        expect(wrapper.get('[data-testid="learn-v2-open-code-sandbox"]').attributes('disabled')).toBeUndefined()
+      }, { timeout: 5_000, interval: 20 })
+
+      // 2. Open Multimodal Studio -> mounts Folio using the SINGLE live Studio controller!
+      await wrapper.get('[data-testid="learn-v2-open-multimodal-studio"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.find('[data-testid="learn-v2-void-m4-studio-host"]').exists()).toBe(true)
+        expect(wrapper.get('[data-testid="multimodal-quiet-void-folio"]').attributes('data-lifecycle')).toBe('ready')
+        expect(wrapper.get('[data-testid="multimodal-heading"]').text()).toContain('Prior Odds in Practice')
+      }, { timeout: 5_000, interval: 20 })
+
+      // Switch to Maintenance Drill, reveal, and rate -> hits real Convex recordMaintenanceDrillRating!
+      await wrapper.get('[data-testid="multimodal-mode-drill"]').trigger('click')
+      await flushHostAsync(2)
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(studioMutations).toHaveLength(1)
+        expect(wrapper.get('[data-testid="multimodal-drill-complete"]').text()).toContain('Maintenance check finished')
+      }, { timeout: 5_000, interval: 20 })
+
+      expect(studioMutations[0]!.name).toBe('learnM4MultimodalStudio:recordMaintenanceDrillRating')
+      expect(studioMutations[0]!.args).toEqual({
+        learningVoidId: VOID_ID,
+        blueprintRevisionId: REV_ID,
+        objectiveId: OBJ_ID,
+        cardId: 'drill-host-1',
+        quality: 4,
+      })
+
+      // Back to overview returns calmly and restores launcher focus
+      await wrapper.get('[data-testid="multimodal-back-button"]').trigger('click')
+      await flushHostAsync(2)
+      expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(true)
+
+      // 3. Open Interactive Micro-Lab -> prefers validated server-cached concept micro-lab template!
+      await wrapper.get('[data-testid="learn-v2-open-microlab"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.find('[data-testid="learn-v2-void-m4-microlab-host"]').exists()).toBe(true)
+        expect(wrapper.get('[data-testid="microlab-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('ready')
+        expect(wrapper.get('[data-testid="microlab-title"]').text()).toContain('Cached BFS Queue Explorer')
+      }, { timeout: 5_000, interval: 20 })
+
+      await wrapper.get('[data-testid="microlab-back-button"]').trigger('click')
+      await flushHostAsync(2)
+
+      // 4. Open Code Sandbox -> loads approved WASM sandbox reference templates!
+      await wrapper.get('[data-testid="learn-v2-open-code-sandbox"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.find('[data-testid="learn-v2-void-m4-code-sandbox-host"]').exists()).toBe(true)
+        expect(wrapper.get('[data-testid="code-sandbox-quiet-void-sheet"]').attributes('data-lifecycle')).toBe('ready')
+        expect(wrapper.find('[data-testid="learn-v2-void-m4-code-sandbox-selector"]').exists()).toBe(true)
+      }, { timeout: 5_000, interval: 20 })
+
+      // 5. Open-check pause / readFailure immediately closes active M4 surface (Learn #20 / G-01)
+      journeyState.readFailure = { reason: 'test_open', retryable: false }
+      await flushHostAsync(3)
+      expect(wrapper.find('[data-testid="learn-v2-void-m4-code-sandbox-host"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-m4-void-shelf"]').exists()).toBe(false)
+
+      wrapper.unmount()
+    }, 30_000)
+  })
+})

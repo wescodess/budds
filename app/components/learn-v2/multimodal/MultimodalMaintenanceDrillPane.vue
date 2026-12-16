@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   CheckCircle2,
   LoaderCircle,
   RotateCcw,
@@ -28,6 +29,9 @@ const props = defineProps<{
   lastRatingNote: string
   checkingAccess: boolean
   controlsDisabled: boolean
+  submittingRating: boolean
+  ratingRetryable: boolean
+  ratingError?: string | null
   provenanceMeta: MultimodalProvenanceBadgeMeta
 }>()
 
@@ -37,34 +41,59 @@ const emit = defineEmits<{
   'restart-drill': []
 }>()
 
+const paneRootRef = ref<HTMLElement | null>(null)
 const revealButtonRef = ref<HTMLButtonElement | null>(null)
 const restartButtonRef = ref<HTMLButtonElement | null>(null)
 const sm2GoodButtonRef = ref<HTMLButtonElement | null>(null)
 
 const focusRingClass = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background'
 
+let pendingFocusAfterRate = false
+
+watch(
+  [() => props.cardIndex, () => props.drillComplete],
+  ([nextIndex, nextComplete], [prevIndex, prevComplete]) => {
+    if (nextIndex === prevIndex && nextComplete === prevComplete) return
+    const focusWasInside = typeof document !== 'undefined'
+      && Boolean(paneRootRef.value && document.activeElement && paneRootRef.value.contains(document.activeElement))
+    const shouldMoveFocus = pendingFocusAfterRate || focusWasInside
+    pendingFocusAfterRate = false
+    if (!shouldMoveFocus) return
+    if (nextComplete) {
+      restartButtonRef.value?.focus()
+    }
+    else if (!props.cardRevealed) {
+      revealButtonRef.value?.focus()
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  () => props.ratingError,
+  (nextError) => {
+    if (nextError) {
+      pendingFocusAfterRate = false
+    }
+  },
+)
+
 async function handleRevealClick(): Promise<void> {
-  if (props.controlsDisabled || props.cardRevealed) return
+  if (props.controlsDisabled || props.submittingRating || props.cardRevealed) return
   emit('reveal-card')
   await nextTick()
   sm2GoodButtonRef.value?.focus()
 }
 
-async function handleRateClick(rating: MultimodalSm2RatingId): Promise<void> {
-  if (props.controlsDisabled || !props.cardRevealed) return
-  const willComplete = props.cardIndex >= props.deck.cards.length - 1
+function handleRateClick(rating: MultimodalSm2RatingId): void {
+  if (props.controlsDisabled || props.submittingRating || !props.cardRevealed) return
+  pendingFocusAfterRate = true
   emit('rate-card', rating)
-  await nextTick()
-  if (willComplete) {
-    restartButtonRef.value?.focus()
-  }
-  else {
-    revealButtonRef.value?.focus()
-  }
 }
 
 async function handleRestartClick(): Promise<void> {
-  if (props.controlsDisabled) return
+  if (props.controlsDisabled || props.submittingRating) return
+  pendingFocusAfterRate = false
   emit('restart-drill')
   await nextTick()
   revealButtonRef.value?.focus()
@@ -73,6 +102,7 @@ async function handleRestartClick(): Promise<void> {
 
 <template>
   <div
+    ref="paneRootRef"
     data-testid="multimodal-drill-pane"
     class="flex flex-col gap-4"
   >
@@ -93,6 +123,47 @@ async function handleRestartClick(): Promise<void> {
         </div>
         <p class="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
           Maintenance drill controls stay disabled until access is confirmed.
+        </p>
+      </div>
+    </div>
+
+    <div
+      v-if="submittingRating"
+      role="status"
+      aria-live="polite"
+      data-testid="multimodal-drill-submitting"
+      class="flex items-start gap-2.5 rounded-lg border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-3 text-foreground"
+    >
+      <LoaderCircle
+        class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin"
+        aria-hidden="true"
+      />
+      <div class="min-w-0">
+        <div class="text-[13.5px] font-semibold leading-snug text-foreground">
+          Saving review schedule
+        </div>
+        <p class="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
+          Confirming your next review date before advancing this card.
+        </p>
+      </div>
+    </div>
+
+    <div
+      v-else-if="ratingError"
+      role="alert"
+      data-testid="multimodal-drill-rating-error"
+      class="flex items-start gap-2.5 rounded-lg border border-border border-l-[3px] border-l-destructive bg-card px-3.5 py-3 text-foreground"
+    >
+      <AlertTriangle
+        class="mt-0.5 size-4 shrink-0 text-destructive"
+        aria-hidden="true"
+      />
+      <div class="min-w-0">
+        <div class="text-[13.5px] font-semibold leading-snug text-foreground">
+          Review date was not saved yet
+        </div>
+        <p class="mt-0.5 text-[13px] leading-relaxed text-muted-foreground break-words">
+          {{ ratingError }}<template v-if="ratingRetryable"> Choose a rating again to retry.</template>
         </p>
       </div>
     </div>
@@ -145,8 +216,8 @@ async function handleRestartClick(): Promise<void> {
           ref="restartButtonRef"
           type="button"
           data-testid="multimodal-drill-restart"
-          :disabled="controlsDisabled"
-          :aria-disabled="controlsDisabled ? 'true' : undefined"
+          :disabled="controlsDisabled || submittingRating"
+          :aria-disabled="controlsDisabled || submittingRating ? 'true' : undefined"
           :class="`inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-input bg-background px-4 py-2 text-[13px] font-medium text-foreground transition-colors hover:border-primary hover:bg-secondary disabled:pointer-events-none disabled:opacity-50 ${focusRingClass}`"
           @click="handleRestartClick"
         >
@@ -270,8 +341,8 @@ async function handleRestartClick(): Promise<void> {
               :ref="el => { if (opt.id === 'good') sm2GoodButtonRef = el as HTMLButtonElement | null }"
               type="button"
               :data-testid="`multimodal-drill-rate-${opt.id}`"
-              :disabled="controlsDisabled"
-              :aria-disabled="controlsDisabled ? 'true' : undefined"
+              :disabled="controlsDisabled || submittingRating"
+              :aria-disabled="controlsDisabled || submittingRating ? 'true' : undefined"
               :class="`flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl border border-input bg-background px-3 py-2 text-center transition-colors hover:border-primary hover:bg-source-highlight disabled:pointer-events-none disabled:opacity-50 ${focusRingClass}`"
               @click="handleRateClick(opt.id)"
             >
@@ -292,8 +363,8 @@ async function handleRestartClick(): Promise<void> {
             ref="revealButtonRef"
             type="button"
             data-testid="multimodal-drill-reveal"
-            :disabled="controlsDisabled"
-            :aria-disabled="controlsDisabled ? 'true' : undefined"
+            :disabled="controlsDisabled || submittingRating"
+            :aria-disabled="controlsDisabled || submittingRating ? 'true' : undefined"
             :class="`inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-50 ${focusRingClass}`"
             @click="handleRevealClick"
           >
