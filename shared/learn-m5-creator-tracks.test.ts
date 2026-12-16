@@ -716,6 +716,22 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       parentPublishedRevision: rootRev,
     })).toThrow(/altered or omitted immutable inherited attribution/)
 
+    // P2: Replacing forkLineage.licenseId / licenseVersion with a different valid license pair fails closed against parent primary source
+    expect(() => publishCreatorTrackDraft({
+      ...editedChildDraft,
+      forkLineage: {
+        ...editedChildDraft.forkLineage!,
+        licenseId: 'CC0-1.0',
+        licenseVersion: '1.0',
+      },
+    }, {
+      revisionId: 'rev-forged-lin-license-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_950,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: rootRev,
+    })).toThrow(/licenseId\/licenseVersion mismatch against authoritative parentPublishedRevision/)
+
     const childRev = publishCreatorTrackDraft(editedChildDraft, {
       revisionId: 'rev-child-01',
       revisionNumber: 1,
@@ -971,9 +987,82 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
       parentPublishedRevision: mediaLinkRev,
     })
-    const textUrlCascade = evaluateForkTreeWithdrawalCascade([mediaLinkRev, mediaLinkChildRev], readingWithdrawnAuth)
+    expect(mediaLinkChildRev.forkLineage?.inheritedTextReferenceUrls).toContain('https://reading.example.org/linear/withdrawn-chapter?ref=fig2')
+
+    // Dropping or tampering with inheritedTextReferenceUrls fails closed at publish and digest verification
+    expect(() => publishCreatorTrackDraft({
+      ...mediaLinkChildDraft,
+      forkLineage: { ...mediaLinkChildDraft.forkLineage!, inheritedTextReferenceUrls: [] },
+      manifest: {
+        ...mediaLinkChildDraft.manifest,
+        instructionalMaterials: [{ ...baseMaterial, mediaDescription: 'Clean adapted diagram with no external URL.' }],
+      },
+    }, {
+      revisionId: 'rev-text-url-child-drop-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 610,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: mediaLinkRev,
+    })).toThrow(/dropped inherited instructional text URL/)
+    expect(() => validatePublishedCreatorTrackRevision({
+      ...mediaLinkChildRev,
+      forkLineage: { ...mediaLinkChildRev.forkLineage!, inheritedTextReferenceUrls: [] },
+    })).toThrow(/canonicalDigest mismatch/)
+
+    // Standalone child evaluation, public projection, and enrollment fail closed even without full fork tree
+    const standaloneChildRights = evaluateTrackAndForkRights(mediaLinkChildRev, readingWithdrawnAuth)
+    expect(standaloneChildRights.availability).toBe('source_withdrawn_suppressed')
+    expect(standaloneChildRights.inheritedWithdrawalTriggered).toBe(true)
+    expect(standaloneChildRights.allowed).toBe(false)
+    const standaloneChildProj = projectPublicCreatorTrack(mediaLinkChildRev, { withdrawalAuthority: readingWithdrawnAuth })
+    expect(standaloneChildProj.availability).toBe('source_withdrawn_suppressed')
+    expect(standaloneChildProj.inheritedWithdrawalTriggered).toBe(true)
+    expect(standaloneChildProj.enrollable).toBe(false)
+    expect(standaloneChildProj.title).toBe(CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE)
+    expect(JSON.stringify(standaloneChildProj)).not.toContain('reading.example.org')
+    const standaloneChildEnroll = evaluateCreatorTrackEnrollment({
+      revision: mediaLinkChildRev,
+      nowMs: NOW_MS + 700,
+      openTrackSchemaEnabled: true,
+      withdrawalAuthority: readingWithdrawnAuth,
+    })
+    expect(standaloneChildEnroll).toMatchObject({
+      eligible: false,
+      reason: 'source_withdrawn_suppressed',
+      availability: 'source_withdrawn_suppressed',
+    })
+
+    // Multi-generation grandchild inherits parent's inheritedTextReferenceUrls across generations
+    const mediaLinkGrandchildDraft = deriveForkedTrackDraft(mediaLinkChildRev, {
+      newDraftId: 'draft-text-url-grandchild',
+      newTrackId: 'track-text-url-grandchild',
+      newSlug: 'text-url-grandchild',
+      newCreatorDisplayName: 'Creator Fixture Eight',
+      newCreatorHandle: 'creator-fixture-08',
+      ownerWorkspaceRef: 'ws-private-fixture-08',
+      updatedAtMs: NOW_MS + 750,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })
+    const mediaLinkGrandchildRev = publishCreatorTrackDraft(mediaLinkGrandchildDraft, {
+      revisionId: 'rev-text-url-grandchild-v1',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 800,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      parentPublishedRevision: mediaLinkChildRev,
+    })
+    expect(mediaLinkGrandchildRev.forkLineage?.inheritedTextReferenceUrls).toContain('https://reading.example.org/linear/withdrawn-chapter?ref=fig2')
+    expect(projectPublicCreatorTrack(mediaLinkGrandchildRev, { withdrawalAuthority: readingWithdrawnAuth }).availability).toBe('source_withdrawn_suppressed')
+    expect(evaluateCreatorTrackEnrollment({
+      revision: mediaLinkGrandchildRev,
+      nowMs: NOW_MS + 850,
+      openTrackSchemaEnabled: true,
+      withdrawalAuthority: readingWithdrawnAuth,
+    })).toMatchObject({ eligible: false, reason: 'source_withdrawn_suppressed', availability: 'source_withdrawn_suppressed' })
+
+    const textUrlCascade = evaluateForkTreeWithdrawalCascade([mediaLinkRev, mediaLinkChildRev, mediaLinkGrandchildRev], readingWithdrawnAuth)
     expect(textUrlCascade.get('track-text-url-media')?.availability).toBe('source_withdrawn_suppressed')
     expect(textUrlCascade.get('track-text-url-child')?.availability).toBe('source_withdrawn_suppressed')
+    expect(textUrlCascade.get('track-text-url-grandchild')?.availability).toBe('source_withdrawn_suppressed')
     expect(() => publishCreatorTrackDraft(mediaLinkDraft, {
       revisionId: 'rev-text-url-media-v2',
       revisionNumber: 2,

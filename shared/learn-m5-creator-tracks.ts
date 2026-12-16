@@ -42,7 +42,7 @@ export const hasAnyLearnM5CreatorTrackCapability = (): boolean => HAS_M5_CREATOR
 export const CREATOR_TRACK_LIMITS = Object.freeze({
   minMilestones: 1, maxMilestones: 12, minObjectives: 1, maxObjectives: 40, maxPrerequisiteEdges: 120,
   minInstructionalMaterials: 1, maxInstructionalMaterials: 40, minSources: 1, maxSources: 32,
-  maxSourceDependencies: 64, maxAttributionEntries: 64, maxForkDepth: 16, maxForkTreeNodes: 256, maxObjectScanDepth: 24,
+  maxSourceDependencies: 64, maxInheritedTextReferenceUrls: 64, maxAttributionEntries: 64, maxForkDepth: 16, maxForkTreeNodes: 256, maxObjectScanDepth: 24,
   minObjectiveMinutes: 10, maxObjectiveMinutes: 480, minWeeklyMinutes: 15, maxWeeklyMinutes: 2_400,
   minDayMinutesFloor: 15, minDayMinutesCeiling: 60, minEstimatedWeeks: 1, maxEstimatedWeeks: 52,
   minPaidPriceCents: 100, maxPaidPriceCents: 99_900,
@@ -667,6 +667,7 @@ export const creatorTrackForkLineageSchema = z.object({
   licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
   inheritedAttributionChain: z.array(creatorTrackAttributionEntrySchema).min(1).max(L.maxAttributionEntries),
   inheritedSourceDependencies: z.array(creatorTrackSourceDependencySchema).max(L.maxSourceDependencies),
+  inheritedTextReferenceUrls: z.array(httpsUrl).max(L.maxInheritedTextReferenceUrls),
 }).strict().superRefine((lin, ctx) => {
   checkLicenseInSchema(ctx, () => assertLicenseVersionConsistency(lin.licenseId, lin.licenseVersion))
   if (lin.depth !== lin.ancestorTrackIds.length) addIssue(ctx, ['depth'], 'depth must equal ancestorTrackIds length')
@@ -680,6 +681,8 @@ export const creatorTrackForkLineageSchema = z.object({
     if (inheritedAttrIds.has(e.entryId)) addIssue(ctx, ['inheritedAttributionChain', i, 'entryId'], `Duplicate inherited attribution "${e.entryId}"`)
     inheritedAttrIds.add(e.entryId)
   })
+  const inheritedTextUrls = new Set<string>()
+  lin.inheritedTextReferenceUrls.forEach((u, i) => { const k = normalizeCanonicalSourceUrl(u).toLowerCase(); if (inheritedTextUrls.has(k)) addIssue(ctx, ['inheritedTextReferenceUrls', i], `Duplicate inheritedTextReferenceUrl "${u}"`); inheritedTextUrls.add(k) })
 })
 export type CreatorTrackForkLineage = z.infer<typeof creatorTrackForkLineageSchema>
 
@@ -786,6 +789,25 @@ function mergeSourceDependencies(direct: readonly CreatorTrackSourceDependency[]
   return merged
 }
 
+function forEachManifestText(m: CreatorTrackManifest, fn: (text: string | null | undefined, inherited: boolean) => void): void {
+  fn(m.title, false); fn(m.subtitle, false); fn(m.summary, false); fn(m.creatorDisplayName, false)
+  for (const lo of m.learningOutcomes) fn(lo, false)
+  for (const ms of m.milestones) { fn(ms.title, false); fn(ms.description, false) }
+  for (const obj of m.objectives) { fn(obj.title, false); fn(obj.capability, false) }
+  for (const mat of m.instructionalMaterials) { fn(mat.title, false); fn(mat.summary, false); fn(mat.mediaDescription, false) }
+  for (const s of m.sources) { fn(s.title, false); fn(s.creator, false); fn(s.attribution, false); fn(s.origin === 'oer_t0' ? s.publisher : s.originalWorkAuthorization.authorAttestation, false) }
+  for (const a of m.attributionChain) { fn(a.creatorDisplayName, a.inherited); fn(a.attributionText, a.inherited) }
+}
+function collectInheritedTextReferenceUrls(parent: PublishedCreatorTrackRevision): string[] {
+  const byUrl = new Map<string, string>()
+  const addUrl = (raw: string): void => { const norm = normalizeCanonicalSourceUrl(/^http:\/\//iu.test(raw) ? `https://${raw.slice(7)}` : raw); if (isValidCreatorTrackHttpsUrl(norm) && !byUrl.has(norm.toLowerCase())) byUrl.set(norm.toLowerCase(), norm) }
+  for (const u of parent.forkLineage?.inheritedTextReferenceUrls ?? []) addUrl(u)
+  forEachManifestText(parent.manifest, (text) => { if (text) for (const u of extractHttpUrlsFromText(text)) addUrl(u) })
+  const collected = [...byUrl.values()].sort(cmpBin)
+  if (collected.length > L.maxInheritedTextReferenceUrls) throw new LearnInputValidationError(`Inherited instructional text URLs (${collected.length}) exceed max (${L.maxInheritedTextReferenceUrls})`)
+  return collected
+}
+
 export interface CreatorTrackRightsVerificationResult {
   readonly t0Eligible: boolean; readonly admittedT0SourceAliases: readonly string[]
   readonly heldOutSourceAliases: readonly string[]; readonly reasons: readonly string[]
@@ -869,23 +891,13 @@ export function evaluateTrackAndForkRights(
     for (const url of extractHttpUrlsFromText(text)) check(url, isInherited)
   }
   const m = rev.manifest
-  checkText(m.title, false); checkText(m.subtitle, false); checkText(m.summary, false); checkText(m.creatorDisplayName, false)
-  for (const lo of m.learningOutcomes) checkText(lo, false)
-  for (const ms of m.milestones) { checkText(ms.title, false); checkText(ms.description, false) }
-  for (const obj of m.objectives) { checkText(obj.title, false); checkText(obj.capability, false) }
-  for (const mat of m.instructionalMaterials) { checkText(mat.title, false); checkText(mat.summary, false); checkText(mat.mediaDescription, false) }
-  for (const s of m.sources) {
-    if (s.canonicalUrl) check(s.canonicalUrl, false)
-    checkText(s.title, false); checkText(s.creator, false); checkText(s.attribution, false)
-    checkText(s.origin === 'oer_t0' ? s.publisher : s.originalWorkAuthorization.authorAttestation, false)
-  }
-  for (const a of m.attributionChain) {
-    for (const u of a.sourceCanonicalUrls) check(u, a.inherited)
-    checkText(a.creatorDisplayName, a.inherited); checkText(a.attributionText, a.inherited)
-  }
+  forEachManifestText(m, checkText)
+  for (const s of m.sources) if (s.canonicalUrl) check(s.canonicalUrl, false)
+  for (const a of m.attributionChain) for (const u of a.sourceCanonicalUrls) check(u, a.inherited)
   for (const d of rev.sourceDependencies) { check(d.canonicalUrl, d.inheritedFromTrackId !== null); checkText(d.attribution, d.inheritedFromTrackId !== null) }
   if (rev.forkLineage) {
     for (const d of rev.forkLineage.inheritedSourceDependencies) { check(d.canonicalUrl, true); checkText(d.attribution, true) }
+    for (const u of rev.forkLineage.inheritedTextReferenceUrls) check(u, true)
     for (const a of rev.forkLineage.inheritedAttributionChain) {
       for (const u of a.sourceCanonicalUrls) check(u, true)
       checkText(a.creatorDisplayName, true); checkText(a.attributionText, true)
@@ -978,6 +990,7 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
   if (nextAncestors.includes(options.newTrackId)) throw new LearnInputValidationError(`Fork cycle detected for "${options.newTrackId}"`)
 
   const inheritedDeps = parent.sourceDependencies.map(dep => ({ ...dep, canonicalUrl: normalizeCanonicalSourceUrl(dep.canonicalUrl), inheritedFromTrackId: dep.inheritedFromTrackId ?? parent.trackId }))
+  const inheritedTextReferenceUrls = collectInheritedTextReferenceUrls(parent)
   const inheritedAttr: CreatorTrackAttributionEntry[] = parent.manifest.attributionChain.map(e => ({ ...e, sourceCanonicalUrls: [...e.sourceCanonicalUrls], inherited: true }))
   if (inheritedAttr.length + 1 > L.maxAttributionEntries) throw new LearnInputValidationError('Attribution chain exceeds maximum length on fork')
 
@@ -987,7 +1000,7 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
     rootRevisionNumber: parent.forkLineage?.rootRevisionNumber ?? parent.revisionNumber,
     parentTrackId: parent.trackId, parentRevisionId: parent.revisionId, parentRevisionNumber: parent.revisionNumber,
     ancestorTrackIds: nextAncestors, depth: nextDepth, licenseId: primary.licenseId, licenseVersion: primary.licenseVersion,
-    inheritedAttributionChain: inheritedAttr, inheritedSourceDependencies: inheritedDeps,
+    inheritedAttributionChain: inheritedAttr, inheritedSourceDependencies: inheritedDeps, inheritedTextReferenceUrls,
   }
   const selfAttr: CreatorTrackAttributionEntry = {
     entryId: `attr-${options.newTrackId}-r1`, trackId: options.newTrackId, revisionNumber: 1,
@@ -1018,32 +1031,27 @@ export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDr
   const draft = parsed.data
   assertCreatorTrackStandard20Clean(draft.manifest, 'Draft manifest before publication', options?.scanOptions)
   if (draft.forkLineage) assertCreatorTrackStandard20Clean(draft.forkLineage, 'Draft fork lineage before publication', options?.scanOptions)
-
   const rights = verifyCreatorTrackSourceRights(draft.manifest)
   if (!rights.t0Eligible) throw new LearnInputValidationError(`Draft cannot publish to T0: ${rights.reasons.join('; ')}`)
-
-  let manifest = draft.manifest
-  let validatedParent: PublishedCreatorTrackRevision | null = null
+  let manifest = draft.manifest; let validatedParent: PublishedCreatorTrackRevision | null = null
   if (draft.forkLineage) {
     if (options.parentPublishedRevision === undefined || options.parentPublishedRevision === null) throw new LearnInputValidationError('Fork publication requires authoritative parentPublishedRevision')
-    const parent = validatePublishedCreatorTrackRevision(options.parentPublishedRevision, options?.scanOptions)
-    validatedParent = parent
-    const lin = draft.forkLineage; const pLin = parent.forkLineage
+    const parent = validatePublishedCreatorTrackRevision(options.parentPublishedRevision, options?.scanOptions); validatedParent = parent
+    const lin = draft.forkLineage; const pLin = parent.forkLineage; const parentPrimary = parent.manifest.sources[0]!
     const expRootTrack = pLin?.rootTrackId ?? parent.trackId; const expRootRevId = pLin?.rootRevisionId ?? parent.revisionId; const expRootRevNum = pLin?.rootRevisionNumber ?? parent.revisionNumber
     const expDepth = (pLin?.depth ?? 0) + 1; const expAncestors = [...(pLin?.ancestorTrackIds ?? []), parent.trackId]
     if (lin.parentTrackId !== parent.trackId || lin.parentRevisionId !== parent.revisionId || lin.parentRevisionNumber !== parent.revisionNumber) throw new LearnInputValidationError('Fork lineage parentTrackId/parentRevisionId/parentRevisionNumber mismatch against authoritative parentPublishedRevision')
     if (lin.rootTrackId !== expRootTrack || lin.rootRevisionId !== expRootRevId || lin.rootRevisionNumber !== expRootRevNum) throw new LearnInputValidationError('Fork lineage rootTrackId/rootRevisionId/rootRevisionNumber mismatch against authoritative parentPublishedRevision')
     if (expDepth > L.maxForkDepth || lin.depth !== expDepth || lin.ancestorTrackIds.length !== expAncestors.length || lin.ancestorTrackIds.some((id, i) => id !== expAncestors[i])) throw new LearnInputValidationError('Fork lineage depth or ancestorTrackIds mismatch against authoritative parentPublishedRevision')
+    if (lin.licenseId !== parentPrimary.licenseId || lin.licenseVersion !== parentPrimary.licenseVersion) throw new LearnInputValidationError('Fork lineage licenseId/licenseVersion mismatch against authoritative parentPublishedRevision primary source')
+    const expectedInheritedTextUrls = collectInheritedTextReferenceUrls(parent); const draftInheritedTextUrls = new Set(lin.inheritedTextReferenceUrls.map(u => normalizeCanonicalSourceUrl(u).toLowerCase()))
+    for (const expUrl of expectedInheritedTextUrls) if (!draftInheritedTextUrls.has(expUrl.toLowerCase())) throw new LearnInputValidationError(`Fork draft dropped inherited instructional text URL "${expUrl}" from parent revision`)
+    if (draftInheritedTextUrls.size !== expectedInheritedTextUrls.length) throw new LearnInputValidationError('Fork draft inheritedTextReferenceUrls mismatch against authoritative parentPublishedRevision')
     if (parent.sourceDependencies.length > 0 && lin.inheritedSourceDependencies.length === 0) throw new LearnInputValidationError('Fork draft cannot omit inheritedSourceDependencies when parent revision has sourceDependencies')
     const draftInheritedDeps = new Map<string, CreatorTrackSourceDependency>()
-    for (const dep of lin.inheritedSourceDependencies) {
-      const k = normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase()
-      if (draftInheritedDeps.has(k)) throw new LearnInputValidationError(`Duplicate inheritedSourceDependency "${dep.canonicalUrl}" in fork draft`)
-      draftInheritedDeps.set(k, dep)
-    }
+    for (const dep of lin.inheritedSourceDependencies) { const k = normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase(); if (draftInheritedDeps.has(k)) throw new LearnInputValidationError(`Duplicate inheritedSourceDependency "${dep.canonicalUrl}" in fork draft`); draftInheritedDeps.set(k, dep) }
     for (const parentDep of parent.sourceDependencies) {
-      const normUrl = normalizeCanonicalSourceUrl(parentDep.canonicalUrl)
-      const actual = draftInheritedDeps.get(normUrl.toLowerCase())
+      const normUrl = normalizeCanonicalSourceUrl(parentDep.canonicalUrl); const actual = draftInheritedDeps.get(normUrl.toLowerCase())
       if (!actual) throw new LearnInputValidationError(`Fork draft dropped inherited source dependency "${normUrl}" from parent revision`)
       const expectedDep: CreatorTrackSourceDependency = { ...parentDep, canonicalUrl: normUrl, inheritedFromTrackId: parentDep.inheritedFromTrackId ?? parent.trackId }
       if (canonicalizeCreatorTrackJson({ ...actual, canonicalUrl: normalizeCanonicalSourceUrl(actual.canonicalUrl) }) !== canonicalizeCreatorTrackJson(expectedDep)) throw new LearnInputValidationError(`Fork draft altered immutable inherited source dependency "${normUrl}"`)
@@ -1052,8 +1060,7 @@ export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDr
     const expectedInheritedAttr: CreatorTrackAttributionEntry[] = parent.manifest.attributionChain.map(e => ({ ...e, sourceCanonicalUrls: [...e.sourceCanonicalUrls], inherited: true }))
     const draftLinAttrById = new Map(lin.inheritedAttributionChain.map(a => [a.entryId, a]))
     if (lin.inheritedAttributionChain.length !== expectedInheritedAttr.length) throw new LearnInputValidationError('Fork draft inheritedAttributionChain does not match authoritative parentPublishedRevision')
-    const existingById = new Map(manifest.attributionChain.map(a => [a.entryId, a]))
-    const missing: CreatorTrackAttributionEntry[] = []
+    const existingById = new Map(manifest.attributionChain.map(a => [a.entryId, a])); const missing: CreatorTrackAttributionEntry[] = []
     for (const expected of expectedInheritedAttr) {
       const expectedJson = canonicalizeCreatorTrackJson(expected); const actualLin = draftLinAttrById.get(expected.entryId)
       if (!actualLin || canonicalizeCreatorTrackJson(actualLin) !== expectedJson) throw new LearnInputValidationError(`Fork draft altered or omitted immutable inherited attribution entry "${expected.entryId}"`)
