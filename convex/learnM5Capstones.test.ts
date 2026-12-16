@@ -1199,7 +1199,41 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     })
     expect(handoffA).toMatchObject({ ok: true, defenseOpportunityId: oppA, defenseHandoffOpenedAtMs: BASE_TIME + 10_000 })
 
-    // 1. Pre-handoff submission (accepted at BASE_TIME + 5_000, AFTER attach BASE_TIME but BEFORE handoff BASE_TIME + 10_000) MUST fail closed!
+    const assertCapAPendingRejected = async (label: string) => {
+      const ws = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, {
+        learningVoidId: seeded.learningVoidId,
+        capstoneId: 'cap-bind-a',
+      })
+      expect(ws, `${label} workspace`).toMatchObject({
+        enabled: true,
+        withdrawnSourceDetected: true,
+        defenseOpportunityId: null,
+        deliverable: null,
+        writeup: null,
+        sealedDefense: null,
+        awardsMastery: false,
+      })
+      expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+        capstoneArtifactId: capA.capstoneArtifactId,
+        defenseOpportunityId: oppA,
+      }), `${label} handoff replay`).toMatchObject({ ok: false, reason: 'defense_opportunity_unavailable' })
+      m5Flags.appliedCapstones = false
+      const authId = await authorizeExport(asA)
+      const exportPage: { page: Array<Record<string, unknown>> } = await asA.query(api.dataExport.getUserDataPage, {
+        collection: 'learnM5CapstoneArtifacts',
+        authorizationId: authId,
+        paginationOpts: { cursor: null, numItems: 8 },
+      })
+      const capARow = exportPage.page.find(r => r.capstoneId === 'cap-bind-a')
+      expect(capARow, `${label} off-mode export`).toMatchObject({
+        availability: 'source_withdrawn_suppressed',
+        title: null,
+        artifactRevision: null,
+      })
+      m5Flags.appliedCapstones = true
+    }
+
+    // 1. Pre-handoff submission (accepted at BASE_TIME + 5_000, AFTER attach BASE_TIME but BEFORE handoff BASE_TIME + 10_000) MUST fail closed across award, workspace, handoff replay, and off-mode rollback export!
     const preHandoffDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
       defenseOpportunityId: oppA,
       acceptedAtMs: BASE_TIME + 5_000,
@@ -1209,8 +1243,9 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       defenseSubmissionId: preHandoffDef.defenseSubmissionId,
       defenseAttemptId: preHandoffDef.defenseAttemptId,
     })).toMatchObject({ ok: false, awarded: false, reason: 'defense_predates_handoff' })
+    await assertCapAPendingRejected('pre-handoff linked submission')
 
-    // 2. Submission from an UNBOUND opportunity (`oppOther`) MUST fail closed!
+    // 2. Submission from an UNBOUND opportunity (`oppOther`) MUST fail closed across award, AND when linked onto `oppA`, across workspace, handoff replay, and off-mode rollback export!
     const otherOppDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
       defenseOpportunityId: oppOther,
       acceptedAtMs: BASE_TIME + 15_000,
@@ -1220,11 +1255,35 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       defenseSubmissionId: otherOppDef.defenseSubmissionId,
       defenseAttemptId: otherOppDef.defenseAttemptId,
     })).toMatchObject({ ok: false, awarded: false, reason: 'defense_opportunity_mismatch' })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(oppA, {
+        submissionId: otherOppDef.defenseSubmissionId,
+        authoritativeAttemptId: otherOppDef.defenseAttemptId,
+      })
+    })
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseSubmissionId: otherOppDef.defenseSubmissionId,
+      defenseAttemptId: otherOppDef.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_opportunity_mismatch' })
+    await assertCapAPendingRejected('wrong-opportunity linked submission')
 
-    // 3. Valid post-handoff defense on bound `oppA` awards capA cleanly
+    // 3. Valid post-handoff defense on bound `oppA`: mismatched attempt-to-submission binding MUST also fail closed across all four surfaces, then valid binding awards capA cleanly
     const validDefA = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
       defenseOpportunityId: oppA,
       acceptedAtMs: BASE_TIME + 15_000,
+    })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(oppA, { authoritativeAttemptId: otherOppDef.defenseAttemptId })
+    })
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: capA.capstoneArtifactId,
+      defenseSubmissionId: validDefA.defenseSubmissionId,
+      defenseAttemptId: otherOppDef.defenseAttemptId,
+    })).toMatchObject({ ok: false, awarded: false, reason: 'defense_attempt_mismatch' })
+    await assertCapAPendingRejected('mismatched linked authoritativeAttemptId')
+    await t.run(async (ctx) => {
+      await ctx.db.patch(oppA, { authoritativeAttemptId: validDefA.defenseAttemptId })
     })
     vi.setSystemTime(BASE_TIME + 20_000)
     const awardA = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {

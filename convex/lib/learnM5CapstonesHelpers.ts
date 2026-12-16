@@ -1740,6 +1740,33 @@ export async function verifyOpportunityAssessmentPinsInTx(
   return { ok: true, caseId }
 }
 
+function validateDefenseSubmissionBinding(
+  submission: Doc<'learnResponses'> | null,
+  userId: string,
+  learningVoid: VoidAuditRef,
+  artifact: Doc<'learnM5CapstoneArtifacts'>,
+  boundOpportunity: Doc<'learnAssessmentOpportunities'>,
+  binding: NonNullable<Doc<'learnM5CapstoneArtifacts'>['defenseHandoffBinding']>,
+) {
+  if (
+    !submission || submission.userId !== userId || hasStoredPilotScope(submission) || submission.scopeKind !== 'v2'
+    || submission.learningVoidId !== learningVoid._id || submission.blueprintRevisionId !== artifact.blueprintRevisionId
+    || submission.objectiveId !== artifact.objectiveId || !('assessmentOpportunityId' in submission)
+  ) {
+    return { ok: false as const, reason: 'defense_submission_not_found' }
+  }
+  if (submission.assessmentOpportunityId !== artifact.defenseOpportunityId) return { ok: false as const, reason: 'defense_opportunity_mismatch' }
+  if (boundOpportunity.submissionId !== undefined && boundOpportunity.submissionId !== submission._id) return { ok: false as const, reason: 'defense_submission_mismatch' }
+  if (submission.acceptedAt < artifact.attachedAtMs) return { ok: false as const, reason: 'defense_predates_deliverable' }
+  if (artifact.defenseHandoffOpenedAtMs === undefined || submission.acceptedAt < artifact.defenseHandoffOpenedAtMs || submission.acceptedAt < binding.openedAtMs) {
+    return { ok: false as const, reason: 'defense_predates_handoff' }
+  }
+  if (submission.evidenceStatus !== 'available' || submission.invalidatedAt !== undefined || submission.currentEligibility !== 'eligible') {
+    return { ok: false as const, reason: 'defense_submission_ineligible' }
+  }
+  return { ok: true as const, submission }
+}
+
 /**
  * Authoritative persisted defense handoff validator.
  * Validates persisted handoff completeness (`defenseOpportunityId`, `defenseHandoffOpenedAtMs`,
@@ -1844,6 +1871,18 @@ export async function validatePersistedDefenseHandoffInTx(
 
   if (options?.verifyLinkedOpportunityEvidence) {
     if (boundOpportunity.submissionId !== undefined) {
+      const subCheck = validateDefenseSubmissionBinding(await ctx.db.get(boundOpportunity.submissionId), userId, learningVoid, artifact, boundOpportunity, binding)
+      if (!subCheck.ok) return { ok: false, reason: subCheck.reason, overflow: false }
+      if (boundOpportunity.authoritativeAttemptId !== undefined) {
+        const attempt = await ctx.db.get(boundOpportunity.authoritativeAttemptId)
+        if (
+          !attempt || attempt.userId !== userId || hasStoredPilotScope(attempt)
+          || attempt.objectiveId !== artifact.objectiveId || attempt.blueprintRevisionId !== artifact.blueprintRevisionId
+          || !('submissionId' in attempt) || attempt.submissionId !== boundOpportunity.submissionId || attempt.assessmentOpportunityId !== boundOpportunity._id
+        ) {
+          return { ok: false, reason: 'defense_attempt_mismatch', overflow: false }
+        }
+      }
       const ev = await verifySubmissionAndAttemptEvidenceInTx(
         ctx,
         userId,
@@ -1978,34 +2017,9 @@ export async function resolveAuthoritativeSealedDefenseInTx(
     return { ok: false, reason: 'defense_submission_already_used', overflow: false }
   }
 
-  const submission = await ctx.db.get(submissionId)
-  if (
-    !submission
-    || submission.userId !== userId
-    || hasStoredPilotScope(submission)
-    || submission.scopeKind !== 'v2'
-    || submission.learningVoidId !== learningVoid._id
-    || submission.blueprintRevisionId !== artifact.blueprintRevisionId
-    || submission.objectiveId !== artifact.objectiveId
-    || !('assessmentOpportunityId' in submission)
-  ) {
-    return { ok: false, reason: 'defense_submission_not_found', overflow: false }
-  }
-  if (submission.assessmentOpportunityId !== artifact.defenseOpportunityId) {
-    return { ok: false, reason: 'defense_opportunity_mismatch', overflow: false }
-  }
-  if (boundOpportunity.submissionId !== undefined && boundOpportunity.submissionId !== submission._id) {
-    return { ok: false, reason: 'defense_submission_mismatch', overflow: false }
-  }
-  if (submission.acceptedAt < artifact.attachedAtMs) {
-    return { ok: false, reason: 'defense_predates_deliverable', overflow: false }
-  }
-  if (submission.acceptedAt < artifact.defenseHandoffOpenedAtMs! || submission.acceptedAt < binding.openedAtMs) {
-    return { ok: false, reason: 'defense_predates_handoff', overflow: false }
-  }
-  if (submission.evidenceStatus !== 'available' || submission.invalidatedAt !== undefined || submission.currentEligibility !== 'eligible') {
-    return { ok: false, reason: 'defense_submission_ineligible', overflow: false }
-  }
+  const subCheck = validateDefenseSubmissionBinding(await ctx.db.get(submissionId), userId, learningVoid, artifact, boundOpportunity, binding)
+  if (!subCheck.ok) return { ok: false, reason: subCheck.reason, overflow: false }
+  const submission = subCheck.submission
 
   const attempt = await ctx.db.get(attemptId)
   if (
