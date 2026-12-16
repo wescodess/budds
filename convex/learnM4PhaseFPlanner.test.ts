@@ -1520,4 +1520,125 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0]!.milestoneRevisionId).toBe(canonicalId)
   })
+
+  test('P1 #3 Fix Cycle 2 regression: withdrawing a ladder-only source snapshot suppresses replay, live state, linked exposures, and off-mode export even when direct sourceDependencies are empty', async () => {
+    phaseFFlags.nextMovePlanner = true
+    phaseFFlags.milestoneSequencingExperiment = true
+    const t = convexTest(schema, modules)
+    const seeded = await seedPhaseFOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+    const ladderUrl = 'https://openstax.org/books/ladder-only-proof'
+
+    // 1. Seed a real source identity + snapshot linked ONLY via learnResponseEvidenceLinks -> learnMasteryLadderRecords
+    await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseTemplate = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id: _respId, _creationTime: _respCreated, ...respRest } = responseTemplate
+      if (!('contextPins' in respRest) || respRest.contextPins.kind !== 'session') throw new Error('expected session response fixture')
+      const submissionId = await ctx.db.insert('learnResponses', {
+        ...respRest,
+        learningVoidId: seeded.learningVoidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.objectiveId,
+      })
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
+        externalKey: 'ext-ladder-only', canonicalUrl: ladderUrl, publicLocator: ladderUrl, title: 'Ladder-Only Proof Source',
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, sourceIdentityId: identityId,
+        revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted',
+        contentHash: 'sha256:ladder-only-digest', publicLocator: ladderUrl, privateLocator: ladderUrl, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, submissionId,
+        aggregate: { learningVoidId: seeded.learningVoidId }, evidenceStatus: 'available',
+        dependency: { kind: 'snapshot', sourceSnapshotId: snapId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: 'sha256:ladder-only-manifest' },
+        createdAt: BASE_TIME - 5_000,
+      })
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: USER_A.tokenIdentifier, scopeKey: `scope:${seeded.objectiveId}`,
+        learningVoidId: seeded.learningVoidId, blueprintRevisionId: seeded.blueprintRevisionId, objectiveId: seeded.objectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION, thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION, rung: 'practising', liveReadiness: true,
+        evidenceAvailability: 'available', proofSequenceEpoch: 1, recordRevision: 1, lastDecisionSequence: 1,
+        practisingEvidenceSubmissionId: submissionId, independentBasis: [], retainedBasis: [],
+        createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+    })
+
+    // 2. Freeze decision with ZERO direct sourceDependencies, assign milestone, and record linked delivered exposure (all with empty source URLs)
+    const snapJson = JSON.stringify(buildSnapshot({ opportunityId: 'opp-ladder-only', sourceDependencies: [] }))
+    const frozen = await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 'ladder-only-idem-1', snapshotJson: snapJson,
+    })
+    if (!frozen.ok) throw new Error('expected ladder-only decision frozen')
+    const assign = await asA.mutation(api.learnM4PhaseFPlanner.assignMilestoneSequencing, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId,
+      measurementObjectiveId: seeded.objectiveId, preregistrationId: 'prereg-ladder-only',
+    })
+    if (!assign.ok) throw new Error('expected assignment ok')
+    const exp = await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assign.assignmentKey, decisionKey: frozen.decisionKey,
+      exposureKey: 'exp-ladder-only-1', exposureStatus: 'delivered', deliveredMove: frozen.decision.move,
+      recordedAtMs: BASE_TIME + 1_000, outcomeWindowClosedAtMs: null,
+    })
+    expect(exp).toMatchObject({ ok: true, exposureStatus: 'delivered', sourceWithdrawnSuppressed: false })
+
+    // 3. Withdraw ONLY the ladder-backed snapshot via canonical rights withdrawal
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [ladderUrl], reason: 'noarchive', now: BASE_TIME + 2_000 })
+    })
+
+    // 4. Freeze replay MUST suppress (NEVER return stored decision!)
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.freezeNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, objectiveId: seeded.objectiveId, idempotencyKey: 'ladder-only-idem-1', snapshotJson: snapJson,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 5. Point-of-use advance MUST suppress
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.evaluateOrAdvanceNextMoveDecision, {
+      learningVoidId: seeded.learningVoidId, decisionKey: frozen.decisionKey,
+      targetWorkState: 'admitted', originalActivityPinId: 'act-ladder-blocked',
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+
+    // 6. Linked delivered exposure replay MUST fail closed, and new linked exposure MUST persist as withdrawn_suppressed
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assign.assignmentKey, decisionKey: frozen.decisionKey,
+      exposureKey: 'exp-ladder-only-1', exposureStatus: 'delivered', deliveredMove: frozen.decision.move,
+      recordedAtMs: BASE_TIME + 1_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM4PhaseFPlanner.recordDeliveredExposure, {
+      learningVoidId: seeded.learningVoidId, assignmentKey: assign.assignmentKey, decisionKey: frozen.decisionKey,
+      exposureKey: 'exp-ladder-only-2', exposureStatus: 'delivered', deliveredMove: frozen.decision.move,
+      recordedAtMs: BASE_TIME + 3_000, outcomeWindowClosedAtMs: null,
+    })).toMatchObject({ ok: true, exposureStatus: 'withdrawn_suppressed', sourceWithdrawnSuppressed: true })
+
+    // 7. Live state MUST suppress both the decision AND linked delivered exposures
+    const state = await asA.query(api.learnM4PhaseFPlanner.getPhaseFPlannerState, { learningVoidId: seeded.learningVoidId })
+    expect(state?.withdrawnSourceDetected).toBe(true)
+    expect(state?.decisions.find(d => d.decisionKey === frozen.decisionKey)).toMatchObject({
+      availability: 'source_withdrawn_suppressed', plannedMove: null, reasonCode: 'source_withdrawn_suppressed', decision: null,
+    })
+    expect(state?.deliveredExposures.find(e => e.exposureKey === 'exp-ladder-only-1')).toMatchObject({
+      availability: 'source_withdrawn_suppressed', exposureStatus: 'withdrawn_suppressed', deliveredMove: null, exposure: null,
+    })
+
+    // 8. Off-mode export MUST suppress BOTH the decision (plannedMove: null, reasonCode: null) AND the linked delivered exposure!
+    phaseFFlags.nextMovePlanner = false
+    phaseFFlags.milestoneSequencingExperiment = false
+    const authId = await authorizeExport(asA)
+    const expDecisions = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4PhaseFNextMoveDecisions', authorizationId: authId, paginationOpts: { cursor: null, numItems: 16 },
+    })
+    expect((expDecisions.page as Array<Record<string, unknown>>).find(r => r.decisionKey === frozen.decisionKey)).toMatchObject({
+      availability: 'source_withdrawn_suppressed', plannedMove: null, reasonCode: null,
+    })
+    const expExposures = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnM4PhaseFDeliveredExposures', authorizationId: authId, paginationOpts: { cursor: null, numItems: 16 },
+    })
+    expect((expExposures.page as Array<Record<string, unknown>>).find(r => r.exposureKey === 'exp-ladder-only-1')).toMatchObject({
+      availability: 'source_withdrawn_suppressed', exposureStatus: 'withdrawn_suppressed',
+    })
+  })
 })

@@ -225,7 +225,7 @@ async function evaluateObjectiveLadderAvailabilityInTx(
   ctx: ReadCtx, userId: string, learningVoid: VoidAuditRef, blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'>,
   snapshot?: PhaseFPlannerSnapshot, teachingAuth?: ResolvedTeachingAuthority, ladderCache?: Map<string, Doc<'learnMasteryLadderRecords'>[] | null>,
 ): Promise<{ readonly availability: PhaseFEvidenceAvailability, readonly suppressed: boolean }> {
-  const ladderRows = await getCached(ladderCache, String(objectiveId), () => ctx.db.query('learnMasteryLadderRecords').withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId)).take(2)) ?? []
+  const ladderRows = await getCached(ladderCache, `${String(blueprintRevisionId)}:${String(objectiveId)}`, () => ctx.db.query('learnMasteryLadderRecords').withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId).eq('objectiveId', objectiveId)).take(2)) ?? []
   if (ladderRows.length > 1) return { availability: 'evidence_unavailable', suppressed: false }
   if (ladderRows.length === 0) return { availability: 'available', suppressed: false }
   const ladder = ladderRows[0]!
@@ -259,10 +259,11 @@ async function loadAssignmentChainInTx(ctx: ReadCtx, userId: string, learningVoi
   }
   return { complete: true, rows }
 }
-async function evaluateStoredDecisionLiveInTx(ctx: ReadCtx, userId: string, learningVoid: VoidAuditRef, row: Doc<'learnM4PhaseFNextMoveDecisions'>, parsed: ReturnType<typeof safeParseStoredDecisionRow>, rowUrls: readonly string[], liveAuthorityByUrl: ReadonlyMap<string, LiveCanonicalUrlAuthority>, voidWithdrawnUrls: ReadonlySet<string>) {
+async function evaluateStoredDecisionLiveInTx(ctx: ReadCtx, userId: string, learningVoid: VoidAuditRef, row: Doc<'learnM4PhaseFNextMoveDecisions'>, parsed: ReturnType<typeof safeParseStoredDecisionRow>, rowUrls: readonly string[], liveAuthorityByUrl: ReadonlyMap<string, LiveCanonicalUrlAuthority>, voidWithdrawnUrls: ReadonlySet<string>, ladderCache?: Map<string, Doc<'learnMasteryLadderRecords'>[] | null>) {
   const rowWithdrawn = evaluateRowWithdrawnUrls(rowUrls, row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls)
   const snapDepsWithdrawn = parsed.snapshot ? await hasWithdrawnSnapshotDepsInTx(ctx, userId, learningVoid, parsed.snapshot.sourceDependencies) : false
-  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || (row.rightsDependent && rowUrls.length === 0)
+  const ladderSuppressed = (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, row.blueprintRevisionId, row.objectiveId, undefined, undefined, ladderCache)).suppressed
+  const isSuppressed = rowWithdrawn.size > 0 || snapDepsWithdrawn || ladderSuppressed || (row.rightsDependent && rowUrls.length === 0)
   const effectiveWithdrawn = isSuppressed ? new Set([...rowWithdrawn, ...rowUrls]) : rowWithdrawn
   let replay: PhaseFReplayResult | null
   try { replay = replayPhaseFNextMoveDecision(parsed.snapshotRaw, parsed.decisionRaw, { withdrawnCanonicalUrls: effectiveWithdrawn }) } catch { replay = null }
@@ -335,7 +336,7 @@ export const getPhaseFPlannerState = query({
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(budgetCtx, userId, scope.learningVoid, candidateUrls)
       let withdrawnSourceDetected = voidWithdrawnUrls.size > 0; const decisionSuppressedByKey = new Map<string, boolean>()
       const decisions = await Promise.all(parsedDecisions.map(async ({ row, parsed, rowUrls }) => {
-        const { isSuppressed, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls)
+        const { isSuppressed, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls, ladderCache)
         const isSuperseded = row.supersededByDecisionKey !== undefined
         const liveEval = parsed.snapshot ? await resolveLiveDecisionAuthorityAndEvidenceInTx(budgetCtx, userId, scope, row, parsed.snapshot, isSuppressed, teachingAuth, { objCache, ladderCache }) : null
         const effectiveSuppressed = isSuppressed || Boolean(liveEval?.ladderSuppressed)
@@ -380,7 +381,7 @@ export const getPhaseFPlannerState = query({
         if (row.decisionKey !== undefined) {
           if (!linkedDecRow || !linkedDecParsed?.snapshot) linkedDecSuppressed = true
           else if (decisionSuppressedByKey.has(row.decisionKey)) linkedDecSuppressed = decisionSuppressedByKey.get(row.decisionKey)!
-          else { const evalRes = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, linkedDecRow, linkedDecParsed, normalizeUniqueUrls([...linkedDecRow.sourceCanonicalUrls, ...linkedDecParsed.declaredUrls]), liveAuthorityByUrl, voidWithdrawnUrls); linkedDecSuppressed = evalRes.isSuppressed; decisionSuppressedByKey.set(row.decisionKey, linkedDecSuppressed) }
+          else { const evalRes = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, linkedDecRow, linkedDecParsed, normalizeUniqueUrls([...linkedDecRow.sourceCanonicalUrls, ...linkedDecParsed.declaredUrls]), liveAuthorityByUrl, voidWithdrawnUrls, ladderCache); linkedDecSuppressed = evalRes.isSuppressed; decisionSuppressedByKey.set(row.decisionKey, linkedDecSuppressed) }
         }
         const liveWithdrawn = selfWithdrawn || parentAssignSuppressed || linkedDecSuppressed; const isSuppressed = liveWithdrawn || row.exposureStatus === 'withdrawn_suppressed'
         if (liveWithdrawn) withdrawnSourceDetected = true
@@ -634,7 +635,7 @@ export const recordDeliveredExposure = mutation({
     const assignmentChain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, assignmentRow); const decisionParsed = decisionRow ? tryParseStoredDecisionRow(decisionRow) : null
     const combinedUrls = normalizeUniqueUrls([...exposureUrls, ...assignmentChain.rows.flatMap(r => rowPinUrls(r)), ...(decisionRow ? rowPinUrls(decisionRow, decisionParsed?.declaredUrls ?? []) : []), ...(existing ? rowPinUrls(existing) : [])])
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls)
-    const decisionSnapWithdrawn = decisionRow !== null && (!decisionParsed?.snapshot || await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies))
+    const decisionSnapWithdrawn = decisionRow !== null && (!decisionParsed?.snapshot || await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies) || (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, scope.learningVoid, decisionRow.blueprintRevisionId, decisionRow.objectiveId)).suppressed)
     const anySourceWithdrawn = voidWithdrawnUrls.size > 0 || decisionSnapWithdrawn || !assignmentChain.complete || assignmentChain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls)) || (decisionRow !== null && isRowSuppressed(decisionRow, liveAuthorityByUrl, voidWithdrawnUrls, decisionParsed?.declaredUrls ?? []))
 
     const effectiveExposure = anySourceWithdrawn ? validatePhaseFDeliveredExposure({ ...requestedExposure, exposureStatus: 'withdrawn_suppressed', deliveredMove: null }) : requestedExposure
@@ -677,7 +678,13 @@ async function isRowDirectlyWithdrawnForExportInTx(ctx: QueryCtx, userId: string
   return evaluateRowWithdrawnUrls([...row.sourceCanonicalUrls, ...declaredUrls], row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0
 }
 export async function isPhaseFRowSourceWithdrawnForExportInTx(ctx: QueryCtx, userId: string, collection: LearnM4PhaseFOwnerCollection, row: PhaseFOwnerDoc): Promise<boolean> {
-  if (collection === 'learnM4PhaseFNextMoveDecisions') return await isRowDirectlyWithdrawnForExportInTx(ctx, userId, row.learningVoidId, row, (row as Doc<'learnM4PhaseFNextMoveDecisions'>).snapshotJson)
+  if (collection === 'learnM4PhaseFNextMoveDecisions') {
+    const dec = row as Doc<'learnM4PhaseFNextMoveDecisions'>
+    if (await isRowDirectlyWithdrawnForExportInTx(ctx, userId, dec.learningVoidId, dec, dec.snapshotJson)) return true
+    const learningVoid = await ctx.db.get(dec.learningVoidId)
+    if (!learningVoid || learningVoid.userId !== userId) return true
+    return (await evaluateObjectiveLadderAvailabilityInTx(ctx, userId, learningVoid, dec.blueprintRevisionId, dec.objectiveId)).suppressed
+  }
   if (collection === 'learnM4PhaseFMilestoneAssignments') {
     const chain = await loadAssignmentChainInTx(ctx, userId, row.learningVoidId, row as Doc<'learnM4PhaseFMilestoneAssignments'>); if (!chain.complete) return true
     for (const node of chain.rows) if (await isRowDirectlyWithdrawnForExportInTx(ctx, userId, row.learningVoidId, node)) return true
