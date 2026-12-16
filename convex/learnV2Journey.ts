@@ -102,6 +102,7 @@ async function ownedVoid(
 ) {
   const row = await ctx.db.get(id)
   if (!row || row.userId !== userId || !cohort.allows([row.teachingExecutionRef])) return null
+  if (cohort.teachingGuard && row.status === 'archived') return null
   const folder = await ctx.db.get(row.folderId)
   if (!folder || folder.userId !== userId) return null
   if (cohort.teachingGuard && (hasStoredPilotScope(row) || hasStoredPilotScope(folder))) return null

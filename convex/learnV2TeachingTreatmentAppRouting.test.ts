@@ -859,6 +859,44 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
       .toEqual({ status: 'unavailable' })
   }, 60_000)
 
+  test('Archived treatment draft before blueprint acceptance returns plain unavailable on getMission/getCalibrationState and stays clean on listHub', async () => {
+    enableFullM1Activation()
+    const t = convexTest(schema, modules)
+    const { seeded, owner } = await seedStampedTreatmentPhaseDGraph(t)
+    const folderId = await t.run(async (ctx) => {
+      const row = await ctx.db.get(seeded.voidId)
+      if (!row) throw new Error('expected seeded void')
+      return row.folderId
+    })
+
+    const created = await owner.mutation(api.learnV2Teaching.createLearningVoid, {
+      contract: CONTRACT,
+      folderId,
+      title: 'Archived Draft Before Blueprint',
+      idempotencyKey: 'create-archived-treatment-draft-1',
+    })
+    if (created.status !== 'ok') throw new Error('expected ok createLearningVoid')
+    const draftVoidId = created.learningVoid._id
+
+    const archived = await owner.mutation(api.learnV2Teaching.transitionLearningVoid, {
+      contract: CONTRACT,
+      learningVoidId: draftVoidId,
+      status: 'archived',
+      expectedRevision: created.learningVoid.revision,
+      idempotencyKey: 'archive-treatment-draft-before-blueprint-1',
+    })
+    expect(archived).toMatchObject({ status: 'ok', learningVoid: { _id: draftVoidId, status: 'archived' } })
+
+    expect(await owner.query(api.learnV2Teaching.getMission, { contract: CONTRACT, learningVoidId: draftVoidId }))
+      .toEqual({ status: 'unavailable' })
+    expect(await owner.query(api.learnV2Teaching.getCalibrationState, { contract: CONTRACT, learningVoidId: draftVoidId }))
+      .toEqual({ status: 'unavailable' })
+    const hub = await owner.query(api.learnV2Teaching.listHub, { contract: CONTRACT })
+    expect(hub).toMatchObject({ status: 'available', contract: CONTRACT })
+    if (hub.status !== 'available') throw new Error('expected available hub')
+    expect(hub.hub.items.some(item => item._id === draftVoidId)).toBe(false)
+  }, 60_000)
+
   test('Finding 2: getToday, getSessionCandidate, and getSessionContent carry validated teachingProjection across ready, in_progress, and completed with zero rubric leakage', async () => {
     enableFullM1Activation()
     const t = convexTest(schema, modules)
