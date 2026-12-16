@@ -21,6 +21,7 @@ import {
 import { M3_BILLING_POLICY_VERSION } from '../../shared/learn-m3-billing'
 import { LEARN_M4_MULTIMODAL_POLICY_VERSION } from '../../shared/learn-m4-multimodal-capabilities'
 import { LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION, LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION } from '../../shared/learn-m4-phase-f-planner'
+import { LEARN_M5_CAPSTONE_CONTRACT_VERSION } from '../../shared/learn-m5-capstones'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -223,6 +224,50 @@ const m4PhaseFSequencingDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m5AppliedCapstonesDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION,
+    reason: 'm5_applied_capstones_disabled',
+  },
+}
+
+const m5BridgeLocalDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    awardsMastery: false,
+    policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION,
+    reason: 'm5_bridge_local_verification_disabled',
+  },
+}
+
+const m5CompetenceLinksDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION,
+    reason: 'm5_verifiable_competence_links_disabled',
+  },
+}
+
+const m5CompetenceVerifyHttp404Outcome: Sample['outcome'] = {
+  status: 404,
+  headers: {
+    'cache-control': 'no-store',
+    'content-type': 'application/json',
+    'pragma': 'no-cache',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+  },
+  body: { statusCode: 404, stack: [] },
+}
+
 const m3RemoteMcpHttp404Outcome: Sample['outcome'] = {
   status: 404,
   headers: { 'content-type': 'application/json' },
@@ -345,6 +390,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   },
   'GET /.well-known/oauth-authorization-server': m3RemoteMcpHttp404Outcome,
   'GET /.well-known/oauth-protected-resource': m3RemoteMcpHttp404Outcome,
+  'GET /api/learn/v2/competence/verify': m5CompetenceVerifyHttp404Outcome,
   'GET /api/mcp/oauth/authorize': m3RemoteMcpNoStoreHttp404Outcome,
   'POST /api/learn/m3/billing/checkout': m3BillingHttp404Outcome,
   'POST /api/learn/m3/billing/portal': m3BillingHttp404Outcome,
@@ -422,6 +468,15 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM4PhaseFPlanner:freezeNextMoveDecision': m4PhaseFNextMoveDisabledOutcome,
   'learnM4PhaseFPlanner:getPhaseFPlannerState': m4MultimodalQueryDisabledOutcome,
   'learnM4PhaseFPlanner:recordDeliveredExposure': m4PhaseFSequencingDisabledOutcome,
+  'learnM5Capstones:attachCapstoneDeliverable': m5AppliedCapstonesDisabledOutcome,
+  'learnM5Capstones:awardCapstoneFromSealedDefense': m5AppliedCapstonesDisabledOutcome,
+  'learnM5Capstones:getCapstoneWorkspaceState': m4MultimodalQueryDisabledOutcome,
+  'learnM5Capstones:issueCompetenceLink': m5CompetenceLinksDisabledOutcome,
+  'learnM5Capstones:listOwnerCompetenceLinks': m4MultimodalQueryDisabledOutcome,
+  'learnM5Capstones:openSealedDefenseHandoff': m5AppliedCapstonesDisabledOutcome,
+  'learnM5Capstones:recordBridgeLocalReceipt': m5BridgeLocalDisabledOutcome,
+  'learnM5Capstones:revokeCompetenceLink': m5CompetenceLinksDisabledOutcome,
+  'learnM5Capstones:verifyCompetenceLink': m4MultimodalQueryDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

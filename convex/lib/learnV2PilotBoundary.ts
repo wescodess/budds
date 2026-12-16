@@ -187,8 +187,17 @@ function rootMember(marker: PilotMarker, id: string) {
   return id === marker.folderId || id === marker.learningVoidId || id === marker.objectiveId
 }
 
-function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget) {
-  return table !== 'pendingCleanup' && isPilotScopedTable(table) ? ctx.db.normalizeId(table as TableNames, id) : null
+type UntypedDb = {
+  get: (id: string) => Promise<Record<string, unknown> | null>
+  normalizeId: (table: string, id: string) => string | null
+  insert: (table: string, value: unknown) => Promise<string>
+  patch: (...args: unknown[]) => Promise<void>
+  replace: (...args: unknown[]) => Promise<void>
+  delete: (...args: unknown[]) => Promise<void>
+}
+
+function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget): string | null {
+  return table !== 'pendingCleanup' && isPilotScopedTable(table) ? (ctx.db as unknown as UntypedDb).normalizeId(table, id) : null
 }
 
 async function markPilotContentOwner(ctx: MutationCtx, userId: string) {
@@ -229,9 +238,10 @@ export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, t
     return
   }
   if (supportsPilotTag(table)) {
-    const target = ctx.db.normalizeId(table, id)
+    const db = ctx.db as unknown as UntypedDb
+    const target = db.normalizeId(table, id)
     if (!target) throw new Error('Pilot membership conflicts')
-    await ctx.db.patch(target, { pilotScoped: true })
+    await db.patch(target, { pilotScoped: true })
   }
   await insertPilotMember(ctx, pilot, table, id)
 }
@@ -256,34 +266,35 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: PilotWriteScope): Mut
   if (Reflect.get(ctx, membershipWriter) === pilot.markerId) return ctx
   const db = new Proxy(ctx.db, {
     get(target, key) {
+      const rawTarget = target as unknown as UntypedDb
       if (key === 'insert') return async (table: TableNames, row: never) => {
         const scoped = table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))
         const partition = pilotPartitionTables.has(table) || table === 'learnResponses' || table === 'learnResponseCommandReceipts'
           || scoped && supportsPilotTag(table)
         const fields = table === 'sessionContent' ? { pilotSpaceId: pilot.learningVoidId } : partition ? { pilotScoped: true } : null
-        const insert = () => target.insert(table, fields ? Object.assign({}, row, fields) : row)
+        const insert = () => rawTarget.insert(table, fields ? Object.assign({}, row, fields) : row)
         if (scoped) return await insertPilotMember(ctx, pilot, table, insert)
         return await insert()
       }
-      if (key === 'patch') return async (...args: Parameters<MutationCtx['db']['patch']>) => {
+      if (key === 'patch') return async (...args: unknown[]) => {
         const id = args.at(-2)
         const fields = args.at(-1)
         if (typeof id === 'string' && fields && typeof fields === 'object')
           await recordPilotSurfaceMutation(ctx, pilot.userId, id, fields as Record<string, unknown>)
-        return await target.patch(...args)
+        return await rawTarget.patch(...args)
       }
-      if (key === 'replace') return async (...args: Parameters<MutationCtx['db']['replace']>) => {
+      if (key === 'replace') return async (...args: unknown[]) => {
         const id = args.at(-2)
         const fields = args.at(-1)
         if (typeof id === 'string' && fields && typeof fields === 'object')
           await recordPilotSurfaceMutation(ctx, pilot.userId, id, fields as Record<string, unknown>)
-        return await target.replace(...args)
+        return await rawTarget.replace(...args)
       }
-      if (key === 'delete') return async (...args: Parameters<MutationCtx['db']['delete']>) => {
+      if (key === 'delete') return async (...args: unknown[]) => {
         const id = args.at(-1)
         if (typeof id === 'string') await recordPilotSurfaceMutation(ctx, pilot.userId, id, null)
-        return await target.delete(...args)
+        return await rawTarget.delete(...args)
       }
       return Reflect.get(target, key)
     },
@@ -368,7 +379,7 @@ function pilotMatcher(ctx: ReadCtx & Partial<Pick<QueryCtx, 'meta'>>, marker: Pi
       if (members.get(id)) return true
       if (!documents.has(id)) {
         if (++fullReads > 8 || ctx.meta && (await ctx.meta.getTransactionMetrics()).bytesRead.remaining < 4 * 1024 * 1024) return false
-        const row = await ctx.db.get(id)
+        const row = await (ctx.db as unknown as UntypedDb).get(id)
         documents.set(id, row && (!('userId' in row) || row.userId === marker.userId) ? row : null)
       }
       for (const parent of storedParents(target.table, documents.get(id))) if (await inside(parent, depth + 1)) return true

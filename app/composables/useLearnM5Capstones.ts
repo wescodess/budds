@@ -3,14 +3,14 @@ import { isSafeMicroLabText } from '#shared/learn-m4-microlabs'
 import {
   CAPSTONE_LIMITS, COMPETENCE_LINK_ISSUER, COMPETENCE_LINK_SCHEMA_VERSION, HAS_M5_CAPSTONE_CAPABILITIES,
   LEARN_M5_CAPSTONE_CAPABILITIES, LEARN_M5_CAPSTONE_CONTRACT_VERSION, LEARN_M5_CAPSTONE_MODE,
-  PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS, capstoneAwardEligibilityInputSchema, capstoneDeliverableAttachmentSchema,
-  capstoneLocalLabSummarySchema, capstonePrerequisiteRungSchema, capstoneSealedDefenseVerdictSchema,
-  capstoneWithdrawalAuthoritySchema, countWithdrawnCanonicalUrls, detectCapstoneStandard20Violation,
-  detectPublicLabelPrivacyViolation, evaluateCapstoneAwardEligibility, recordLocalCapstoneOutcome,
-  recordLocalCapstoneOutcomeInputSchema,
+  PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS, buildCompetenceVerificationUrl, capstoneDeliverableAttachmentSchema,
+  capstoneLearnerAwardEligibilityInputSchema, capstoneLearnerDefenseSummarySchema, capstoneLocalLabSummarySchema,
+  capstonePrerequisiteRungSchema, capstoneWithdrawalAuthoritySchema, countWithdrawnCanonicalUrls,
+  detectCapstoneStandard20Violation, detectPublicLabelPrivacyViolation, evaluateCapstoneLearnerAwardEligibility,
+  recordLocalCapstoneOutcome, recordLocalCapstoneOutcomeInputSchema,
   type CapstoneAwardEligibilityResult, type CapstoneDeliverableAttachment, type CapstoneEvidenceAvailability,
-  type CapstoneLifecycleState, type CapstoneLocalLabSummary, type CapstonePhaseEMasteryRung,
-  type CapstoneSealedDefenseVerdict, type CapstoneWithdrawalAuthority, type CompetenceVerificationReason,
+  type CapstoneLearnerDefenseSummary, type CapstoneLifecycleState, type CapstoneLocalLabSummary,
+  type CapstonePhaseEMasteryRung, type CapstoneWithdrawalAuthority, type CompetenceVerificationReason,
   type CompetenceVerificationStatus, type LocalCapstoneOutcomeResult, type RecordLocalCapstoneOutcomeInput,
 } from '#shared/learn-m5-capstones'
 
@@ -45,7 +45,7 @@ export interface CapstoneProjectedState {
   readonly withdrawnSourceCount: number; readonly backingSourceWithdrawn: boolean; readonly ownerRevoked: boolean; readonly linkConsentActive: boolean; readonly defensePassed: boolean; readonly defenseScoredAuthoritative: boolean
   readonly subjectTitle: string; readonly milestoneTitle: string; readonly capstoneTitle: string; readonly capabilityLabel: string
   readonly deliverable: CapstoneDeliverableAttachment | null; readonly writeup: CapstoneWriteupSummaryInput | null; readonly bridge: CapstoneLocalBridgeProjection | null
-  readonly prerequisites: readonly CapstonePrerequisiteItemInput[]; readonly defense: CapstoneSealedDefenseVerdict | null
+  readonly prerequisites: readonly CapstonePrerequisiteItemInput[]; readonly defense: CapstoneLearnerDefenseSummary | null
   readonly publicVerifier: CapstonePublicVerifierProjection | null; readonly awardEligibility: CapstoneAwardEligibilityResult | null
 }
 export interface UseLearnM5CapstonesOptions {
@@ -151,14 +151,14 @@ const safeText = (raw: unknown, fallback: string, maxLen: number): { readonly ok
   return t.length === 0 ? { ok: true, text: fallback } : (t.length <= maxLen && isSafeMicroLabText(t) ? { ok: true, text: t } : { ok: false, text: fallback })
 }
 
-const isAuthoritativeScoredDefense = (d: CapstoneSealedDefenseVerdict | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
-  d && deliv && d.ownerKey === deliv.ownerKey && d.capstoneId === deliv.capstoneId && d.objectiveId === deliv.objectiveId
+const isAuthoritativeScoredDefense = (d: CapstoneLearnerDefenseSummary | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
+  d && deliv && d.capstoneId === deliv.capstoneId && d.objectiveId === deliv.objectiveId
   && d.artifactRevisionId === deliv.artifactRevision && d.deliverableSha256 === deliv.deliverableSha256
   && d.sealedAt <= nowMs && d.authoritative && d.scoringStatus === 'scored',
 )
-const isAuthoritativePassedDefense = (d: CapstoneSealedDefenseVerdict | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
-  isAuthoritativeScoredDefense(d, deliv, nowMs) && d && d.passed && d.independentUnassisted && d.assistanceState === 'unassisted'
-  && d.scorePercent >= CAPSTONE_LIMITS.defensePassingScorePercent && d.allEssentialCriteriaMet && d.provenanceTier === 'T0' && d.t0EvidenceChainValid,
+const isAuthoritativePassedDefense = (d: CapstoneLearnerDefenseSummary | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
+  isAuthoritativeScoredDefense(d, deliv, nowMs) && d && d.passed && d.assistanceState === 'unassisted'
+  && d.provenanceTier === 'T0' && d.t0EvidenceChainValid,
 )
 
 function resolveCapabilities(enabledIn?: MaybeRefOrGetter<boolean>, capsIn?: MaybeRefOrGetter<LearnM5CapstoneCapabilityFlags | null | undefined>): LearnM5CapstoneCapabilityFlags {
@@ -200,7 +200,7 @@ function parsePublicVerifier(raw: unknown, nowMs: number, heldOut: readonly stri
       schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION, issuer: COMPETENCE_LINK_ISSUER, credentialRef: credRef, keyId,
       status: 'verified', verified: true, reason: 'verified', reissuanceRequired: false, capabilityLabel: capLabel,
       milestoneTitle: msTitle, awardedAt, issuedAt, expiresAt, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION,
-      evidenceCommitmentDigest: digest, verifiedAt, opaqueUrl: `${COMPETENCE_LINK_ISSUER}/v/${credRef}`,
+      evidenceCommitmentDigest: digest, verifiedAt, opaqueUrl: buildCompetenceVerificationUrl(credRef),
       verificationBasis: total > 0 ? `${retained}/${total} Phase E Retained + sealed unassisted defense` : 'Phase E Retained prerequisites + sealed unassisted defense',
     }),
   }
@@ -268,7 +268,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
     ]
     if (!subjectCheck.ok || !milestoneCheck.ok || !titleCheck.ok || !capLabelCheck.ok || milestoneCheck.text.length < 3 || capLabelCheck.text.length < 3) return failClosed('invalid_envelope', 'Capstone header text could not be validated and has been withheld.')
     if (detectPublicLabelPrivacyViolation(capLabelCheck.text) !== null || detectPublicLabelPrivacyViolation(milestoneCheck.text) !== null) return failClosed('privacy_violation', 'Public capstone labels failed zero-PII privacy verification and have been withheld.')
-    if (detectCapstoneStandard20Violation({ subjectTitle: subjectCheck.text, milestoneTitle: milestoneCheck.text, capstoneTitle: titleCheck.text, capabilityLabel: capLabelCheck.text, deliverable: rawDeliverable ?? null, writeup: rawWriteup ?? null, localBridgeMeta: rawBridgeMeta ?? null, prerequisites: rawPrereqs ?? null, publicVerification: rawVerifier ?? null }, heldOut ? { heldOutTexts: heldOut } : undefined).length > 0) {
+    if (detectCapstoneStandard20Violation({ subjectTitle: subjectCheck.text, milestoneTitle: milestoneCheck.text, capstoneTitle: titleCheck.text, capabilityLabel: capLabelCheck.text, deliverable: rawDeliverable ?? null, writeup: rawWriteup ?? null, localBridgeMeta: rawBridgeMeta ?? null, prerequisites: rawPrereqs ?? null, sealedDefense: rawDefense ?? null, publicVerification: rawVerifier ?? null }, heldOut ? { heldOutTexts: heldOut } : undefined).length > 0) {
       return failClosed('disclosure_rejected', 'This Applied Capstone surface failed Learn Standard #20 structural isolation and has been withheld.')
     }
 
@@ -316,15 +316,15 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
       if (!ws.ok || !ver.ok || !cmd.ok || !rec.ok) return failClosed('invalid_envelope', 'Local budds-bridge display metadata failed validation.')
       bridge = Object.freeze({ summary, outcome, awardsMastery: false as const, workstationLabel: ws.text, bridgeVersion: ver.text, commandLabel: cmd.text, observedSummary: `${summary.passedCount} of ${summary.passedCount + summary.failedCount} local ${summary.runner} tests observed`, recordedAtLabel: rec.text, boundaryNote: 'Learner-supplied local observation (awardsMastery: false). Never self-awards mastery or replaces unassisted defense.' })
     }
-    const defRes = rawDefense != null ? capstoneSealedDefenseVerdictSchema.safeParse(rawDefense) : null
+    const defRes = rawDefense != null ? capstoneLearnerDefenseSummarySchema.safeParse(rawDefense) : null
     if (defRes && !defRes.success) return failClosed('invalid_envelope', 'Sealed defense verdict failed schema validation and has been withheld.')
-    const defense: CapstoneSealedDefenseVerdict | null = defRes ? defRes.data : null
+    const defense: CapstoneLearnerDefenseSummary | null = defRes ? defRes.data : null
 
     const retainedCount = prereqs.filter(p => p.rung === 'retained' && p.liveReadiness && p.evidenceAvailability === 'available').length
     const verifierRes = parsePublicVerifier(rawVerifier, nowMs, heldOut, retainedCount, prereqs.length)
     if (!verifierRes.ok) return failClosed(verifierRes.reason ?? 'invalid_envelope', verifierRes.reason === 'privacy_violation' ? 'Public verification sheet failed zero-PII privacy verification and has been withheld.' : 'Public verification sheet failed allowlist or Learn Standard #20 verification and has been withheld.')
 
-    const candidateUrls = [...(defense ? defense.sourceDependencies.map(d => d.canonicalUrl) : []), ...(rawBackingUrls ?? [])]
+    const candidateUrls = [...(rawBackingUrls ?? [])]
     const withdrawnUrls = withdrawal.status === 'complete' ? countWithdrawnCanonicalUrls(candidateUrls, withdrawal.withdrawnCanonicalUrls) : 0
     const suppressedPrereqs = prereqs.filter(p => p.evidenceAvailability !== 'available').length
     const authUnavailable = withdrawal.status !== 'complete' || verifierRes.projection?.reason === 'withdrawal_authority_unavailable'
@@ -333,13 +333,13 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
 
     let eligibility: CapstoneAwardEligibilityResult | null = null
     if (!isWithdrawn && deliverable && defense && prereqs.length > 0) {
-      const eligRes = capstoneAwardEligibilityInputSchema.safeParse({
-        currentState: 'defense_scored', evaluatedAt: nowMs, phaseEMasteryState: retainedCount === prereqs.length ? 'retained' : 'independent', deliverable, sealedDefense: defense,
-        capabilityLabel: capLabelCheck.text, milestoneTitle: milestoneCheck.text, milestonePrerequisites: prereqs.map(({ objectiveId, rung, liveReadiness, evidenceAvailability }) => ({ objectiveId, rung, liveReadiness, evidenceAvailability })),
+      const eligRes = capstoneLearnerAwardEligibilityInputSchema.safeParse({
+        currentState: 'defense_scored', evaluatedAt: nowMs, phaseEMasteryState: retainedCount === prereqs.length ? 'retained' : 'independent', deliverable, learnerDefenseSummary: defense,
+        backingSourceUrls: candidateUrls, capabilityLabel: capLabelCheck.text, milestoneTitle: milestoneCheck.text, milestonePrerequisites: prereqs.map(({ objectiveId, rung, liveReadiness, evidenceAvailability }) => ({ objectiveId, rung, liveReadiness, evidenceAvailability })),
         withdrawalAuthority: withdrawal, ...(heldOut ? { heldOutTexts: [...heldOut] } : {}),
       })
       if (!eligRes.success) return failClosed('invalid_envelope', 'Capstone award eligibility envelope failed validation and has been withheld.')
-      eligibility = evaluateCapstoneAwardEligibility(eligRes.data)
+      eligibility = evaluateCapstoneLearnerAwardEligibility(eligRes.data)
     }
 
     const defenseScoredAuthoritative = isAuthoritativeScoredDefense(defense, deliverable, nowMs)
@@ -355,7 +355,13 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
       const vProj = verifierRes.projection && !verifierRes.projection.verified ? verifierRes.projection : null
       const vReason = vProj && vProj.reason !== 'verified' ? vProj.reason : null
       const explicitOwnerRevoked = (rawRevocation === 'revoked' && (!vReason || vReason === 'revoked')) || (vProj?.status === 'revoked' && vReason === 'revoked')
-      const revokedReason: Exclude<CompetenceVerificationReason, 'verified'> = vReason === 'owner_deleted' ? 'owner_deleted' : (rawPrevRevoked ? 'prior_revocation_requires_reissuance' : (vReason ?? (rawRevocation === 'revoked' ? 'revoked' : 'policy_violation')))
+      const revokedReason: Exclude<CompetenceVerificationReason, 'verified'> = vReason === 'owner_deleted'
+        ? 'owner_deleted'
+        : (vReason === 'revoked'
+            ? 'revoked'
+            : (rawPrevRevoked
+                ? 'prior_revocation_requires_reissuance'
+                : (vReason ?? (rawRevocation === 'revoked' ? 'revoked' : 'policy_violation'))))
       const revokedStatus = NON_VERIFIED_STATUS_REASONS.revoked.has(revokedReason) ? 'revoked' : 'unavailable'
       if (!(explicitOwnerRevoked && rawLifecycleState === 'capstone_awarded' && revokedReason === 'revoked' && Boolean(eligibility?.eligible) && caps.verifiableCompetenceLinks && !checking)) return applyRedacted({ ownerRevoked: true, publicVerifier: failClosedVerifier(revokedStatus, revokedReason, true, null, nowMs) })
       nextLifecycle = 'revoked_withdrawn'; publicVerifier = failClosedVerifier('revoked', 'revoked', true, verifierRes.projection?.credentialRef ?? null, nowMs)

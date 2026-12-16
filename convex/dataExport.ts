@@ -23,13 +23,14 @@ import {
 } from './learnM2Tutor'
 import { isMultimodalRowSourceWithdrawnForExportInTx, projectLearnM4MultimodalRowForOwnerExport } from './learnM4MultimodalStudio'
 import { isPhaseFRowSourceWithdrawnForExportInTx, projectLearnM4PhaseFRowForOwnerExport } from './learnM4PhaseFPlanner'
+import { isCapstoneRowSourceWithdrawnForExportInTx, projectLearnM5CapstoneRowForOwnerExport } from './learnM5Capstones'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportPersonalSourceExcerpt, exportPersonalSourceSnapshot, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { M2_DAILY_LOOP_EXPORT_FLAGS, M4_MULTIMODAL_EXPORT_FLAGS, M4_PHASE_F_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { M2_DAILY_LOOP_EXPORT_FLAGS, M4_MULTIMODAL_EXPORT_FLAGS, M4_PHASE_F_EXPORT_FLAGS, M5_CAPSTONE_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -130,6 +131,8 @@ export const getExportMetadata = pilotQuery({
       .filter(collection => userRow?.[M4_MULTIMODAL_EXPORT_FLAGS[collection]] === true)
     const m4PhaseFCollections = (Object.keys(M4_PHASE_F_EXPORT_FLAGS) as (keyof typeof M4_PHASE_F_EXPORT_FLAGS)[])
       .filter(collection => userRow?.[M4_PHASE_F_EXPORT_FLAGS[collection]] === true)
+    const m5CapstoneCollections = (Object.keys(M5_CAPSTONE_EXPORT_FLAGS) as (keyof typeof M5_CAPSTONE_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[M5_CAPSTONE_EXPORT_FLAGS[collection]] === true)
 
     return {
       userId,
@@ -141,6 +144,7 @@ export const getExportMetadata = pilotQuery({
       ...(m2DailyLoopCollections.length ? { m2DailyLoopCollections } : {}),
       ...(m4MultimodalCollections.length ? { m4MultimodalCollections } : {}),
       ...(m4PhaseFCollections.length ? { m4PhaseFCollections } : {}),
+      ...(m5CapstoneCollections.length ? { m5CapstoneCollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -294,6 +298,19 @@ export const getUserDataPage = pilotQuery({
         page: await Promise.all(page.page.map(async row => projectLearnM4PhaseFRowForOwnerExport(collection, row, {
           openAssessmentActive,
           sourceWithdrawn: await isPhaseFRowSourceWithdrawnForExportInTx(ctx, userId, collection, row),
+        }))),
+      }
+    }
+    if (args.collection === 'learnM5CapstoneArtifacts' || args.collection === 'learnM5CapstoneLocalReceipts' || args.collection === 'learnM5CapstoneAwards' || args.collection === 'learnM5CompetenceLinks') {
+      const collection = args.collection
+      const page = await ordinaryPage(collection)
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      return {
+        ...page,
+        page: await Promise.all(page.page.map(async row => projectLearnM5CapstoneRowForOwnerExport(collection, row, {
+          openAssessmentActive,
+          sourceWithdrawn: await isCapstoneRowSourceWithdrawnForExportInTx(ctx, userId, collection, row),
         }))),
       }
     }

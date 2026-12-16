@@ -121,5 +121,6 @@
   "m3.oauthProtectedResourceMetadata": null,
   "m3.oauthRegister": null,
   "m3.oauthRevoke": null,
-  "m3.oauthToken": null
+  "m3.oauthToken": null,
+  "m5.competenceVerify": null
 }

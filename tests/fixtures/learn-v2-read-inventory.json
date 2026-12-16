@@ -433,6 +433,18 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM5Capstones.getCapstoneWorkspaceState",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM5Capstones.listOwnerCompetenceLinks",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM5Capstones.verifyCompetenceLink",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnPhaseGEmptyKb.getFolderlessVoidWorkspace",
     "handling": "summary_or_own_work"
   },

@@ -9,14 +9,15 @@ import {
   LEARN_M5_CAPSTONE_CAPABILITIES,
   LEARN_M5_CAPSTONE_CONTRACT_VERSION,
   LEARN_M5_CAPSTONE_MODE,
+  buildCompetenceVerificationUrl,
   computeEvidenceCommitmentDigest,
   generateCompetenceSigningKeyPair,
   signCompetenceCertificate,
   verifyCompetenceCertificate,
   type CapstoneDeliverableAttachment,
+  type CapstoneLearnerDefenseSummary,
   type CapstoneLifecycleState,
   type CapstoneLocalLabSummary,
-  type CapstoneSealedDefenseVerdict,
   type CapstoneWithdrawalAuthority,
   type PublicCompetenceVerificationProjection,
   type RecordLocalCapstoneOutcomeInput,
@@ -130,32 +131,19 @@ function buildPrerequisites(overrides: Partial<CapstonePrerequisiteItemInput>[] 
   return base.map((item, idx) => ({ ...item, ...(overrides[idx] ?? {}) }))
 }
 
-function buildSealedDefense(overrides: Partial<CapstoneSealedDefenseVerdict> = {}): CapstoneSealedDefenseVerdict {
+function buildSealedDefense(overrides: Partial<CapstoneLearnerDefenseSummary> = {}): CapstoneLearnerDefenseSummary {
   return {
-    submissionId: 'sub-defense-901',
-    defenseAttemptId: 'att-defense-901',
-    caseId: 'srv_case_raft_01',
-    ownerKey: 'usr_owner_demo',
     capstoneId: 'cap-raft-wal',
     objectiveId: 'obj-raft-wal',
     artifactRevisionId: COMMIT_SHA,
     deliverableSha256: DELIVERABLE_SHA256,
-    assessmentRevision: 1,
-    rubricCommitHash: RUBRIC_SHA256,
     sealedAt: BASE_NOW_MS - 1_800_000,
-    independentUnassisted: true,
     passed: true,
     authoritative: true,
     scoringStatus: 'scored',
     assistanceState: 'unassisted',
-    scorePercent: 92,
-    allEssentialCriteriaMet: true,
     provenanceTier: 'T0',
     t0EvidenceChainValid: true,
-    sourceDependencies: [
-      { canonicalUrl: SOURCE_URL_1, sourceSnapshotId: 'snap-raft-01' },
-      { canonicalUrl: SOURCE_URL_2, sourceSnapshotId: 'snap-ddia-09' },
-    ],
     scoredAtMs: BASE_NOW_MS - 900_000,
     ...overrides,
   }
@@ -258,7 +246,7 @@ function mountFolio(overrides: Partial<{
       sealedDefense: overrides.sealedDefense !== undefined ? overrides.sealedDefense : null,
       publicVerification: overrides.publicVerification !== undefined ? overrides.publicVerification : null,
       withdrawalAuthority: 'withdrawalAuthority' in overrides ? overrides.withdrawalAuthority : { status: 'complete', withdrawnCanonicalUrls: [] },
-      backingSourceUrls: overrides.backingSourceUrls ?? null,
+      backingSourceUrls: 'backingSourceUrls' in overrides ? (overrides.backingSourceUrls ?? null) : [SOURCE_URL_1, SOURCE_URL_2],
       revocationState: overrides.revocationState ?? 'active',
       heldOutTexts: overrides.heldOutTexts ?? null,
       nowMs: 'nowMs' in overrides ? overrides.nowMs : BASE_NOW_MS,
@@ -458,7 +446,7 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('awarded_verified')
       expect(wrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-station')).toBe('verify')
       expect(wrapper.vm.controller.publicLinkActive.value).toBe(true)
-      expect(wrapper.get('[data-testid="capstone-opaque-url"]').text()).toBe(`${COMPETENCE_LINK_ISSUER}/v/${CREDENTIAL_REF}`)
+      expect(wrapper.get('[data-testid="capstone-opaque-url"]').text()).toBe(buildCompetenceVerificationUrl(CREDENTIAL_REF))
 
       // Public verifier sheet shows ONLY allowlisted fields (zero repo URL, zero writeup filename/excerpt, zero ownerKey)
       await wrapper.get('[data-testid="capstone-verify-sub-verifier"]').trigger('click')
@@ -476,8 +464,8 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       await wrapper.get('[data-testid="capstone-verify-sub-owner"]').trigger('click')
       await wrapper.get('[data-testid="capstone-dock-primary"]').trigger('click')
       await nextTick()
-      expect(writeText).toHaveBeenCalledWith(`${COMPETENCE_LINK_ISSUER}/v/${CREDENTIAL_REF}`)
-      expect(wrapper.emitted('copy-link')?.[0]).toEqual([`${COMPETENCE_LINK_ISSUER}/v/${CREDENTIAL_REF}`])
+      expect(writeText).toHaveBeenCalledWith(buildCompetenceVerificationUrl(CREDENTIAL_REF))
+      expect(wrapper.emitted('copy-link')?.[0]).toEqual([buildCompetenceVerificationUrl(CREDENTIAL_REF)])
       expect(wrapper.get('[data-testid="capstone-copied-status"]').text()).toContain('Zero PII')
 
       // Inline revoke confirmation retains keyboard focus cleanly across open -> cancel -> open -> confirm
@@ -1246,7 +1234,7 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       // 2. Passed defense_scored (awaiting Phase E Retained prerequisite / award) -> isDefensePassed true, CANNOT restart defense
       const passedScoredWrapper = mountFolio({
         lifecycleState: 'defense_scored',
-        sealedDefense: buildSealedDefense({ passed: true, scorePercent: 92 }),
+        sealedDefense: buildSealedDefense({ passed: true }),
         prerequisites: buildPrerequisites([{ rung: 'independent' }]),
       })
       expect(passedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('defense_scored')
@@ -1267,7 +1255,7 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       // 3. Failed defense_scored -> isDefensePassed false, renders recorded not-passed verdict without #20 score/rubric leaks, CANNOT restart
       const failedScoredWrapper = mountFolio({
         lifecycleState: 'defense_scored',
-        sealedDefense: buildSealedDefense({ passed: false, scorePercent: 62, allEssentialCriteriaMet: false }),
+        sealedDefense: buildSealedDefense({ passed: false }),
       })
       expect(failedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('defense_scored')
       expect(failedScoredWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-station')).toBe('defense')
@@ -1426,7 +1414,7 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
 
       expect(await wrapper.vm.controller.copyOpaqueLink()).toBe(false)
       await nextTick()
-      expect(rejectingWrite).toHaveBeenCalledWith(`${COMPETENCE_LINK_ISSUER}/v/${CREDENTIAL_REF}`)
+      expect(rejectingWrite).toHaveBeenCalledWith(buildCompetenceVerificationUrl(CREDENTIAL_REF))
       expect(wrapper.vm.controller.copiedLink.value).toBe(false)
       expect(wrapper.emitted('copy-link')).toBeUndefined()
       expect(wrapper.find('[data-testid="capstone-copied-status"]').exists()).toBe(false)
@@ -1450,6 +1438,48 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(await staleTask).toBe(false)
       expect(wrapper.vm.controller.liveAnnouncement.value).toBe('')
       expect(wrapper.vm.controller.copiedLink.value).toBe(false)
+    }, 15_000)
+
+    it('rejects #20 prohibited scoring metadata on sealedDefense fail-closed and allows owner reissuance after revocation (Fix #2 & Fix #9)', async () => {
+      // Fix #2: Any prohibited #20 scoring field (scorePercent, allEssentialCriteriaMet, rubricCommitHash) on client sealedDefense fails closed
+      for (const leak of [
+        { scorePercent: 92 },
+        { allEssentialCriteriaMet: true },
+        { rubricCommitHash: RUBRIC_SHA256 },
+      ]) {
+        const leakWrapper = mountFolio({
+          lifecycleState: 'defense_scored',
+          sealedDefense: { ...buildSealedDefense(), ...leak },
+        })
+        expect(leakWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+        expect(leakWrapper.get('[data-testid="capstone-unavailable-panel"]').attributes('data-reason')).toBe('disclosure_rejected')
+        expect(leakWrapper.vm.controller.state.value.defense).toBeNull()
+        leakWrapper.unmount()
+      }
+
+      // Fix #9: Owner-revoked link with previouslyRevokedOrWithdrawn: true AND server publicVerification.reason === 'revoked' allows fresh reissuance
+      const ownerRevokedWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'revoked',
+          verified: false,
+          reason: 'revoked',
+          reissuanceRequired: true,
+          verifiedAt: BASE_NOW_MS,
+        },
+        revocationState: 'revoked',
+        previouslyRevokedOrWithdrawn: true,
+        initialStation: 'verify',
+      })
+      expect(ownerRevokedWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('revoked_withdrawn')
+      expect(ownerRevokedWrapper.vm.controller.canReissueLink.value).toBe(true)
+      expect(ownerRevokedWrapper.vm.controller.isRedacted.value).toBe(false)
+      await ownerRevokedWrapper.get('[data-testid="capstone-dock-primary"]').trigger('click')
+      expect(ownerRevokedWrapper.emitted('reissue-link')).toHaveLength(1)
     }, 15_000)
   })
 })

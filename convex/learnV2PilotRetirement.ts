@@ -17,7 +17,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
 import { retireLearnReportFact } from './lib/learnV2MeasurementFacts'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { hasPilotExportTag, isLearnM4PhaseFCollection } from './lib/learnV2PersonalExportCollections'
+import { hasPilotExportTag, isLearnM4PhaseFCollection, isLearnM5CapstoneCollection } from './lib/learnV2PersonalExportCollections'
 import { isAnyPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isAnyPhaseDTeachingEnabled } from './lib/learnV2LearnerBrief'
 import { HAS_PHASE_E_CAPABILITIES, isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
@@ -25,6 +25,7 @@ import { HAS_PHASE_G_CAPABILITIES, isLearnPhaseGCollection } from '../shared/lea
 import { HAS_M2_DAILY_LOOP_CAPABILITIES, isLearnM2DailyLoopCollection } from '../shared/learn-m2-capabilities'
 import { HAS_M4_MULTIMODAL_CAPABILITIES, isLearnM4MultimodalCollection } from '../shared/learn-m4-multimodal-capabilities'
 import { HAS_M4_PHASE_F_CAPABILITIES } from '../shared/learn-m4-phase-f-planner'
+import { HAS_M5_CAPSTONE_CAPABILITIES } from '../shared/learn-m5-capstones'
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
 import { PHASE_G_DELETED_OWNER, preparePhaseGReservationForAccountDeletion } from './learnPhaseGSearch'
@@ -73,7 +74,8 @@ const inventoryTables = Object.entries(retirementTablePolicy)
     && (HAS_PHASE_G_CAPABILITIES || !isLearnPhaseGCollection(table))
     && (HAS_M2_DAILY_LOOP_CAPABILITIES || !isLearnM2DailyLoopCollection(table))
     && (HAS_M4_MULTIMODAL_CAPABILITIES || !isLearnM4MultimodalCollection(table))
-    && (HAS_M4_PHASE_F_CAPABILITIES || !isLearnM4PhaseFCollection(table)))
+    && (HAS_M4_PHASE_F_CAPABILITIES || !isLearnM4PhaseFCollection(table))
+    && (HAS_M5_CAPSTONE_CAPABILITIES || !isLearnM5CapstoneCollection(table)))
   .map(([table]) => table as TableNames)
 inventoryTables.push('learnPilotRetirementRows')
 export const activationInventoryTables: readonly TableNames[] = inventoryTables

@@ -75,6 +75,9 @@
     ],
     "POST /api/mcp/v1": [
       "m3.mcpV1"
+    ],
+    "GET /api/learn/v2/competence/verify": [
+      "m5.competenceVerify"
     ]
   },
   "convex": {

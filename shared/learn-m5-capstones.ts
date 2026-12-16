@@ -25,7 +25,12 @@ export const LEARN_M5_CAPSTONE_CONTRACT_VERSION = 'learn-v2.m5-capstones.v1' as 
 export const COMPETENCE_LINK_SCHEMA_VERSION = 'budds.competence.v1' as const
 export const COMPETENCE_CERTIFICATE_SCHEMA_VERSION = COMPETENCE_LINK_SCHEMA_VERSION
 export const COMPETENCE_LINK_ISSUER = 'https://budds.app' as const
+export const COMPETENCE_LINK_VERIFY_PATH = '/api/learn/v2/competence/verify' as const
 export const LEARN_M5_CAPSTONE_MODE = 'apply' as const
+
+export function buildCompetenceVerificationUrl(credentialRef: string): string {
+  return `${COMPETENCE_LINK_ISSUER}${COMPETENCE_LINK_VERIFY_PATH}?ref=${encodeURIComponent(credentialRef)}`
+}
 
 export const LEARN_M5_CAPSTONE_CAPABILITIES = Object.freeze({
   appliedCapstones: false,
@@ -323,8 +328,8 @@ export const CAPSTONE_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
   'scoringWeights', 'scoringThreshold', 'scoringBinding', 'scoringSpec', 'scoringPrompt',
   'scoringKey', 'criterionResults', 'criterionResult', 'criterionWeights', 'criterionWeight',
   'criterionKeys', 'criteriaKeys', 'essentialCriterionKeys', 'passingScorePercent',
-  'passThreshold', 'masteryFormula', 'masteryThreshold', 'weightPercent',
-  'allEssentialCriteriaMet', 'scorerNotes', 'heldOutItem', 'heldOutItems', 'heldOutPrompt',
+  'passThreshold', 'masteryFormula', 'masteryThreshold', 'weightPercent', 'scorePercent',
+  'allEssentialCriteriaMet', 'rubricCommitHash', 'scorerNotes', 'heldOutItem', 'heldOutItems', 'heldOutPrompt',
   'heldOutPrompts', 'heldOutQuestion', 'heldOutAssessment', 'unseenPrompt', 'rawStdout',
   'envVars', 'rawFiles', 'rawFolderSecret', 'generatorVersion', 'providerModel', 'providerRequestId',
 ] as const)
@@ -755,6 +760,116 @@ export const capstoneSealedDefenseVerdictSchema = z.object({
   scoredAtMs: safeTimestampSchema,
 }).strict()
 export type CapstoneSealedDefenseVerdict = z.infer<typeof capstoneSealedDefenseVerdictSchema>
+
+/** Minimal learner-safe defense summary — strictly excludes #20 scoring metadata (`scorePercent`, `allEssentialCriteriaMet`, `rubricCommitHash`, etc.). */
+export const capstoneLearnerDefenseSummarySchema = z.object({
+  capstoneId: stableIdSchema,
+  objectiveId: stableIdSchema,
+  artifactRevisionId: artifactRevisionSchema,
+  deliverableSha256: sha256HexSchema,
+  passed: z.boolean(),
+  authoritative: z.boolean(),
+  scoringStatus: z.enum(['scored', 'pending', 'failed']),
+  assistanceState: z.enum(CAPSTONE_DEFENSE_ASSISTANCE_STATES),
+  provenanceTier: z.enum(CAPSTONE_DEFENSE_PROVENANCE_TIERS),
+  t0EvidenceChainValid: z.boolean(),
+  sealedAt: safeTimestampSchema,
+  scoredAtMs: safeTimestampSchema,
+}).strict()
+export type CapstoneLearnerDefenseSummary = z.infer<typeof capstoneLearnerDefenseSummarySchema>
+
+export function projectLearnerSafeDefenseSummary(verdict: CapstoneSealedDefenseVerdict): CapstoneLearnerDefenseSummary {
+  const parsed = capstoneSealedDefenseVerdictSchema.parse(verdict)
+  return Object.freeze(capstoneLearnerDefenseSummarySchema.parse({
+    capstoneId: parsed.capstoneId,
+    objectiveId: parsed.objectiveId,
+    artifactRevisionId: parsed.artifactRevisionId,
+    deliverableSha256: parsed.deliverableSha256,
+    passed: parsed.passed,
+    authoritative: parsed.authoritative,
+    scoringStatus: parsed.scoringStatus,
+    assistanceState: parsed.assistanceState,
+    provenanceTier: parsed.provenanceTier,
+    t0EvidenceChainValid: parsed.t0EvidenceChainValid,
+    sealedAt: parsed.sealedAt,
+    scoredAtMs: parsed.scoredAtMs,
+  }))
+}
+
+export const capstoneLearnerAwardEligibilityInputSchema = z.object({
+  currentState: z.enum(CAPSTONE_LIFECYCLE_STATES),
+  evaluatedAt: safeTimestampSchema,
+  phaseEMasteryState: z.enum(CAPSTONE_PHASE_E_MASTERY_RUNGS),
+  deliverable: capstoneDeliverableAttachmentSchema,
+  milestonePrerequisites: z.array(capstonePrerequisiteRungSchema).min(1).max(CAPSTONE_LIMITS.maxPrerequisites)
+    .refine(items => new Set(items.map(i => i.objectiveId)).size === items.length, 'Duplicate objectiveId in milestonePrerequisites'),
+  learnerDefenseSummary: capstoneLearnerDefenseSummarySchema,
+  backingSourceUrls: z.array(httpsUrlSchema).max(CAPSTONE_LIMITS.maxSourceDependencies),
+  capabilityLabel: safeTextSchema(3, CAPSTONE_LIMITS.maxCapabilityLabelLength),
+  milestoneTitle: safeTextSchema(3, CAPSTONE_LIMITS.maxTitleLength),
+  withdrawalAuthority: capstoneWithdrawalAuthoritySchema,
+  learnerFacingTexts: z.array(z.string()).max(64).optional(),
+  heldOutTexts: z.array(z.string()).max(64).optional(),
+}).strict()
+export type CapstoneLearnerAwardEligibilityInput = z.infer<typeof capstoneLearnerAwardEligibilityInputSchema>
+
+export function evaluateCapstoneLearnerAwardEligibility(rawInput: CapstoneLearnerAwardEligibilityInput): CapstoneAwardEligibilityResult {
+  const input = capstoneLearnerAwardEligibilityInputSchema.parse(rawInput)
+  const reasons = new Set<CapstoneAwardBlockingReason>()
+
+  if (!validateCapstoneStateTransition(input.currentState, 'capstone_awarded').allowed) reasons.add('invalid_lifecycle_state')
+  if (input.phaseEMasteryState !== 'retained') reasons.add('phase_e_mastery_not_retained')
+  for (const prereq of input.milestonePrerequisites) {
+    if (prereq.rung !== 'retained') reasons.add('prerequisite_not_retained')
+    if (!prereq.liveReadiness) reasons.add('prerequisite_not_live_ready')
+    if (prereq.evidenceAvailability !== 'available') reasons.add('prerequisite_evidence_unavailable')
+  }
+
+  const { learnerDefenseSummary: defense, deliverable } = input
+  if (defense.capstoneId !== deliverable.capstoneId) reasons.add('defense_capstone_mismatch')
+  if (defense.objectiveId !== deliverable.objectiveId) reasons.add('defense_objective_mismatch')
+  if (defense.artifactRevisionId !== deliverable.artifactRevision) reasons.add('defense_artifact_revision_mismatch')
+  if (defense.deliverableSha256 !== deliverable.deliverableSha256) reasons.add('defense_deliverable_digest_mismatch')
+  if (defense.sealedAt > input.evaluatedAt) reasons.add('defense_not_sealed_before_evaluation')
+  if (!defense.passed) reasons.add('defense_not_passed')
+  if (!defense.authoritative) reasons.add('defense_not_authoritative')
+  if (defense.scoringStatus !== 'scored') reasons.add('defense_not_scored')
+  if (defense.assistanceState !== 'unassisted') reasons.add('defense_not_unassisted')
+  if (defense.provenanceTier !== 'T0' || !defense.t0EvidenceChainValid) reasons.add('defense_t0_evidence_chain_invalid')
+
+  let withdrawnSourceCount = 0
+  if (input.withdrawalAuthority.status !== 'complete') {
+    reasons.add('withdrawal_authority_unavailable')
+  }
+  else {
+    withdrawnSourceCount = countWithdrawnCanonicalUrls(input.backingSourceUrls, input.withdrawalAuthority.withdrawnCanonicalUrls)
+    if (withdrawnSourceCount > 0) reasons.add('backing_source_withdrawn')
+  }
+
+  if (
+    detectPublicLabelPrivacyViolation(input.capabilityLabel) !== null
+    || detectPublicLabelPrivacyViolation(input.milestoneTitle) !== null
+  ) {
+    reasons.add('label_privacy_violation')
+  }
+
+  const disclosureViolations = detectCapstoneStandard20Violation(
+    {
+      deliverableTitle: deliverable.title,
+      deliverableSummary: deliverable.summary,
+      capabilityLabel: input.capabilityLabel,
+      milestoneTitle: input.milestoneTitle,
+      learnerDefenseSummary: defense,
+      ...(input.learnerFacingTexts !== undefined ? { learnerFacingTexts: input.learnerFacingTexts } : {}),
+    },
+    input.heldOutTexts ? { heldOutTexts: input.heldOutTexts } : undefined,
+  )
+  if (disclosureViolations.length > 0) reasons.add('standard_20_violation')
+
+  const blockingReasons = Object.freeze([...reasons])
+  const eligible = blockingReasons.length === 0
+  return Object.freeze({ eligible, nextState: eligible ? 'capstone_awarded' : input.currentState, blockingReasons, withdrawnSourceCount, disclosureViolations })
+}
 
 export const capstoneAwardEligibilityInputSchema = z.object({
   currentState: z.enum(CAPSTONE_LIFECYCLE_STATES),
