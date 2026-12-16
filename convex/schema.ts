@@ -3665,7 +3665,7 @@ export default defineSchema({
     snapshotJson: v.string(), decisionJson: v.string(),
     plannedMove: v.union(v.literal('guided_explanation'), v.literal('worked_example'), v.literal('interactive_microlab'), v.literal('independent_practice'), v.literal('spaced_retrieval_check'), v.literal('remediation_targeted'), v.literal('held_out_transfer_check')),
     reasonCode: v.string(), workState: v.union(v.literal('unstarted'), v.literal('admitted'), v.literal('submitted')),
-    originalActivityPinId: v.optional(v.string()), originalSubmissionPinId: v.optional(v.string()), replacesDecisionKey: v.optional(v.string()),
+    originalActivityPinId: v.optional(v.string()), originalSubmissionPinId: v.optional(v.string()), replacesDecisionKey: v.optional(v.string()), supersededByDecisionKey: v.optional(v.string()), invalidatedReason: v.optional(v.string()),
     rightsDependent: v.boolean(), sourceCanonicalUrls: v.array(v.string()),
     sourceAuthorityPins: v.optional(v.array(v.object({ canonicalUrl: v.string(), pathRightsRevision: v.union(v.number(), v.null()), representationRightsRevision: v.union(v.number(), v.null()) }))),
     idempotencyKey: v.string(), awardsMastery: v.literal(false), revision: v.number(), createdAt: v.number(), updatedAt: v.number(),
@@ -3686,6 +3686,7 @@ export default defineSchema({
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_blueprintRevisionId', ['userId', 'learningVoidId', 'blueprintRevisionId'])
     .index('by_userId_and_milestoneRevisionId_and_analysisVersion', ['userId', 'milestoneRevisionId', 'analysisVersion'])
+    .index('by_userId_and_bpRevId_and_milestoneId_and_analysisVersion', ['userId', 'blueprintRevisionId', 'milestoneId', 'analysisVersion'])
     .index('by_userId_and_learningVoidId_and_assignmentKey', ['userId', 'learningVoidId', 'assignmentKey']),
 
   learnM4PhaseFDeliveredExposures: defineTable({

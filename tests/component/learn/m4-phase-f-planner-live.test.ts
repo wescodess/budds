@@ -87,7 +87,7 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
       objectiveId: OBJ_A_ID, idempotencyKey: 'idem-1', snapshotJson: '{}',
     })).toEqual({ ok: false, reason: 'phase_f_next_move_planner_disabled' })
     expect(await ctrl.assignMilestoneSequencing({
-      milestoneId: MS_A_ID, milestoneRevisionId: 'msrev-1', measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1', randomizationSalt: 'salt-12345678',
+      milestoneId: MS_A_ID, measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1',
     })).toEqual({ ok: false, reason: 'phase_f_milestone_sequencing_disabled' })
     expect(mutation).not.toHaveBeenCalled()
     scope.stop()
@@ -161,7 +161,7 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
     // Execute all 4 mutations and verify server-scoped arguments
     await ctrl.freezeNextMoveDecision({ objectiveId: OBJ_A_ID, idempotencyKey: 'idem-a', snapshotJson: '{}' })
     await ctrl.evaluateOrAdvanceNextMoveDecision({ decisionKey: 'pfd_a', targetWorkState: 'admitted', originalActivityPinId: 'act-1' })
-    await ctrl.assignMilestoneSequencing({ milestoneId: MS_A_ID, milestoneRevisionId: 'msrev-1', measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1', randomizationSalt: 'salt-12345678' })
+    await ctrl.assignMilestoneSequencing({ milestoneId: MS_A_ID, measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1' })
     await ctrl.recordDeliveredExposure({ assignmentKey: 'mseq_1', exposureKey: 'exp-1', exposureStatus: 'delivered', deliveredMove: 'worked_example', recordedAtMs: BASE_NOW_MS, outcomeWindowClosedAtMs: null })
     expect(client.mutation).toHaveBeenCalledTimes(4)
     expect(ctrl.busy.value).toBe(false)
@@ -267,7 +267,7 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
     })).toEqual({ ok: false, reason: 'phase_f_next_move_planner_disabled' })
     expect(mutation).not.toHaveBeenCalled()
     expect(await ctrl.assignMilestoneSequencing({
-      milestoneId: MS_A_ID, milestoneRevisionId: 'msrev-1', measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1', randomizationSalt: 'salt-12345678',
+      milestoneId: MS_A_ID, measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1',
     })).toEqual({ ok: true, enabled: true })
     expect(mutation).toHaveBeenCalledTimes(1)
 
