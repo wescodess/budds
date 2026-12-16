@@ -52,23 +52,14 @@ export function useLearnM4PhaseFPlanner(options: UseLearnM4PhaseFPlannerOptions)
   const isCheckingAccess = computed(() => Boolean(toValue(checkingAccessSource)))
   const canSubscribe = computed(() => anyCapabilityEnabled.value && isAllowed.value && !isCheckingAccess.value && resolvedVoidId.value !== null)
   const effectiveCheckingAccess = computed(() => isCheckingAccess.value || (canSubscribe.value && status.value === 'pending'))
-  const canRunNextMoveActions = computed(() => nextMovePlannerEnabled.value && canSubscribe.value && !effectiveCheckingAccess.value && !busy.value)
-  const canRunSequencingActions = computed(() => milestoneSequencingEnabled.value && canSubscribe.value && !effectiveCheckingAccess.value && !busy.value)
+  const canRunNextMoveActions = computed(() => nextMovePlannerEnabled.value && canSubscribe.value && !effectiveCheckingAccess.value && liveState.value?.enabled === true && liveState.value.capabilities.nextMovePlanner === true && !busy.value)
+  const canRunSequencingActions = computed(() => milestoneSequencingEnabled.value && canSubscribe.value && !effectiveCheckingAccess.value && liveState.value?.enabled === true && liveState.value.capabilities.milestoneSequencingExperiment === true && !busy.value)
 
   function teardownAndWipe(): void {
-    subscriptionEpoch += 1
-    mutationEpoch += 1
-    if (unsubscribe) {
-      try { unsubscribe() }
-      catch { /* ignore teardown errors */ }
-      unsubscribe = undefined
-    }
-    liveState.value = null
-    status.value = 'idle'
-    error.value = null
-    busy.value = false
-    lastMutationReason.value = null
-    lastMutationError.value = null
+    subscriptionEpoch += 1; mutationEpoch += 1
+    if (unsubscribe) { try { unsubscribe() } catch { /* ignore teardown errors */ } unsubscribe = undefined }
+    liveState.value = null; status.value = 'idle'; error.value = null; busy.value = false
+    lastMutationReason.value = null; lastMutationError.value = null
   }
 
   function syncSubscription(): void {
@@ -94,18 +85,19 @@ export function useLearnM4PhaseFPlanner(options: UseLearnM4PhaseFPlannerOptions)
   watch([() => nextMovePlannerEnabled.value, () => milestoneSequencingEnabled.value, () => isAllowed.value, () => isCheckingAccess.value, () => resolvedVoidId.value, () => resolvedBlueprintRevisionId.value], () => syncSubscription(), { immediate: true, flush: 'sync' })
   if (getCurrentScope()) onScopeDispose(() => { disposed = true; teardownAndWipe() })
 
-  async function runGuardedMutation<TResult extends { readonly ok?: boolean, readonly reason?: string }>(
+  async function runGuardedMutation<TResult extends { readonly ok?: boolean, readonly enabled?: boolean, readonly reason?: string }>(
     kind: 'nextMove' | 'sequencing', mutationRef: FunctionReference<'mutation'>, extraArgs: Record<string, unknown>,
   ): Promise<TResult | { readonly ok: false, readonly reason: string }> {
     const capEnabled = kind === 'nextMove' ? nextMovePlannerEnabled.value : milestoneSequencingEnabled.value
-    const voidId = liveState.value?.learningVoidId ?? resolvedVoidId.value
-    const revId = liveState.value?.blueprintRevisionId ?? resolvedBlueprintRevisionId.value
-    if (!capEnabled) {
-      const reason = kind === 'nextMove' ? 'phase_f_next_move_planner_disabled' : 'phase_f_milestone_sequencing_disabled'
-      lastMutationReason.value = reason
-      return { ok: false, reason }
+    const disabledReason = kind === 'nextMove' ? 'phase_f_next_move_planner_disabled' : 'phase_f_milestone_sequencing_disabled'
+    if (!capEnabled) { lastMutationReason.value = disabledReason; return { ok: false, reason: disabledReason } }
+    if (!canSubscribe.value || effectiveCheckingAccess.value) { lastMutationReason.value = 'access_pending_or_denied'; return { ok: false, reason: 'access_pending_or_denied' } }
+    const state = liveState.value
+    const serverCapEnabled = kind === 'nextMove' ? state?.capabilities.nextMovePlanner === true : state?.capabilities.milestoneSequencingExperiment === true
+    if (!state || state.enabled !== true || !serverCapEnabled) {
+      const reason = state?.enabled === true ? disabledReason : 'planner_state_unavailable'
+      lastMutationReason.value = reason; return { ok: false, reason }
     }
-    if (!canSubscribe.value || effectiveCheckingAccess.value || !voidId) { lastMutationReason.value = 'access_pending_or_denied'; return { ok: false, reason: 'access_pending_or_denied' } }
     if (!client || typeof client.mutation !== 'function') { lastMutationReason.value = 'convex_client_unavailable'; return { ok: false, reason: 'convex_client_unavailable' } }
 
     const capturedEpoch = mutationEpoch
@@ -113,8 +105,9 @@ export function useLearnM4PhaseFPlanner(options: UseLearnM4PhaseFPlannerOptions)
     lastMutationError.value = null
     lastMutationReason.value = null
     try {
-      const result = await client.mutation<TResult>(mutationRef, { learningVoidId: voidId, ...(revId ? { blueprintRevisionId: revId } : {}), ...extraArgs })
+      const result = await client.mutation<TResult>(mutationRef, { learningVoidId: state.learningVoidId, blueprintRevisionId: state.blueprintRevisionId, ...extraArgs })
       if (disposed || capturedEpoch !== mutationEpoch) return { ok: false, reason: 'stale_epoch_discarded' }
+      if (result && result.enabled === false) liveState.value = null
       if (result && result.ok === false && typeof result.reason === 'string') lastMutationReason.value = result.reason
       return result
     }

@@ -29,7 +29,7 @@ export interface PhaseFSourceAuthorityPin { readonly canonicalUrl: string, reado
 interface LiveCanonicalUrlAuthority { readonly canonicalUrl: string, readonly pathRightsRevision: number, readonly representationRightsRevision: number, readonly denied: boolean }
 
 export const M4_PHASE_F_BOUNDED_LIMITS = Object.freeze({
-  maxDecisionsPerVoid: 48, maxAssignmentsPerVoid: 32, maxExposuresPerVoid: 64,
+  maxDecisionsPerVoid: 48, maxAssignmentsPerVoid: 32, maxExposuresPerVoid: 64, maxAncestorDepth: 8,
   maxSourceIdentitiesPerVoid: 128, maxSnapshotsPerIdentity: 8, maxPayloadJsonBytes: 64_000, maxCleanupBatchSize: 32,
 } as const)
 
@@ -58,12 +58,10 @@ const parseJsonPreDb = (rawJson: string, label: string): unknown => {
   return parsed
 }
 const normalizeUniqueUrls = (urls: readonly (string | null | undefined)[]): string[] => {
-  const seen = new Set<string>()
-  const out: string[] = []
+  const seen = new Set<string>(); const out: string[] = []
   for (const raw of urls) {
     if (typeof raw !== 'string' || !raw.trim()) continue
-    const normalized = normalizePhaseFCanonicalUrl(raw.trim())
-    const key = normalized.toLowerCase()
+    const normalized = normalizePhaseFCanonicalUrl(raw.trim()); const key = normalized.toLowerCase()
     if (!seen.has(key)) { seen.add(key); out.push(normalized) }
   }
   return out
@@ -80,8 +78,7 @@ const normalizeUrlForMatching = (rawUrl: string) => {
     const parsed = new URL(trimmed)
     const queryless = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/u, '') || '/'}`
     if (!parsed.search) return { sorted: queryless, queryless, hasQuery: false }
-    const params = new URLSearchParams(parsed.searchParams); params.sort()
-    const qs = params.toString()
+    const params = new URLSearchParams(parsed.searchParams); params.sort(); const qs = params.toString()
     return { sorted: qs ? `${queryless}?${qs}` : queryless, queryless, hasQuery: qs.length > 0 }
   }
   catch { return { sorted: trimmed.toLowerCase(), queryless: null as string | null, hasQuery: false } }
@@ -171,29 +168,27 @@ async function readLiveCanonicalAuthorityMapInTx(ctx: ReadCtx, urls: readonly st
   }
   return liveMap
 }
+const isSnapWithdrawnStatus = (snap: Doc<'learnSourceSnapshots'>) => {
+  const eff = snap.effectiveStatus ?? snap.status
+  return snap.evidencePurgedAt !== undefined || snap.rightsStatus === 'prohibited' || snap.status === 'unavailable' || snap.status === 'rejected' || eff === 'unavailable' || eff === 'rejected'
+}
 async function collectVoidWithdrawalContextInTx(
   ctx: ReadCtx, userId: string, learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'phaseGDownstreamAuditPending'>, candidateUrls: readonly string[],
 ): Promise<{ readonly liveAuthorityByUrl: Map<string, LiveCanonicalUrlAuthority>, readonly voidWithdrawnUrls: ReadonlySet<string> }> {
   const uniqueUrls = normalizeUniqueUrls(candidateUrls)
-  const liveAuthorityByUrl = await readLiveCanonicalAuthorityMapInTx(ctx, uniqueUrls)
-  const withdrawn = new Set<string>()
+  const liveAuthorityByUrl = await readLiveCanonicalAuthorityMapInTx(ctx, uniqueUrls); const withdrawn = new Set<string>()
   if (uniqueUrls.length === 0) return { liveAuthorityByUrl, voidWithdrawnUrls: withdrawn }
   for (const url of uniqueUrls) if (!liveAuthorityByUrl.get(url.toLowerCase()) || liveAuthorityByUrl.get(url.toLowerCase())!.denied) withdrawn.add(url)
   const identities = await ctx.db.query('learnSourceIdentities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(M4_PHASE_F_BOUNDED_LIMITS.maxSourceIdentitiesPerVoid + 1)
   if (identities.length > M4_PHASE_F_BOUNDED_LIMITS.maxSourceIdentitiesPerVoid) { for (const u of uniqueUrls) withdrawn.add(u); return { liveAuthorityByUrl, voidWithdrawnUrls: withdrawn } }
   for (const identity of identities) {
-    const idUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
-    if (!idUrl) continue
-    const matched = uniqueUrls.filter(buildWithdrawnUrlMatcher([idUrl]))
-    if (matched.length === 0) continue
+    const idUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator; if (!idUrl) continue
+    const matched = uniqueUrls.filter(buildWithdrawnUrlMatcher([idUrl])); if (matched.length === 0) continue
     const markAll = () => { withdrawn.add(normalizePhaseFCanonicalUrl(idUrl)); for (const u of matched) withdrawn.add(u) }
     if (identity.tombstonedAt !== undefined) { markAll(); continue }
     const snapshots = await ctx.db.query('learnSourceSnapshots').withIndex('by_userId_and_sourceIdentityId_and_revision', q => q.eq('userId', userId).eq('sourceIdentityId', identity._id)).order('desc').take(M4_PHASE_F_BOUNDED_LIMITS.maxSnapshotsPerIdentity + 1)
     if (snapshots.length > M4_PHASE_F_BOUNDED_LIMITS.maxSnapshotsPerIdentity) { markAll(); continue }
-    for (const snap of snapshots) {
-      const eff = snap.effectiveStatus ?? snap.status
-      if (snap.rightsStatus === 'prohibited' || snap.evidencePurgedAt !== undefined || snap.status === 'unavailable' || eff === 'unavailable' || await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true, learningVoid })) { markAll(); break }
-    }
+    for (const snap of snapshots) if (isSnapWithdrawnStatus(snap) || await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true, learningVoid })) { markAll(); break }
   }
   return { liveAuthorityByUrl, voidWithdrawnUrls: withdrawn }
 }
@@ -201,14 +196,11 @@ function evaluateRowWithdrawnUrls(
   rowUrls: readonly string[], sourceAuthorityPins: readonly PhaseFSourceAuthorityPin[] | undefined,
   liveAuthorityByUrl: ReadonlyMap<string, LiveCanonicalUrlAuthority>, voidWithdrawnUrls: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  const allUrls = normalizeUniqueUrls([...rowUrls, ...(sourceAuthorityPins?.map(p => p.canonicalUrl) ?? [])])
-  const rowWithdrawn = new Set<string>()
+  const allUrls = normalizeUniqueUrls([...rowUrls, ...(sourceAuthorityPins?.map(p => p.canonicalUrl) ?? [])]); const rowWithdrawn = new Set<string>()
   if (allUrls.length === 0) return rowWithdrawn
-  const isVoidWithdrawn = buildWithdrawnUrlMatcher(voidWithdrawnUrls)
-  const pinsByKey = new Map<string, PhaseFSourceAuthorityPin>()
+  const isVoidWithdrawn = buildWithdrawnUrlMatcher(voidWithdrawnUrls); const pinsByKey = new Map<string, PhaseFSourceAuthorityPin>()
   for (const pin of sourceAuthorityPins ?? []) {
-    const normalized = normalizePhaseFCanonicalUrl(pin.canonicalUrl)
-    const key = normalized.toLowerCase()
+    const normalized = normalizePhaseFCanonicalUrl(pin.canonicalUrl); const key = normalized.toLowerCase()
     if (pinsByKey.has(key)) rowWithdrawn.add(normalized)
     else pinsByKey.set(key, pin)
   }
@@ -232,28 +224,46 @@ async function hasWithdrawnSnapshotDepsInTx(
 ): Promise<boolean> {
   for (const dep of deps) {
     if (!dep.sourceSnapshotId) continue
-    const snapId = ctx.db.normalizeId('learnSourceSnapshots', dep.sourceSnapshotId)
-    if (!snapId) continue
+    const snapId = ctx.db.normalizeId('learnSourceSnapshots', dep.sourceSnapshotId); if (!snapId) return true
     const snap = await ctx.db.get(snapId)
-    if (!snap || snap.userId !== userId || snap.learningVoidId !== learningVoid._id || hasStoredPilotScope(snap)) return true
-    const eff = snap.effectiveStatus ?? snap.status
-    if (snap.evidencePurgedAt !== undefined || snap.rightsStatus === 'prohibited' || snap.status === 'unavailable' || snap.status === 'rejected' || eff === 'unavailable' || eff === 'rejected') return true
+    if (!snap || snap.userId !== userId || snap.learningVoidId !== learningVoid._id || hasStoredPilotScope(snap) || isSnapWithdrawnStatus(snap)) return true
     const identity = await ctx.db.get(snap.sourceIdentityId)
     if (!identity || identity.userId !== userId || hasStoredPilotScope(identity) || identity.tombstonedAt !== undefined || await isDownstreamPublicSourceWithdrawn(ctx, snap, identity, { forceCanonicalCheck: true, learningVoid })) return true
   }
   return false
 }
 function safeParseStoredDecisionRow(row: Doc<'learnM4PhaseFNextMoveDecisions'>) {
-  const snapshotRaw = parseJsonPreDb(row.snapshotJson, 'Stored Phase F snapshot')
-  const decisionRaw = parseJsonPreDb(row.decisionJson, 'Stored Phase F decision')
-  const snapParsed = phaseFPlannerSnapshotSchema.safeParse(snapshotRaw)
-  const decParsed = phaseFPlannedMoveDecisionSchema.safeParse(decisionRaw)
+  const snapshotRaw = parseJsonPreDb(row.snapshotJson, 'Stored Phase F snapshot'); const decisionRaw = parseJsonPreDb(row.decisionJson, 'Stored Phase F decision')
+  const snapParsed = phaseFPlannerSnapshotSchema.safeParse(snapshotRaw); const decParsed = phaseFPlannedMoveDecisionSchema.safeParse(decisionRaw)
   return {
     snapshotRaw, decisionRaw,
     snapshot: snapParsed.success ? (snapParsed.data as PhaseFPlannerSnapshot) : null,
     decision: decParsed.success ? (decParsed.data as PhaseFPlannedMoveDecision) : null,
     declaredUrls: normalizeUniqueUrls([...(snapParsed.success ? snapParsed.data.sourceDependencies.map(d => d.canonicalUrl) : []), ...(decParsed.success ? decParsed.data.sourceDependencies.map(d => d.canonicalUrl) : [])]),
   }
+}
+const tryParseStoredDecisionRow = (row: Doc<'learnM4PhaseFNextMoveDecisions'>) => { try { return safeParseStoredDecisionRow(row) } catch { return null } }
+const getCached = async <T>(cache: Map<string, T | null> | undefined, key: string, load: () => Promise<T | null>): Promise<T | null> => {
+  const hit = cache?.get(key); if (hit !== undefined) return hit
+  const val = await load(); cache?.set(key, val); return val
+}
+const isRowSuppressed = (row: { sourceCanonicalUrls: readonly string[], sourceAuthorityPins?: readonly PhaseFSourceAuthorityPin[], rightsDependent: boolean }, live: ReadonlyMap<string, LiveCanonicalUrlAuthority>, withdrawn: ReadonlySet<string>, extraUrls: readonly string[] = []) => {
+  const urls = extraUrls.length > 0 ? normalizeUniqueUrls([...row.sourceCanonicalUrls, ...extraUrls]) : row.sourceCanonicalUrls
+  return evaluateRowWithdrawnUrls(urls, row.sourceAuthorityPins, live, withdrawn).size > 0 || (row.rightsDependent && urls.length === 0)
+}
+async function loadAssignmentChainInTx(
+  ctx: ReadCtx, userId: string, learningVoidId: Id<'learningVoids'>, startRow: Doc<'learnM4PhaseFMilestoneAssignments'>,
+  cache?: Map<string, Doc<'learnM4PhaseFMilestoneAssignments'> | null>,
+): Promise<{ readonly complete: boolean, readonly rows: Doc<'learnM4PhaseFMilestoneAssignments'>[] }> {
+  const rows: Doc<'learnM4PhaseFMilestoneAssignments'>[] = [startRow]; const seen = new Set<string>([startRow.milestoneRevisionId])
+  let cur = startRow; let depth = 0
+  while (cur.parentMilestoneRevisionId !== undefined) {
+    if (depth >= M4_PHASE_F_BOUNDED_LIMITS.maxAncestorDepth || seen.has(cur.parentMilestoneRevisionId)) return { complete: false, rows }
+    const parent = await getCached(cache, `${cur.analysisVersion}:${cur.parentMilestoneRevisionId}`, () => findAssignmentByRevInTx(ctx, userId, cur.parentMilestoneRevisionId!, cur.analysisVersion))
+    if (!parent || parent.learningVoidId !== learningVoidId) return { complete: false, rows }
+    seen.add(parent.milestoneRevisionId); rows.push(parent); cur = parent; depth += 1
+  }
+  return { complete: true, rows }
 }
 async function evaluateStoredDecisionLiveInTx(
   ctx: ReadCtx, userId: string, learningVoid: Pick<Doc<'learningVoids'>, '_id' | 'phaseGDownstreamAuditPending'>,
@@ -296,30 +306,41 @@ export const getPhaseFPlannerState = query({
         candidateUrls.push(...rowPinUrls(row, parsed.declaredUrls))
         return { row, parsed, rowUrls }
       })
-      const parsedAssignments = [...assignmentsRaw].sort((a, b) => cmpUpdatedKey(a, b, a.assignmentKey, b.assignmentKey)).map((row) => {
+      const assignmentRevCache = new Map<string, Doc<'learnM4PhaseFMilestoneAssignments'> | null>(assignmentsRaw.map(r => [`${r.analysisVersion}:${r.milestoneRevisionId}`, r]))
+      const assignmentKeyCache = new Map<string, Doc<'learnM4PhaseFMilestoneAssignments'> | null>(assignmentsRaw.map(r => [r.assignmentKey, r]))
+      const decisionKeyCache = new Map<string, Doc<'learnM4PhaseFNextMoveDecisions'> | null>(decisionsRaw.map(r => [r.decisionKey, r]))
+      const parsedAssignments = await Promise.all([...assignmentsRaw].sort((a, b) => cmpUpdatedKey(a, b, a.assignmentKey, b.assignmentKey)).map(async (row) => {
+        const chain = await loadAssignmentChainInTx(budgetCtx, userId, vid, row, assignmentRevCache)
+        for (const anc of chain.rows) candidateUrls.push(...rowPinUrls(anc))
+        return { row, chain, assignment: phaseFMilestoneAssignmentSchema.parse(parseJsonPreDb(row.assignmentJson, 'Stored Phase F assignment')) }
+      }))
+      const parsedExposures = await Promise.all([...exposuresRaw].sort((a, b) => cmpUpdatedKey(a, b, a.exposureKey, b.exposureKey)).map(async (row) => {
         candidateUrls.push(...rowPinUrls(row))
-        return { row, assignment: phaseFMilestoneAssignmentSchema.parse(parseJsonPreDb(row.assignmentJson, 'Stored Phase F assignment')), rowUrls: normalizeUniqueUrls(row.sourceCanonicalUrls) }
-      })
-      const parsedExposures = [...exposuresRaw].sort((a, b) => cmpUpdatedKey(a, b, a.exposureKey, b.exposureKey)).map((row) => {
-        candidateUrls.push(...rowPinUrls(row))
-        return { row, exposure: validatePhaseFDeliveredExposure(parseJsonPreDb(row.exposureJson, 'Stored Phase F exposure')), rowUrls: normalizeUniqueUrls(row.sourceCanonicalUrls) }
-      })
+        const parentAssign = await getCached(assignmentKeyCache, row.assignmentKey, () => findAssignmentByKeyInTx(budgetCtx, userId, vid, row.assignmentKey))
+        const parentAssignChain = parentAssign && parentAssign.learningVoidId === vid ? await loadAssignmentChainInTx(budgetCtx, userId, vid, parentAssign, assignmentRevCache) : null
+        if (parentAssignChain) for (const anc of parentAssignChain.rows) candidateUrls.push(...rowPinUrls(anc))
+        const cachedDec = row.decisionKey !== undefined ? await getCached(decisionKeyCache, row.decisionKey, () => findDecisionByKeyInTx(budgetCtx, userId, vid, row.decisionKey!)) : null
+        const linkedDecRow = cachedDec && cachedDec.learningVoidId === vid ? cachedDec : null
+        const linkedDecParsed = linkedDecRow ? tryParseStoredDecisionRow(linkedDecRow) : null
+        if (linkedDecRow) candidateUrls.push(...rowPinUrls(linkedDecRow, linkedDecParsed?.declaredUrls ?? []))
+        return { row, parentAssignChain, linkedDecRow, linkedDecParsed, exposure: validatePhaseFDeliveredExposure(parseJsonPreDb(row.exposureJson, 'Stored Phase F exposure')) }
+      }))
 
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(budgetCtx, userId, scope.learningVoid, candidateUrls)
       let withdrawnSourceDetected = voidWithdrawnUrls.size > 0
+      const decisionSuppressedByKey = new Map<string, boolean>()
       const decisions = await Promise.all(parsedDecisions.map(async ({ row, parsed, rowUrls }) => {
         const { isSuppressed, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls)
+        decisionSuppressedByKey.set(row.decisionKey, isSuppressed || !parsed.snapshot)
         if (isSuppressed) withdrawnSourceDetected = true
         let pointOfUse: PhaseFPointOfUseResult | null = null
         if (parsed.decision && parsed.snapshot) {
           try {
             pointOfUse = evaluatePhaseFDecisionAtPointOfUse({
-              decision: parsed.decision, frozenSnapshot: parsed.snapshot, workState: row.workState,
-              liveAuthorityValid: !isSuppressed && replay?.status === 'verified',
+              decision: parsed.decision, frozenSnapshot: parsed.snapshot, workState: row.workState, liveAuthorityValid: !isSuppressed && replay?.status === 'verified',
               liveEvidenceAvailability: isSuppressed ? 'source_withdrawn_suppressed' : parsed.snapshot.evidenceAvailability,
               liveEvidenceDigest: parsed.snapshot.evidenceDigest, liveSnapshotDigest: row.snapshotDigest,
-              liveTeachingEpochId: row.teachingExecutionRef?.epochId ?? parsed.snapshot.teachingEpochId,
-              sourceDependencies: parsed.snapshot.sourceDependencies,
+              liveTeachingEpochId: row.teachingEpochBinding?.epochId ?? parsed.snapshot.teachingEpochId, sourceDependencies: parsed.snapshot.sourceDependencies,
               originalActivityPinId: row.originalActivityPinId ?? null, originalSubmissionPinId: row.originalSubmissionPinId ?? null,
             }, { withdrawnCanonicalUrls: effectiveWithdrawn })
           }
@@ -337,8 +358,8 @@ export const getPhaseFPlannerState = query({
           awardsMastery: false as const, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
         }
       }))
-      const milestoneAssignments = parsedAssignments.map(({ row, assignment, rowUrls }) => {
-        const isSuppressed = evaluateRowWithdrawnUrls(rowUrls, row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0 || (row.rightsDependent && rowUrls.length === 0)
+      const milestoneAssignments = parsedAssignments.map(({ row, chain, assignment }) => {
+        const isSuppressed = !chain.complete || chain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))
         if (isSuppressed) withdrawnSourceDetected = true
         return {
           assignmentId: row._id, assignmentKey: row.assignmentKey, milestoneId: row.milestoneId, milestoneRevisionId: row.milestoneRevisionId,
@@ -348,8 +369,19 @@ export const getPhaseFPlannerState = query({
           awardsMastery: false as const, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
         }
       })
-      const deliveredExposures = parsedExposures.map(({ row, exposure, rowUrls }) => {
-        const liveWithdrawn = evaluateRowWithdrawnUrls(rowUrls, row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0 || (row.rightsDependent && rowUrls.length === 0)
+      const deliveredExposures = await Promise.all(parsedExposures.map(async ({ row, parentAssignChain, linkedDecRow, linkedDecParsed, exposure }) => {
+        const selfWithdrawn = isRowSuppressed(row, liveAuthorityByUrl, voidWithdrawnUrls)
+        const parentAssignSuppressed = !parentAssignChain || !parentAssignChain.complete || parentAssignChain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))
+        let linkedDecSuppressed = false
+        if (row.decisionKey !== undefined) {
+          if (!linkedDecRow || !linkedDecParsed?.snapshot) linkedDecSuppressed = true
+          else if (decisionSuppressedByKey.has(row.decisionKey)) linkedDecSuppressed = decisionSuppressedByKey.get(row.decisionKey)!
+          else {
+            const evalRes = await evaluateStoredDecisionLiveInTx(budgetCtx, userId, scope.learningVoid, linkedDecRow, linkedDecParsed, normalizeUniqueUrls([...linkedDecRow.sourceCanonicalUrls, ...linkedDecParsed.declaredUrls]), liveAuthorityByUrl, voidWithdrawnUrls)
+            linkedDecSuppressed = evalRes.isSuppressed; decisionSuppressedByKey.set(row.decisionKey, linkedDecSuppressed)
+          }
+        }
+        const liveWithdrawn = selfWithdrawn || parentAssignSuppressed || linkedDecSuppressed
         const isSuppressed = liveWithdrawn || row.exposureStatus === 'withdrawn_suppressed'
         if (liveWithdrawn) withdrawnSourceDetected = true
         return {
@@ -359,7 +391,7 @@ export const getPhaseFPlannerState = query({
           availability: isSuppressed ? ('source_withdrawn_suppressed' as const) : ('available' as const), exposure: isSuppressed ? null : (exposure as PhaseFDeliveredExposure),
           awardsMastery: false as const, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
         }
-      })
+      }))
       const response = {
         enabled: true as const, capabilities: { nextMovePlanner: nextMoveEnabled, milestoneSequencingExperiment: sequencingEnabled },
         policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION, analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
@@ -376,28 +408,27 @@ export const freezeNextMoveDecision = mutation({
   args: {
     learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), objectiveId: v.id('learnObjectives'),
     idempotencyKey: v.string(), snapshotJson: v.string(), replacesDecisionKey: v.optional(v.string()),
-    teachingExecutionRef: v.optional(v.object({ version: v.literal('learn-v2.teaching-execution.v1'), kind: v.literal('treatment'), epochId: v.string(), digest: v.string() })),
+    teachingEpochBinding: v.optional(v.object({ version: v.literal('learn-v2.teaching-execution.v1'), kind: v.literal('treatment'), epochId: v.string(), digest: v.string() })),
   },
   handler: async (ctx, args) => {
     if (!isPhaseFNextMovePlannerEnabled()) return nextMoveDisabledResp()
     const userId = await requireLearnV2MutationAccess(ctx)
     const idempotencyKey = assertSafeStableId(args.idempotencyKey, 'idempotencyKey')
     const replacesDecisionKey = args.replacesDecisionKey !== undefined ? assertSafeStableId(args.replacesDecisionKey, 'replacesDecisionKey') : undefined
-    if (args.teachingExecutionRef !== undefined) { assertSafeStableId(args.teachingExecutionRef.epochId, 'teachingExecutionRef.epochId'); assertSafeHexDigest(args.teachingExecutionRef.digest, 'teachingExecutionRef.digest') }
+    if (args.teachingEpochBinding !== undefined) { assertSafeStableId(args.teachingEpochBinding.epochId, 'teachingEpochBinding.epochId'); assertSafeHexDigest(args.teachingEpochBinding.digest, 'teachingEpochBinding.digest') }
     const rawSnapshot = parseJsonPreDb(args.snapshotJson, 'Phase F planner snapshot')
-    assertPhaseFPlannerStandard20Clean([rawSnapshot, idempotencyKey, replacesDecisionKey ?? '', args.teachingExecutionRef?.epochId ?? ''], 'Phase F freezeNextMoveDecision args')
+    assertPhaseFPlannerStandard20Clean([rawSnapshot, idempotencyKey, replacesDecisionKey ?? '', args.teachingEpochBinding?.epochId ?? ''], 'Phase F freezeNextMoveDecision args')
     const parsedSnap = phaseFPlannerSnapshotSchema.safeParse(rawSnapshot)
     if (!parsedSnap.success) throw new LearnInputValidationError(`Phase F planner snapshot validation failed: ${parsedSnap.error.issues[0]?.message ?? 'Invalid snapshot'}`)
     const snapshot = parsedSnap.data
-    if (args.teachingExecutionRef && args.teachingExecutionRef.epochId !== snapshot.teachingEpochId) throw new LearnInputValidationError('teachingExecutionRef.epochId must match snapshot.teachingEpochId')
+    if (args.teachingEpochBinding && args.teachingEpochBinding.epochId !== snapshot.teachingEpochId) throw new LearnInputValidationError('teachingEpochBinding.epochId must match snapshot.teachingEpochId')
+    const snapshotDigest = computePhaseFPlannerSnapshotDigest(snapshot)
+    if (snapshot.evidenceAvailability === 'source_withdrawn_suppressed' || snapshot.evidenceAvailability === 'evidence_unavailable') return { ok: false as const, enabled: true as const, reason: snapshot.evidenceAvailability, snapshotDigest, awardsMastery: false as const }
 
     const scope = await requireOwnedScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.objectiveId)
-    const snapshotDigest = computePhaseFPlannerSnapshotDigest(snapshot)
     const existing = await findDecisionByIdemInTx(ctx, userId, scope.learningVoid._id, idempotencyKey)
     if (existing) {
-      if (existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.objectiveId !== scope.objective!._id || existing.snapshotDigest !== snapshotDigest || existing.teachingExecutionRef?.epochId !== args.teachingExecutionRef?.epochId) {
-        throw new LearnInputValidationError('idempotencyKey already bound to a different Phase F decision')
-      }
+      if (existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.objectiveId !== scope.objective!._id || existing.snapshotDigest !== snapshotDigest || existing.teachingEpochBinding?.epochId !== args.teachingEpochBinding?.epochId) throw new LearnInputValidationError('idempotencyKey already bound to a different Phase F decision')
       const existingParsed = safeParseStoredDecisionRow(existing)
       const existingUrls = normalizeUniqueUrls([...existing.sourceCanonicalUrls, ...existingParsed.declaredUrls])
       const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, rowPinUrls(existing, existingParsed.declaredUrls))
@@ -423,7 +454,7 @@ export const freezeNextMoveDecision = mutation({
     const nowMs = Date.now()
     const decisionId = await ctx.db.insert('learnM4PhaseFNextMoveDecisions', {
       userId, learningVoidId: scope.learningVoid._id, blueprintRevisionId: scope.blueprintRevision._id, objectiveId: scope.objective!._id,
-      decisionKey, policyVersion: derived.policyVersion, ...(args.teachingExecutionRef !== undefined ? { teachingExecutionRef: args.teachingExecutionRef } : {}),
+      decisionKey, policyVersion: derived.policyVersion, ...(args.teachingEpochBinding !== undefined ? { teachingEpochBinding: args.teachingEpochBinding } : {}),
       snapshotDigest, snapshotJson: serializeCanonicalPhaseFJson(snapshot), decisionJson: serializeCanonicalPhaseFJson(derived),
       plannedMove: derived.move, reasonCode: derived.reasonCode, workState: 'unstarted',
       ...(replacesDecisionKey !== undefined ? { replacesDecisionKey } : {}),
@@ -456,18 +487,12 @@ export const evaluateOrAdvanceNextMoveDecision = mutation({
     const row = await findDecisionByKeyInTx(ctx, userId, scope.learningVoid._id, decisionKey)
     if (!row || row.blueprintRevisionId !== scope.blueprintRevision._id) return failReason('decision_not_found')
 
-    const targetState: PhaseFWorkState = args.targetWorkState ?? row.workState
-    const isTransition = targetState !== row.workState
-    if (isTransition && !(row.workState === 'unstarted' && targetState === 'admitted') && !(row.workState === 'admitted' && targetState === 'submitted')) {
-      return { ok: false as const, enabled: true as const, reason: 'invalid_work_state_transition' as const, workState: row.workState, awardsMastery: false as const }
-    }
-    const parsed = safeParseStoredDecisionRow(row)
-    const rowUrls = normalizeUniqueUrls([...row.sourceCanonicalUrls, ...parsed.declaredUrls])
+    const targetState: PhaseFWorkState = args.targetWorkState ?? row.workState; const isTransition = targetState !== row.workState
+    if (isTransition && !(row.workState === 'unstarted' && targetState === 'admitted') && !(row.workState === 'admitted' && targetState === 'submitted')) return { ok: false as const, enabled: true as const, reason: 'invalid_work_state_transition' as const, workState: row.workState, awardsMastery: false as const }
+    const parsed = safeParseStoredDecisionRow(row); const rowUrls = normalizeUniqueUrls([...row.sourceCanonicalUrls, ...parsed.declaredUrls])
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, rowPinUrls(row, parsed.declaredUrls))
     const { isSuppressed, effectiveWithdrawn, replay } = await evaluateStoredDecisionLiveInTx(ctx, userId, scope.learningVoid, row, parsed, rowUrls, liveAuthorityByUrl, voidWithdrawnUrls)
-    if (!replay || replay.status !== 'verified' || isSuppressed || !parsed.decision || !parsed.snapshot) {
-      return { ok: false as const, enabled: true as const, reason: isSuppressed ? ('source_withdrawn_suppressed' as const) : (replay?.status === 'unavailable' ? replay.reasonCode : ('replay_divergence' as const)), workState: row.workState, replay, pointOfUse: null, awardsMastery: false as const }
-    }
+    if (!replay || replay.status !== 'verified' || isSuppressed || !parsed.decision || !parsed.snapshot) return { ok: false as const, enabled: true as const, reason: isSuppressed ? ('source_withdrawn_suppressed' as const) : (replay?.status === 'unavailable' ? replay.reasonCode : ('replay_divergence' as const)), workState: row.workState, replay, pointOfUse: null, awardsMastery: false as const }
     if (row.workState !== 'unstarted' && activityPinArg !== undefined && row.originalActivityPinId !== undefined && activityPinArg !== row.originalActivityPinId) throw new LearnInputValidationError('originalActivityPinId cannot be modified after admission')
     if (row.workState === 'submitted' && submissionPinArg !== undefined && row.originalSubmissionPinId !== undefined && submissionPinArg !== row.originalSubmissionPinId) throw new LearnInputValidationError('originalSubmissionPinId cannot be modified after submission')
     if (targetState === 'admitted' && (row.originalActivityPinId ?? activityPinArg) === undefined) throw new LearnInputValidationError('originalActivityPinId is required to admit a Phase F decision')
@@ -477,20 +502,16 @@ export const evaluateOrAdvanceNextMoveDecision = mutation({
       decision: parsed.decision, frozenSnapshot: parsed.snapshot, workState: row.workState, liveAuthorityValid: true,
       liveEvidenceAvailability: args.liveEvidenceAvailability ?? parsed.snapshot.evidenceAvailability,
       liveEvidenceDigest: args.liveEvidenceDigest ?? parsed.snapshot.evidenceDigest, liveSnapshotDigest: args.liveSnapshotDigest ?? row.snapshotDigest,
-      liveTeachingEpochId: liveTeachingEpochId ?? row.teachingExecutionRef?.epochId ?? parsed.snapshot.teachingEpochId,
+      liveTeachingEpochId: liveTeachingEpochId ?? row.teachingEpochBinding?.epochId ?? parsed.snapshot.teachingEpochId,
       sourceDependencies: parsed.snapshot.sourceDependencies,
       originalActivityPinId: row.originalActivityPinId ?? activityPinArg ?? null, originalSubmissionPinId: row.originalSubmissionPinId ?? submissionPinArg ?? null,
     }, { withdrawnCanonicalUrls: effectiveWithdrawn })
 
-    if (pointOfUse.action === 'withhold_unavailable' || pointOfUse.action === 'invalidate_and_replan') {
-      return { ok: false as const, enabled: true as const, reason: pointOfUse.reasonCode, requiresLinkedReplacementDecision: pointOfUse.requiresLinkedReplacementDecision, workState: row.workState, replay, pointOfUse, awardsMastery: false as const }
-    }
-    const nextActivityPinId = row.originalActivityPinId ?? activityPinArg ?? null
-    const nextSubmissionPinId = row.originalSubmissionPinId ?? (targetState === 'submitted' ? submissionPinArg : undefined) ?? null
+    if (pointOfUse.action === 'withhold_unavailable' || pointOfUse.action === 'invalidate_and_replan') return { ok: false as const, enabled: true as const, reason: pointOfUse.reasonCode, requiresLinkedReplacementDecision: pointOfUse.requiresLinkedReplacementDecision, workState: row.workState, replay, pointOfUse, awardsMastery: false as const }
+    const nextActivityPinId = row.originalActivityPinId ?? activityPinArg ?? null; const nextSubmissionPinId = row.originalSubmissionPinId ?? (targetState === 'submitted' ? submissionPinArg : undefined) ?? null
     let nextRevision = row.revision
     if (isTransition) {
-      await markOwnerHasLearnM4PhaseFRecords(ctx, userId)
-      nextRevision = row.revision + 1
+      await markOwnerHasLearnM4PhaseFRecords(ctx, userId); nextRevision = row.revision + 1
       await ctx.db.patch(row._id, { workState: targetState, ...(nextActivityPinId !== null ? { originalActivityPinId: nextActivityPinId } : {}), ...(nextSubmissionPinId !== null ? { originalSubmissionPinId: nextSubmissionPinId } : {}), revision: nextRevision, updatedAt: Date.now() })
     }
     return { ok: true as const, enabled: true as const, decisionId: row._id, decisionKey: row.decisionKey, workState: isTransition ? targetState : row.workState, revision: nextRevision, originalActivityPinId: nextActivityPinId, originalSubmissionPinId: nextSubmissionPinId, replay, pointOfUse, awardsMastery: false as const }
@@ -512,11 +533,8 @@ export const assignMilestoneSequencing = mutation({
     const preregistrationId = assertSafeStableId(args.preregistrationId, 'preregistrationId')
     const parentMilestoneRevisionId = args.parentMilestoneRevisionId !== undefined ? assertSafeStableId(args.parentMilestoneRevisionId, 'parentMilestoneRevisionId') : undefined
     if (parentMilestoneRevisionId !== undefined && parentMilestoneRevisionId === milestoneRevisionId) throw new LearnInputValidationError('parentMilestoneRevisionId must differ from milestoneRevisionId')
-    if (parentMilestoneRevisionId === undefined && (typeof args.randomizationSalt !== 'string' || args.randomizationSalt.length < 8 || args.randomizationSalt.length > 128 || args.randomizationSalt !== args.randomizationSalt.trim() || PROHIBITED_CONTROL_RE.test(args.randomizationSalt))) {
-      throw new LearnInputValidationError('randomizationSalt must be trimmed safe text (8-128 chars) for root milestone assignment')
-    }
+    if (parentMilestoneRevisionId === undefined && (typeof args.randomizationSalt !== 'string' || args.randomizationSalt.length < 8 || args.randomizationSalt.length > 128 || args.randomizationSalt !== args.randomizationSalt.trim() || PROHIBITED_CONTROL_RE.test(args.randomizationSalt))) throw new LearnInputValidationError('randomizationSalt must be trimmed safe text (8-128 chars) for root milestone assignment')
     const sourceUrls = validateInputSourceUrls(args.sourceCanonicalUrls)
-
     const scope = await requireOwnedScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.measurementObjectiveId)
     if (scope.blueprintRevision.status !== 'accepted' && scope.blueprintRevision.status !== 'active') throw new LearnInputValidationError('Milestone sequencing requires an accepted or active Blueprint revision')
     const milestone = await ctx.db.get(args.milestoneId)
@@ -526,31 +544,28 @@ export const assignMilestoneSequencing = mutation({
     const analysisVersion = LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION
     const existing = await findAssignmentByRevInTx(ctx, userId, milestoneRevisionId, analysisVersion)
     if (existing) {
-      if (existing.learningVoidId !== scope.learningVoid._id || existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.milestoneId !== milestone._id || existing.measurementObjectiveId !== scope.objective!._id || existing.parentMilestoneRevisionId !== parentMilestoneRevisionId) {
-        throw new LearnInputValidationError('Milestone sequencing assignment is immutable for this (milestoneRevisionId, analysisVersion)')
-      }
-      const existingUrls = normalizeUniqueUrls(existing.sourceCanonicalUrls)
-      const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, rowPinUrls(existing))
-      if (evaluateRowWithdrawnUrls(existingUrls, existing.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0 || (existing.rightsDependent && existingUrls.length === 0)) return failReason('source_withdrawn_suppressed')
-      return { ok: true as const, enabled: true as const, idempotentReplay: true as const, assignmentId: existing._id, assignmentKey: existing.assignmentKey, arm: existing.arm, rootAssignmentKey: existing.rootAssignmentKey, revision: existing.revision, awardsMastery: false as const, assignment: phaseFMilestoneAssignmentSchema.parse(parseJsonPreDb(existing.assignmentJson, 'Stored Phase F assignment')) }
+      const storedParsed = phaseFMilestoneAssignmentSchema.safeParse(parseJsonPreDb(existing.assignmentJson, 'Stored Phase F assignment'))
+      if (!storedParsed.success) throw new LearnInputValidationError('Stored Phase F milestone assignment is invalid')
+      if (existing.learningVoidId !== scope.learningVoid._id || existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.milestoneId !== milestone._id || existing.measurementObjectiveId !== scope.objective!._id || existing.parentMilestoneRevisionId !== parentMilestoneRevisionId || storedParsed.data.preregistrationId !== preregistrationId) throw new LearnInputValidationError('Milestone sequencing assignment is immutable for this (milestoneRevisionId, analysisVersion)')
+      const chain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, existing)
+      if (!chain.complete) return failReason('source_withdrawn_suppressed')
+      const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, chain.rows.flatMap(r => rowPinUrls(r)))
+      if (chain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      return { ok: true as const, enabled: true as const, idempotentReplay: true as const, assignmentId: existing._id, assignmentKey: existing.assignmentKey, arm: existing.arm, rootAssignmentKey: existing.rootAssignmentKey, revision: existing.revision, awardsMastery: false as const, assignment: storedParsed.data }
     }
 
-    const learnerKey = await deriveOpaqueLearnerKey(userId)
-    const contractBlueprintRevId = toContractStableId(String(scope.blueprintRevision._id))
-    const contractObjectiveId = toContractStableId(String(scope.objective!._id))
-    const nowMs = Date.now()
-    let assignment: PhaseFMilestoneAssignment
-    let rootAssignmentKey: string
-    let combinedUrls = sourceUrls
-    let liveAuthorityByUrl: Map<string, LiveCanonicalUrlAuthority>
+    const learnerKey = await deriveOpaqueLearnerKey(userId); const contractBlueprintRevId = toContractStableId(String(scope.blueprintRevision._id)); const contractObjectiveId = toContractStableId(String(scope.objective!._id)); const nowMs = Date.now()
+    let assignment: PhaseFMilestoneAssignment; let rootAssignmentKey: string; let combinedUrls = sourceUrls; let liveAuthorityByUrl: Map<string, LiveCanonicalUrlAuthority>
     if (parentMilestoneRevisionId !== undefined) {
       const parentRow = await findAssignmentByRevInTx(ctx, userId, parentMilestoneRevisionId, analysisVersion)
       if (!parentRow || parentRow.learningVoidId !== scope.learningVoid._id) throw new LearnAccessError('parentMilestoneRevisionId does not reference an owned assignment in this void')
       const parentAssignment = phaseFMilestoneAssignmentSchema.parse(parseJsonPreDb(parentRow.assignmentJson, 'Parent Phase F assignment'))
       if (parentAssignment.preregistrationId !== preregistrationId) throw new LearnInputValidationError('Graph successor preregistrationId must match parent assignment')
-      combinedUrls = normalizeUniqueUrls([...sourceUrls, ...parentRow.sourceCanonicalUrls])
-      const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, rowPinUrls(parentRow, sourceUrls))
-      if (authorityCtx.voidWithdrawnUrls.size > 0 || evaluateRowWithdrawnUrls(parentRow.sourceCanonicalUrls, parentRow.sourceAuthorityPins, authorityCtx.liveAuthorityByUrl, authorityCtx.voidWithdrawnUrls).size > 0 || (parentRow.rightsDependent && parentRow.sourceCanonicalUrls.length === 0)) return failReason('source_withdrawn_suppressed')
+      const parentChain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, parentRow)
+      if (!parentChain.complete) return failReason('source_withdrawn_suppressed')
+      combinedUrls = normalizeUniqueUrls([...sourceUrls, ...parentChain.rows.flatMap(r => r.sourceCanonicalUrls)])
+      const authorityCtx = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, [...parentChain.rows.flatMap(r => rowPinUrls(r)), ...sourceUrls])
+      if (authorityCtx.voidWithdrawnUrls.size > 0 || parentChain.rows.some(r => isRowSuppressed(r, authorityCtx.liveAuthorityByUrl, authorityCtx.voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
       liveAuthorityByUrl = authorityCtx.liveAuthorityByUrl
       assignment = linkGraphSuccessorAssignment(parentAssignment, { learnerKey, successorMilestoneRevisionId: milestoneRevisionId, successorBlueprintRevisionId: contractBlueprintRevId, measurementObjectiveId: contractObjectiveId, linkedAtMs: Math.max(nowMs, parentAssignment.assignedAtMs) })
       rootAssignmentKey = parentRow.rootAssignmentKey
@@ -611,26 +626,22 @@ export const recordDeliveredExposure = mutation({
       learnerKey: parsedAssignment.learnerKey, milestoneRevisionId: parsedAssignment.milestoneRevisionId, analysisVersion: parsedAssignment.analysisVersion,
       exposureStatus: args.exposureStatus, deliveredMove: args.deliveredMove, recordedAtMs: args.recordedAtMs, outcomeWindowClosedAtMs: args.outcomeWindowClosedAtMs,
     })
-    const decisionParsed = decisionRow ? safeParseStoredDecisionRow(decisionRow) : null
-    const combinedUrls = normalizeUniqueUrls([...exposureUrls, ...rowPinUrls(assignmentRow), ...(decisionRow ? rowPinUrls(decisionRow, decisionParsed?.declaredUrls ?? []) : [])])
+    const existing = await findExposureByKeyInTx(ctx, userId, scope.learningVoid._id, exposureKey)
+    if (existing && (existing.assignmentKey !== assignmentRow.assignmentKey || existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.milestoneRevisionId !== assignmentRow.milestoneRevisionId || existing.decisionKey !== decisionKey)) throw new LearnInputValidationError('exposureKey already bound to a different assignment or scope')
+    const assignmentChain = await loadAssignmentChainInTx(ctx, userId, scope.learningVoid._id, assignmentRow)
+    const decisionParsed = decisionRow ? tryParseStoredDecisionRow(decisionRow) : null
+    const combinedUrls = normalizeUniqueUrls([...exposureUrls, ...assignmentChain.rows.flatMap(r => rowPinUrls(r)), ...(decisionRow ? rowPinUrls(decisionRow, decisionParsed?.declaredUrls ?? []) : []), ...(existing ? rowPinUrls(existing) : [])])
     const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, scope.learningVoid, combinedUrls)
-    const decisionSnapWithdrawn = decisionParsed?.snapshot ? await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies) : false
-    const anySourceWithdrawn = voidWithdrawnUrls.size > 0 || decisionSnapWithdrawn
-      || evaluateRowWithdrawnUrls(assignmentRow.sourceCanonicalUrls, assignmentRow.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0
-      || (decisionRow !== null && evaluateRowWithdrawnUrls([...decisionRow.sourceCanonicalUrls, ...(decisionParsed?.declaredUrls ?? [])], decisionRow.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0)
-      || (assignmentRow.rightsDependent && assignmentRow.sourceCanonicalUrls.length === 0) || (decisionRow?.rightsDependent === true && decisionRow.sourceCanonicalUrls.length === 0)
+    const decisionSnapWithdrawn = decisionRow !== null && (!decisionParsed?.snapshot || await hasWithdrawnSnapshotDepsInTx(ctx, userId, scope.learningVoid, decisionParsed.snapshot.sourceDependencies))
+    const anySourceWithdrawn = voidWithdrawnUrls.size > 0 || decisionSnapWithdrawn || !assignmentChain.complete
+      || assignmentChain.rows.some(r => isRowSuppressed(r, liveAuthorityByUrl, voidWithdrawnUrls))
+      || (decisionRow !== null && isRowSuppressed(decisionRow, liveAuthorityByUrl, voidWithdrawnUrls, decisionParsed?.declaredUrls ?? []))
 
     const effectiveExposure = anySourceWithdrawn ? validatePhaseFDeliveredExposure({ ...requestedExposure, exposureStatus: 'withdrawn_suppressed', deliveredMove: null }) : requestedExposure
     const canonicalExposureJson = serializeCanonicalPhaseFJson(effectiveExposure)
-    const existing = await findExposureByKeyInTx(ctx, userId, scope.learningVoid._id, exposureKey)
     if (existing) {
-      if (existing.assignmentKey !== assignmentRow.assignmentKey || existing.blueprintRevisionId !== scope.blueprintRevision._id || existing.milestoneRevisionId !== assignmentRow.milestoneRevisionId || existing.decisionKey !== decisionKey) {
-        throw new LearnInputValidationError('exposureKey already bound to a different assignment or scope')
-      }
-      if (existing.exposureStatus !== 'withdrawn_suppressed' && (anySourceWithdrawn || evaluateRowWithdrawnUrls(existing.sourceCanonicalUrls, existing.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0)) return failReason('source_withdrawn_suppressed')
-      if (existing.exposureStatus === effectiveExposure.exposureStatus && existing.exposureJson === canonicalExposureJson) {
-        return { ok: true as const, enabled: true as const, idempotentReplay: true as const, exposureId: existing._id, exposureKey: existing.exposureKey, exposureStatus: existing.exposureStatus, sourceWithdrawnSuppressed: existing.exposureStatus === 'withdrawn_suppressed', revision: existing.revision, awardsMastery: false as const, exposure: effectiveExposure }
-      }
+      if (existing.exposureStatus !== 'withdrawn_suppressed' && (anySourceWithdrawn || isRowSuppressed(existing, liveAuthorityByUrl, voidWithdrawnUrls))) return failReason('source_withdrawn_suppressed')
+      if (existing.exposureStatus === effectiveExposure.exposureStatus && existing.exposureJson === canonicalExposureJson) return { ok: true as const, enabled: true as const, idempotentReplay: true as const, exposureId: existing._id, exposureKey: existing.exposureKey, exposureStatus: existing.exposureStatus, sourceWithdrawnSuppressed: existing.exposureStatus === 'withdrawn_suppressed', revision: existing.revision, awardsMastery: false as const, exposure: effectiveExposure }
       throw new LearnInputValidationError('Delivered exposure record is immutable for this exposureKey')
     }
     if (await isVoidAtCapInTx(ctx, 'learnM4PhaseFDeliveredExposures', userId, scope.learningVoid._id, M4_PHASE_F_BOUNDED_LIMITS.maxExposuresPerVoid)) return failReason('void_exposure_cap_exceeded')
@@ -643,7 +654,7 @@ export const recordDeliveredExposure = mutation({
       milestoneRevisionId: assignmentRow.milestoneRevisionId, assignmentKey: assignmentRow.assignmentKey,
       ...(decisionKey !== undefined ? { decisionKey } : {}), exposureKey: effectiveExposure.exposureId,
       exposureStatus: effectiveExposure.exposureStatus, exposureJson: canonicalExposureJson,
-      rightsDependent: combinedUrls.length > 0 || anySourceWithdrawn, sourceCanonicalUrls: combinedUrls,
+      rightsDependent: combinedUrls.length > 0 || suppressPins, sourceCanonicalUrls: combinedUrls,
       ...(sourceAuthorityPins !== undefined ? { sourceAuthorityPins } : {}), awardsMastery: false, revision: 1, createdAt: nowMs, updatedAt: nowMs,
     })
     return { ok: true as const, enabled: true as const, idempotentReplay: false as const, exposureId, exposureKey: effectiveExposure.exposureId, exposureStatus: effectiveExposure.exposureStatus, sourceWithdrawnSuppressed: suppressPins, revision: 1, awardsMastery: false as const, exposure: effectiveExposure }
@@ -661,33 +672,50 @@ export async function deleteOwnerLearnM4PhaseFRecordsBatchInTx(ctx: MutationCtx,
   return deleted
 }
 
-export async function isPhaseFRowSourceWithdrawnForExportInTx(
+type PhaseFOwnerDoc = Doc<'learnM4PhaseFNextMoveDecisions'> | Doc<'learnM4PhaseFMilestoneAssignments'> | Doc<'learnM4PhaseFDeliveredExposures'>
+async function isRowDirectlyWithdrawnForExportInTx(
   ctx: QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>,
-  sourceCanonicalUrls: readonly string[], rightsDependent = false, sourceAuthorityPins?: readonly PhaseFSourceAuthorityPin[], snapshotJson?: string,
+  row: { sourceCanonicalUrls: readonly string[], rightsDependent: boolean, sourceAuthorityPins?: readonly PhaseFSourceAuthorityPin[] }, snapshotJson?: string,
 ): Promise<boolean> {
   let snapDeps: readonly PhaseFSourceDependency[] = []
   if (snapshotJson !== undefined) {
-    try { const parsed = phaseFPlannerSnapshotSchema.safeParse(JSON.parse(snapshotJson)); if (parsed.success) snapDeps = parsed.data.sourceDependencies }
+    try { const parsed = phaseFPlannerSnapshotSchema.safeParse(JSON.parse(snapshotJson)); if (!parsed.success) return true; snapDeps = parsed.data.sourceDependencies }
     catch { return true }
   }
-  const allUrls = normalizeUniqueUrls([...sourceCanonicalUrls, ...snapDeps.map(d => d.canonicalUrl), ...(sourceAuthorityPins?.map(p => p.canonicalUrl) ?? [])])
-  if (allUrls.length === 0 && snapDeps.length === 0) return rightsDependent
+  const declaredUrls = snapDeps.map(d => d.canonicalUrl)
+  const allUrls = normalizeUniqueUrls([...row.sourceCanonicalUrls, ...declaredUrls, ...(row.sourceAuthorityPins?.map(p => p.canonicalUrl) ?? [])])
+  if (allUrls.length === 0 && snapDeps.length === 0) return row.rightsDependent
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) return true
   if (snapDeps.length > 0 && await hasWithdrawnSnapshotDepsInTx(ctx, userId, learningVoid, snapDeps)) return true
   const { liveAuthorityByUrl, voidWithdrawnUrls } = await collectVoidWithdrawalContextInTx(ctx, userId, learningVoid, allUrls)
-  return evaluateRowWithdrawnUrls([...sourceCanonicalUrls, ...snapDeps.map(d => d.canonicalUrl)], sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0
+  return evaluateRowWithdrawnUrls([...row.sourceCanonicalUrls, ...declaredUrls], row.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0
+}
+export async function isPhaseFRowSourceWithdrawnForExportInTx(ctx: QueryCtx, userId: string, collection: LearnM4PhaseFOwnerCollection, row: PhaseFOwnerDoc): Promise<boolean> {
+  if (collection === 'learnM4PhaseFNextMoveDecisions') return await isRowDirectlyWithdrawnForExportInTx(ctx, userId, row.learningVoidId, row, (row as Doc<'learnM4PhaseFNextMoveDecisions'>).snapshotJson)
+  if (collection === 'learnM4PhaseFMilestoneAssignments') {
+    const chain = await loadAssignmentChainInTx(ctx, userId, row.learningVoidId, row as Doc<'learnM4PhaseFMilestoneAssignments'>)
+    if (!chain.complete) return true
+    for (const node of chain.rows) if (await isRowDirectlyWithdrawnForExportInTx(ctx, userId, row.learningVoidId, node)) return true
+    return false
+  }
+  const exp = row as Doc<'learnM4PhaseFDeliveredExposures'>
+  if (exp.exposureStatus === 'withdrawn_suppressed' || await isRowDirectlyWithdrawnForExportInTx(ctx, userId, exp.learningVoidId, exp)) return true
+  const assignRow = await findAssignmentByKeyInTx(ctx, userId, exp.learningVoidId, exp.assignmentKey)
+  if (!assignRow || assignRow.learningVoidId !== exp.learningVoidId || await isPhaseFRowSourceWithdrawnForExportInTx(ctx, userId, 'learnM4PhaseFMilestoneAssignments', assignRow)) return true
+  if (exp.decisionKey !== undefined) {
+    const decRow = await findDecisionByKeyInTx(ctx, userId, exp.learningVoidId, exp.decisionKey)
+    if (!decRow || decRow.learningVoidId !== exp.learningVoidId || await isPhaseFRowSourceWithdrawnForExportInTx(ctx, userId, 'learnM4PhaseFNextMoveDecisions', decRow)) return true
+  }
+  return false
 }
 
-export function projectLearnM4PhaseFRowForOwnerExport(
-  collection: LearnM4PhaseFOwnerCollection,
-  row: Doc<'learnM4PhaseFNextMoveDecisions'> | Doc<'learnM4PhaseFMilestoneAssignments'> | Doc<'learnM4PhaseFDeliveredExposures'>,
-  opts: ExportOpts,
-) {
+export function projectLearnM4PhaseFRowForOwnerExport(collection: LearnM4PhaseFOwnerCollection, row: PhaseFOwnerDoc, opts: ExportOpts) {
+  const isWithdrawn = opts.sourceWithdrawn || (collection === 'learnM4PhaseFDeliveredExposures' && (row as Doc<'learnM4PhaseFDeliveredExposures'>).exposureStatus === 'withdrawn_suppressed')
   const base = {
     _id: row._id, _creationTime: row._creationTime, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId,
     rightsDependent: row.rightsDependent, awardsMastery: false as const,
-    availability: opts.sourceWithdrawn ? ('source_withdrawn_suppressed' as const) : ('available' as const),
+    availability: isWithdrawn ? ('source_withdrawn_suppressed' as const) : ('available' as const),
     ...(opts.openAssessmentActive ? { contentRedactedForAssessment: true as const } : {}),
     revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
   }

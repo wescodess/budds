@@ -293,10 +293,7 @@ export const getUserDataPage = pilotQuery({
         ...page,
         page: await Promise.all(page.page.map(async row => projectLearnM4PhaseFRowForOwnerExport(collection, row, {
           openAssessmentActive,
-          sourceWithdrawn: await isPhaseFRowSourceWithdrawnForExportInTx(
-            ctx, userId, row.learningVoidId, row.sourceCanonicalUrls, row.rightsDependent, row.sourceAuthorityPins,
-            collection === 'learnM4PhaseFNextMoveDecisions' ? (row as Doc<'learnM4PhaseFNextMoveDecisions'>).snapshotJson : undefined,
-          ),
+          sourceWithdrawn: await isPhaseFRowSourceWithdrawnForExportInTx(ctx, userId, collection, row),
         }))),
       }
     }

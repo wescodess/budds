@@ -3661,7 +3661,7 @@ export default defineSchema({
   // Milestone M4-07B Phase F Next-Move Planner (ADR-0015) & Milestone-Bound Sequencing Experiment (ADR-0016) (strictly additive).
   learnM4PhaseFNextMoveDecisions: defineTable({
     userId: v.string(), learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'),
-    decisionKey: v.string(), policyVersion: v.string(), teachingExecutionRef: teachingExecutionRefField, snapshotDigest: v.string(),
+    decisionKey: v.string(), policyVersion: v.string(), teachingEpochBinding: teachingExecutionRefField, snapshotDigest: v.string(),
     snapshotJson: v.string(), decisionJson: v.string(),
     plannedMove: v.union(v.literal('guided_explanation'), v.literal('worked_example'), v.literal('interactive_microlab'), v.literal('independent_practice'), v.literal('spaced_retrieval_check'), v.literal('remediation_targeted'), v.literal('held_out_transfer_check')),
     reasonCode: v.string(), workState: v.union(v.literal('unstarted'), v.literal('admitted'), v.literal('submitted')),

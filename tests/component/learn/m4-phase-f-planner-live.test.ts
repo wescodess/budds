@@ -228,4 +228,67 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
     expect(ctrl.busy.value).toBe(false)
     scope.stop()
   })
+
+  it('requires server-confirmed capabilities before enabling/dispatching mutations and immediately wipes liveState on { enabled: false } mutation responses (Stage 0 #4)', async () => {
+    phaseFLiveFlags.nextMovePlanner = true
+    phaseFLiveFlags.milestoneSequencingExperiment = true
+    const listeners: Array<{ onNext: (v: unknown) => void, onError?: (e: unknown) => void }> = []
+    const mutation = vi.fn()
+      .mockResolvedValueOnce({ ok: true, enabled: true })
+      .mockResolvedValueOnce({ ok: false, enabled: false, reason: 'phase_f_next_move_planner_disabled' })
+    const client: PhaseFPlannerConvexClientLike = {
+      onUpdate: vi.fn((_ref, _args, onNext, onError) => { listeners.push({ onNext, onError }); return vi.fn() }),
+      mutation,
+    }
+
+    const scope = effectScope()
+    const ctrl = scope.run(() => useLearnM4PhaseFPlanner({
+      learningVoidId: VOID_A_ID, allowed: true, checkingAccess: false, convexClient: client,
+    }))!
+
+    // 1. Server sends null payload -> status is ready, but liveState is null so BOTH actions stay gated!
+    listeners[0]!.onNext(null)
+    expect(ctrl.status.value).toBe('ready')
+    expect(ctrl.canRunNextMoveActions.value).toBe(false)
+    expect(ctrl.canRunSequencingActions.value).toBe(false)
+    expect(await ctrl.freezeNextMoveDecision({
+      objectiveId: OBJ_A_ID, idempotencyKey: 'idem-unconfirmed', snapshotJson: '{}',
+    })).toEqual({ ok: false, reason: 'planner_state_unavailable' })
+    expect(mutation).not.toHaveBeenCalled()
+
+    // 2. Server confirms sequencing ONLY (nextMovePlanner: false) -> nextMove stays disabled & blocked, sequencing allowed!
+    listeners[0]!.onNext(buildLiveServerState({
+      capabilities: { nextMovePlanner: false, milestoneSequencingExperiment: true },
+    }))
+    expect(ctrl.canRunNextMoveActions.value).toBe(false)
+    expect(ctrl.canRunSequencingActions.value).toBe(true)
+    expect(await ctrl.freezeNextMoveDecision({
+      objectiveId: OBJ_A_ID, idempotencyKey: 'idem-srv-off', snapshotJson: '{}',
+    })).toEqual({ ok: false, reason: 'phase_f_next_move_planner_disabled' })
+    expect(mutation).not.toHaveBeenCalled()
+    expect(await ctrl.assignMilestoneSequencing({
+      milestoneId: MS_A_ID, milestoneRevisionId: 'msrev-1', measurementObjectiveId: OBJ_A_ID, preregistrationId: 'prereg-1', randomizationSalt: 'salt-12345678',
+    })).toEqual({ ok: true, enabled: true })
+    expect(mutation).toHaveBeenCalledTimes(1)
+
+    // 3. Server enables both, then mid-session mutation returns { enabled: false } -> IMMEDIATELY wipes liveState!
+    listeners[0]!.onNext(buildLiveServerState())
+    expect(ctrl.state.value).not.toBeNull()
+    expect(ctrl.canRunNextMoveActions.value).toBe(true)
+    const disabledResp = await ctrl.freezeNextMoveDecision({
+      objectiveId: OBJ_A_ID, idempotencyKey: 'idem-mid-off', snapshotJson: '{}',
+    })
+    expect(disabledResp).toEqual({ ok: false, enabled: false, reason: 'phase_f_next_move_planner_disabled' })
+    expect(ctrl.state.value).toBeNull()
+    expect(ctrl.canRunNextMoveActions.value).toBe(false)
+    expect(ctrl.canRunSequencingActions.value).toBe(false)
+    expect(ctrl.lastMutationReason.value).toBe('phase_f_next_move_planner_disabled')
+
+    // Subsequent mutation is blocked before touching Convex client!
+    expect(await ctrl.evaluateOrAdvanceNextMoveDecision({ decisionKey: 'pfd_after_wipe' })).toEqual({
+      ok: false, reason: 'planner_state_unavailable',
+    })
+    expect(mutation).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
 })

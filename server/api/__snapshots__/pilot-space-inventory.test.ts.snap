@@ -563,7 +563,7 @@ learnM4MultimodalStudio
 learnM4PhaseFPlanner
   assignMilestoneSequencing [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, measurementObjectiveId -> learnObjectives, milestoneId -> learnMilestones, milestoneRevisionId -> identifier or key, parentMilestoneRevisionId -> identifier or key, preregistrationId -> identifier or key
   evaluateOrAdvanceNextMoveDecision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, learningVoidId -> learningVoids, liveTeachingEpochId -> identifier or key, originalActivityPinId -> identifier or key, originalSubmissionPinId -> identifier or key
-  freezeNextMoveDecision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, replacesDecisionKey -> identifier or key, teachingExecutionRef.epochId -> identifier or key
+  freezeNextMoveDecision [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, replacesDecisionKey -> identifier or key, teachingEpochBinding.epochId -> identifier or key
   getPhaseFPlannerState [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
   recordDeliveredExposure [shared guard]: assignmentKey -> identifier or key, blueprintRevisionId -> learnBlueprintRevisions, decisionKey -> identifier or key, exposureKey -> identifier or key, learningVoidId -> learningVoids
 
