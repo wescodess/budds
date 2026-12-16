@@ -1,25 +1,10 @@
 <script setup lang="ts">
-import { nextTick, toValue } from 'vue'
+import { toValue } from 'vue'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnScheduleInput, LearnWorkspaceSection } from '~/types/learn-v2-journey'
 import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 import { selectWorkspaceStartSession } from '~/utils/learn-v2-workspace-session'
-import {
-  LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED,
-  MultimodalStudioQuietVoidFolioEntry,
-} from '~/lib/learn-m4-multimodal-entry'
-import {
-  LEARN_M4_MICROLAB_ENTRY_ENABLED,
-  MicroLabQuietVoidSheetEntry,
-} from '~/lib/learn-m4-microlab-entry'
-import {
-  LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED,
-  CodeSandboxQuietVoidSheetEntry,
-} from '~/lib/learn-m4-code-sandbox-entry'
-import {
-  createLearnM4VoidHostBridge,
-  type LearnM4VoidSurfaceId,
-} from '~/lib/learn-m4-void-host-bridge'
+import { LEARN_M4_VOID_HOST_ENTRY_ENABLED, LearnM4VoidHostEntry } from '~/lib/learn-m4-void-host-entry'
 
 const route = useRoute()
 const router = useRouter()
@@ -90,53 +75,8 @@ function nextAction() {
   else navigate(action === 'review_sources' || action === 'finish_setup' ? 'sources' : action === 'review_map' ? 'map' : action === 'review_plan' ? 'plan' : 'overview')
 }
 
-const m4VoidBridge = (
-  LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED
-  || LEARN_M4_MICROLAB_ENTRY_ENABLED
-  || LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED
-)
-  ? createLearnM4VoidHostBridge({
-      learningVoidId: id,
-      blueprintRevisionId: computed(() => mission.value?.currentBlueprint?._id ?? null),
-      allowed,
-      checkingAccess,
-      readBlocked: computed(() => Boolean(readFailure.value)),
-      sources,
-      subjectTitle: computed(() => snapshot.value?.title ?? null),
-      initialSurface: computed(() => (typeof route.query.m4 === 'string' ? route.query.m4 : null)),
-    })
-  : null
-
-const m4FocusRingClass = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background'
-const m4StudioLauncherRef = ref<HTMLButtonElement | null>(null)
-const m4MicroLabLauncherRef = ref<HTMLButtonElement | null>(null)
-const m4CodeSandboxLauncherRef = ref<HTMLButtonElement | null>(null)
-let lastOpenedM4Surface: LearnM4VoidSurfaceId | null = null
-let m4CloseFocusGeneration = 0
-
-function openM4VoidSurface(surface: LearnM4VoidSurfaceId): void {
-  if (!m4VoidBridge || checkingAccess.value || !allowed.value || readFailure.value) return
-  if (surface === 'studio' && !m4VoidBridge.studioCheckingAccess.value && !m4VoidBridge.studioEnabled.value) return
-  lastOpenedM4Surface = surface
-  m4VoidBridge.openSurface(surface)
-}
-
-async function closeM4VoidSurface(): Promise<void> {
-  if (!m4VoidBridge) return
-  const targetSurface = m4VoidBridge.activeSurface.value ?? lastOpenedM4Surface
-  m4VoidBridge.closeSurface()
-  if (route.query.m4 !== undefined) {
-    const nextQuery = { ...route.query }
-    delete nextQuery.m4
-    void Promise.resolve(router.replace({ query: nextQuery })).catch(() => {})
-  }
-  const captured = ++m4CloseFocusGeneration
-  await nextTick()
-  if (captured !== m4CloseFocusGeneration) return
-  if (targetSurface === 'studio') m4StudioLauncherRef.value?.focus()
-  else if (targetSurface === 'microlab') m4MicroLabLauncherRef.value?.focus()
-  else if (targetSurface === 'code_sandbox') m4CodeSandboxLauncherRef.value?.focus()
-}
+const overviewSurfaceActive = ref(false)
+const voidHostEntry = LEARN_M4_VOID_HOST_ENTRY_ENABLED ? LearnM4VoidHostEntry : null
 </script>
 <template>
   <main>
@@ -161,167 +101,20 @@ async function closeM4VoidSurface(): Promise<void> {
       <template v-if="readFailure"><LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" class="mb-4" data-testid="learn-v2-workspace-sources-read-paused" /><div v-else role="alert" data-testid="learn-v2-workspace-sources-read-error" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive mb-4"><p>Could not load the sources for this workspace.</p><button type="button" data-testid="learn-v2-workspace-sources-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="journey.retryRead">Try again</button></div></template>
       <p v-if="error" role="alert" class="mb-4 rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{{ error }} Refresh this workspace before retrying if another change was made.</p>
       <section v-if="activeSection === 'overview'" class="space-y-6">
-        <template v-if="(LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED || LEARN_M4_MICROLAB_ENTRY_ENABLED || LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED) && m4VoidBridge && !readFailure && m4VoidBridge.activeSurface.value">
-          <div
-            v-if="LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED && m4VoidBridge.activeSurface.value === 'studio'"
-            data-testid="learn-v2-void-m4-studio-host"
-          >
-            <section
-              v-if="m4VoidBridge.studioModuleLoading.value || !m4VoidBridge.studioController.value"
-              role="status"
-              aria-live="polite"
-              data-testid="learn-v2-void-m4-studio-loading"
-              class="rounded-xl border border-border bg-card p-5 text-sm text-foreground"
-            >
-              Checking Multimodal Studio access…
-            </section>
-            <component
-              :is="MultimodalStudioQuietVoidFolioEntry"
-              v-else-if="MultimodalStudioQuietVoidFolioEntry"
-              :enabled="m4VoidBridge.studioEnabled.value"
-              :checking-access="m4VoidBridge.studioCheckingAccess.value"
-              :show-back-action="true"
-              :studio-controller="m4VoidBridge.studioController.value"
-              @back-to-session="closeM4VoidSurface"
-            />
-          </div>
-
-          <div
-            v-else-if="LEARN_M4_MICROLAB_ENTRY_ENABLED && m4VoidBridge.activeSurface.value === 'microlab'"
-            data-testid="learn-v2-void-m4-microlab-host"
-            class="space-y-4"
-          >
-            <div
-              v-if="m4VoidBridge.microLabOptions.value.length > 1"
-              class="flex flex-wrap items-center gap-2"
-              data-testid="learn-v2-void-m4-microlab-selector"
-            >
-              <button
-                v-for="lab in m4VoidBridge.microLabOptions.value"
-                :key="lab.id"
-                type="button"
-                :data-testid="`learn-v2-void-m4-microlab-option-${lab.id}`"
-                :aria-pressed="(m4VoidBridge.selectedMicroLabId.value ?? m4VoidBridge.microLabOptions.value[0]?.id) === lab.id"
-                :disabled="checkingAccess"
-                :class="`inline-flex min-h-11 items-center rounded-xl border px-3 py-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 ${
-                  (m4VoidBridge.selectedMicroLabId.value ?? m4VoidBridge.microLabOptions.value[0]?.id) === lab.id
-                    ? 'border-primary bg-card text-foreground'
-                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                } ${m4FocusRingClass}`"
-                @click="m4VoidBridge.selectMicroLab(lab.id)"
-              >
-                {{ lab.title }}
-              </button>
-            </div>
-            <component
-              :is="MicroLabQuietVoidSheetEntry"
-              v-if="MicroLabQuietVoidSheetEntry"
-              :enabled="allowed && !readFailure"
-              :checking-access="checkingAccess || m4VoidBridge.microLabLoading.value"
-              :show-back-action="true"
-              :template="m4VoidBridge.activeMicroLabTemplate.value"
-              :withdrawn-canonical-urls="m4VoidBridge.withdrawnCanonicalUrls.value"
-              :subject-title="snapshot.title"
-              @back-to-session="closeM4VoidSurface"
-            />
-          </div>
-
-          <div
-            v-else-if="LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED && m4VoidBridge.activeSurface.value === 'code_sandbox'"
-            data-testid="learn-v2-void-m4-code-sandbox-host"
-            class="space-y-4"
-          >
-            <div
-              v-if="m4VoidBridge.codeSandboxOptions.value.length > 1"
-              class="flex flex-wrap items-center gap-2"
-              data-testid="learn-v2-void-m4-code-sandbox-selector"
-            >
-              <button
-                v-for="lab in m4VoidBridge.codeSandboxOptions.value"
-                :key="lab.id"
-                type="button"
-                :data-testid="`learn-v2-void-m4-code-sandbox-option-${lab.id}`"
-                :aria-pressed="(m4VoidBridge.selectedCodeSandboxId.value ?? m4VoidBridge.codeSandboxOptions.value[0]?.id) === lab.id"
-                :disabled="checkingAccess"
-                :class="`inline-flex min-h-11 items-center rounded-xl border px-3 py-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 ${
-                  (m4VoidBridge.selectedCodeSandboxId.value ?? m4VoidBridge.codeSandboxOptions.value[0]?.id) === lab.id
-                    ? 'border-primary bg-card text-foreground'
-                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                } ${m4FocusRingClass}`"
-                @click="m4VoidBridge.selectCodeSandbox(lab.id)"
-              >
-                {{ lab.title }}
-              </button>
-            </div>
-            <component
-              :is="CodeSandboxQuietVoidSheetEntry"
-              v-if="CodeSandboxQuietVoidSheetEntry"
-              :enabled="allowed && !readFailure"
-              :checking-access="checkingAccess || m4VoidBridge.codeSandboxLoading.value"
-              :show-back-action="true"
-              :template="m4VoidBridge.activeCodeSandboxTemplate.value"
-              :withdrawn-canonical-urls="m4VoidBridge.withdrawnCanonicalUrls.value"
-              :subject-title="snapshot.title"
-              @back-to-session="closeM4VoidSurface"
-            />
-          </div>
-        </template>
-        <template v-else>
-          <UiCard class="p-5"><h2 class="font-dm-sans text-xl font-bold">{{ snapshot.nextAction.label }}</h2><p class="mt-2 text-sm text-muted-foreground">{{ snapshot.nextAction.detail }}</p><UiButton class="mt-4" data-testid="learn-v2-workspace-continue" @click="nextAction">Continue</UiButton></UiCard>
-          <UiCard
-            v-if="(LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED || LEARN_M4_MICROLAB_ENTRY_ENABLED || LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED) && m4VoidBridge && !readFailure"
-            data-testid="learn-v2-m4-void-shelf"
-            class="gap-3 p-5 shadow-none"
-          >
-            <div>
-              <h2 class="font-dm-sans text-lg font-semibold text-foreground">
-                Study studio &amp; interactive labs
-              </h2>
-              <p class="mt-1 text-sm text-muted-foreground">
-                Ungraded exploration surfaces for this subject. They do not alter mastery grades.
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-3">
-              <button
-                v-if="LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED && MultimodalStudioQuietVoidFolioEntry"
-                ref="m4StudioLauncherRef"
-                type="button"
-                data-testid="learn-v2-open-multimodal-studio"
-                :disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value || !m4VoidBridge.studioEnabled.value"
-                :aria-disabled="checkingAccess || m4VoidBridge.studioCheckingAccess.value || !m4VoidBridge.studioEnabled.value ? 'true' : undefined"
-                :class="`inline-flex min-h-11 items-center justify-center rounded-xl border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary hover:bg-secondary disabled:pointer-events-none disabled:opacity-50 ${m4FocusRingClass}`"
-                @click="openM4VoidSurface('studio')"
-              >
-                Multimodal Studio
-              </button>
-              <button
-                v-if="LEARN_M4_MICROLAB_ENTRY_ENABLED && MicroLabQuietVoidSheetEntry"
-                ref="m4MicroLabLauncherRef"
-                type="button"
-                data-testid="learn-v2-open-microlab"
-                :disabled="checkingAccess"
-                :aria-disabled="checkingAccess ? 'true' : undefined"
-                :class="`inline-flex min-h-11 items-center justify-center rounded-xl border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary hover:bg-secondary disabled:pointer-events-none disabled:opacity-50 ${m4FocusRingClass}`"
-                @click="openM4VoidSurface('microlab')"
-              >
-                Interactive Micro-Lab
-              </button>
-              <button
-                v-if="LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED && CodeSandboxQuietVoidSheetEntry"
-                ref="m4CodeSandboxLauncherRef"
-                type="button"
-                data-testid="learn-v2-open-code-sandbox"
-                :disabled="checkingAccess"
-                :aria-disabled="checkingAccess ? 'true' : undefined"
-                :class="`inline-flex min-h-11 items-center justify-center rounded-xl border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary hover:bg-secondary disabled:pointer-events-none disabled:opacity-50 ${m4FocusRingClass}`"
-                @click="openM4VoidSurface('code_sandbox')"
-              >
-                Code Sandbox
-              </button>
-            </div>
-          </UiCard>
-          <LearnV2CapabilityShelf :objectives="objectives" @open-objective="navigate('progress')" @start-review="nextAction" />
-        </template>
+        <UiCard v-if="!overviewSurfaceActive" class="p-5"><h2 class="font-dm-sans text-xl font-bold">{{ snapshot.nextAction.label }}</h2><p class="mt-2 text-sm text-muted-foreground">{{ snapshot.nextAction.detail }}</p><UiButton class="mt-4" data-testid="learn-v2-workspace-continue" @click="nextAction">Continue</UiButton></UiCard>
+        <component
+          :is="voidHostEntry"
+          v-if="voidHostEntry"
+          :learning-void-id="id"
+          :blueprint-revision-id="mission?.currentBlueprint?._id ?? null"
+          :allowed="allowed"
+          :checking-access="checkingAccess"
+          :read-blocked="Boolean(readFailure)"
+          :sources="sources"
+          :subject-title="snapshot.title"
+          @surface-active="overviewSurfaceActive = $event"
+        />
+        <LearnV2CapabilityShelf v-if="!overviewSurfaceActive" :objectives="objectives" @open-objective="navigate('progress')" @start-review="nextAction" />
       </section>
       <section v-else-if="activeSection === 'sources'" class="space-y-5">
         <LearnV2EvidenceDesk :sources="sources" :selected-source-id="selectedSourceId" :can-research="canResearch" :research-busy="researching" :research-results="researchResults" @select-source="selectedSourceId = $event" @research="journey.researchPublicSources" @accept-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.acceptSource(source) }" @prepare-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.prepareSource(source) }" @reject-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.rejectSource(source) }" @add-url="journey.addUrlSource" />

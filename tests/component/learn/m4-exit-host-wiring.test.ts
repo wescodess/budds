@@ -47,6 +47,10 @@ import {
   loadLearnM4CodeSandboxTemplates,
 } from '~/lib/learn-m4-code-sandbox-entry'
 import {
+  LEARN_M4_VOID_HOST_ENTRY_ENABLED,
+  LearnM4VoidHostEntry,
+} from '~/lib/learn-m4-void-host-entry'
+import {
   LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED,
   PhaseFGradedActivityEntry as TreeShakenPhaseFEntry,
 } from '~/lib/learn-phase-f-graded-activity-entry'
@@ -399,6 +403,7 @@ afterEach(() => {
   vi.doUnmock('~/lib/learn-m4-multimodal-entry')
   vi.doUnmock('~/lib/learn-m4-microlab-entry')
   vi.doUnmock('~/lib/learn-m4-code-sandbox-entry')
+  vi.doUnmock('~/lib/learn-m4-void-host-entry')
   vi.resetModules()
   document.body.innerHTML = ''
 })
@@ -426,6 +431,14 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       expect(LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED).toBe(false)
       expect(CodeSandboxQuietVoidSheetEntry).toBeNull()
       expect(loadLearnM4CodeSandboxTemplates).toBeNull()
+
+      expect(LEARN_M4_VOID_HOST_ENTRY_ENABLED).toBe(false)
+      expect(LEARN_M4_VOID_HOST_ENTRY_ENABLED).toBe(
+        LEARN_M4_MULTIMODAL_STUDIO_ENTRY_ENABLED
+        || LEARN_M4_MICROLAB_ENTRY_ENABLED
+        || LEARN_M4_CODE_SANDBOX_ENTRY_ENABLED,
+      )
+      expect(LearnM4VoidHostEntry).toBeNull()
     })
 
     it('keeps today.vue 100% unchanged when default-off even if a Phase F payload is present', async () => {
@@ -1398,6 +1411,434 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
 
       wrapper.unmount()
     }, 30_000)
+
+    it('fails closed with zero mixed-scope descriptors, probes, or planner mutations when retained Session A stays active while live result switches to Session B', async () => {
+      hoistedFlags.phaseFNextMove = true
+      hoistedFlags.phaseFSequencing = true
+
+      vi.resetModules()
+      vi.doMock('~/lib/learn-phase-f-graded-activity-entry', () => ({
+        LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED: true,
+        PhaseFGradedActivityEntry: markRaw(PhaseFGradedActivityEntry),
+      }))
+      vi.doMock('~/lib/learn-m4-phase-f-planner-entry', () => ({
+        LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED: true,
+        loadLearnM4PhaseFPlanner: () => import('~/composables/useLearnM4PhaseFPlanner'),
+      }))
+
+      const VOID_A = 'void_retain_A' as Id<'learningVoids'>
+      const VOID_B = 'void_live_B' as Id<'learningVoids'>
+      const REV_A = 'rev_retain_A' as Id<'learnBlueprintRevisions'>
+      const REV_B = 'rev_live_B' as Id<'learnBlueprintRevisions'>
+      const OBJ_A = 'obj_retain_A' as Id<'learnObjectives'>
+      const OBJ_B = 'obj_live_B' as Id<'learnObjectives'>
+      const OPP_A = 'opp_retain_A'
+      const OPP_B = 'opp_live_B'
+
+      const deliveredOptionsB = [
+        { optionId: 'opt_b1', text: 'Session B choice 1' },
+        { optionId: 'opt_b2', text: 'Session B choice 2' },
+      ]
+
+      const subscribedVoidIds: string[] = []
+      const probedOpportunityIds: string[] = []
+      const plannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+
+      const convexClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            subscribedVoidIds.push(String(args.learningVoidId ?? ''))
+            queueMicrotask(() => {
+              onNext({
+                enabled: true,
+                capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+                policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+                analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                learningVoidId: args.learningVoidId,
+                blueprintRevisionId: args.blueprintRevisionId ?? REV_A,
+                withdrawnSourceDetected: false,
+                awardsMastery: false,
+                evaluatedAtMs: BASE_NOW_MS,
+                decisions: [],
+                milestoneAssignments: [],
+                deliveredExposures: [],
+              })
+            })
+          }
+          return vi.fn()
+        }),
+        query: vi.fn(async (refFn: FunctionReference<'query'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name === 'learnV2Assessments:getAssessment') {
+            probedOpportunityIds.push(String(args.assessmentOpportunityId ?? ''))
+            return {
+              status: 'delivered',
+              version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+              assessmentOpportunityId: args.assessmentOpportunityId,
+              deliveryGrantId: GRANT_ID,
+              identity: {
+                kind: 'measurement',
+                itemId: 'item_probe_mixed',
+                itemRevision: 1,
+                promptDigest: PROMPT_DIGEST,
+              },
+              phase: 'test_open',
+              prompt: 'Enter the computed value.',
+              declaredStimulus: 'Mixed-scope probe stimulus.',
+              instructions: 'Enter a finite number.',
+              responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'ms' },
+            }
+          }
+          return null
+        }),
+        mutation: vi.fn(async (refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name.startsWith('learnM4PhaseFPlanner:')) {
+            plannerMutations.push({ name, args })
+          }
+          return { ok: true, enabled: true }
+        }),
+        action: vi.fn(async () => null),
+      }
+
+      // 1. Mount real today.vue with Session A active (ordinary session started -> retainedCandidate stays Session A)
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_A,
+        sessionId: 'sess_retain_A',
+        sessionRevision: 1,
+        sessionStatus: 'ready',
+        content: { revision: 1 },
+        plan: { recordRevision: 1, blueprintRevisionId: REV_A, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_A, title: 'Retained Session A Objective', estimatedMinutes: 10 },
+        scheduledStartAt: BASE_NOW_MS,
+        timezone: 'UTC',
+      }
+
+      const { CONVEX_INJECTION_KEY: FreshConvexKey } = await import('@convex-vue/core')
+      const TodayPage = (await import('~/pages/app/learn/today.vue')).default
+      const StubTodaySession = defineComponent({
+        name: 'LearnV2TodaySession',
+        props: {
+          candidate: { type: Object, required: true },
+          phaseFGradedActivity: { type: Object, default: null },
+        },
+        emits: ['started', 'completed', 'continue-next', 'leave'],
+        setup(props, { emit }) {
+          return () => h('div', { 'data-testid': 'stub-today-session' }, [
+            h('span', { 'data-testid': 'stub-candidate-session' }, String(props.candidate.studySessionId)),
+            h('span', { 'data-testid': 'stub-phase-f-opp' }, props.phaseFGradedActivity ? String(props.phaseFGradedActivity.assessmentOpportunityId) : 'none'),
+            h('button', { 'data-testid': 'stub-start-session', onClick: () => emit('started') }, 'Start'),
+            h('button', { 'data-testid': 'stub-continue-next', onClick: () => emit('continue-next') }, 'Continue'),
+          ])
+        },
+      })
+
+      const Host = defineComponent({
+        setup() {
+          provide(FreshConvexKey, convexClient as never)
+          return () => h(TodayPage)
+        },
+      })
+      const wrapper = await mountSuspended(Host, {
+        global: {
+          stubs: {
+            LearnV2TodaySession: StubTodaySession,
+            LearnV2CalendarProjectionCard: true,
+            LearnV2MeasurementTodayChecks: true,
+            LearnV2TodayPlanNotice: true,
+          },
+        },
+      })
+      await flushHostAsync(6)
+
+      // Start Session A so today.vue retains Session A in retainedCandidate (sessionActive = true)
+      await wrapper.get('[data-testid="stub-start-session"]').trigger('click')
+      await flushHostAsync(3)
+      expect(wrapper.get('[data-testid="stub-candidate-session"]').text()).toBe('sess_retain_A')
+      expect(wrapper.get('[data-testid="stub-phase-f-opp"]').text()).toBe('none')
+
+      // Clear baseline counters from Session A mount
+      subscribedVoidIds.length = 0
+      probedOpportunityIds.length = 0
+      plannerMutations.length = 0
+
+      // 2. While Session A stays retained & active, live result switches to Session B (different void + inline Phase F + planner snapshot)
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_B,
+        sessionId: 'sess_live_B',
+        sessionRevision: 1,
+        content: { revision: 1 },
+        plan: { recordRevision: 2, blueprintRevisionId: REV_B, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_B, title: 'Live Session B Objective', estimatedMinutes: 12 },
+        scheduledStartAt: BASE_NOW_MS + 10_000,
+        timezone: 'UTC',
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_B, phase: 'ready', submissionId: null },
+        },
+        phaseFGradedActivity: {
+          enabled: true,
+          format: 'single_choice',
+          assessmentOpportunityId: OPP_B,
+          opportunityMode: 'standard',
+          activityTitle: 'Session B Check',
+          deliveredOptions: deliveredOptionsB,
+        },
+        phaseFPlanner: {
+          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 'B' }),
+        },
+      }
+      await flushHostAsync(6)
+
+      // Candidate is STILL retained Session A -> bridge MUST fail closed:
+      // ZERO mixed-scope descriptor, ZERO probes, ZERO VOID_B planner subscription, ZERO planner mutations!
+      expect(wrapper.get('[data-testid="stub-candidate-session"]').text()).toBe('sess_retain_A')
+      expect(wrapper.get('[data-testid="stub-phase-f-opp"]').text()).toBe('none')
+      expect(probedOpportunityIds).toEqual([])
+      expect(subscribedVoidIds).toEqual([])
+      expect(plannerMutations).toEqual([])
+
+      // 3. Even if live Session B shares VOID_A and omits inline phaseFGradedActivity (would trigger probe!), MUST still fail closed!
+      todayQueryDataRef.value = {
+        status: 'ready',
+        learningVoidId: VOID_A,
+        sessionId: 'sess_live_B_same_void',
+        sessionRevision: 1,
+        content: { revision: 1 },
+        plan: { recordRevision: 3, blueprintRevisionId: REV_A, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_B, title: 'Same-Void Session B Objective', estimatedMinutes: 10 },
+        scheduledStartAt: BASE_NOW_MS + 20_000,
+        timezone: 'UTC',
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_B, phase: 'test_open', submissionId: null },
+        },
+        phaseFPlanner: {
+          snapshotJson: JSON.stringify({ snapshotVersion: 'v1', session: 'B_same_void' }),
+        },
+      }
+      await flushHostAsync(6)
+
+      expect(wrapper.get('[data-testid="stub-candidate-session"]').text()).toBe('sess_retain_A')
+      expect(wrapper.get('[data-testid="stub-phase-f-opp"]').text()).toBe('none')
+      expect(probedOpportunityIds).toEqual([])
+      expect(subscribedVoidIds).toEqual([])
+      expect(plannerMutations).toEqual([])
+
+      // 4. Once Session A releases (continue-next), candidate updates to Session B and ONLY THEN activates cleanly for Session B!
+      await wrapper.get('[data-testid="stub-continue-next"]').trigger('click')
+      await vi.waitFor(async () => {
+        await flushPromises()
+        await nextTick()
+        expect(wrapper.get('[data-testid="stub-candidate-session"]').text()).toBe('sess_live_B_same_void')
+        expect(wrapper.get('[data-testid="stub-phase-f-opp"]').text()).toBe(OPP_B)
+      }, { timeout: 5_000, interval: 20 })
+      expect(probedOpportunityIds).toEqual([OPP_B])
+      expect(subscribedVoidIds).toEqual([VOID_A])
+      expect(
+        plannerMutations.some(
+          call => call.name === 'learnM4PhaseFPlanner:freezeNextMoveDecision'
+            && call.args.objectiveId === OBJ_B,
+        ),
+      ).toBe(true)
+
+      wrapper.unmount()
+
+      // 5. Direct bridge test: in-flight async probe + grantAssessmentDelivery/acceptResponse callbacks from Session A
+      //    MUST be discarded when live result switches to Session B before they settle!
+      const { createLearnM4PhaseFTodayBridge } = await import('~/lib/learn-m4-phase-f-today-bridge')
+      let resolveProbeA!: (val: unknown) => void
+      let resolveGrantA!: (val: unknown) => void
+      const directPlannerMutations: Array<{ name: string, args: Record<string, unknown> }> = []
+      const directResult = ref<Record<string, unknown> | null>({
+        status: 'ready',
+        learningVoidId: VOID_A,
+        sessionId: 'sess_inflight_A',
+        plan: { blueprintRevisionId: REV_A, recordRevision: 1, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_A, title: 'In-flight Session A' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_A, phase: 'test_open', submissionId: null },
+        },
+      })
+      const directCandidate = ref<Record<string, unknown> | null>({
+        learningVoidId: VOID_A,
+        studySessionId: 'sess_inflight_A',
+        assessmentOpportunityId: OPP_A,
+        objectiveTitle: 'In-flight Session A',
+        reason: 'today',
+      })
+      const directClient = {
+        onUpdate: vi.fn((refFn: FunctionReference<'query'>, _args: Record<string, unknown>, onNext: (val: unknown) => void) => {
+          if (getFunctionName(refFn) === 'learnM4PhaseFPlanner:getPhaseFPlannerState') {
+            queueMicrotask(() => {
+              onNext({
+                enabled: true,
+                capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
+                policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+                analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                learningVoidId: VOID_A,
+                blueprintRevisionId: REV_A,
+                withdrawnSourceDetected: false,
+                awardsMastery: false,
+                evaluatedAtMs: BASE_NOW_MS,
+                decisions: [{
+                  decisionId: 'dec_inflight_a',
+                  decisionKey: 'pfd_inflight_a',
+                  objectiveId: OBJ_A,
+                  policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+                  snapshotDigest: 'a'.repeat(64),
+                  workState: 'unstarted',
+                  plannedMove: 'held_out_transfer_check',
+                  reasonCode: 'independent_ready',
+                  availability: 'available',
+                  decision: null,
+                  pointOfUse: null,
+                  replay: null,
+                  originalActivityPinId: null,
+                  originalSubmissionPinId: null,
+                  awardsMastery: false,
+                  revision: 1,
+                  createdAt: BASE_NOW_MS,
+                  updatedAt: BASE_NOW_MS,
+                }],
+                milestoneAssignments: [{
+                  assignmentId: 'assign_inflight_a',
+                  assignmentKey: 'mseq_inflight_a',
+                  milestoneId: 'ms_a',
+                  milestoneRevisionId: 'mrev:a',
+                  measurementObjectiveId: OBJ_A,
+                  analysisVersion: LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
+                  arm: 'adaptive',
+                  rootAssignmentKey: 'mseq_inflight_a',
+                  availability: 'available',
+                  assignment: null,
+                  awardsMastery: false,
+                  revision: 1,
+                  createdAt: BASE_NOW_MS,
+                  updatedAt: BASE_NOW_MS,
+                }],
+                deliveredExposures: [],
+              })
+            })
+          }
+          return vi.fn()
+        }),
+        query: vi.fn((refFn: FunctionReference<'query'>) => {
+          if (getFunctionName(refFn) === 'learnV2Assessments:getAssessment') {
+            return new Promise((resolve) => { resolveProbeA = resolve })
+          }
+          return Promise.resolve(null)
+        }),
+        mutation: vi.fn((refFn: FunctionReference<'mutation'>, args: Record<string, unknown>) => {
+          const name = getFunctionName(refFn)
+          if (name.startsWith('learnM4PhaseFPlanner:')) {
+            directPlannerMutations.push({ name, args })
+            return Promise.resolve({ ok: true, enabled: true })
+          }
+          if (name === 'learnV2Assessments:grantAssessmentDelivery') {
+            return new Promise((resolve) => { resolveGrantA = resolve })
+          }
+          return Promise.resolve({ ok: true })
+        }),
+        action: vi.fn(async () => null),
+      }
+
+      const bridge = createLearnM4PhaseFTodayBridge({
+        result: directResult as never,
+        candidate: directCandidate as never,
+        allowed: true,
+        checkingAccess: false,
+        hasBlockingCanvasCheck: false,
+        convexClient: directClient as never,
+      })
+      await flushHostAsync(4)
+
+      // Probe for Session A is now in-flight; switch live result to Session B while retained candidate stays Session A!
+      directResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_B,
+        sessionId: 'sess_inflight_B',
+        plan: { blueprintRevisionId: REV_B, recordRevision: 2, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_B, title: 'In-flight Session B' },
+        assessment: {
+          kind: 'check',
+          state: { status: 'available', assessmentOpportunityId: OPP_B, phase: 'test_open', submissionId: null },
+        },
+      }
+      await flushHostAsync(2)
+
+      // Settle Session A's stale probe AFTER live result switched to Session B -> MUST be discarded!
+      resolveProbeA({
+        status: 'delivered',
+        version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        assessmentOpportunityId: OPP_A,
+        deliveryGrantId: GRANT_ID,
+        responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'ms' },
+      })
+      await flushHostAsync(3)
+      expect(bridge.gradedActivity.value).toBeNull()
+      expect(directPlannerMutations).toEqual([])
+
+      // Restore matched inline Session A, kick off an in-flight grantAssessmentDelivery, then switch live result to Session B before it settles!
+      directResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_A,
+        sessionId: 'sess_inflight_A',
+        plan: { blueprintRevisionId: REV_A, recordRevision: 1, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_A, title: 'In-flight Session A' },
+        phaseFGradedActivity: {
+          enabled: true,
+          format: 'numeric',
+          assessmentOpportunityId: OPP_A,
+          opportunityMode: 'standard',
+        },
+      }
+      await flushHostAsync(4)
+      expect(bridge.gradedActivity.value?.assessmentOpportunityId).toBe(OPP_A)
+      const bridgeClient = bridge.gradedActivity.value!.client as {
+        grantAssessmentDelivery: (args: Record<string, unknown>) => Promise<unknown>
+      }
+      const grantPromise = bridgeClient.grantAssessmentDelivery({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        assessmentOpportunityId: OPP_A,
+        expectedRevision: 1,
+        idempotencyKey: 'grant-key-a',
+      })
+      await flushHostAsync(2)
+
+      // Switch live result to Session B while candidate stays Session A BEFORE grant settles!
+      directResult.value = {
+        status: 'ready',
+        learningVoidId: VOID_B,
+        sessionId: 'sess_inflight_B',
+        plan: { blueprintRevisionId: REV_B, recordRevision: 2, blueprintRecordRevision: 1 },
+        objective: { id: OBJ_B, title: 'In-flight Session B' },
+        phaseFGradedActivity: {
+          enabled: true,
+          format: 'numeric',
+          assessmentOpportunityId: OPP_B,
+          opportunityMode: 'standard',
+        },
+      }
+      await flushHostAsync(2)
+
+      resolveGrantA({
+        version: LEARN_PHASE_F_PUBLIC_API_VERSION,
+        status: 'granted',
+        assessmentOpportunityId: OPP_A,
+        deliveryGrantId: GRANT_ID,
+      })
+      await grantPromise
+      await flushHostAsync(3)
+
+      expect(bridge.gradedActivity.value).toBeNull()
+      expect(directPlannerMutations).toEqual([])
+      bridge.dispose()
+    }, 30_000)
   })
 
   describe('Finding #6: [learningVoidId]/index.vue M4 Void production host journey', () => {
@@ -1420,6 +1861,13 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         CodeSandboxQuietVoidSheetEntry: markRaw(CodeSandboxQuietVoidSheet),
         loadLearnM4CodeSandboxTemplates: () => import('#shared/learn-m4-wasm-sandbox'),
       }))
+      vi.doMock('~/lib/learn-m4-void-host-entry', async () => {
+        const { default: FreshVoidHostPanel } = await import('~/components/learn-v2/m4-host/LearnM4VoidHostPanel.vue')
+        return {
+          LEARN_M4_VOID_HOST_ENTRY_ENABLED: true,
+          LearnM4VoidHostEntry: markRaw(FreshVoidHostPanel),
+        }
+      })
 
       const studioListeners: Array<(payload: unknown) => void> = []
       const studioMutations: Array<{ name: string, args: Record<string, unknown> }> = []
@@ -1555,6 +2003,13 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         CodeSandboxQuietVoidSheetEntry: markRaw(CodeSandboxQuietVoidSheet),
         loadLearnM4CodeSandboxTemplates: () => import('#shared/learn-m4-wasm-sandbox'),
       }))
+      vi.doMock('~/lib/learn-m4-void-host-entry', async () => {
+        const { default: FreshVoidHostPanel } = await import('~/components/learn-v2/m4-host/LearnM4VoidHostPanel.vue')
+        return {
+          LEARN_M4_VOID_HOST_ENTRY_ENABLED: true,
+          LearnM4VoidHostEntry: markRaw(FreshVoidHostPanel),
+        }
+      })
 
       // Case A: Live { enabled: false } refusal while Studio is open via ?m4=studio deep-link
       const studioListenersA: Array<(payload: unknown) => void> = []

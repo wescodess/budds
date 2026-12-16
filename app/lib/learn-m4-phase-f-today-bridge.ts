@@ -1,6 +1,7 @@
 import {
   computed,
   effectScope,
+  getCurrentScope,
   inject,
   onScopeDispose,
   readonly,
@@ -15,6 +16,7 @@ import {
 } from 'vue'
 import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import type { FunctionReference } from 'convex/server'
+import { api } from '#convex/api'
 import type { Id } from '~~/convex/_generated/dataModel'
 import type { useLearnM4PhaseFPlanner } from '~/composables/useLearnM4PhaseFPlanner'
 import type { LearnPhaseFGradedActivityClient } from '~/composables/useLearnPhaseFGradedActivity'
@@ -25,12 +27,13 @@ import {
 } from '~/lib/learn-m4-phase-f-planner-entry'
 
 const LEARN_V2_PUBLIC_API_VERSION = 'learn-v2.public-api.v1' as const
-const DELAYED_TEST_ONLY_PURPOSES: ReadonlySet<string> = new Set([
-  'retained_transfer',
-  'measurement_delayed',
-  'measurement_cold',
-])
 const STABLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
+
+function isDelayedTestOnlyPurpose(value: unknown): boolean {
+  return value === 'retained_transfer'
+    || value === 'measurement_delayed'
+    || value === 'measurement_cold'
+}
 
 export type PhaseFTodayDeliveredOption = {
   readonly optionId: string
@@ -148,7 +151,24 @@ export interface PhaseFTodayConvexClientLike {
 
 type PhaseFPlannerController = ReturnType<typeof useLearnM4PhaseFPlanner>
 
+interface MatchedPhaseFTodayScope {
+  readonly row: PhaseFTodayResultLike
+  readonly candidate: PhaseFTodayCandidateLike
+  readonly sessionId: string
+  readonly voidId: string
+  readonly blueprintRevisionId: string | null
+  readonly objectiveId: string | null
+}
+
+interface BridgeExecutionScope {
+  readonly sessionId: string
+  readonly voidId: string
+  readonly opportunityId: string
+}
+
 interface ProbedAssessmentDescriptor {
+  readonly sessionId: string
+  readonly voidId: string
   readonly assessmentOpportunityId: string
   readonly format: 'numeric' | 'single_choice'
   readonly deliveredOptions?: ReadonlyArray<PhaseFTodayDeliveredOption>
@@ -170,10 +190,6 @@ export interface LearnM4PhaseFTodayBridge {
   readonly onContinueNext: () => void
   readonly dispose: () => void
 }
-
-export const loadLearnM4PhaseFTodayConvexApi = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED
-  ? () => import('#convex/api')
-  : null
 
 function normalizeOptionalString(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -216,30 +232,52 @@ function resolveOpportunityMode(
   assessmentPurpose: unknown,
 ): 'standard' | 'test_only' {
   if (explicitMode === 'test_only' || explicitMode === 'standard') return explicitMode
-  if (typeof assessmentPurpose === 'string' && DELAYED_TEST_ONLY_PURPOSES.has(assessmentPurpose)) {
+  if (isDelayedTestOnlyPurpose(assessmentPurpose)) {
     return 'test_only'
   }
   return 'standard'
+}
+
+function resolveMatchedScope(
+  row: PhaseFTodayResultLike | null | undefined,
+  candidate: PhaseFTodayCandidateLike | null | undefined,
+): MatchedPhaseFTodayScope | null {
+  if (!row || row.status !== 'ready' || !candidate) return null
+  const rowSessionId = normalizeOptionalString(row.sessionId)
+  const candSessionId = normalizeOptionalString(candidate.studySessionId)
+  if (!rowSessionId || !candSessionId || candSessionId !== rowSessionId) return null
+  const rowVoidId = normalizeOptionalString(row.learningVoidId)
+  const candVoidId = normalizeOptionalString(candidate.learningVoidId)
+  if (!rowVoidId || !candVoidId || candVoidId !== rowVoidId) return null
+  return {
+    row,
+    candidate,
+    sessionId: rowSessionId,
+    voidId: rowVoidId,
+    blueprintRevisionId: normalizeOptionalString(row.plan?.blueprintRevisionId),
+    objectiveId: normalizeOptionalString(row.objective?.id),
+  }
 }
 
 function extractAuthoritativeOpportunityId(
   row: PhaseFTodayResultLike | null | undefined,
   candidate: PhaseFTodayCandidateLike | null | undefined,
 ): string | null {
-  if (!row || row.status !== 'ready') return null
-  const explicitId = normalizeOptionalString(row.phaseFGradedActivity?.assessmentOpportunityId)
+  const scope = resolveMatchedScope(row, candidate)
+  if (!scope) return null
+  const explicitId = normalizeOptionalString(scope.row.phaseFGradedActivity?.assessmentOpportunityId)
   if (explicitId) return explicitId
-  const candidateId = normalizeOptionalString(candidate?.assessmentOpportunityId)
+  const candidateId = normalizeOptionalString(scope.candidate.assessmentOpportunityId)
   if (candidateId) return candidateId
-  const matchingAdmission = row.admittedChecks?.find(
-    admission => admission.destination.kind === 'today' && admission.destination.studySessionId === row.sessionId,
+  const matchingAdmission = scope.row.admittedChecks?.find(
+    admission => admission.destination.kind === 'today' && admission.destination.studySessionId === scope.sessionId,
   )
   const admittedId = normalizeOptionalString(matchingAdmission?.assessmentOpportunityId)
   if (admittedId) return admittedId
-  const treatmentId = normalizeOptionalString(row.treatmentAssessmentOpportunityId)
+  const treatmentId = normalizeOptionalString(scope.row.treatmentAssessmentOpportunityId)
   if (treatmentId) return treatmentId
-  if (row.assessment?.state?.status === 'available') {
-    return normalizeOptionalString(row.assessment.state.assessmentOpportunityId)
+  if (scope.row.assessment?.state?.status === 'available') {
+    return normalizeOptionalString(scope.row.assessment.state.assessmentOpportunityId)
   }
   return null
 }
@@ -282,57 +320,69 @@ export function createLearnM4PhaseFTodayBridge(
   const plannerRef = shallowRef<PhaseFPlannerController | null>(null)
   const plannerReady = ref(false)
   const probedAssessment = shallowRef<ProbedAssessmentDescriptor | null>(null)
-  const admittedOpportunityId = ref<string | null>(null)
-  const submittedWork = shallowRef<{ readonly opportunityId: string, readonly submissionId: string } | null>(null)
+  const admittedWork = shallowRef<BridgeExecutionScope | null>(null)
+  const submittedWork = shallowRef<(BridgeExecutionScope & { readonly submissionId: string }) | null>(null)
   let bridgeScope: EffectScope | null = null
   let disposed = false
+  let scopeGeneration = 0
   let probeGeneration = 0
   let plannerLoadGeneration = 0
-  let cachedConvexApi: Awaited<ReturnType<NonNullable<typeof loadLearnM4PhaseFTodayConvexApi>>>['api'] | null = null
 
   const frozenKeys = new Set<string>()
   const admittedKeys = new Set<string>()
   const submittedKeys = new Set<string>()
   const recordedExposureKeys = new Set<string>()
 
-  async function resolveConvexApi() {
-    if (cachedConvexApi) return cachedConvexApi
-    if (!loadLearnM4PhaseFTodayConvexApi) return null
-    const mod = await loadLearnM4PhaseFTodayConvexApi()
-    cachedConvexApi = mod.api
-    return cachedConvexApi
-  }
-
-  const readyRow = computed<PhaseFTodayResultLike | null>(() => {
-    const row = toValue(options.result)
-    return row && row.status === 'ready' ? row : null
-  })
-  const currentCandidate = computed<PhaseFTodayCandidateLike | null>(() => toValue(options.candidate) ?? null)
+  // Strictly require `result.status === 'ready'`, exact `candidate.studySessionId === result.sessionId`,
+  // and matching available `learningVoidId`. If a retained session A differs from live result B,
+  // fail closed so zero descriptors, probes, or planner work ever mix scopes.
+  const matchedScope = computed<MatchedPhaseFTodayScope | null>(() =>
+    resolveMatchedScope(toValue(options.result), toValue(options.candidate)),
+  )
   const isAllowed = computed(() => Boolean(toValue(options.allowed)))
   const isCheckingAccess = computed(() => Boolean(toValue(options.checkingAccess)))
   const hasBlockingCanvasCheck = computed(() => Boolean(toValue(options.hasBlockingCanvasCheck)))
-  const currentVoidId = computed(() =>
-    normalizeOptionalString(readyRow.value?.learningVoidId)
-    ?? normalizeOptionalString(currentCandidate.value?.learningVoidId),
-  )
-  const currentBlueprintRevisionId = computed(() =>
-    normalizeOptionalString(readyRow.value?.plan?.blueprintRevisionId),
-  )
-  const currentObjectiveId = computed(() =>
-    normalizeOptionalString(readyRow.value?.objective?.id),
-  )
-  const currentSessionId = computed(() =>
-    normalizeOptionalString(readyRow.value?.sessionId)
-    ?? normalizeOptionalString(currentCandidate.value?.studySessionId),
-  )
+  const currentVoidId = computed(() => matchedScope.value?.voidId ?? null)
+  const currentBlueprintRevisionId = computed(() => matchedScope.value?.blueprintRevisionId ?? null)
+  const currentObjectiveId = computed(() => matchedScope.value?.objectiveId ?? null)
+  const currentSessionId = computed(() => matchedScope.value?.sessionId ?? null)
   const authoritativeOpportunityId = computed(() =>
-    extractAuthoritativeOpportunityId(readyRow.value, currentCandidate.value),
+    matchedScope.value
+      ? extractAuthoritativeOpportunityId(matchedScope.value.row, matchedScope.value.candidate)
+      : null,
   )
 
+  function captureExecutionScope(
+    expectedOpportunityId: string,
+  ): { readonly scope: BridgeExecutionScope, readonly generation: number } | null {
+    if (disposed || !isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return null
+    const scope = matchedScope.value
+    const currentOppId = authoritativeOpportunityId.value
+    if (!scope || !currentOppId || currentOppId !== expectedOpportunityId) return null
+    return {
+      scope: {
+        sessionId: scope.sessionId,
+        voidId: scope.voidId,
+        opportunityId: currentOppId,
+      },
+      generation: scopeGeneration,
+    }
+  }
+
+  function isExecutionScopeCurrent(expected: BridgeExecutionScope, expectedGeneration: number): boolean {
+    if (disposed || scopeGeneration !== expectedGeneration) return false
+    if (!isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return false
+    const scope = matchedScope.value
+    if (!scope) return false
+    if (scope.sessionId !== expected.sessionId || scope.voidId !== expected.voidId) return false
+    return authoritativeOpportunityId.value === expected.opportunityId
+  }
+
   function clearEphemeralHostState(): void {
+    scopeGeneration += 1
     probeGeneration += 1
     probedAssessment.value = null
-    admittedOpportunityId.value = null
+    admittedWork.value = null
     submittedWork.value = null
     frozenKeys.clear()
     admittedKeys.clear()
@@ -386,22 +436,27 @@ export function createLearnM4PhaseFTodayBridge(
     return available[0] ?? null
   }
 
-  async function ensureDeliveredExposureRecorded(assessmentOpportunityId: string): Promise<void> {
+  async function ensureDeliveredExposureRecorded(
+    originScope: BridgeExecutionScope,
+    originGeneration: number,
+  ): Promise<void> {
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
     const planner = plannerRef.value
     const state = planner?.state.value
-    if (disposed || !planner || !state || !planner.canRunSequencingActions.value) return
+    if (!planner || !state || !planner.canRunSequencingActions.value) return
+    if (String(state.learningVoidId) !== originScope.voidId) return
     const assignment = findActiveAssignment(planner, currentObjectiveId.value)
     if (!assignment) return
-    const sessionId = currentSessionId.value ?? 'today'
-    const exposureKey = toSafeStableKey('exp', sessionId, assessmentOpportunityId)
+    const exposureKey = toSafeStableKey('exp', originScope.sessionId, originScope.opportunityId)
+    const dedupKey = `${originScope.sessionId}:${originScope.voidId}:${exposureKey}`
     if (
-      recordedExposureKeys.has(exposureKey)
+      recordedExposureKeys.has(dedupKey)
       || planner.deliveredExposures.value.some(entry => entry.exposureKey === exposureKey)
     ) {
-      recordedExposureKeys.add(exposureKey)
+      recordedExposureKeys.add(dedupKey)
       return
     }
-    recordedExposureKeys.add(exposureKey)
+    recordedExposureKeys.add(dedupKey)
     const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
     const suppressed = planner.withdrawnSourceDetected.value === true
     const result = await planner.recordDeliveredExposure({
@@ -413,98 +468,128 @@ export function createLearnM4PhaseFTodayBridge(
       recordedAtMs: state.evaluatedAtMs,
       outcomeWindowClosedAtMs: null,
     })
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
     if (!result || result.ok !== true) {
-      recordedExposureKeys.delete(exposureKey)
+      recordedExposureKeys.delete(dedupKey)
     }
   }
 
-  async function syncActivityAdmitted(assessmentOpportunityId: string): Promise<void> {
+  async function syncActivityAdmitted(
+    originScope: BridgeExecutionScope,
+    originGeneration: number,
+  ): Promise<void> {
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
     const planner = plannerRef.value
-    if (disposed || !planner || !planner.state.value) return
-    if (!authoritativeOpportunityId.value || authoritativeOpportunityId.value !== assessmentOpportunityId) return
+    const state = planner?.state.value
+    if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
     const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
     if (
       activeDecision
       && activeDecision.workState === 'unstarted'
       && planner.canRunNextMoveActions.value
     ) {
-      const admitKey = `${activeDecision.decisionKey}:${assessmentOpportunityId}`
+      const admitKey = `${originScope.sessionId}:${originScope.voidId}:${activeDecision.decisionKey}:${originScope.opportunityId}`
       if (!admittedKeys.has(admitKey)) {
         admittedKeys.add(admitKey)
         const res = await planner.evaluateOrAdvanceNextMoveDecision({
           decisionKey: activeDecision.decisionKey,
           targetWorkState: 'admitted',
-          originalActivityPinId: assessmentOpportunityId,
+          originalActivityPinId: originScope.opportunityId,
         })
+        if (!isExecutionScopeCurrent(originScope, originGeneration)) return
         if (!res || res.ok !== true) {
           admittedKeys.delete(admitKey)
         }
       }
     }
-    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
-    await ensureDeliveredExposureRecorded(assessmentOpportunityId)
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
+    await ensureDeliveredExposureRecorded(originScope, originGeneration)
   }
 
-  async function notifyActivityAdmitted(assessmentOpportunityId: string): Promise<void> {
-    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
-    if (admittedOpportunityId.value !== assessmentOpportunityId) {
-      admittedOpportunityId.value = assessmentOpportunityId
+  async function notifyActivityAdmitted(
+    originScope: BridgeExecutionScope,
+    originGeneration: number,
+  ): Promise<void> {
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
+    if (
+      admittedWork.value?.sessionId !== originScope.sessionId
+      || admittedWork.value?.voidId !== originScope.voidId
+      || admittedWork.value?.opportunityId !== originScope.opportunityId
+    ) {
+      admittedWork.value = originScope
     }
-    await syncActivityAdmitted(assessmentOpportunityId)
+    await syncActivityAdmitted(originScope, originGeneration)
   }
 
-  async function syncResponseSubmitted(assessmentOpportunityId: string, submissionId: string): Promise<void> {
+  async function syncResponseSubmitted(
+    originScope: BridgeExecutionScope,
+    originGeneration: number,
+    submissionId: string,
+  ): Promise<void> {
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
     const planner = plannerRef.value
-    if (disposed || !planner || !planner.state.value) return
-    if (!authoritativeOpportunityId.value || authoritativeOpportunityId.value !== assessmentOpportunityId) return
+    const state = planner?.state.value
+    if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
     const activeDecision = findActiveDecision(planner, currentObjectiveId.value)
     if (activeDecision && planner.canRunNextMoveActions.value) {
-      const submitKey = `${activeDecision.decisionKey}:${submissionId}`
+      const submitKey = `${originScope.sessionId}:${originScope.voidId}:${activeDecision.decisionKey}:${submissionId}`
       if (!submittedKeys.has(submitKey)) {
         submittedKeys.add(submitKey)
         if (activeDecision.workState === 'unstarted') {
           const admitRes = await planner.evaluateOrAdvanceNextMoveDecision({
             decisionKey: activeDecision.decisionKey,
             targetWorkState: 'admitted',
-            originalActivityPinId: assessmentOpportunityId,
+            originalActivityPinId: originScope.opportunityId,
           })
+          if (!isExecutionScopeCurrent(originScope, originGeneration)) return
           if (!admitRes || admitRes.ok !== true) {
             submittedKeys.delete(submitKey)
             return
           }
-          if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
         }
+        if (!isExecutionScopeCurrent(originScope, originGeneration)) return
         const submitRes = await planner.evaluateOrAdvanceNextMoveDecision({
           decisionKey: activeDecision.decisionKey,
           targetWorkState: 'submitted',
-          originalActivityPinId: assessmentOpportunityId,
+          originalActivityPinId: originScope.opportunityId,
           originalSubmissionPinId: submissionId,
         })
+        if (!isExecutionScopeCurrent(originScope, originGeneration)) return
         if (!submitRes || submitRes.ok !== true) {
           submittedKeys.delete(submitKey)
         }
       }
     }
-    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
-    await ensureDeliveredExposureRecorded(assessmentOpportunityId)
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
+    await ensureDeliveredExposureRecorded(originScope, originGeneration)
   }
 
-  async function notifyResponseSubmitted(assessmentOpportunityId: string, submissionId: string): Promise<void> {
-    if (disposed || authoritativeOpportunityId.value !== assessmentOpportunityId) return
-    if (admittedOpportunityId.value !== assessmentOpportunityId) {
-      admittedOpportunityId.value = assessmentOpportunityId
+  async function notifyResponseSubmitted(
+    originScope: BridgeExecutionScope,
+    originGeneration: number,
+    submissionId: string,
+  ): Promise<void> {
+    if (!isExecutionScopeCurrent(originScope, originGeneration)) return
+    if (
+      admittedWork.value?.sessionId !== originScope.sessionId
+      || admittedWork.value?.voidId !== originScope.voidId
+      || admittedWork.value?.opportunityId !== originScope.opportunityId
+    ) {
+      admittedWork.value = originScope
     }
     if (
-      submittedWork.value?.opportunityId !== assessmentOpportunityId
+      submittedWork.value?.sessionId !== originScope.sessionId
+      || submittedWork.value?.voidId !== originScope.voidId
+      || submittedWork.value?.opportunityId !== originScope.opportunityId
       || submittedWork.value?.submissionId !== submissionId
     ) {
-      submittedWork.value = { opportunityId: assessmentOpportunityId, submissionId }
+      submittedWork.value = { ...originScope, submissionId }
     }
-    await syncResponseSubmitted(assessmentOpportunityId, submissionId)
+    await syncResponseSubmitted(originScope, originGeneration, submissionId)
   }
 
-  // Auto-freeze a planner decision when an explicit planner snapshot is supplied by Today and planner is ready,
-  // and reconcile any already-admitted / submitted graded activity once the planner module & decision hydrate.
+  // Auto-freeze a planner decision when an explicit planner snapshot is supplied by a matched Today scope,
+  // and reconcile any already-admitted / submitted graded activity bound strictly to that exact scope & generation.
   if (LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED) {
     watch(
       [
@@ -512,32 +597,38 @@ export function createLearnM4PhaseFTodayBridge(
         () => plannerRef.value?.canRunSequencingActions.value ?? false,
         () => plannerRef.value?.decisions.value,
         () => plannerRef.value?.milestoneAssignments.value,
-        () => readyRow.value?.phaseFPlanner?.snapshotJson ?? null,
+        () => matchedScope.value?.row.phaseFPlanner?.snapshotJson ?? null,
         () => currentObjectiveId.value,
         () => currentSessionId.value,
+        () => currentVoidId.value,
         () => authoritativeOpportunityId.value,
-        () => admittedOpportunityId.value,
+        () => admittedWork.value,
         () => submittedWork.value,
       ],
-      ([canNextMove, canSeq, _decisions, _assignments, snapshotJson, objectiveId, sessionId, currentOppId, admittedOppId, submitted]) => {
-        if (disposed) return
+      ([canNextMove, canSeq, _decisions, _assignments, snapshotJson, objectiveId, sessionId, voidId, currentOppId, admitted, submitted]) => {
+        if (disposed || !isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return
+        const scope = matchedScope.value
         const planner = plannerRef.value
-        if (!planner || !planner.state.value) return
+        const state = planner?.state.value
+        if (!scope || !sessionId || !voidId || !planner || !state) return
+        if (String(state.learningVoidId) !== voidId) return
 
+        const capturedGeneration = scopeGeneration
         const activeDecision = findActiveDecision(planner, objectiveId)
-        if (canNextMove && snapshotJson && objectiveId && sessionId && !activeDecision) {
-          const freezeDedupKey = `${sessionId}:${objectiveId}`
+        if (canNextMove && snapshotJson && objectiveId && !activeDecision) {
+          const freezeDedupKey = `${sessionId}:${voidId}:${objectiveId}`
           if (!frozenKeys.has(freezeDedupKey)) {
             frozenKeys.add(freezeDedupKey)
-            const idempotencyKey = normalizeOptionalString(readyRow.value?.phaseFPlanner?.idempotencyKey)
+            const idempotencyKey = normalizeOptionalString(scope.row.phaseFPlanner?.idempotencyKey)
               ?? toSafeStableKey('today-freeze', sessionId, objectiveId)
-            const replacesDecisionKey = normalizeOptionalString(readyRow.value?.phaseFPlanner?.replacesDecisionKey)
+            const replacesDecisionKey = normalizeOptionalString(scope.row.phaseFPlanner?.replacesDecisionKey)
             void planner.freezeNextMoveDecision({
               objectiveId: objectiveId as Id<'learnObjectives'>,
               idempotencyKey,
               snapshotJson,
               ...(replacesDecisionKey ? { replacesDecisionKey } : {}),
             }).then((res) => {
+              if (disposed || scopeGeneration !== capturedGeneration) return
               if (!res || res.ok !== true) {
                 frozenKeys.delete(freezeDedupKey)
               }
@@ -546,11 +637,30 @@ export function createLearnM4PhaseFTodayBridge(
           }
         }
 
-        if (submitted && currentOppId && submitted.opportunityId === currentOppId) {
-          void syncResponseSubmitted(submitted.opportunityId, submitted.submissionId)
+        if (
+          submitted
+          && currentOppId
+          && submitted.sessionId === sessionId
+          && submitted.voidId === voidId
+          && submitted.opportunityId === currentOppId
+        ) {
+          const origin = captureExecutionScope(currentOppId)
+          if (origin) {
+            void syncResponseSubmitted(origin.scope, origin.generation, submitted.submissionId)
+          }
         }
-        else if (admittedOppId && currentOppId && admittedOppId === currentOppId && (canNextMove || canSeq)) {
-          void syncActivityAdmitted(admittedOppId)
+        else if (
+          admitted
+          && currentOppId
+          && admitted.sessionId === sessionId
+          && admitted.voidId === voidId
+          && admitted.opportunityId === currentOppId
+          && (canNextMove || canSeq)
+        ) {
+          const origin = captureExecutionScope(currentOppId)
+          if (origin) {
+            void syncActivityAdmitted(origin.scope, origin.generation)
+          }
         }
       },
       { immediate: true },
@@ -561,9 +671,9 @@ export function createLearnM4PhaseFTodayBridge(
   const inlineDescriptor = computed<Omit<PhaseFTodayGradedActivityProp, 'client'> | null>(() => {
     if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) return null
     if (!isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return null
-    const row = readyRow.value
-    const cand = currentCandidate.value
-    if (!row || !cand) return null
+    const scope = matchedScope.value
+    if (!scope) return null
+    const { row, candidate: cand } = scope
 
     const explicit = row.phaseFGradedActivity
     if (explicit && explicit.enabled === false) return null
@@ -612,7 +722,8 @@ export function createLearnM4PhaseFTodayBridge(
     }
   })
 
-  // Wipe ephemeral state synchronously whenever access is revoked, canvas check locks, or session/void/opportunity changes.
+  // Wipe ephemeral state & bump monotonic scope generation synchronously whenever access is revoked,
+  // canvas check locks, scope mismatches (retained A vs live B), or session/void/objective/opportunity changes.
   watch(
     [
       () => isAllowed.value,
@@ -620,18 +731,22 @@ export function createLearnM4PhaseFTodayBridge(
       () => hasBlockingCanvasCheck.value,
       () => currentSessionId.value,
       () => currentVoidId.value,
+      () => currentObjectiveId.value,
       () => authoritativeOpportunityId.value,
     ],
     (
-      [allowedNow, checkingNow, canvasLocked, nextSessionId, nextVoidId, nextOppId],
-      [_prevAllowed, _prevChecking, _prevCanvasLocked, prevSessionId, prevVoidId, prevOppId],
+      [allowedNow, checkingNow, canvasLocked, nextSessionId, nextVoidId, nextObjectiveId, nextOppId],
+      [_prevAllowed, _prevChecking, _prevCanvasLocked, prevSessionId, prevVoidId, prevObjectiveId, prevOppId],
     ) => {
       if (
         !allowedNow
         || checkingNow
         || canvasLocked
+        || !nextSessionId
+        || !nextVoidId
         || nextSessionId !== prevSessionId
         || nextVoidId !== prevVoidId
+        || nextObjectiveId !== prevObjectiveId
         || nextOppId !== prevOppId
       ) {
         clearEphemeralHostState()
@@ -640,7 +755,7 @@ export function createLearnM4PhaseFTodayBridge(
     { flush: 'sync' },
   )
 
-  // When an authoritative assessmentOpportunityId exists without inline format metadata,
+  // When an authoritative assessmentOpportunityId exists on an exact matched scope without inline format metadata,
   // probe read-only `api.learnV2Assessments.getAssessment` to discover numeric/keyed Phase F items safely.
   if (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED) {
     watch(
@@ -649,10 +764,12 @@ export function createLearnM4PhaseFTodayBridge(
         () => isCheckingAccess.value,
         () => hasBlockingCanvasCheck.value,
         () => inlineDescriptor.value !== null,
+        () => currentSessionId.value,
+        () => currentVoidId.value,
         () => authoritativeOpportunityId.value,
       ],
-      ([allowedNow, checkingNow, canvasLocked, hasInline, oppId]) => {
-        const captured = ++probeGeneration
+      ([allowedNow, checkingNow, canvasLocked, hasInline, sessionId, voidId, oppId]) => {
+        const capturedProbe = ++probeGeneration
         probedAssessment.value = null
         if (
           disposed
@@ -661,6 +778,8 @@ export function createLearnM4PhaseFTodayBridge(
           || checkingNow
           || canvasLocked
           || hasInline
+          || !sessionId
+          || !voidId
           || !oppId
           || !convexClient
           || typeof convexClient.query !== 'function'
@@ -668,16 +787,22 @@ export function createLearnM4PhaseFTodayBridge(
           return
         }
 
+        const origin = captureExecutionScope(oppId)
+        if (!origin) return
+
         const invokeQuery = convexClient.query.bind(convexClient)
         void (async () => {
           try {
-            const api = await resolveConvexApi()
-            if (disposed || captured !== probeGeneration || !api) return
+            if (capturedProbe !== probeGeneration || !isExecutionScopeCurrent(origin.scope, origin.generation)) {
+              return
+            }
             const raw = await invokeQuery<Record<string, unknown>>(api.learnV2Assessments.getAssessment, {
               version: LEARN_V2_PUBLIC_API_VERSION,
-              assessmentOpportunityId: oppId as Id<'learnAssessmentOpportunities'>,
+              assessmentOpportunityId: origin.scope.opportunityId as Id<'learnAssessmentOpportunities'>,
             })
-            if (disposed || captured !== probeGeneration) return
+            if (capturedProbe !== probeGeneration || !isExecutionScopeCurrent(origin.scope, origin.generation)) {
+              return
+            }
             if (!raw || raw.status !== 'delivered') {
               probedAssessment.value = null
               return
@@ -694,19 +819,23 @@ export function createLearnM4PhaseFTodayBridge(
                 return
               }
               probedAssessment.value = {
-                assessmentOpportunityId: oppId,
+                sessionId: origin.scope.sessionId,
+                voidId: origin.scope.voidId,
+                assessmentOpportunityId: origin.scope.opportunityId,
                 format: 'single_choice',
                 deliveredOptions: raw.deliveredOptions,
               }
               return
             }
             probedAssessment.value = {
-              assessmentOpportunityId: oppId,
+              sessionId: origin.scope.sessionId,
+              voidId: origin.scope.voidId,
+              assessmentOpportunityId: origin.scope.opportunityId,
               format: 'numeric',
             }
           }
           catch {
-            if (!disposed && captured === probeGeneration) {
+            if (capturedProbe === probeGeneration && isExecutionScopeCurrent(origin.scope, origin.generation)) {
               probedAssessment.value = null
             }
           }
@@ -725,57 +854,80 @@ export function createLearnM4PhaseFTodayBridge(
 
     return {
       grantAssessmentDelivery: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.mutation !== 'function' || !api) return unavailable()
+        const origin = captureExecutionScope(args.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.mutation !== 'function') {
+          return unavailable()
+        }
         const raw = await convexClient.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
           expectedRevision: args.expectedRevision,
           idempotencyKey: args.idempotencyKey,
         })
-        if (isGrantedDeliveryResponse(raw)) {
-          await notifyActivityAdmitted(args.assessmentOpportunityId)
+        if (isGrantedDeliveryResponse(raw) && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+          await notifyActivityAdmitted(origin.scope, origin.generation)
         }
         return raw
       },
       getAssessment: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.query !== 'function' || !api) return unavailable()
+        const origin = captureExecutionScope(args.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.query !== 'function') {
+          return unavailable()
+        }
         const raw = await convexClient.query(api.learnV2Assessments.getAssessment, {
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
         })
-        if (raw && typeof raw === 'object' && (raw as { status?: unknown }).status === 'delivered') {
-          void notifyActivityAdmitted(args.assessmentOpportunityId)
+        if (
+          raw
+          && typeof raw === 'object'
+          && (raw as { status?: unknown }).status === 'delivered'
+          && isExecutionScopeCurrent(origin.scope, origin.generation)
+        ) {
+          void notifyActivityAdmitted(origin.scope, origin.generation)
         }
         return raw
       },
       getAssessmentDelivery: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.mutation !== 'function' || !api) return unavailable()
+        const origin = captureExecutionScope(args.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.mutation !== 'function') {
+          return unavailable()
+        }
         const raw = await convexClient.mutation(api.learnV2Assessments.getAssessmentDelivery, {
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
           idempotencyKey: args.idempotencyKey,
         })
         const delivered = raw && typeof raw === 'object' ? (raw as { value?: { status?: unknown } | null }).value : null
-        if (delivered && delivered.status === 'delivered') {
-          void notifyActivityAdmitted(args.assessmentOpportunityId)
+        if (delivered && delivered.status === 'delivered' && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+          void notifyActivityAdmitted(origin.scope, origin.generation)
         }
         return raw
       },
       getAssessmentState: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.query !== 'function' || !api) return unavailable()
-        return await convexClient.query(api.learnV2Assessments.getAssessmentState, {
+        const origin = captureExecutionScope(args.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.query !== 'function') {
+          return unavailable()
+        }
+        const raw = await convexClient.query(api.learnV2Assessments.getAssessmentState, {
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
         })
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
+        return raw
       },
       acceptResponse: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.mutation !== 'function' || !api) {
-          return { kind: 'rejected' as const, version: 'learn-v2.responses.v1' as const, reasonCode: 'unavailable' as const }
+        const rejectedUnavailable = () => ({
+          kind: 'rejected' as const,
+          version: 'learn-v2.responses.v1' as const,
+          reasonCode: 'unavailable' as const,
+        })
+        const targetOppId = 'assessmentOpportunityId' in args.response.target
+          ? String(args.response.target.assessmentOpportunityId)
+          : (authoritativeOpportunityId.value ?? '')
+        const origin = targetOppId ? captureExecutionScope(targetOppId) : null
+        if (!origin || !convexClient || typeof convexClient.mutation !== 'function') {
+          return rejectedUnavailable()
         }
         const rawReceipt = 'responseSlotId' in args.response.target
           ? await convexClient.mutation(api.learnV2Responses.acceptResponse, args as never)
@@ -783,52 +935,73 @@ export function createLearnM4PhaseFTodayBridge(
               submission: args,
             } as never)
         const submissionId = extractAcceptedSubmissionId(rawReceipt)
-        if (submissionId) {
-          const targetOppId = 'assessmentOpportunityId' in args.response.target
-            ? String(args.response.target.assessmentOpportunityId)
-            : (authoritativeOpportunityId.value ?? '')
-          if (targetOppId) {
-            await notifyResponseSubmitted(targetOppId, submissionId)
-          }
+        if (submissionId && isExecutionScopeCurrent(origin.scope, origin.generation)) {
+          await notifyResponseSubmitted(origin.scope, origin.generation, submissionId)
         }
         return rawReceipt
       },
       scoreSubmission: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.action !== 'function' || !api) return unavailable()
-        return await convexClient.action(api.learnV2Mastery.scoreMasterySubmission, {
+        const currentOppId = authoritativeOpportunityId.value
+        const origin = currentOppId ? captureExecutionScope(currentOppId) : null
+        if (!origin || !convexClient || typeof convexClient.action !== 'function') {
+          return unavailable()
+        }
+        const raw = await convexClient.action(api.learnV2Mastery.scoreMasterySubmission, {
           version: args.version,
           submissionId: args.submissionId as Id<'learnResponses'>,
           idempotencyKey: args.idempotencyKey,
         })
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
+        return raw
       },
       getResponseState: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.query !== 'function' || !api) return unavailable()
-        return await convexClient.query(api.learnV2Responses.getResponseState, args as never)
+        const targetOppId = 'assessmentOpportunityId' in args.target
+          ? String(args.target.assessmentOpportunityId)
+          : (authoritativeOpportunityId.value ?? '')
+        const origin = targetOppId ? captureExecutionScope(targetOppId) : null
+        if (!origin || !convexClient || typeof convexClient.query !== 'function') {
+          return unavailable()
+        }
+        const raw = await convexClient.query(api.learnV2Responses.getResponseState, args as never)
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return unavailable()
+        return raw
       },
       getPostSealTeaching: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.query !== 'function' || !api) {
-          return { version: 'learn-v2.post-seal-teaching.v1' as const, status: 'unavailable' as const, reasonCode: 'unavailable' as const }
+        const postSealUnavailable = () => ({
+          version: 'learn-v2.post-seal-teaching.v1' as const,
+          status: 'unavailable' as const,
+          reasonCode: 'unavailable' as const,
+        })
+        const origin = captureExecutionScope(args.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.query !== 'function') {
+          return postSealUnavailable()
         }
-        return await convexClient.query(api.learnV2Assessments.getPostSealTeaching, {
+        const raw = await convexClient.query(api.learnV2Assessments.getPostSealTeaching, {
           version: args.version,
           assessmentOpportunityId: args.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
         })
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return postSealUnavailable()
+        return raw
       },
       getPostSealCitationSource: async (args) => {
-        const api = await resolveConvexApi()
-        if (!convexClient || typeof convexClient.query !== 'function' || !api) {
-          return { version: 'learn-v2.post-seal-teaching.v1' as const, status: 'unavailable' as const, reasonCode: 'unavailable' as const }
+        const postSealUnavailable = () => ({
+          version: 'learn-v2.post-seal-teaching.v1' as const,
+          status: 'unavailable' as const,
+          reasonCode: 'unavailable' as const,
+        })
+        const origin = captureExecutionScope(args.postSealReference.assessmentOpportunityId)
+        if (!origin || !convexClient || typeof convexClient.query !== 'function') {
+          return postSealUnavailable()
         }
-        return await convexClient.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
+        const raw = await convexClient.query(api.learnV2PostSealTeaching.getPostSealCitationSource, {
           postSealReference: {
             version: args.postSealReference.version,
             assessmentOpportunityId: args.postSealReference.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>,
           },
           sourceRef: args.sourceRef,
         })
+        if (!isExecutionScopeCurrent(origin.scope, origin.generation)) return postSealUnavailable()
+        return raw
       },
     }
   }
@@ -838,9 +1011,8 @@ export function createLearnM4PhaseFTodayBridge(
   const gradedActivity = computed<PhaseFTodayGradedActivityProp | null>(() => {
     if (!LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || !bridgeClient) return null
     if (!isAllowed.value || isCheckingAccess.value || hasBlockingCanvasCheck.value) return null
-    const row = readyRow.value
-    const cand = currentCandidate.value
-    if (!row || !cand) return null
+    const scope = matchedScope.value
+    if (!scope) return null
 
     if (inlineDescriptor.value) {
       return {
@@ -851,18 +1023,26 @@ export function createLearnM4PhaseFTodayBridge(
 
     const probed = probedAssessment.value
     const oppId = authoritativeOpportunityId.value
-    if (!probed || !oppId || probed.assessmentOpportunityId !== oppId) return null
+    if (
+      !probed
+      || !oppId
+      || probed.sessionId !== scope.sessionId
+      || probed.voidId !== scope.voidId
+      || probed.assessmentOpportunityId !== oppId
+    ) {
+      return null
+    }
 
     return {
       enabled: true,
       format: probed.format,
       assessmentOpportunityId: oppId,
       opportunityMode: resolveOpportunityMode(
-        row.assessment?.opportunityMode,
-        row.assessmentPurpose ?? cand.assessmentPurpose,
+        scope.row.assessment?.opportunityMode,
+        scope.row.assessmentPurpose ?? scope.candidate.assessmentPurpose,
       ),
-      sessionTitle: cand.objectiveTitle,
-      activityTitle: cand.objectiveTitle,
+      sessionTitle: scope.candidate.objectiveTitle,
+      activityTitle: scope.candidate.objectiveTitle,
       ...(probed.format === 'single_choice' && probed.deliveredOptions !== undefined
         ? { deliveredOptions: probed.deliveredOptions }
         : {}),
@@ -872,11 +1052,12 @@ export function createLearnM4PhaseFTodayBridge(
 
   function onContinueNext(): void {
     const oppId = authoritativeOpportunityId.value
-    if (oppId) {
-      void ensureDeliveredExposureRecorded(oppId)
+    const origin = oppId ? captureExecutionScope(oppId) : null
+    if (origin) {
+      void ensureDeliveredExposureRecorded(origin.scope, origin.generation)
     }
     submittedWork.value = null
-    admittedOpportunityId.value = null
+    admittedWork.value = null
   }
 
   function dispose(): void {
@@ -891,7 +1072,9 @@ export function createLearnM4PhaseFTodayBridge(
     plannerReady.value = false
   }
 
-  onScopeDispose(dispose)
+  if (getCurrentScope()) {
+    onScopeDispose(dispose)
+  }
 
   return {
     gradedActivity,

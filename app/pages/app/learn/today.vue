@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ComputedRef } from 'vue'
 import type { FunctionReturnType } from 'convex/server'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
@@ -154,7 +155,8 @@ useTodayCheckPresentation({
   firstPage: () => ordinaryAllowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
   nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
-const phaseFTodayBridge = (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED)
+const LEARN_M4_PHASE_F_TODAY_ENABLED = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED
+const phaseFTodayBridge = LEARN_M4_PHASE_F_TODAY_ENABLED
   ? createLearnM4PhaseFTodayBridge({
       result,
       candidate,
@@ -163,18 +165,18 @@ const phaseFTodayBridge = (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_
       hasBlockingCanvasCheck: computed(() => Boolean(checkLock.value)),
     })
   : null
-const phaseFGradedActivity = computed(() =>
-  (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED)
-    ? (phaseFTodayBridge?.gradedActivity.value ?? null)
-    : null,
-)
+const todaySessionPhaseFProps: ComputedRef<Record<string, unknown>> | undefined = LEARN_M4_PHASE_F_TODAY_ENABLED
+  ? computed(() => ({
+      phaseFGradedActivity: phaseFTodayBridge?.gradedActivity.value ?? null,
+    }))
+  : undefined
 const hasBlockingTodayGate = computed(() =>
   Boolean(
     planPage.value
     || result.value?.status === 'blocked'
     || checkLock.value
     || nativeCheckActive.value
-    || (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED && phaseFGradedActivity.value),
+    || (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED && phaseFTodayBridge?.gradedActivity.value),
   ),
 )
 const showDailyLoopDesk = computed(() =>
@@ -227,7 +229,7 @@ function completeSession() {
   sessionActive.value = true
 }
 function continueAfterGradedActivity() {
-  if (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED) {
+  if (LEARN_M4_PHASE_F_TODAY_ENABLED) {
     phaseFTodayBridge?.onContinueNext()
   }
   sessionActive.value = false
@@ -290,7 +292,7 @@ function leaveSession() {
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>
     </template>
     <template v-else-if="candidate">
-      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" :phase-f-graded-activity="phaseFGradedActivity" @started="beginSession" @completed="completeSession" @continue-next="continueAfterGradedActivity" @leave="leaveSession" />
+      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" v-bind="todaySessionPhaseFProps" @started="beginSession" @completed="completeSession" @continue-next="continueAfterGradedActivity" @leave="leaveSession" />
       <div class="mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6">
         <LearnV2CalendarProjectionCard :study-session-id="candidate.studySessionId" :scheduled-start-at="candidate.scheduledStartAt" />
       </div>

@@ -118,6 +118,44 @@ function isValidPlaybackRate(value: number): value is MultimodalPlaybackRate {
   return (MULTIMODAL_PLAYBACK_RATES as readonly number[]).includes(value)
 }
 
+function buildDrillDeckStructuralFingerprintInput(deck: PublicMultimodalDrillDeck) {
+  return {
+    contractVersion: deck.contractVersion,
+    awardsMastery: deck.awardsMastery,
+    totalEstimatedSeconds: deck.totalEstimatedSeconds,
+    excludedCount: deck.excludedCount,
+    excludedReasons: deck.excludedReasons,
+    withdrawnExcludedCount: deck.withdrawnExcludedCount,
+    ineligibleRungExcludedCount: deck.ineligibleRungExcludedCount,
+    // Ordered stable card identity, substantive content, and withdrawal/availability state only.
+    // Excludes SM-2 schedule/progress fields (`dueAtMs`, `isOverdue`, `stabilityDays`,
+    // `easeFactor`, `repetitions`, `intervalDays`) and `deck.evaluatedAtMs` so schedule-only
+    // live Convex subscription refreshes preserve confirmed `cardIndex`, `drillComplete`, and
+    // `ratedCards`, while withdrawal, removal, replacement, reordering, or content edits reset.
+    cards: deck.cards.map(item => ({
+      conceptLabel: item.conceptLabel,
+      explanation: item.explanation,
+      card: {
+        contractVersion: item.card.contractVersion,
+        mode: item.card.mode,
+        cardId: item.card.cardId,
+        conceptId: item.card.conceptId,
+        masteryRung: item.card.masteryRung,
+        prompt: item.card.prompt,
+        estimatedSeconds: item.card.estimatedSeconds,
+        provenanceTier: item.card.provenanceTier,
+        provenanceLabel: item.card.provenanceLabel,
+        rightsDependent: item.card.rightsDependent,
+        awardsMastery: item.card.awardsMastery,
+        availability: item.card.availability,
+        withdrawnSourceCount: item.card.withdrawnSourceCount,
+        suppressionNotice: item.card.suppressionNotice,
+        sourceDependencies: item.card.sourceDependencies,
+      },
+    })),
+  }
+}
+
 export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOptions) {
   const controllerEpoch = ref(0)
   const templateFingerprint = ref<string>('')
@@ -743,7 +781,9 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
           })
         : computeMultimodalStudioFingerprint({
             mode: 'drill',
-            deck: projectedDrillDeck.value,
+            deck: projectedDrillDeck.value
+              ? buildDrillDeckStructuralFingerprintInput(projectedDrillDeck.value)
+              : null,
           })
 
     const prevModeFp = lastAppliedModeFingerprints[activeMode.value]
@@ -758,6 +798,9 @@ export function useLearnM4MultimodalStudio(options: UseLearnM4MultimodalStudioOp
       }
       else {
         resetDrillInteractiveState()
+        if (projectedDrillDeck.value) {
+          lastKnownDrillCardIds = new Set(projectedDrillDeck.value.cards.map(item => item.card.cardId))
+        }
       }
       lastAppliedModeFingerprints[activeMode.value] = nextActiveFingerprint
     }
