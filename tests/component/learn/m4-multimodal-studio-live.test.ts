@@ -1,11 +1,12 @@
 import { nextTick, ref } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FunctionReference } from 'convex/server'
 import type { Id } from '~~/convex/_generated/dataModel'
 import {
   LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
   buildConceptMicroLabCacheKey,
+  computeMaintenanceDrillNextReview,
   evaluateAudioMilestoneQuota,
   projectCachedConceptMicroLab,
   projectPublicActiveViewingLesson,
@@ -85,7 +86,22 @@ function buildLiveServerSnapshot(options: {
   readonly voidId?: Id<'learningVoids'>
   readonly subjectTitle?: string
   readonly withdrawn?: boolean
+  readonly evaluatedAtMs?: number
+  readonly drillCards?: ReadonlyArray<{
+    readonly cardId: string
+    readonly conceptId: string
+    readonly conceptLabel: string
+    readonly prompt: string
+    readonly explanation: string
+    readonly dueAtMs?: number
+    readonly stabilityDays?: number
+    readonly easeFactor?: number
+    readonly repetitions?: number
+    readonly intervalDays?: number
+    readonly withdrawn?: boolean
+  }>
 } = {}): MultimodalStudioLiveStateDto {
+  const evaluatedAtMs = options.evaluatedAtMs ?? BASE_NOW_MS
   const withdrawnUrls = options.withdrawn ? [SOURCE_URL] : []
   const lecture = projectPublicMilestoneLecture({
     contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
@@ -205,20 +221,33 @@ function buildLiveServerSnapshot(options: {
     ],
   }, withdrawnUrls)
 
-  const rawCard = {
-    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
-    mode: 'maintenance_drill' as const,
+  const rawCardSpecs = options.drillCards ?? [{
     cardId: 'drill-live-1',
     conceptId: 'base-rate-dominance',
-    masteryRung: 'retained',
-    evidenceAvailability: 'available' as const,
+    conceptLabel: 'Base-Rate Dominance',
     prompt: 'State the Bayes odds-form relationship between prior odds and posterior odds.',
-    estimatedSeconds: 45,
+    explanation: 'Posterior odds equal prior odds multiplied by the likelihood ratio.',
     dueAtMs: BASE_NOW_MS - 1_000,
     stabilityDays: 6,
     easeFactor: 2.5,
     repetitions: 2,
     intervalDays: 6,
+  }]
+  const rawCards = rawCardSpecs.map(spec => ({
+    contractVersion: LEARN_M4_MULTIMODAL_CONTRACT_VERSION,
+    mode: 'maintenance_drill' as const,
+    cardId: spec.cardId,
+    conceptId: spec.conceptId,
+    masteryRung: 'retained',
+    evidenceAvailability: spec.withdrawn ? ('source_withdrawn_suppressed' as const) : ('available' as const),
+    prompt: spec.prompt,
+    estimatedSeconds: 45,
+    dueAtMs: spec.dueAtMs ?? (BASE_NOW_MS - 1_000),
+    stabilityDays: spec.stabilityDays ?? 6,
+    easeFactor: spec.easeFactor ?? 2.5,
+    repetitions: spec.repetitions ?? 2,
+    intervalDays: spec.intervalDays ?? 6,
+    ...(spec.withdrawn ? { isWithdrawn: true } : {}),
     provenanceTier: 'T0' as const,
     rightsDependent: true,
     sourceDependencies: [
@@ -229,14 +258,27 @@ function buildLiveServerSnapshot(options: {
       },
     ],
     awardsMastery: false as const,
-  }
-  const drillQueue = selectMaintenanceDrillQueue([rawCard], {
-    nowMs: BASE_NOW_MS,
+  }))
+  const specByCardId = new Map(rawCardSpecs.map(spec => [spec.cardId, spec]))
+  const drillQueue = selectMaintenanceDrillQueue(rawCards, {
+    nowMs: evaluatedAtMs,
     withdrawnCanonicalUrls: withdrawnUrls,
   })
-  const projectedCard = projectPublicMaintenanceDrillCard(rawCard, {
-    nowMs: BASE_NOW_MS,
-    withdrawnCanonicalUrls: withdrawnUrls,
+  const maintenanceDrillItems = drillQueue.selectedCards.flatMap((selected) => {
+    const rawCard = rawCards.find(c => c.cardId === selected.cardId)
+    if (!rawCard) return []
+    const projectedCard = projectPublicMaintenanceDrillCard(rawCard, {
+      nowMs: evaluatedAtMs,
+      withdrawnCanonicalUrls: withdrawnUrls,
+    })
+    if (projectedCard.availability !== 'available') return []
+    const spec = specByCardId.get(selected.cardId)!
+    return [{
+      card: projectedCard,
+      objectiveId: OBJ_A_ID,
+      conceptLabel: spec.conceptLabel,
+      explanation: spec.explanation,
+    }]
   })
 
   const digest = 'a'.repeat(64)
@@ -288,8 +330,8 @@ function buildLiveServerSnapshot(options: {
     subjectTitle: options.subjectTitle ?? 'Probability & Inference',
     milestoneTitle: lecture.availability === 'available' ? lecture.title : 'Probability & Inference',
     awardsMastery: false,
-    evaluatedAtMs: BASE_NOW_MS,
-    withdrawnSourceDetected: options.withdrawn === true,
+    evaluatedAtMs,
+    withdrawnSourceDetected: options.withdrawn === true || rawCardSpecs.some(spec => spec.withdrawn === true),
     audioLecture: lecture,
     audioLectures: [lecture],
     activeViewingLesson: activeViewing,
@@ -299,14 +341,7 @@ function buildLiveServerSnapshot(options: {
     oralTeachBackFeedback: oralFeedback,
     oralTeachBackFeedbackHistory: [oralFeedback],
     maintenanceDrillQueue: drillQueue,
-    maintenanceDrillItems: projectedCard.availability === 'available'
-      ? [{
-          card: projectedCard,
-          objectiveId: OBJ_A_ID,
-          conceptLabel: 'Base-Rate Dominance',
-          explanation: 'Posterior odds equal prior odds multiplied by the likelihood ratio.',
-        }]
-      : [],
+    maintenanceDrillItems,
     conceptLabCacheEntries: [cacheEntry],
     quotaInput,
     audioQuota,
@@ -553,5 +588,948 @@ describe('useLearnM4MultimodalStudioLive — live Convex connector & G-01/G-06/G
     expect(live.studio.authorizedAudioUrl.value).toBeNull()
     expect(live.conceptLabCacheEntries.value[0]?.availability).toBe('source_withdrawn_suppressed')
     expect(live.conceptLabCacheEntries.value[0]?.template).toBeNull()
+  })
+
+  it('Finding #7: awaits server confirmation before advancing/completing drill cards and wipes hydrated state on { enabled: false }, withdrawn refusal, or thrown access refusal', async () => {
+    m4LiveFlag.enabled = true
+
+    const refusalCases = [
+      {
+        label: 'mutation returns { enabled: false }',
+        rejectWith: null as Error | null,
+        resolveWith: { ok: false, enabled: false, reason: 'multimodal_studio_disabled' },
+        expectedReason: 'multimodal_studio_disabled',
+      },
+      {
+        label: 'mutation returns source_withdrawn_suppressed',
+        rejectWith: null as Error | null,
+        resolveWith: { ok: false, enabled: true, reason: 'source_withdrawn_suppressed' },
+        expectedReason: 'source_withdrawn_suppressed',
+      },
+      {
+        label: 'mutation throws access refusal error',
+        rejectWith: Object.assign(new Error('Multimodal Studio resource access denied'), { name: 'LearnAccessError' }),
+        resolveWith: null,
+        expectedReason: 'mutation_failed',
+      },
+      {
+        label: 'mutation throws account deletion in progress refusal',
+        rejectWith: new Error('Account deletion is in progress'),
+        resolveWith: null,
+        expectedReason: 'mutation_failed',
+      },
+    ] as const
+
+    for (const refusalCase of refusalCases) {
+      let resolveMutation!: (value: unknown) => void
+      let rejectMutation!: (error: unknown) => void
+      const subscriptions: MockSubscription[] = []
+      const mutationCalls: Array<{ ref: FunctionReference<'mutation'>, args: Record<string, unknown> }> = []
+      const onDrillRated = vi.fn()
+
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: (mutationRef, args) => {
+          mutationCalls.push({ ref: mutationRef, args })
+          return new Promise((resolve, reject) => {
+            resolveMutation = resolve
+            rejectMutation = reject
+          })
+        },
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+        onDrillRated,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot())
+      await nextTick()
+
+      // Mount Folio wired to the SINGLE live Studio controller (Finding #6 + #7)
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+      expect(wrapper.vm.controller).toBe(live.studio)
+      expect(wrapper.get('[data-testid="multimodal-drill-counter"]').text()).toContain('Card 1 of 1')
+
+      // Reveal last card and click Good -> MUST stay unadvanced & pending while in-flight!
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await nextTick()
+
+      expect(mutationCalls).toHaveLength(1)
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.drillComplete.value).toBe(false)
+      expect(wrapper.find('[data-testid="multimodal-drill-submitting"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Next review dates updated')
+
+      // Settle server refusal -> MUST NOT advance/complete and MUST immediately wipe ALL hydrated state!
+      if (refusalCase.rejectWith) {
+        rejectMutation(refusalCase.rejectWith)
+      }
+      else {
+        resolveMutation(refusalCase.resolveWith)
+      }
+      await flushPromises()
+      await nextTick()
+
+      expect(live.liveState.value, refusalCase.label).toBeNull()
+      expect(live.studio.lifecycle.value, refusalCase.label).toBe('disabled')
+      expect(live.studio.projectedLecture.value, refusalCase.label).toBeNull()
+      expect(live.studio.projectedSlideGuide.value, refusalCase.label).toBeNull()
+      expect(live.studio.projectedDrillDeck.value, refusalCase.label).toBeNull()
+      expect(live.studio.drillComplete.value, refusalCase.label).toBe(false)
+      expect(live.studio.cardIndex.value, refusalCase.label).toBe(0)
+      expect(live.studio.ratedCards.value, refusalCase.label).toEqual({})
+      expect(live.conceptLabCacheEntries.value, refusalCase.label).toEqual([])
+      expect(live.audioQuota.value, refusalCase.label).toBeNull()
+      expect(live.lastMutationReason.value, refusalCase.label).toBe(refusalCase.expectedReason)
+      expect(onDrillRated, refusalCase.label).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists(), refusalCase.label).toBe(false)
+      expect(wrapper.find('[data-testid="multimodal-quiet-void-folio"]').exists(), refusalCase.label).toBe(false)
+      expect(wrapper.text(), refusalCase.label).not.toContain('Next review dates updated')
+
+      wrapper.unmount()
+    }
+  })
+
+  it('Finding #7: ordinary transient error preserves hydrated state and retry without claiming completion, then completes on confirmed retry', async () => {
+    m4LiveFlag.enabled = true
+    const subscriptions: MockSubscription[] = []
+    let attempt = 0
+    const onDrillRated = vi.fn()
+
+    const client: LiveMultimodalConvexClientLike = {
+      onUpdate: (queryRef, args, onNext, onError) => {
+        const sub: MockSubscription = {
+          queryRef,
+          args,
+          onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+          onError,
+          unsubscribed: false,
+        }
+        subscriptions.push(sub)
+        return () => { sub.unsubscribed = true }
+      },
+      mutation: async () => {
+        attempt += 1
+        if (attempt === 1) {
+          throw new Error('503 Service Unavailable')
+        }
+        return { ok: true, enabled: true, awardsMastery: false }
+      },
+    }
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      initialMode: 'drill',
+      convexClient: client,
+      onDrillRated,
+    })
+
+    subscriptions[0]!.onNext(buildLiveServerSnapshot())
+    await nextTick()
+
+    const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+      props: {
+        enabled: live.studio.isEnabled.value,
+        checkingAccess: false,
+        showBackAction: true,
+        studioController: live.studio,
+      },
+    })
+
+    await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+    await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    // First attempt failed transiently -> state stays hydrated, card stays revealed/unadvanced, error shown!
+    expect(attempt).toBe(1)
+    expect(live.liveState.value).not.toBeNull()
+    expect(live.studio.lifecycle.value).toBe('ready')
+    expect(live.studio.cardIndex.value).toBe(0)
+    expect(live.studio.cardRevealed.value).toBe(true)
+    expect(live.studio.drillComplete.value).toBe(false)
+    expect(live.studio.drillRatingRetryable.value).toBe(true)
+    expect(wrapper.get('[data-testid="multimodal-drill-rating-error"]').text()).toContain('503 Service Unavailable')
+    expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(false)
+    expect(onDrillRated).not.toHaveBeenCalled()
+
+    // Retry rating -> server confirms { ok: true } -> NOW advances and shows completion!
+    await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(attempt).toBe(2)
+    expect(live.studio.drillRatingError.value).toBeNull()
+    expect(live.studio.drillComplete.value).toBe(true)
+    expect(wrapper.get('[data-testid="multimodal-drill-complete"]').text()).toContain('Maintenance check finished')
+    expect(onDrillRated).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
+
+  it('Finding #7: serializes rapid concurrent rating writes strictly FIFO and discards queued writes after refusal wipe', async () => {
+    m4LiveFlag.enabled = true
+    const subscriptions: MockSubscription[] = []
+    const events: string[] = []
+    const resolvers: Array<(value: unknown) => void> = []
+
+    const client: LiveMultimodalConvexClientLike = {
+      onUpdate: (queryRef, args, onNext, onError) => {
+        const sub: MockSubscription = {
+          queryRef,
+          args,
+          onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+          onError,
+          unsubscribed: false,
+        }
+        subscriptions.push(sub)
+        return () => { sub.unsubscribed = true }
+      },
+      mutation: (_ref, args) => {
+        const label = `q=${String(args.quality)}`
+        events.push(`start:${label}`)
+        return new Promise((resolve) => {
+          resolvers.push((val) => {
+            events.push(`end:${label}`)
+            resolve(val)
+          })
+        })
+      },
+    }
+
+    const live = useLearnM4MultimodalStudioLive({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: client,
+    })
+
+    subscriptions[0]!.onNext(buildLiveServerSnapshot())
+    await nextTick()
+
+    // Fire 2 rapid concurrent mutations -> Mutation 2 MUST NOT start until Mutation 1 settles!
+    const firstPromise = live.submitDrillRating('drill-live-1', 'good')
+    const secondPromise = live.submitDrillRating('drill-live-1', 'easy')
+    expect(live.submittingMutation.value).toBe(true)
+    expect(events).toEqual(['start:q=4'])
+    expect(resolvers).toHaveLength(1)
+
+    // Resolve first cleanly -> second starts immediately in FIFO order
+    resolvers[0]!({ ok: true, enabled: true, awardsMastery: false })
+    expect(await firstPromise).toEqual({ ok: true, enabled: true, awardsMastery: false })
+    await Promise.resolve()
+    expect(events).toEqual(['start:q=4', 'end:q=4', 'start:q=5'])
+    expect(live.submittingMutation.value).toBe(true)
+
+    // Queue a 3rd mutation behind the 2nd, then have the 2nd return { enabled: false } refusal!
+    const thirdPromise = live.submitDrillRating('drill-live-1', 'again')
+    resolvers[1]!({ ok: false, enabled: false, reason: 'multimodal_studio_disabled' })
+
+    expect(await secondPromise).toEqual({ ok: false, enabled: false, reason: 'multimodal_studio_disabled' })
+    expect(await thirdPromise).toEqual({ ok: false, reason: 'stale_epoch_discarded' })
+    // 3rd mutation NEVER touched Convex after refusal wipe!
+    expect(events).toEqual(['start:q=4', 'end:q=4', 'start:q=5', 'end:q=5'])
+    expect(live.liveState.value).toBeNull()
+    expect(live.submittingMutation.value).toBe(false)
+  })
+
+  it('preserves confirmed drill completion and index across SM-2 schedule-only subscription refreshes BOTH after and before mutation resolution, while still resetting immediately on withdrawal, removal, or content change', async () => {
+    m4LiveFlag.enabled = true
+
+    const initialCard = {
+      cardId: 'drill-live-1',
+      conceptId: 'base-rate-dominance',
+      conceptLabel: 'Base-Rate Dominance',
+      prompt: 'State the Bayes odds-form relationship between prior odds and posterior odds.',
+      explanation: 'Posterior odds equal prior odds multiplied by the likelihood ratio.',
+      dueAtMs: BASE_NOW_MS - 1_000,
+      stabilityDays: 6,
+      easeFactor: 2.5,
+      repetitions: 2,
+      intervalDays: 6,
+    }
+    const scheduleUpdatedCard = {
+      ...initialCard,
+      dueAtMs: BASE_NOW_MS + 15 * 86_400_000,
+      stabilityDays: 15,
+      easeFactor: 2.6,
+      repetitions: 3,
+      intervalDays: 15,
+    }
+
+    // ---- Case A: Schedule-only live subscription refresh arrives AFTER rateDrillCard resolves ----
+    {
+      const subscriptions: MockSubscription[] = []
+      const onDrillRated = vi.fn()
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: async () => ({ ok: true, enabled: true, awardsMastery: false }),
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+        onDrillRated,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({ drillCards: [initialCard] }))
+      await nextTick()
+
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.drillComplete.value).toBe(true)
+      expect(live.studio.ratedCards.value['drill-live-1']?.rating).toBe('good')
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="multimodal-drill-reveal"]').exists()).toBe(false)
+
+      // Push live Convex subscription refresh reflecting the new SM-2 schedule + newer evaluatedAtMs
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 60_000,
+        drillCards: [scheduleUpdatedCard],
+      }))
+      await nextTick()
+
+      // Confirmed completion, index, and rating MUST remain intact (never reset to card 0 / reveal button!)
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.drillComplete.value).toBe(true)
+      expect(live.studio.ratedCards.value['drill-live-1']?.rating).toBe('good')
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="multimodal-drill-reveal"]').exists()).toBe(false)
+
+      // Substantive content edit (prompt changed) MUST reset synchronously!
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 120_000,
+        drillCards: [{
+          ...scheduleUpdatedCard,
+          prompt: 'Revised prompt: compare prior odds and posterior odds under a 5x likelihood ratio.',
+        }],
+      }))
+      await nextTick()
+
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.drillComplete.value).toBe(false)
+      expect(live.studio.ratedCards.value).toEqual({})
+      expect(wrapper.find('[data-testid="multimodal-drill-reveal"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    }
+
+    // ---- Case B: Schedule-only live subscription refresh arrives BEFORE rateDrillCard mutation resolves ----
+    {
+      let resolveRating!: (value: unknown) => void
+      const subscriptions: MockSubscription[] = []
+      const onDrillRated = vi.fn()
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: () => new Promise((resolve) => { resolveRating = resolve }),
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+        onDrillRated,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({ drillCards: [initialCard] }))
+      await nextTick()
+
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await nextTick()
+
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.drillComplete.value).toBe(false)
+
+      // Convex pushes the updated SM-2 schedule BEFORE the mutation promise resolves on the client!
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 30_000,
+        drillCards: [scheduleUpdatedCard],
+      }))
+      await nextTick()
+
+      // In-flight rating submission MUST remain active and un-reset!
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardRevealed.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(0)
+
+      // Now the mutation promise resolves -> MUST commit cleanly and complete the drill!
+      resolveRating({ ok: true, enabled: true, awardsMastery: false })
+      await flushPromises()
+      await nextTick()
+
+      expect(live.studio.drillSubmitting.value).toBe(false)
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.drillComplete.value).toBe(true)
+      expect(live.studio.ratedCards.value['drill-live-1']?.rating).toBe('good')
+      expect(onDrillRated).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(true)
+
+      // Live canonical withdrawal MUST immediately wipe confirmed completion & enter suppressed state!
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 90_000,
+        withdrawn: true,
+        drillCards: [scheduleUpdatedCard],
+      }))
+      await nextTick()
+
+      expect(live.studio.lifecycle.value).toBe('suppressed')
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.drillComplete.value).toBe(false)
+      expect(live.studio.ratedCards.value).toEqual({})
+
+      wrapper.unmount()
+    }
+
+    // ---- Case C: Multi-card deck preserves index on same-order schedule update, resets immediately on removal & reorder ----
+    {
+      const cardA = {
+        ...initialCard,
+        cardId: 'drill-live-a',
+        conceptId: 'concept-a',
+        conceptLabel: 'Concept A',
+        dueAtMs: BASE_NOW_MS - 10_000,
+      }
+      const cardB = {
+        ...initialCard,
+        cardId: 'drill-live-b',
+        conceptId: 'concept-b',
+        conceptLabel: 'Concept B',
+        prompt: 'Explain why independent evidence multiplies likelihood ratios.',
+        explanation: 'Conditional independence lets joint likelihood factor into individual ratios.',
+        dueAtMs: BASE_NOW_MS + 86_400_000,
+      }
+
+      const subscriptions: MockSubscription[] = []
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: async () => ({ ok: true, enabled: true, awardsMastery: false }),
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({ drillCards: [cardA, cardB] }))
+      await nextTick()
+
+      // Rate Card A -> advances to Card B (cardIndex = 1)
+      live.studio.revealDrillCard()
+      await live.studio.rateDrillCard('again')
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.ratedCards.value['drill-live-a']?.rating).toBe('again')
+
+      // Schedule-only update where order stays [cardA, cardB] -> preserves cardIndex = 1!
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 5_000,
+        drillCards: [{ ...cardA, dueAtMs: BASE_NOW_MS + 3_600_000, repetitions: 0, intervalDays: 1, easeFactor: 2.3 }, cardB],
+      }))
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.ratedCards.value['drill-live-a']?.rating).toBe('again')
+
+      // Schedule-only update where cardA jumps past cardB -> preserves active session order [cardA, cardB] and cardIndex = 1!
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 10_000,
+        drillCards: [{ ...cardA, dueAtMs: BASE_NOW_MS + 10 * 86_400_000 }, { ...cardB, dueAtMs: BASE_NOW_MS - 500 }],
+      }))
+      await nextTick()
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-live-a', 'drill-live-b'])
+      expect(live.studio.projectedDrillDeck.value?.cards[0]?.card.dueAtMs).toBe(BASE_NOW_MS + 10 * 86_400_000)
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.ratedCards.value['drill-live-a']?.rating).toBe('again')
+
+      // Explicit restartDrill() adopts the fresh SM-2 dueAtMs-sorted queue order [cardB, cardA]!
+      live.studio.restartDrill()
+      await nextTick()
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-live-b', 'drill-live-a'])
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+
+      // Advance again, then remove card-a -> MUST reset immediately!
+      live.studio.revealDrillCard()
+      await live.studio.rateDrillCard('good')
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 15_000,
+        drillCards: [{ ...cardB, dueAtMs: BASE_NOW_MS - 500 }],
+      }))
+      await nextTick()
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-live-b'])
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+    }
+  })
+
+  it('Stage 0 Delta P1: preserves active card order across realistic multi-card overdue SM-2 live refreshes (before & after mutation resolution), adopts fresh SM-2 order on restartDrill(), and resets synchronously on withdrawal, removal, addition, or content edit', async () => {
+    m4LiveFlag.enabled = true
+
+    const buildOverdueCards = () => {
+      const cardA = {
+        cardId: 'drill-overdue-a',
+        conceptId: 'concept-overdue-a',
+        conceptLabel: 'Prior Odds Updating',
+        prompt: 'Explain how prior odds transform into posterior odds.',
+        explanation: 'Multiply prior odds by the likelihood ratio.',
+        dueAtMs: BASE_NOW_MS - 10_000,
+        stabilityDays: 1,
+        easeFactor: 2.5,
+        repetitions: 1,
+        intervalDays: 1,
+      }
+      const cardB = {
+        cardId: 'drill-overdue-b',
+        conceptId: 'concept-overdue-b',
+        conceptLabel: 'Likelihood Ratio Factoring',
+        prompt: 'When can two sequential likelihood ratios be multiplied directly?',
+        explanation: 'When the two observations are conditionally independent given the hypothesis.',
+        dueAtMs: BASE_NOW_MS - 5_000,
+        stabilityDays: 6,
+        easeFactor: 2.5,
+        repetitions: 2,
+        intervalDays: 6,
+      }
+      return { cardA, cardB }
+    }
+
+    const applySm2RatingToSpec = <T extends {
+      readonly repetitions: number
+      readonly intervalDays: number
+      readonly easeFactor: number
+      readonly stabilityDays: number
+      readonly dueAtMs: number
+    }>(card: T, quality: 1 | 4 | 5, reviewedAtMs: number): T => {
+      const next = computeMaintenanceDrillNextReview({
+        quality,
+        repetitions: card.repetitions,
+        intervalDays: card.intervalDays,
+        easeFactor: card.easeFactor,
+        reviewedAtMs,
+        masteryRung: 'retained',
+      })
+      return {
+        ...card,
+        dueAtMs: next.nextDueAtMs,
+        stabilityDays: next.stabilityDays,
+        easeFactor: next.easeFactor,
+        repetitions: next.repetitions,
+        intervalDays: next.intervalDays,
+      }
+    }
+
+    // ---- Flow 1: Live subscription pushes SM-2 dueAtMs re-sort BEFORE mutation resolution ----
+    {
+      const { cardA, cardB } = buildOverdueCards()
+      const cardAAfterGood = applySm2RatingToSpec(cardA, 4, BASE_NOW_MS + 1_000)
+      const cardBAfterGood = applySm2RatingToSpec(cardB, 4, BASE_NOW_MS + 2_000)
+
+      // Prove realistic SM-2 re-sort flips server queue order on BOTH ratings:
+      // Initially cardA (-10s) < cardB (-5s); after rating cardA -> cardA (+6d) > cardB (-5s);
+      // after rating cardB -> cardB (+15d) > cardA (+6d).
+      expect(cardAAfterGood.dueAtMs).toBeGreaterThan(cardB.dueAtMs)
+      expect(cardBAfterGood.dueAtMs).toBeGreaterThan(cardAAfterGood.dueAtMs)
+
+      const subscriptions: MockSubscription[] = []
+      const pendingResolvers: Array<(value: unknown) => void> = []
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: () => new Promise((resolve) => { pendingResolvers.push(resolve) }),
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({ evaluatedAtMs: BASE_NOW_MS, drillCards: [cardA, cardB] }))
+      await nextTick()
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+
+      // 1. Reveal & rate cardA (good); Convex subscription pushes [cardB, cardA] BEFORE mutation resolves!
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await nextTick()
+      expect(live.studio.drillSubmitting.value).toBe(true)
+
+      const afterCardASnapshot = buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 1_000,
+        drillCards: [cardAAfterGood, cardB],
+      })
+      // Verify server queue really re-sorted to [cardB, cardA]
+      expect(afterCardASnapshot.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-overdue-b', 'drill-overdue-a'])
+
+      subscriptions[0]!.onNext(afterCardASnapshot)
+      await nextTick()
+
+      // Active session order MUST stay [cardA, cardB] with fresh cardA SM-2 fields and in-flight submission intact
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+      expect(live.studio.projectedDrillDeck.value?.cards[0]?.card.dueAtMs).toBe(cardAAfterGood.dueAtMs)
+      expect(live.studio.projectedDrillDeck.value?.cards[0]?.card.intervalDays).toBe(cardAAfterGood.intervalDays)
+
+      // Mutation 1 resolves -> advances cleanly to cardIndex = 1 (cardB) with cardA preserved in ratedCards!
+      pendingResolvers[0]!({ ok: true, enabled: true, awardsMastery: false })
+      await flushPromises()
+      await nextTick()
+
+      expect(live.studio.drillSubmitting.value).toBe(false)
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-overdue-b')
+      expect(live.studio.ratedCards.value['drill-overdue-a']?.rating).toBe('good')
+      expect(live.studio.drillComplete.value).toBe(false)
+
+      // 2. Reveal & rate cardB (good); Convex pushes cardB.dueAtMs > cardA.dueAtMs BEFORE mutation resolves!
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await nextTick()
+      expect(live.studio.drillSubmitting.value).toBe(true)
+
+      const afterCardBSnapshot = buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 2_000,
+        drillCards: [cardAAfterGood, cardBAfterGood],
+      })
+      expect(afterCardBSnapshot.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+
+      subscriptions[0]!.onNext(afterCardBSnapshot)
+      await nextTick()
+      expect(live.studio.drillSubmitting.value).toBe(true)
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.projectedDrillDeck.value?.cards[1]?.card.dueAtMs).toBe(cardBAfterGood.dueAtMs)
+
+      // Mutation 2 resolves -> drillComplete === true with BOTH cardA and cardB preserved in ratedCards!
+      pendingResolvers[1]!({ ok: true, enabled: true, awardsMastery: false })
+      await flushPromises()
+      await nextTick()
+
+      expect(live.studio.drillSubmitting.value).toBe(false)
+      expect(live.studio.cardIndex.value).toBe(2)
+      expect(live.studio.drillComplete.value).toBe(true)
+      expect(Object.keys(live.studio.ratedCards.value).sort()).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+      expect(live.studio.ratedCards.value['drill-overdue-a']?.rating).toBe('good')
+      expect(live.studio.ratedCards.value['drill-overdue-b']?.rating).toBe('good')
+      expect(wrapper.find('[data-testid="multimodal-drill-complete"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    }
+
+    // ---- Flow 2: Live subscription pushes SM-2 dueAtMs re-sort AFTER mutation resolution + restartDrill() + structural resets ----
+    {
+      const { cardA: baseA, cardB: baseB } = buildOverdueCards()
+      // Give cardA higher initial interval (6d -> +15d on good) and cardB lower (1d -> +6d on good)
+      // so after rating BOTH cards, server dueAtMs order is [cardB (+6d), cardA (+15d)] while active order stays [cardA, cardB],
+      // proving restartDrill() adopts the fresh SM-2 dueAtMs-sorted order [cardB, cardA]!
+      const cardA = { ...baseA, repetitions: 2, intervalDays: 6, stabilityDays: 6 }
+      const cardB = { ...baseB, repetitions: 1, intervalDays: 1, stabilityDays: 1 }
+      const cardAAfterGood = applySm2RatingToSpec(cardA, 4, BASE_NOW_MS + 1_000)
+      const cardBAfterGood = applySm2RatingToSpec(cardB, 4, BASE_NOW_MS + 2_000)
+      expect(cardAAfterGood.dueAtMs).toBeGreaterThan(cardB.dueAtMs)
+      expect(cardAAfterGood.dueAtMs).toBeGreaterThan(cardBAfterGood.dueAtMs)
+
+      const subscriptions: MockSubscription[] = []
+      const client: LiveMultimodalConvexClientLike = {
+        onUpdate: (queryRef, args, onNext, onError) => {
+          const sub: MockSubscription = {
+            queryRef,
+            args,
+            onNext: onNext as (value: MultimodalStudioLiveStateDto | null) => void,
+            onError,
+            unsubscribed: false,
+          }
+          subscriptions.push(sub)
+          return () => { sub.unsubscribed = true }
+        },
+        mutation: async () => ({ ok: true, enabled: true, awardsMastery: false }),
+      }
+
+      const live = useLearnM4MultimodalStudioLive({
+        learningVoidId: VOID_A_ID,
+        blueprintRevisionId: REV_A_ID,
+        allowed: true,
+        checkingAccess: false,
+        initialMode: 'drill',
+        convexClient: client,
+      })
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({ evaluatedAtMs: BASE_NOW_MS, drillCards: [cardA, cardB] }))
+      await nextTick()
+
+      const wrapper = mount(MultimodalStudioQuietVoidFolio, {
+        props: {
+          enabled: live.studio.isEnabled.value,
+          checkingAccess: false,
+          showBackAction: true,
+          studioController: live.studio,
+        },
+      })
+
+      // Rate cardA (good) -> resolves first -> advances to cardIndex = 1 (cardB)
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-overdue-b')
+
+      // Live subscription pushes re-sorted [cardB, cardA] AFTER mutation resolution -> NO reset!
+      const afterCardASnapshot = buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 1_000,
+        drillCards: [cardAAfterGood, cardB],
+      })
+      expect(afterCardASnapshot.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-overdue-b', 'drill-overdue-a'])
+      subscriptions[0]!.onNext(afterCardASnapshot)
+      await nextTick()
+
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-overdue-b')
+      expect(live.studio.ratedCards.value['drill-overdue-a']?.rating).toBe('good')
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+      expect(live.studio.projectedDrillDeck.value?.cards[0]?.card.dueAtMs).toBe(cardAAfterGood.dueAtMs)
+
+      // Rate cardB (good) -> resolves -> drillComplete === true
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.drillComplete.value).toBe(true)
+
+      // Live subscription pushes updated cardB (still earlier than cardA: +6d < +15d) AFTER mutation resolution -> NO reset!
+      const afterCardBSnapshot = buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 2_000,
+        drillCards: [cardAAfterGood, cardBAfterGood],
+      })
+      expect(afterCardBSnapshot.maintenanceDrillItems.map(i => i.card.cardId)).toEqual(['drill-overdue-b', 'drill-overdue-a'])
+      subscriptions[0]!.onNext(afterCardBSnapshot)
+      await nextTick()
+
+      expect(live.studio.drillComplete.value).toBe(true)
+      expect(Object.keys(live.studio.ratedCards.value).sort()).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-a', 'drill-overdue-b'])
+      expect(live.studio.projectedDrillDeck.value?.cards[1]?.card.dueAtMs).toBe(cardBAfterGood.dueAtMs)
+
+      // Clicking restartDrill() adopts the fresh SM-2 dueAtMs-sorted queue order [cardB, cardA]!
+      await wrapper.get('[data-testid="multimodal-drill-restart"]').trigger('click')
+      await nextTick()
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-b', 'drill-overdue-a'])
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.activeDrillItem.value?.card.cardId).toBe('drill-overdue-b')
+      expect(live.studio.drillComplete.value).toBe(false)
+      expect(live.studio.ratedCards.value).toEqual({})
+
+      // ---- Structural reset checks: addition, substantive edit, removal, withdrawal ----
+      // 1. Adding a new card (cardC) triggers synchronous resetDrillInteractiveState() and adopts fresh order
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+      expect(live.studio.ratedCards.value['drill-overdue-b']?.rating).toBe('good')
+
+      const cardC = {
+        cardId: 'drill-overdue-c',
+        conceptId: 'concept-overdue-c',
+        conceptLabel: 'Base-Rate Prevalence',
+        prompt: 'Why does low prevalence amplify false-positive volume?',
+        explanation: 'A large unaffected population multiplies even small false-alarm rates.',
+        dueAtMs: BASE_NOW_MS - 1_000,
+        stabilityDays: 2,
+        easeFactor: 2.5,
+        repetitions: 1,
+        intervalDays: 2,
+      }
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 3_000,
+        drillCards: [cardAAfterGood, cardBAfterGood, cardC],
+      }))
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual([
+        'drill-overdue-c',
+        'drill-overdue-b',
+        'drill-overdue-a',
+      ])
+
+      // 2. Substantively editing a card prompt (even alongside a dueAtMs reorder) triggers synchronous reset & fresh order!
+      await nextTick()
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 4_000,
+        drillCards: [
+          { ...cardAAfterGood, dueAtMs: BASE_NOW_MS - 20_000, prompt: 'Edited prompt: derive posterior odds from prior odds.' },
+          cardBAfterGood,
+          cardC,
+        ],
+      }))
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual([
+        'drill-overdue-a',
+        'drill-overdue-c',
+        'drill-overdue-b',
+      ])
+
+      // 3. Removing a card triggers synchronous resetDrillInteractiveState()
+      await nextTick()
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 5_000,
+        drillCards: [cardBAfterGood, cardC],
+      }))
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual([
+        'drill-overdue-c',
+        'drill-overdue-b',
+      ])
+
+      // 4. Withdrawing a card triggers synchronous resetDrillInteractiveState()
+      await nextTick()
+      await wrapper.get('[data-testid="multimodal-drill-reveal"]').trigger('click')
+      await wrapper.get('[data-testid="multimodal-drill-rate-good"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+      expect(live.studio.cardIndex.value).toBe(1)
+
+      subscriptions[0]!.onNext(buildLiveServerSnapshot({
+        evaluatedAtMs: BASE_NOW_MS + 6_000,
+        drillCards: [{ ...cardBAfterGood, withdrawn: true }, cardC],
+      }))
+      expect(live.studio.cardIndex.value).toBe(0)
+      expect(live.studio.ratedCards.value).toEqual({})
+      expect(live.studio.projectedDrillDeck.value?.cards.map(c => c.card.cardId)).toEqual(['drill-overdue-c'])
+
+      wrapper.unmount()
+    }
   })
 })

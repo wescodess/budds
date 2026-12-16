@@ -4,6 +4,7 @@ import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnScheduleInput, LearnWorkspaceSection } from '~/types/learn-v2-journey'
 import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 import { selectWorkspaceStartSession } from '~/utils/learn-v2-workspace-session'
+import { LEARN_M4_VOID_HOST_ENTRY_ENABLED, LearnM4VoidHostEntry } from '~/lib/learn-m4-void-host-entry'
 
 const route = useRoute()
 const router = useRouter()
@@ -73,6 +74,9 @@ function nextAction() {
   }
   else navigate(action === 'review_sources' || action === 'finish_setup' ? 'sources' : action === 'review_map' ? 'map' : action === 'review_plan' ? 'plan' : 'overview')
 }
+
+const overviewSurfaceActive = ref(false)
+const voidHostEntry = LEARN_M4_VOID_HOST_ENTRY_ENABLED ? LearnM4VoidHostEntry : null
 </script>
 <template>
   <main>
@@ -97,8 +101,20 @@ function nextAction() {
       <template v-if="readFailure"><LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" class="mb-4" data-testid="learn-v2-workspace-sources-read-paused" /><div v-else role="alert" data-testid="learn-v2-workspace-sources-read-error" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive mb-4"><p>Could not load the sources for this workspace.</p><button type="button" data-testid="learn-v2-workspace-sources-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="journey.retryRead">Try again</button></div></template>
       <p v-if="error" role="alert" class="mb-4 rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{{ error }} Refresh this workspace before retrying if another change was made.</p>
       <section v-if="activeSection === 'overview'" class="space-y-6">
-        <UiCard class="p-5"><h2 class="font-dm-sans text-xl font-bold">{{ snapshot.nextAction.label }}</h2><p class="mt-2 text-sm text-muted-foreground">{{ snapshot.nextAction.detail }}</p><UiButton class="mt-4" data-testid="learn-v2-workspace-continue" @click="nextAction">Continue</UiButton></UiCard>
-        <LearnV2CapabilityShelf :objectives="objectives" @open-objective="navigate('progress')" @start-review="nextAction" />
+        <UiCard v-if="!overviewSurfaceActive" class="p-5"><h2 class="font-dm-sans text-xl font-bold">{{ snapshot.nextAction.label }}</h2><p class="mt-2 text-sm text-muted-foreground">{{ snapshot.nextAction.detail }}</p><UiButton class="mt-4" data-testid="learn-v2-workspace-continue" @click="nextAction">Continue</UiButton></UiCard>
+        <component
+          :is="voidHostEntry"
+          v-if="voidHostEntry"
+          :learning-void-id="id"
+          :blueprint-revision-id="mission?.currentBlueprint?._id ?? null"
+          :allowed="allowed"
+          :checking-access="checkingAccess"
+          :read-blocked="Boolean(readFailure)"
+          :sources="sources"
+          :subject-title="snapshot.title"
+          @surface-active="overviewSurfaceActive = $event"
+        />
+        <LearnV2CapabilityShelf v-if="!overviewSurfaceActive" :objectives="objectives" @open-objective="navigate('progress')" @start-review="nextAction" />
       </section>
       <section v-else-if="activeSection === 'sources'" class="space-y-5">
         <LearnV2EvidenceDesk :sources="sources" :selected-source-id="selectedSourceId" :can-research="canResearch" :research-busy="researching" :research-results="researchResults" @select-source="selectedSourceId = $event" @research="journey.researchPublicSources" @accept-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.acceptSource(source) }" @prepare-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.prepareSource(source) }" @reject-source="sourceId => { const source = sources.find(item => item.id === sourceId); if (source) journey.rejectSource(source) }" @add-url="journey.addUrlSource" />

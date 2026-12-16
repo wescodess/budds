@@ -7,6 +7,7 @@ import {
   LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
 } from '~~/shared/learn-m4-phase-f-planner'
 import {
+  classifyPhaseFPlannerError,
   useLearnM4PhaseFPlanner,
   type PhaseFPlannerConvexClientLike,
   type PhaseFPlannerLiveStateDto,
@@ -289,6 +290,154 @@ describe('app/composables/useLearnM4PhaseFPlanner (headless live wiring)', () =>
       ok: false, reason: 'planner_state_unavailable',
     })
     expect(mutation).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
+
+  it('Finding #7: wipes hydrated Planner state immediately on thrown access refusal or withdrawn suppression while preserving retry on ordinary transient errors', async () => {
+    phaseFLiveFlags.nextMovePlanner = true
+    phaseFLiveFlags.milestoneSequencingExperiment = true
+
+    const listeners: Array<{ onNext: (v: unknown) => void, onError?: (e: unknown) => void }> = []
+    const mutation = vi.fn()
+      // 1. Ordinary transient error -> MUST preserve hydrated state for retry!
+      .mockRejectedValueOnce(new Error('503 Service Unavailable'))
+      // 2. Thrown definitive access refusal -> MUST wipe hydrated state immediately!
+      .mockRejectedValueOnce(Object.assign(new Error('Phase F Planner resource access denied'), { name: 'LearnAccessError' }))
+      // 3. Withdrawn suppression result -> MUST wipe hydrated state immediately!
+      .mockResolvedValueOnce({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+
+    const client: PhaseFPlannerConvexClientLike = {
+      onUpdate: vi.fn((_ref, _args, onNext, onError) => {
+        listeners.push({ onNext, onError })
+        return vi.fn()
+      }),
+      mutation,
+    }
+
+    const scope = effectScope()
+    const ctrl = scope.run(() => useLearnM4PhaseFPlanner({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: client,
+    }))!
+
+    const hydratedSnapshot = buildLiveServerState({
+      decisions: [{
+        decisionId: 'dec_1' as never,
+        decisionKey: 'pfd_hydrated_1',
+        objectiveId: OBJ_A_ID,
+        policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+        snapshotDigest: 'a'.repeat(64),
+        workState: 'unstarted',
+        plannedMove: 'worked_example',
+        reasonCode: 'default_next_move',
+        availability: 'available',
+        decision: null,
+        pointOfUse: null,
+        replay: null,
+        originalActivityPinId: null,
+        originalSubmissionPinId: null,
+        awardsMastery: false,
+        revision: 1,
+        createdAt: BASE_NOW_MS,
+        updatedAt: BASE_NOW_MS,
+      }],
+    })
+
+    // 1. Ordinary transient error keeps hydrated state intact for retry
+    listeners[0]!.onNext(hydratedSnapshot)
+    expect(ctrl.decisions.value).toHaveLength(1)
+    const transientRes = await ctrl.freezeNextMoveDecision({
+      objectiveId: OBJ_A_ID, idempotencyKey: 'idem-transient', snapshotJson: '{}',
+    })
+    expect(transientRes).toEqual({ ok: false, reason: 'mutation_failed' })
+    expect(ctrl.lastMutationError.value).toBe('503 Service Unavailable')
+    expect(ctrl.state.value).not.toBeNull()
+    expect(ctrl.decisions.value).toHaveLength(1)
+
+    // 2. Thrown access refusal immediately wipes ALL hydrated state!
+    const refusalRes = await ctrl.freezeNextMoveDecision({
+      objectiveId: OBJ_A_ID, idempotencyKey: 'idem-refusal', snapshotJson: '{}',
+    })
+    expect(refusalRes).toEqual({ ok: false, reason: 'mutation_failed' })
+    expect(ctrl.state.value).toBeNull()
+    expect(ctrl.decisions.value).toEqual([])
+    expect(ctrl.canRunNextMoveActions.value).toBe(false)
+    expect(ctrl.lastMutationError.value).toBe('Phase F Planner resource access denied')
+
+    // 3. Re-hydrate, then mutation returning source_withdrawn_suppressed immediately wipes hydrated state!
+    listeners[0]!.onNext(hydratedSnapshot)
+    expect(ctrl.decisions.value).toHaveLength(1)
+    const withdrawnRes = await ctrl.evaluateOrAdvanceNextMoveDecision({
+      decisionKey: 'pfd_hydrated_1', targetWorkState: 'admitted', originalActivityPinId: 'opp_1',
+    })
+    expect(withdrawnRes).toEqual({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+    expect(ctrl.state.value).toBeNull()
+    expect(ctrl.decisions.value).toEqual([])
+    expect(ctrl.lastMutationReason.value).toBe('source_withdrawn_suppressed')
+    expect(classifyPhaseFPlannerError(new Error('Account deletion is active'))).toBe('refusal')
+    expect(classifyPhaseFPlannerError(new Error('Account deletion is in progress'))).toBe('refusal')
+
+    scope.stop()
+  })
+
+  it('Finding #7: serializes concurrent Planner mutations strictly FIFO and discards queued calls after thrown refusal wipe', async () => {
+    phaseFLiveFlags.nextMovePlanner = true
+    const events: string[] = []
+    const resolvers: Array<{ resolve: (v: unknown) => void, reject: (e: unknown) => void }> = []
+    const listeners: Array<{ onNext: (v: unknown) => void }> = []
+
+    const client: PhaseFPlannerConvexClientLike = {
+      onUpdate: vi.fn((_ref, _args, onNext) => {
+        listeners.push({ onNext })
+        return vi.fn()
+      }),
+      mutation: vi.fn((_ref, args: Record<string, unknown>) => {
+        const label = String(args.idempotencyKey ?? args.decisionKey ?? 'mut')
+        events.push(`start:${label}`)
+        return new Promise((resolve, reject) => {
+          resolvers.push({
+            resolve: (v) => { events.push(`end:${label}`); resolve(v) },
+            reject: (e) => { events.push(`err:${label}`); reject(e) },
+          })
+        })
+      }),
+    }
+
+    const scope = effectScope()
+    const ctrl = scope.run(() => useLearnM4PhaseFPlanner({
+      learningVoidId: VOID_A_ID,
+      blueprintRevisionId: REV_A_ID,
+      allowed: true,
+      checkingAccess: false,
+      convexClient: client,
+    }))!
+    listeners[0]!.onNext(buildLiveServerState())
+
+    const p1 = ctrl.freezeNextMoveDecision({ objectiveId: OBJ_A_ID, idempotencyKey: 'm1', snapshotJson: '{}' })
+    const p2 = ctrl.freezeNextMoveDecision({ objectiveId: OBJ_A_ID, idempotencyKey: 'm2', snapshotJson: '{}' })
+    const p3 = ctrl.freezeNextMoveDecision({ objectiveId: OBJ_A_ID, idempotencyKey: 'm3', snapshotJson: '{}' })
+
+    expect(ctrl.busy.value).toBe(true)
+    expect(events).toEqual(['start:m1'])
+
+    // m1 succeeds -> m2 starts strictly after m1 finishes
+    resolvers[0]!.resolve({ ok: true, enabled: true })
+    expect(await p1).toEqual({ ok: true, enabled: true })
+    await Promise.resolve()
+    expect(events).toEqual(['start:m1', 'end:m1', 'start:m2'])
+    expect(ctrl.busy.value).toBe(true)
+
+    // m2 throws access refusal -> wipes state AND immediately discards queued m3 before hitting Convex!
+    resolvers[1]!.reject(new Error('Learn V2 access denied'))
+    expect(await p2).toEqual({ ok: false, reason: 'mutation_failed' })
+    expect(await p3).toEqual({ ok: false, reason: 'stale_epoch_discarded' })
+    expect(events).toEqual(['start:m1', 'end:m1', 'start:m2', 'err:m2'])
+    expect(ctrl.state.value).toBeNull()
+    expect(ctrl.busy.value).toBe(false)
+
     scope.stop()
   })
 })

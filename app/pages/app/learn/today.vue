@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ComputedRef } from 'vue'
 import type { FunctionReturnType } from 'convex/server'
 import type { Infer } from 'convex/values'
 import type { todayCheckPointersValidator } from '~~/convex/lib/learnV2PublicContract'
@@ -10,6 +11,9 @@ import { learnTodayPlanNotice } from '~/utils/learn-today-plan'
 import type { LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
 import { createLearnCommandIdempotencyKey, type LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import { LearnM2DailyLoopEntry, LEARN_M2_DAILY_LOOP_ENTRY_ENABLED } from '~/lib/learn-m2-daily-loop-entry'
+import { LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED } from '~/lib/learn-phase-f-graded-activity-entry'
+import { LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED } from '~/lib/learn-m4-phase-f-planner-entry'
+import { createLearnM4PhaseFTodayBridge, type PhaseFTodayResultLike } from '~/lib/learn-m4-phase-f-today-bridge'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
@@ -20,7 +24,7 @@ type TodayAssessmentState = {
   phase?: string
   submissionId?: string | null
 }
-type TodayResult = ({ status: 'ready', learningVoidId?: string, sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown, state?: TodayAssessmentState | null }, assessmentPurpose?: string, teachingProjection?: LearnTodayTeachingProjection | null, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
+type TodayResult = ({ status: 'ready', learningVoidId?: string, sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { revisionId?: string, recordRevision: number, blueprintRevisionId?: string, blueprintRecordRevision: number }, objective: { id?: string, title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown, state?: TodayAssessmentState | null, format?: string, responseSpec?: { kind?: string, maxSelections?: number, unit?: string } | null, responseSlotId?: string | null, opportunityMode?: 'standard' | 'test_only', deliveredOptions?: ReadonlyArray<{ optionId: string, text: string }> | null, subjectTitle?: string, sessionTitle?: string, activityTitle?: string, stimulusTitle?: string, nextTeachingTitle?: string | null, nextTeachingDescription?: string | null }, phaseFGradedActivity?: PhaseFTodayResultLike['phaseFGradedActivity'], phaseFPlanner?: PhaseFTodayResultLike['phaseFPlanner'], assessmentPurpose?: string, teachingProjection?: LearnTodayTeachingProjection | null, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
   checkPointers?: TodayCheckEnvelope
   admittedChecks?: FunctionReturnType<typeof api.learnV2Today.getToday>['admittedChecks']
   planRoute?: string
@@ -151,8 +155,29 @@ useTodayCheckPresentation({
   firstPage: () => ordinaryAllowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
   nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
+const LEARN_M4_PHASE_F_TODAY_ENABLED = LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED || LEARN_M4_PHASE_F_PLANNER_ENTRY_ENABLED
+const phaseFTodayBridge = LEARN_M4_PHASE_F_TODAY_ENABLED
+  ? createLearnM4PhaseFTodayBridge({
+      result,
+      candidate,
+      allowed,
+      checkingAccess,
+      hasBlockingCanvasCheck: computed(() => Boolean(checkLock.value)),
+    })
+  : null
+const todaySessionPhaseFProps: ComputedRef<Record<string, unknown>> | undefined = LEARN_M4_PHASE_F_TODAY_ENABLED
+  ? computed(() => ({
+      phaseFGradedActivity: phaseFTodayBridge?.gradedActivity.value ?? null,
+    }))
+  : undefined
 const hasBlockingTodayGate = computed(() =>
-  Boolean(planPage.value || result.value?.status === 'blocked' || checkLock.value || nativeCheckActive.value),
+  Boolean(
+    planPage.value
+    || result.value?.status === 'blocked'
+    || checkLock.value
+    || nativeCheckActive.value
+    || (LEARN_PHASE_F_GRADED_ACTIVITY_ENTRY_ENABLED && phaseFTodayBridge?.gradedActivity.value),
+  ),
 )
 const showDailyLoopDesk = computed(() =>
   Boolean(
@@ -204,6 +229,9 @@ function completeSession() {
   sessionActive.value = true
 }
 function continueAfterGradedActivity() {
+  if (LEARN_M4_PHASE_F_TODAY_ENABLED) {
+    phaseFTodayBridge?.onContinueNext()
+  }
   sessionActive.value = false
   retainedCandidate.value = liveCandidate.value
   retainedNativeCheckActive.value = liveCandidate.value ? nativeCheckActive.value : false
@@ -264,7 +292,7 @@ function leaveSession() {
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>
     </template>
     <template v-else-if="candidate">
-      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @continue-next="continueAfterGradedActivity" @leave="leaveSession" />
+      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :native-check-active="effectiveNativeCheckActive" :plan-notice="planNotice" v-bind="todaySessionPhaseFProps" @started="beginSession" @completed="completeSession" @continue-next="continueAfterGradedActivity" @leave="leaveSession" />
       <div class="mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6">
         <LearnV2CalendarProjectionCard :study-session-id="candidate.studySessionId" :scheduled-start-at="candidate.scheduledStartAt" />
       </div>
