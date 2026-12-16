@@ -355,6 +355,17 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       if (name === 'learnV2Teaching:createPlanPreview') {
         return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] } }
       }
+      if (name === 'learnV2Teaching:acceptPlanPreview') {
+        pushQueryUpdate('learnV2Teaching:getCalibrationState', {
+          kind: 'value',
+          value: {
+            status: 'available',
+            contract: CONTRACT,
+            calibrationState: makeCalibrationState(attempts, { status: 'scheduled', voidRevision: 7, blueprintRecordRevision: 6, completed: true }),
+          },
+        })
+        return { status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t1', status: 'accepted', revision: 1, recordRevision: 2 } }
+      }
       return { status: 'ok', contract: CONTRACT }
     }
 
@@ -407,6 +418,19 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
       },
     })
     expect(wrapper.find('[data-testid="learn-v2-calibration-plan-preview-ready"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[2]).toMatchObject({
+      name: 'learnV2Teaching:acceptPlanPreview',
+      args: {
+        contract: CONTRACT,
+        studyPlanRevisionId: 'plan_rev_t1',
+        expectedVoidRevision: 6,
+        expectedPlanRecordRevision: 1,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -614,5 +638,97 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     expect(liveWrapper.get('[data-testid="learn-v2-calibration-open-plan"]').attributes('href')).toBe('/app/learn/void_cs?section=plan')
     expect(liveWrapper.get('[data-testid="learn-v2-calibration-back-link"]').attributes('href')).toBe('/app/learn/void_cs')
     liveWrapper.unmount()
+  })
+
+  it('uses editPlanPreview when adjusting an infeasible fallback preview and does not mark pre-calibration statuses as completed', async () => {
+    const completedAttempts = [
+      { _id: 'att_1', objectiveId: 'obj_3', attemptedAt: 1_800_000_000_000 },
+      { _id: 'att_2', objectiveId: 'obj_4', attemptedAt: 1_800_000_000_001 },
+      { _id: 'att_3', objectiveId: 'obj_5', attemptedAt: 1_800_000_000_002 },
+    ]
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return { kind: 'value', value: makeCalibrationState(completedAttempts, { status: 'plan_review', voidRevision: 3, completed: true }) }
+      }
+      return { kind: 'value', value: null }
+    }
+    mutationResolver = async (name) => {
+      if (name === 'learnV2Plans:createPlanPreview') {
+        return { _id: 'plan_rev_1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'infeasible', reasonCodes: ['target_date_too_soon'] }
+      }
+      if (name === 'learnV2Plans:editPlanPreview') {
+        return { _id: 'plan_rev_2', status: 'draft', revision: 2, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] }
+      }
+      if (name === 'learnV2Plans:acceptPlanPreview') {
+        return { _id: 'plan_rev_2', status: 'accepted', revision: 2, recordRevision: 2 }
+      }
+      return { ok: true }
+    }
+
+    const wrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-calibration-plan-editor"]').exists()).toBe(true))
+    await wrapper.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.text()).toContain('target_date_too_soon')
+    expect(wrapper.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(false)
+
+    // Adjusting the infeasible preview must call editPlanPreview, never createPlanPreview again
+    await wrapper.get('[data-testid="learn-v2-calibration-adjust-plan"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="learn-v2-create-plan-preview"]').text()).toBe('Update plan preview')
+    await wrapper.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[1]).toMatchObject({
+      name: 'learnV2Plans:editPlanPreview',
+      args: {
+        studyPlanRevisionId: 'plan_rev_1',
+        expectedPlanRecordRevision: 1,
+        expectedVoidRevision: 3,
+        expectedBlueprintRecordRevision: 4,
+        changeReason: 'availability_changed',
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[2]).toMatchObject({
+      name: 'learnV2Plans:acceptPlanPreview',
+      args: {
+        studyPlanRevisionId: 'plan_rev_2',
+        expectedVoidRevision: 3,
+        expectedPlanRecordRevision: 1,
+      },
+    })
+    expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // Pre-calibration status (`map_review`) must never falsely render Calibration complete or expose submit/complete
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return {
+          kind: 'value',
+          value: {
+            learningVoid: { _id: 'void_cs', status: 'map_review', revision: 1 },
+            currentBlueprint: { _id: 'bp_cs', status: 'draft', revision: 1, recordRevision: 1 },
+            map: { milestones: [], objectives: [] },
+            sources: { items: [], counts: { accepted: 1 } },
+            calibration: { attempts: [], completed: false },
+          },
+        }
+      }
+      return { kind: 'value', value: null }
+    }
+    const preCalibrationWrapper = await mountCalibrationPage()
+    await vi.waitFor(() => expect(preCalibrationWrapper.text()).toContain('Find your starting point'))
+    expect(preCalibrationWrapper.find('[data-testid="learn-v2-calibration-completed"]').exists()).toBe(false)
+    expect(preCalibrationWrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
+    expect((preCalibrationWrapper.get('[data-testid="learn-v2-calibration-complete"]').element as HTMLButtonElement).disabled).toBe(true)
+    preCalibrationWrapper.unmount()
   })
 })

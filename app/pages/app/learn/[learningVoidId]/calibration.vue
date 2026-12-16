@@ -96,19 +96,20 @@ const planAccepted = ref(false)
 const editingFallbackPlan = ref(false)
 const calibrationCompleted = computed(() => Boolean(
   activeRecord.value?.calibration?.completed
-  || (activeLifecycleStatus.value && activeLifecycleStatus.value !== 'calibration')
+  || ['plan_review', 'scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value)
   || (localCompletedScopeKey.value && localCompletedScopeKey.value === activeScopeKey.value),
 ))
+const calibrationPhaseActive = computed(() => !activeLifecycleStatus.value || activeLifecycleStatus.value === 'calibration')
 const canBuildFallbackPlan = computed(() => !mission.value && calibrationCompleted.value && (!activeLifecycleStatus.value || activeLifecycleStatus.value === 'plan_review'))
 const planAlreadyScheduled = computed(() => planAccepted.value || ['scheduled', 'active', 'completed'].includes(activeLifecycleStatus.value))
 const remainingCalibratableObjectives = computed(() => calibratableObjectives.value.filter(item => !attemptedIds.value.has(item.id)))
 const achievableUniqueCount = computed(() => attemptCount.value + remainingCalibratableObjectives.value.length)
 const objective = computed(() => {
-  if (calibrationCompleted.value) return null
+  if (calibrationCompleted.value || !calibrationPhaseActive.value) return null
   if (!mission.value && achievableUniqueCount.value < 3) return null
   return remainingCalibratableObjectives.value[0] ?? null
 })
-const canFinish = computed(() => !calibrationCompleted.value && attemptCount.value >= 3 && attemptCount.value <= 7)
+const canFinish = computed(() => !calibrationCompleted.value && calibrationPhaseActive.value && attemptCount.value >= 3 && attemptCount.value <= 7)
 
 watch(
   () => objective.value?.id ?? '',
@@ -183,7 +184,9 @@ async function saveFallbackPlan(input: LearnScheduleInput) {
   if (!canBuildFallbackPlan.value || busy.value || checkingAccess.value) return
   const current = ++submitGeneration
   try {
-    const receipt = await journey.createPlanPreview(input)
+    const receipt = planPreviewReceipt.value
+      ? await journey.editPlanPreviewReceipt(planPreviewReceipt.value, input, 'availability_changed')
+      : await journey.createPlanPreview(input)
     if (disposed || current !== submitGeneration || !receipt || typeof receipt !== 'object' || !('_id' in receipt)) return
     const record = receipt as { _id: unknown, status?: unknown, revision?: unknown, recordRevision?: unknown, feasibility?: unknown, reasonCodes?: unknown }
     planPreviewReceipt.value = {
@@ -275,7 +278,7 @@ function cancelFallbackPlan() {
                 </div>
               </div>
               <div v-else data-testid="learn-v2-calibration-plan-editor">
-                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" submit-label="Build plan preview" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
+                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" :submit-label="planPreviewReceipt ? 'Update plan preview' : 'Build plan preview'" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
               </div>
             </div>
             <div v-else class="mt-4">
