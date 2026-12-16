@@ -17,24 +17,28 @@ import {
   buildSourceAuthorityPinsFromLive,
   cmpUpdatedDesc,
   collectTrackHeldOutTextsInTx,
+  compareEntitlementPriority,
   computeAssessmentRubricCommitHash,
   computeCreatorSettlementSplit,
   creatorTracksCommerceDisabled,
   creatorTracksDisabled,
   deriveCreatorIdentityFromUserRow,
   drainLearnM5CreatorTracksForAccountDeletion,
+  ensureOwnerRowMarkedHasM5CreatorTrackRecords,
   evaluateCanonicalUrlsLiveInTx,
   evaluateDraftLiveInTx,
   evaluateRevisionRowsLiveInTx,
   extractAllForkLineageUrls,
   extractAllManifestUrls,
   isCreatorTrackRowSourceWithdrawnForExportInTx,
+  isEntitlementCurrentlyValidActive,
   isEntitlementTransitionAllowed,
   markOwnerHasM5CreatorTrackRecords,
   matchesCatalogSearchQuery,
   normalizeUniqueCanonicalUrls,
   parseHeldOutAssessmentItems,
   projectLearnM5CreatorTrackRowForOwnerExport,
+  resolveActiveCreatorUserRowInTx,
   resolveCreatorOwnerRowInTx,
   singleOrThrow,
   toEntitlementDto,
@@ -210,17 +214,23 @@ export const getCreatorTrackStudioState = query({
 
       // Include explicitly selectedTrackId if not already in the latest catalog slice.
       const rowsToEvaluate: Doc<'learnM5CreatorTrackRevisions'>[] = [...latestRevisionsRaw]
-      if (args.selectedTrackId && !rowsToEvaluate.some(r => r.trackId === args.selectedTrackId)) {
+      let selectedTrackRow: Doc<'learnM5CreatorTrackRevisions'> | null = args.selectedTrackId
+        ? (latestRevisionsRaw.find(r => r.trackId === args.selectedTrackId) ?? null)
+        : null
+      if (args.selectedTrackId && !selectedTrackRow) {
         const selectedRows = await budgetCtx.db
           .query('learnM5CreatorTrackRevisions')
           .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.selectedTrackId!))
           .order('desc')
           .take(1)
-        if (selectedRows[0]) rowsToEvaluate.push(selectedRows[0])
+        if (selectedRows[0]) {
+          selectedTrackRow = selectedRows[0]
+          rowsToEvaluate.push(selectedRows[0])
+        }
       }
-      // Include enrolled revision docs so live withdrawal status is authoritative for every enrollment.
+      // Include every enrolled revision doc independently so older enrolled revisions are NEVER masked by a newer revision.
       for (const enr of ownerEnrollmentsRaw) {
-        if (rowsToEvaluate.some(r => r._id === enr.revisionDocId || r.trackId === enr.trackId)) continue
+        if (rowsToEvaluate.some(r => r._id === enr.revisionDocId)) continue
         const revDoc = await budgetCtx.db.get(enr.revisionDocId)
         if (revDoc) rowsToEvaluate.push(revDoc)
       }
@@ -252,7 +262,7 @@ export const getCreatorTrackStudioState = query({
       const publishedRevisions: PublishedCreatorTrackRevision[] = []
       const catalogProjections: PublicCreatorTrackProjection[] = []
       for (const row of latestRevisionsRaw) {
-        const ev = evalCatalog.evaluatedByTrackId.get(row.trackId)
+        const ev = evalCatalog.evaluatedByRevisionId.get(row.revisionId)
         if (!ev || !ev.available || !ev.revision || !ev.projection) continue
         if (!matchesCatalogSearchQuery(ev.projection, args.searchQuery)) continue
         publishedRevisions.push(ev.revision)
@@ -260,8 +270,8 @@ export const getCreatorTrackStudioState = query({
       }
 
       let suppressedSelectedTrack: SuppressedTrackNoticeDto | null = null
-      if (args.selectedTrackId) {
-        const selectedEval = evalCatalog.evaluatedByTrackId.get(args.selectedTrackId)
+      if (args.selectedTrackId && selectedTrackRow) {
+        const selectedEval = evalCatalog.evaluatedByRevisionId.get(selectedTrackRow.revisionId)
         if (selectedEval && selectedEval.suppressed) {
           suppressedSelectedTrack = {
             suppressed: true,
@@ -300,7 +310,7 @@ export const getCreatorTrackStudioState = query({
       const enrollments: OwnerEnrollmentSummaryDto[] = []
       const enrolledTrackIds: string[] = []
       for (const enr of [...ownerEnrollmentsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.enrollmentId, b.enrollmentId))) {
-        const ev = evalCatalog.evaluatedByTrackId.get(enr.trackId)
+        const ev = evalCatalog.evaluatedByRevisionId.get(enr.revisionId)
         const availability = !ev || ev.suppressed || !ev.available
           ? ('source_withdrawn_suppressed' as const)
           : ('available' as const)
@@ -323,8 +333,8 @@ export const getCreatorTrackStudioState = query({
       }
 
       const purchaseEntitlements: Record<string, CreatorTrackPurchaseEntitlement> = {}
-      for (const ent of [...ownerEntitlementsRaw].sort((a, b) => cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId))) {
-        if (!Object.hasOwn(purchaseEntitlements, ent.trackId) || ent.status === 'active') {
+      for (const ent of [...ownerEntitlementsRaw].sort((a, b) => compareEntitlementPriority(a, b, nowMs))) {
+        if (!Object.hasOwn(purchaseEntitlements, ent.trackId)) {
           purchaseEntitlements[ent.trackId] = toEntitlementDto(ent)
         }
       }
@@ -410,7 +420,7 @@ export const listPublishedCreatorTracks = query({
       // Only available, non-withdrawn tracks are returned in directory & search results (zero existence oracle / zero leak).
       const tracks: PublicCreatorTrackProjection[] = []
       for (const row of rows) {
-        const item = evalRes.evaluatedByTrackId.get(row.trackId)
+        const item = evalRes.evaluatedByRevisionId.get(row.revisionId)
         if (!item || !item.available || !item.projection) continue
         if (!matchesCatalogSearchQuery(item.projection, args.searchQuery)) continue
         tracks.push(assertPublicProjectionClean(item.projection))
@@ -491,7 +501,7 @@ export const getPublishedCreatorTrack = query({
         }
       }
 
-      const item = evalRes.evaluatedByTrackId.get(revRow.trackId)
+      const item = evalRes.evaluatedByRevisionId.get(revRow.revisionId)
       if (!item || !item.projection) {
         return {
           enabled: true,
@@ -604,7 +614,7 @@ export const saveCreatorTrackDraft = mutation({
       throw new LearnInputValidationError('manifest.trackId must match args.trackId')
     }
 
-    const ownerRow = await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const identity = await deriveCreatorIdentityFromUserRow(ownerRow)
     const nowMs = Date.now()
 
@@ -641,7 +651,7 @@ export const saveCreatorTrackDraft = mutation({
 
     // Preserve immutable fork lineage & inherited upstream source dependencies through subsequent edits!
     let inheritedSourceCanonicalUrls: string[] = []
-    let ancestorTrackIds: string[] = []
+    let parentHeldOutTexts: readonly string[] = []
     if (existingDraft && existingDraft.forkLineageJson !== null) {
       const preserved = validateExistingForkLineagePreserved(existingDraft.forkLineageJson, manifest)
       if (!preserved.ok) {
@@ -651,31 +661,38 @@ export const saveCreatorTrackDraft = mutation({
         ...existingDraft.inheritedSourceCanonicalUrls,
         ...extractAllForkLineageUrls(preserved.lineage),
       ])
-      ancestorTrackIds = [...existingDraft.ancestorTrackIds]
-      if (existingDraft.parentRevisionDocId) {
-        const parentDoc = await ctx.db.get(existingDraft.parentRevisionDocId)
-        if (!parentDoc) {
-          return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
-        }
-        const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentDoc])
-        if (parentEvalRes.overflow) {
-          return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: parentEvalRes.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
-        }
-        const parentEval = parentEvalRes.evaluatedByTrackId.get(parentDoc.trackId)
-        if (!parentEval || parentEval.suppressed || !parentEval.available) {
-          return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
-        }
+      const parentDoc = existingDraft.parentRevisionDocId
+        ? await ctx.db.get(existingDraft.parentRevisionDocId)
+        : singleOrThrow(
+            await ctx.db
+              .query('learnM5CreatorTrackRevisions')
+              .withIndex('by_revisionId', q => q.eq('revisionId', preserved.lineage.parentRevisionId))
+              .take(2),
+            'parent track revision',
+          )
+      if (!parentDoc) {
+        return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
       }
+      const parentEvalRes = await evaluateRevisionRowsLiveInTx(ctx, [parentDoc])
+      if (parentEvalRes.overflow) {
+        return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: parentEvalRes.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
+      }
+      const parentEval = parentEvalRes.evaluatedByRevisionId.get(parentDoc.revisionId)
+      if (!parentEval || parentEval.suppressed || !parentEval.available) {
+        return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
+      }
+      parentHeldOutTexts = parentEval.scopedHeldOutTexts
     }
 
-    // Enforce Learn Standard #20 isolation against both static rules and stored held-out assessment packages!
-    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [args.trackId, ...ancestorTrackIds])
+    // Enforce Learn Standard #20 isolation scoped strictly to (ownerUserId, trackId) + ancestor authors!
+    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [{ ownerUserId: userId, trackId: args.trackId }])
     if (heldOut.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
     }
+    const combinedHeldOutTexts = [...heldOut.heldOutTexts, ...parentHeldOutTexts]
     const s20Violations = detectCreatorTrackStandard20Violation(
       manifest,
-      heldOut.heldOutTexts.length > 0 ? { heldOutTexts: heldOut.heldOutTexts } : undefined,
+      combinedHeldOutTexts.length > 0 ? { heldOutTexts: combinedHeldOutTexts } : undefined,
     )
     if (s20Violations.length > 0) {
       return {
@@ -706,6 +723,8 @@ export const saveCreatorTrackDraft = mutation({
       ? (existingDraft?.privateAuthorNotes ?? null)
       : (args.privateAuthorNotes === null ? null : args.privateAuthorNotes.trim())
     const baseRevNum = existingPublishedForTrack[0]?.revisionNumber ?? null
+
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
     let draftDocId: Id<'learnM5CreatorTrackDrafts'>
     let nextRevision: number
@@ -787,7 +806,7 @@ export const forkPublishedCreatorTrack = mutation({
       throw new LearnInputValidationError('parentRevisionNumber must be an integer in 1..10000')
     }
 
-    const ownerRow = await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const identity = await deriveCreatorIdentityFromUserRow(ownerRow)
     const nowMs = Date.now()
 
@@ -827,7 +846,7 @@ export const forkPublishedCreatorTrack = mutation({
     if (evalRes.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Canonical withdrawal authority unavailable.' }
     }
-    const parentEval = evalRes.evaluatedByTrackId.get(parentRow.trackId)
+    const parentEval = evalRes.evaluatedByRevisionId.get(parentRow.revisionId)
     if (!parentEval || parentEval.suppressed) {
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
@@ -835,10 +854,11 @@ export const forkPublishedCreatorTrack = mutation({
       return { ok: false, enabled: true, reason: 'rights_unverified_hold', detail: 'Parent track revision is not eligible for T0 forking.' }
     }
 
-    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [parentRow.trackId, ...parentRow.ancestorTrackIds])
-    if (heldOut.overflow) {
+    const ownHeldOut = await collectTrackHeldOutTextsInTx(ctx, [{ ownerUserId: userId, trackId: args.newTrackId }])
+    if (ownHeldOut.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
     }
+    const combinedHeldOutTexts = [...ownHeldOut.heldOutTexts, ...parentEval.scopedHeldOutTexts]
 
     // Derive forked private draft strictly from public `budds.track.v1` revision — NEVER copying `#20` assessments!
     const forkedDraft = deriveForkedTrackDraft(parentEval.revision, {
@@ -851,7 +871,7 @@ export const forkPublishedCreatorTrack = mutation({
       ownerWorkspaceRef: identity.workspaceRef,
       updatedAtMs: nowMs,
       withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
-      ...(heldOut.heldOutTexts.length > 0 ? { scanOptions: { heldOutTexts: heldOut.heldOutTexts } } : {}),
+      ...(combinedHeldOutTexts.length > 0 ? { scanOptions: { heldOutTexts: combinedHeldOutTexts } } : {}),
     })
 
     const directUrls = extractAllManifestUrls(forkedDraft.manifest)
@@ -861,6 +881,7 @@ export const forkPublishedCreatorTrack = mutation({
       evalRes.authorityByUrl,
     )
 
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
     const draftDocId = await ctx.db.insert('learnM5CreatorTrackDrafts', {
       userId,
       storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
@@ -903,7 +924,7 @@ export const publishCreatorTrackDraft = mutation({
     }
     const userId = await requireLearnV2MutationAccess(ctx)
     assertValidStableId(args.draftId, 'draftId')
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
     const draftRow = singleOrThrow(
@@ -922,11 +943,11 @@ export const publishCreatorTrackDraft = mutation({
       .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', draftRow.trackId))
       .order('desc')
       .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack + 1)
+    if (priorRevs.some(r => r.authorUserId !== userId)) {
+      throw new LearnAccessError('Track ID belongs to another creator')
+    }
     if (priorRevs.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxTrackRevisionsPerTrack) {
       return { ok: false, enabled: true, reason: 'revision_cap_exceeded', detail: 'Maximum published revisions per track exceeded.' }
-    }
-    if (priorRevs[0] && priorRevs[0].authorUserId !== userId) {
-      throw new LearnAccessError('Track ID belongs to another creator')
     }
 
     const draftEval = await evaluateDraftLiveInTx(ctx, draftRow)
@@ -951,6 +972,7 @@ export const publishCreatorTrackDraft = mutation({
 
     // Resolve authoritative parent published revision for forks (fail-closed if missing or withdrawn).
     let parentRevision: PublishedCreatorTrackRevision | undefined
+    let parentHeldOutTexts: readonly string[] = []
     if (draft.forkLineage) {
       const parentRow = draftRow.parentRevisionDocId
         ? await ctx.db.get(draftRow.parentRevisionDocId)
@@ -968,19 +990,21 @@ export const publishCreatorTrackDraft = mutation({
       if (parentEvalRes.overflow) {
         return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: parentEvalRes.overflowReason ?? 'Parent withdrawal authority unavailable.' }
       }
-      const parentEval = parentEvalRes.evaluatedByTrackId.get(parentRow.trackId)
+      const parentEval = parentEvalRes.evaluatedByRevisionId.get(parentRow.revisionId)
       if (!parentEval || parentEval.suppressed || !parentEval.available || !parentEval.revision) {
         return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
       }
       parentRevision = parentEval.revision
+      parentHeldOutTexts = parentEval.scopedHeldOutTexts
     }
 
-    // Enforce Learn Standard #20 structural isolation including all held-out assessments on this track & ancestors!
-    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [draft.trackId, ...(draft.forkLineage?.ancestorTrackIds ?? [])])
+    // Enforce Learn Standard #20 structural isolation scoped strictly to (ownerUserId, trackId) + ancestor authors!
+    const heldOut = await collectTrackHeldOutTextsInTx(ctx, [{ ownerUserId: userId, trackId: draft.trackId }])
     if (heldOut.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: 'Held-out assessment scan exceeded bounded limit.' }
     }
-    const scanOptions = heldOut.heldOutTexts.length > 0 ? { heldOutTexts: heldOut.heldOutTexts } : undefined
+    const combinedHeldOutTexts = [...heldOut.heldOutTexts, ...parentHeldOutTexts]
+    const scanOptions = combinedHeldOutTexts.length > 0 ? { heldOutTexts: combinedHeldOutTexts } : undefined
     const s20Manifest = detectCreatorTrackStandard20Violation(draft.manifest, scanOptions)
     const s20Lineage = draft.forkLineage ? detectCreatorTrackStandard20Violation(draft.forkLineage, scanOptions) : []
     if (s20Manifest.length > 0 || s20Lineage.length > 0) {
@@ -1017,6 +1041,8 @@ export const publishCreatorTrackDraft = mutation({
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
     const sourceAuthorityPins = buildSourceAuthorityPinsFromLive(allDependencyUrls, finalLiveUrls.authorityByUrl)
+
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
     // Flip prior latest revision to isLatest: false so catalog index stays clean.
     for (const prev of priorRevs) {
@@ -1062,7 +1088,7 @@ export const publishCreatorTrackDraft = mutation({
         withdrawalAuthority: { status: 'complete', withdrawnCanonicalUrls: [] },
         ...(scanOptions ? { scanOptions } : {}),
       }),
-      heldOut.heldOutTexts,
+      combinedHeldOutTexts,
     )
 
     return {
@@ -1098,15 +1124,17 @@ export const upsertPrivateTrackAssessmentPackage = mutation({
       throw new LearnInputValidationError('revisionNumber must be an integer in 1..10000')
     }
     const items = parseHeldOutAssessmentItems(args.heldOutItemsJson)
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
-    // Caller must own a draft or published revision for `trackId`.
+    // Published track author is authoritative; only unpublished tracks fall back to draft ownership.
     const [ownedDrafts, publishedRevs] = await Promise.all([
       ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId)).take(1),
       ctx.db.query('learnM5CreatorTrackRevisions').withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId)).order('desc').take(1),
     ])
-    const ownsTrack = ownedDrafts.length > 0 || (publishedRevs[0] !== undefined && publishedRevs[0].authorUserId === userId)
+    const ownsTrack = publishedRevs[0] !== undefined
+      ? publishedRevs[0].authorUserId === userId
+      : ownedDrafts.length > 0
     if (!ownsTrack) {
       return { ok: false, enabled: true, reason: 'track_not_owned', detail: 'Only the track owner can attach private #20 assessment packages.' }
     }
@@ -1122,7 +1150,7 @@ export const upsertPrivateTrackAssessmentPackage = mutation({
     if (!existing) {
       const existingForTrack = await ctx.db
         .query('learnM5CreatorTrackAssessments')
-        .withIndex('by_trackId', q => q.eq('trackId', args.trackId))
+        .withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId))
         .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack + 1)
       if (existingForTrack.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack) {
         return { ok: false, enabled: true, reason: 'assessment_cap_exceeded', detail: 'Maximum private assessment packages per track exceeded.' }
@@ -1136,6 +1164,7 @@ export const upsertPrivateTrackAssessmentPackage = mutation({
     const canonicalItemsJson = canonicalizeCreatorTrackJson(items)
     const authorizedAtMs = args.status === 'authorized' ? (existing?.authorizedAtMs ?? nowMs) : null
 
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
     let assessmentDocId: Id<'learnM5CreatorTrackAssessments'>
     if (existing) {
       await ctx.db.patch(existing._id, {
@@ -1198,7 +1227,7 @@ export const enrollInPublishedTrack = mutation({
     if (args.revisionNumber !== undefined && (!Number.isSafeInteger(args.revisionNumber) || args.revisionNumber < 1 || args.revisionNumber > 10_000)) {
       throw new LearnInputValidationError('revisionNumber must be an integer in 1..10000')
     }
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
     const revRows = args.revisionNumber !== undefined
@@ -1233,7 +1262,7 @@ export const enrollInPublishedTrack = mutation({
         },
       }
     }
-    const item = evalRes.evaluatedByTrackId.get(revRow.trackId)
+    const item = evalRes.evaluatedByRevisionId.get(revRow.revisionId)
     if (!item || item.suppressed || !item.available || !item.revision) {
       return {
         ok: false,
@@ -1261,11 +1290,7 @@ export const enrollInPublishedTrack = mutation({
       if (ownerEntitlements.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
         return { ok: false, enabled: true, reason: 'billing_unavailable', enrollment: null }
       }
-      const best = [...ownerEntitlements].sort((a, b) => {
-        if (a.status === 'active' && b.status !== 'active') return -1
-        if (b.status === 'active' && a.status !== 'active') return 1
-        return cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId)
-      })[0]
+      const best = [...ownerEntitlements].sort((a, b) => compareEntitlementPriority(a, b, nowMs))[0]
       if (best) purchaseEntitlement = toEntitlementDto(best)
     }
 
@@ -1310,6 +1335,7 @@ export const enrollInPublishedTrack = mutation({
           idempotentReplay: true,
         }
       }
+      await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
       await ctx.db.patch(existing._id, {
         revisionId: revRow.revisionId,
         revisionDocId: revRow._id,
@@ -1340,6 +1366,7 @@ export const enrollInPublishedTrack = mutation({
       return { ok: false, enabled: true, reason: 'enrollment_cap_exceeded', enrollment: null }
     }
 
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
     const enrollmentId = `enr-${sha256CreatorTrackHex(`${userId}:${revRow.trackId}:${revRow.revisionId}`).slice(0, 20)}`
     const enrollmentDocId = await ctx.db.insert('learnM5CreatorTrackEnrollments', {
       userId,
@@ -1392,14 +1419,16 @@ export const configureCreatorTrackProduct = mutation({
     if (!Number.isSafeInteger(args.priceCents) || args.priceCents < CREATOR_TRACK_LIMITS.minPaidPriceCents || args.priceCents > CREATOR_TRACK_LIMITS.maxPaidPriceCents) {
       throw new LearnInputValidationError(`priceCents must be an integer in ${CREATOR_TRACK_LIMITS.minPaidPriceCents}..${CREATOR_TRACK_LIMITS.maxPaidPriceCents}`)
     }
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
     const [ownedDrafts, latestRevs] = await Promise.all([
       ctx.db.query('learnM5CreatorTrackDrafts').withIndex('by_userId_and_trackId', q => q.eq('userId', userId).eq('trackId', args.trackId)).take(1),
       ctx.db.query('learnM5CreatorTrackRevisions').withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', args.trackId)).order('desc').take(1),
     ])
-    const ownsTrack = ownedDrafts.length > 0 || (latestRevs[0] !== undefined && latestRevs[0].authorUserId === userId)
+    const ownsTrack = latestRevs[0] !== undefined
+      ? latestRevs[0].authorUserId === userId
+      : ownedDrafts.length > 0
     if (!ownsTrack) {
       return { ok: false, enabled: true, reason: 'track_not_owned', detail: 'Only the track creator can configure a paid commerce product.' }
     }
@@ -1408,7 +1437,7 @@ export const configureCreatorTrackProduct = mutation({
       if (evalRes.overflow) {
         return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Withdrawal authority unavailable.' }
       }
-      const item = evalRes.evaluatedByTrackId.get(args.trackId)
+      const item = evalRes.evaluatedByRevisionId.get(latestRevs[0].revisionId)
       if (!item || item.suppressed || !item.available) {
         return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
       }
@@ -1433,6 +1462,7 @@ export const configureCreatorTrackProduct = mutation({
       if (ownerProducts.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxProductsPerOwner) {
         return { ok: false, enabled: true, reason: 'product_cap_exceeded', detail: 'Maximum commerce products per creator exceeded.' }
       }
+      await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
       const productDocId = await ctx.db.insert('learnM5CreatorTrackProducts', {
         userId,
         storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
@@ -1448,6 +1478,7 @@ export const configureCreatorTrackProduct = mutation({
       return { ok: true, enabled: true, productDocId, productId: args.productId, trackId: args.trackId, currency: 'USD', priceCents: args.priceCents, status: args.status }
     }
 
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
     await ctx.db.patch(existing._id, {
       priceCents: args.priceCents,
       status: args.status,
@@ -1472,7 +1503,7 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
     if (args.expiresAtMs !== undefined && args.expiresAtMs !== null && (!Number.isSafeInteger(args.expiresAtMs) || args.expiresAtMs < 0)) {
       throw new LearnInputValidationError('expiresAtMs must be a non-negative safe integer or null')
     }
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
     // Deterministic idempotency check (blocks double-grant and cross-user idempotency collision/theft).
@@ -1518,12 +1549,15 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
     if (!latestRev || latestRev.pricingModel !== 'paid') {
       return { ok: false, enabled: true, reason: 'track_not_paid', detail: 'Target published track is not configured for paid creator commerce.' }
     }
+    if (product.userId !== latestRev.authorUserId) {
+      return { ok: false, enabled: true, reason: 'product_creator_mismatch', detail: 'Creator track product owner does not match the published track author.' }
+    }
 
     const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [latestRev])
     if (evalRes.overflow) {
       return { ok: false, enabled: true, reason: 'withdrawal_authority_unavailable', detail: evalRes.overflowReason ?? 'Withdrawal authority unavailable.' }
     }
-    const item = evalRes.evaluatedByTrackId.get(product.trackId)
+    const item = evalRes.evaluatedByRevisionId.get(latestRev.revisionId)
     if (!item || item.suppressed || !item.available) {
       return { ok: false, enabled: true, reason: 'source_withdrawn_suppressed', detail: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE }
     }
@@ -1536,7 +1570,7 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
     if (existingForTrack.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEntitlementsPerOwner) {
       return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
     }
-    const activeExisting = existingForTrack.find(e => e.status === 'active' && e.refundedAtMs === null && (e.expiresAtMs === null || e.expiresAtMs > nowMs))
+    const activeExisting = existingForTrack.find(e => isEntitlementCurrentlyValidActive(e, nowMs))
     if (activeExisting) {
       const existingSale = singleOrThrow(
         await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `sale:${activeExisting.entitlementId}`)).take(2),
@@ -1560,6 +1594,9 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
       return { ok: false, enabled: true, reason: 'entitlement_cap_exceeded', detail: 'Maximum entitlements per buyer exceeded.' }
     }
 
+    const activeCreatorRow = await resolveActiveCreatorUserRowInTx(ctx, product.userId)
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
+
     const entitlementId = `ent-${sha256CreatorTrackHex(`${userId}:${product.productId}:${args.idempotencyKey}`).slice(0, 20)}`
     const entitlementDocId = await ctx.db.insert('learnM5CreatorTrackEntitlements', {
       userId,
@@ -1582,35 +1619,34 @@ export const recordCreatorTrackPurchaseEntitlement = mutation({
       updatedAt: nowMs,
     })
 
-    const split = computeCreatorSettlementSplit(product.priceCents)
-    const settlementId = `stl-${sha256CreatorTrackHex(`sale:${entitlementId}`).slice(0, 20)}`
-    await ctx.db.insert('learnM5CreatorTrackSettlements', {
-      userId: product.userId,
-      storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
-      policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
-      settlementId,
-      entitlementId,
-      productId: product.productId,
-      trackId: product.trackId,
-      idempotencyKey: `sale:${entitlementId}`,
-      entryKind: 'sale_credit',
-      grossCents: split.grossCents,
-      platformFeeCents: split.platformFeeCents,
-      creatorNetCents: split.creatorNetCents,
-      currency: product.currency,
-      status: 'settled',
-      recordedAtMs: nowMs,
-      createdAt: nowMs,
-      updatedAt: nowMs,
-    })
+    let settlementId: string | null = null
+    if (activeCreatorRow) {
+      const split = computeCreatorSettlementSplit(product.priceCents)
+      settlementId = `stl-${sha256CreatorTrackHex(`sale:${entitlementId}`).slice(0, 20)}`
+      await ctx.db.insert('learnM5CreatorTrackSettlements', {
+        userId: product.userId,
+        storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        settlementId,
+        entitlementId,
+        productId: product.productId,
+        trackId: product.trackId,
+        idempotencyKey: `sale:${entitlementId}`,
+        entryKind: 'sale_credit',
+        grossCents: split.grossCents,
+        platformFeeCents: split.platformFeeCents,
+        creatorNetCents: split.creatorNetCents,
+        currency: product.currency,
+        status: 'settled',
+        recordedAtMs: nowMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      })
 
-    // Ensure creator's user row also has hasM5CreatorTrackRecords stamped for dataExport/accountDeletion parity.
-    const creatorRow = singleOrThrow(
-      await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', product.userId)).take(2),
-      'creator user',
-    )
-    if (creatorRow && creatorRow.hasM5CreatorTrackRecords !== true) {
-      await ctx.db.patch(creatorRow._id, { hasM5CreatorTrackRecords: true })
+      // Ensure creator's user row also has hasM5CreatorTrackRecords stamped for dataExport/accountDeletion parity.
+      if (activeCreatorRow._id !== ownerRow._id && activeCreatorRow.hasM5CreatorTrackRecords !== true) {
+        await ctx.db.patch(activeCreatorRow._id, { hasM5CreatorTrackRecords: true })
+      }
     }
 
     const inserted = await ctx.db.get(entitlementDocId)
@@ -1638,7 +1674,7 @@ export const transitionCreatorTrackEntitlement = mutation({
     const userId = await requireLearnV2MutationAccess(ctx)
     assertValidStableId(args.entitlementId, 'entitlementId')
     assertValidIdempotencyKey(args.idempotencyKey, 'idempotencyKey')
-    await markOwnerHasM5CreatorTrackRecords(ctx, userId)
+    const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
     const nowMs = Date.now()
 
     const entitlement = singleOrThrow(
@@ -1653,22 +1689,72 @@ export const transitionCreatorTrackEntitlement = mutation({
     if (!isBuyer && !isCreator) {
       throw new LearnAccessError('Entitlement access denied')
     }
-    // Buyers cannot unilaterally mark their own pending entitlement active; only refund/cancel/dispute own purchase.
-    if (isBuyer && !isCreator && args.nextStatus === 'active') {
-      throw new LearnAccessError('Buyers cannot self-activate paid entitlements')
+    // Buyers cannot self-activate or revoke paid entitlements (creator/admin-only transitions).
+    if (isBuyer && !isCreator && (args.nextStatus === 'active' || args.nextStatus === 'revoked')) {
+      throw new LearnAccessError(
+        args.nextStatus === 'active'
+          ? 'Buyers cannot self-activate paid entitlements'
+          : 'Buyers cannot revoke paid entitlements',
+      )
     }
 
-    // Idempotent exact replay if already in target status.
-    if (entitlement.status === args.nextStatus) {
-      const existingSettlement = singleOrThrow(
-        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', `transition:${entitlement.entitlementId}:${args.nextStatus}`)).take(2),
-        'entitlement transition settlement',
-      )
+    const isRefundOrRevoke = args.nextStatus === 'refunded' || args.nextStatus === 'revoked'
+    const expectedEntryKind = args.nextStatus === 'refunded'
+      ? ('refund_debit' as const)
+      : args.nextStatus === 'revoked'
+        ? ('revocation_debit' as const)
+        : null
+    const settlementKey = `transition:${args.idempotencyKey}`
+
+    // Deterministic idempotency check using args.idempotencyKey BEFORE any DB writes!
+    const existingByKey = singleOrThrow(
+      await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', settlementKey)).take(2),
+      'entitlement transition settlement',
+    )
+    if (existingByKey) {
+      if (existingByKey.entitlementId !== entitlement.entitlementId) {
+        throw new LearnAccessError('Transition idempotency key belongs to a different entitlement')
+      }
+      if (expectedEntryKind === null || existingByKey.entryKind !== expectedEntryKind || entitlement.status !== args.nextStatus) {
+        return {
+          ok: false,
+          enabled: true,
+          reason: 'idempotency_key_conflict',
+          detail: 'Transition idempotency key was already used for a different entitlement status.',
+        }
+      }
       return {
         ok: true,
         enabled: true,
         entitlement: toEntitlementDto(entitlement),
-        settlementId: existingSettlement?.settlementId ?? null,
+        settlementId: existingByKey.settlementId,
+        idempotentReplay: true,
+      }
+    }
+
+    const existingEntries = await ctx.db
+      .query('learnM5CreatorTrackSettlements')
+      .withIndex('by_entitlementId', q => q.eq('entitlementId', entitlement.entitlementId))
+      .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement + 1)
+
+    // Idempotent replay when already in target status (rejecting mismatched keys if a reversal settlement already exists).
+    if (entitlement.status === args.nextStatus) {
+      if (expectedEntryKind !== null) {
+        const existingReversal = existingEntries.find(e => e.entryKind === expectedEntryKind)
+        if (existingReversal) {
+          return {
+            ok: false,
+            enabled: true,
+            reason: 'idempotency_key_conflict',
+            detail: 'Entitlement transition already settled under a different idempotency key.',
+          }
+        }
+      }
+      return {
+        ok: true,
+        enabled: true,
+        entitlement: toEntitlementDto(entitlement),
+        settlementId: null,
         idempotentReplay: true,
       }
     }
@@ -1682,8 +1768,33 @@ export const transitionCreatorTrackEntitlement = mutation({
       }
     }
 
-    const isRefundOrRevoke = args.nextStatus === 'refunded' || args.nextStatus === 'revoked'
+    // Enforce settlement cap & deleted-creator guard atomically BEFORE any ctx.db.patch or ctx.db.insert!
+    let existingReversalId: string | null = null
+    let shouldInsertReversalSettlement = false
+    let activeCreatorRow: Doc<'users'> | null = null
+    if (isRefundOrRevoke) {
+      const existingReversal = existingEntries.find(e => e.entryKind === 'refund_debit' || e.entryKind === 'revocation_debit')
+      if (existingReversal) {
+        existingReversalId = existingReversal.settlementId
+      }
+      else {
+        if (existingEntries.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement) {
+          return {
+            ok: false,
+            enabled: true,
+            reason: 'settlement_cap_exceeded',
+            detail: 'Maximum settlement ledger entries per entitlement exceeded.',
+          }
+        }
+        activeCreatorRow = await resolveActiveCreatorUserRowInTx(ctx, entitlement.creatorUserId)
+        if (activeCreatorRow) {
+          shouldInsertReversalSettlement = true
+        }
+      }
+    }
+
     const refundedAtMs = isRefundOrRevoke ? (entitlement.refundedAtMs ?? nowMs) : entitlement.refundedAtMs
+    await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 
     await ctx.db.patch(entitlement._id, {
       status: args.nextStatus,
@@ -1706,45 +1817,31 @@ export const transitionCreatorTrackEntitlement = mutation({
       }
     }
 
-    let settlementId: string | null = null
-    if (isRefundOrRevoke) {
-      const settlementKey = `transition:${entitlement.entitlementId}:${args.nextStatus}`
-      const existingSettlement = singleOrThrow(
-        await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_idempotencyKey', q => q.eq('idempotencyKey', settlementKey)).take(2),
-        'reversal settlement',
-      )
-      if (existingSettlement) {
-        settlementId = existingSettlement.settlementId
-      }
-      else {
-        const existingEntries = await ctx.db
-          .query('learnM5CreatorTrackSettlements')
-          .withIndex('by_entitlementId', q => q.eq('entitlementId', entitlement.entitlementId))
-          .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement + 1)
-        if (existingEntries.length >= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement) {
-          return { ok: false, enabled: true, reason: 'settlement_cap_exceeded', detail: 'Maximum settlement ledger entries per entitlement exceeded.' }
-        }
-        const split = computeCreatorSettlementSplit(entitlement.priceCents)
-        settlementId = `stl-${sha256CreatorTrackHex(settlementKey).slice(0, 20)}`
-        await ctx.db.insert('learnM5CreatorTrackSettlements', {
-          userId: entitlement.creatorUserId,
-          storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
-          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
-          settlementId,
-          entitlementId: entitlement.entitlementId,
-          productId: entitlement.productId,
-          trackId: entitlement.trackId,
-          idempotencyKey: settlementKey,
-          entryKind: args.nextStatus === 'refunded' ? 'refund_debit' : 'revocation_debit',
-          grossCents: -split.grossCents,
-          platformFeeCents: -split.platformFeeCents,
-          creatorNetCents: -split.creatorNetCents,
-          currency: entitlement.currency,
-          status: 'reversed',
-          recordedAtMs: nowMs,
-          createdAt: nowMs,
-          updatedAt: nowMs,
-        })
+    let settlementId: string | null = existingReversalId
+    if (shouldInsertReversalSettlement && expectedEntryKind !== null) {
+      const split = computeCreatorSettlementSplit(entitlement.priceCents)
+      settlementId = `stl-${sha256CreatorTrackHex(`${entitlement.entitlementId}:${settlementKey}`).slice(0, 20)}`
+      await ctx.db.insert('learnM5CreatorTrackSettlements', {
+        userId: entitlement.creatorUserId,
+        storageVersion: LEARN_M5_CREATOR_TRACK_STORAGE_VERSION,
+        policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+        settlementId,
+        entitlementId: entitlement.entitlementId,
+        productId: entitlement.productId,
+        trackId: entitlement.trackId,
+        idempotencyKey: settlementKey,
+        entryKind: expectedEntryKind,
+        grossCents: -split.grossCents,
+        platformFeeCents: -split.platformFeeCents,
+        creatorNetCents: -split.creatorNetCents,
+        currency: entitlement.currency,
+        status: 'reversed',
+        recordedAtMs: nowMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      })
+      if (activeCreatorRow && activeCreatorRow._id !== ownerRow._id && activeCreatorRow.hasM5CreatorTrackRecords !== true) {
+        await ctx.db.patch(activeCreatorRow._id, { hasM5CreatorTrackRecords: true })
       }
     }
 

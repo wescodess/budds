@@ -186,9 +186,15 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     liveState.value = null
   }
 
-  function teardownSubscriptionAndWipe(): void {
-    subscriptionEpoch += 1
+  function invalidateInFlightMutations(): void {
     mutationEpoch += 1
+    submittingMutation.value = false
+    lastMutationReason.value = null
+    lastMutationError.value = null
+  }
+
+  function teardownSubscriptionAndWipe(opts: { readonly invalidateMutations: boolean }): void {
+    subscriptionEpoch += 1
     readEpoch += 1
     if (unsubscribe) {
       try { unsubscribe() }
@@ -198,14 +204,17 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     wipeHydratedState()
     liveStatus.value = 'idle'
     liveError.value = null
-    submittingMutation.value = false
     fetchingRead.value = false
-    lastMutationReason.value = null
-    lastMutationError.value = null
+    if (opts.invalidateMutations) {
+      invalidateInFlightMutations()
+    }
   }
 
   function recordSyncError(cause: unknown): void {
     wipeHydratedState()
+    if (isDefinitiveRefusalError(cause)) {
+      invalidateInFlightMutations()
+    }
     liveError.value = toLiveErrorMessage(cause)
     liveStatus.value = 'error'
   }
@@ -213,6 +222,7 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
   function applyServerState(next: CreatorTrackStudioLiveStateDto | null): void {
     if (!next || next.enabled !== true) {
       wipeHydratedState()
+      invalidateInFlightMutations()
       liveError.value = null
       liveStatus.value = 'ready'
       return
@@ -244,9 +254,9 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     liveStatus.value = 'ready'
   }
 
-  function syncSubscription(): void {
+  function syncSubscription(invalidateMutations: boolean): void {
     if (disposed) return
-    teardownSubscriptionAndWipe()
+    teardownSubscriptionAndWipe({ invalidateMutations: invalidateMutations || !canSubscribe.value })
     if (!canSubscribe.value || import.meta.server || !injectedClient || typeof injectedClient.onUpdate !== 'function') return
 
     const capturedEpoch = subscriptionEpoch
@@ -288,10 +298,17 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
       () => resolvedSelectedTrackId.value,
       () => resolvedDraftId.value,
     ],
-    () => syncSubscription(),
+    (nextVals, prevVals) => {
+      const disabledOrRefused = prevVals !== undefined && (
+        (nextVals[0] !== prevVals[0] && !nextVals[0])
+        || (nextVals[1] !== prevVals[1] && !nextVals[1])
+        || (nextVals[2] !== prevVals[2] && nextVals[2])
+      )
+      syncSubscription(disabledOrRefused)
+    },
     { immediate: true, flush: 'sync' },
   )
-  if (getCurrentScope()) onScopeDispose(() => { disposed = true; teardownSubscriptionAndWipe() })
+  if (getCurrentScope()) onScopeDispose(() => { disposed = true; teardownSubscriptionAndWipe({ invalidateMutations: true }) })
 
   const effectiveEnabled = computed(() => backendEnabled.value && (isAllowed.value || isCheckingAccess.value))
   const effectiveCheckingAccess = computed(() => isCheckingAccess.value || (canSubscribe.value && liveStatus.value === 'pending'))
@@ -334,6 +351,8 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
       if (disposed || capturedEpoch !== mutationEpoch) return { ok: false, reason: 'stale_epoch_discarded' }
       if (result && result.enabled === false) {
         wipeHydratedState()
+        mutationEpoch += 1
+        submittingMutation.value = false
       }
       if (result && result.ok === false && typeof result.reason === 'string') {
         lastMutationReason.value = result.reason
@@ -343,7 +362,11 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     catch (cause) {
       if (disposed || capturedEpoch !== mutationEpoch) return { ok: false, reason: 'stale_epoch_discarded' }
       const refusal = isDefinitiveRefusalError(cause)
-      if (refusal) wipeHydratedState()
+      if (refusal) {
+        wipeHydratedState()
+        mutationEpoch += 1
+        submittingMutation.value = false
+      }
       lastMutationError.value = toLiveErrorMessage(cause)
       lastMutationReason.value = refusal ? 'access_refused' : 'mutation_failed'
       return { ok: false, reason: refusal ? 'access_refused' : 'mutation_failed' }
@@ -372,7 +395,10 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
     }
     catch (cause) {
       if (disposed || capturedEpoch !== readEpoch) return { ok: false, reason: 'stale_epoch_discarded' }
-      if (isDefinitiveRefusalError(cause)) wipeHydratedState()
+      if (isDefinitiveRefusalError(cause)) {
+        wipeHydratedState()
+        invalidateInFlightMutations()
+      }
       return { ok: false, reason: isDefinitiveRefusalError(cause) ? 'access_refused' : 'query_failed' }
     }
     finally {
@@ -634,6 +660,9 @@ export function useLearnM5CreatorTracksLive(options: UseLearnM5CreatorTracksLive
       options.onFork?.(payload)
       void forkTrack({
         parentTrackId: payload.parentTrackId,
+        ...(payload.draft.forkLineage?.parentRevisionNumber !== undefined
+          ? { parentRevisionNumber: payload.draft.forkLineage.parentRevisionNumber }
+          : {}),
         newDraftId: payload.draft.draftId,
         newTrackId: payload.draft.trackId,
         newSlug: payload.draft.manifest.slug,

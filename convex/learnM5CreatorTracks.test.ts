@@ -1224,4 +1224,619 @@ describe('convex/learnM5CreatorTracks (M5-02B Backend)', () => {
     expect(postDelete.enrollmentsB).toHaveLength(1)
     expect(postDelete.entitlementsB).toHaveLength(1)
   })
+
+  test('[P1 #1] enforces published author ownership on trackId and scopes #20 assessment scans by (ownerUserId, trackId)', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    m5CreatorFlags.paidCreatorCommerce = true
+    const t = convexTest(schema, modules)
+    await seedUser(t, USER_A)
+    await seedUser(t, USER_B)
+    await seedUser(t, USER_C)
+    await seedPermittedOerSource(t, OER_URL_ROOT, 0, DIGEST_B)
+
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+    const asC = t.withIdentity(USER_C)
+
+    const contestedTrackId = 'track_owner_guard_0001'
+
+    // 1. User B saves an unpublished draft with `contestedTrackId`, attaches a #20 package echoing
+    // Creator A's normal track title ("Vector Spaces"), and pre-configures a product BEFORE Creator A publishes.
+    const savedB = await asB.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_b_prepublish',
+      trackId: contestedTrackId,
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: contestedTrackId,
+        slug: 'user-b-prepublish-draft',
+        title: 'User B Prepublish Draft',
+        pricing: { model: 'paid', currency: 'USD', priceCents: 1900 },
+      })),
+    })
+    expect(savedB.ok).toBe(true)
+
+    const pkgB = await asB.mutation(api.learnM5CreatorTracks.upsertPrivateTrackAssessmentPackage, {
+      assessmentPackageId: 'assess_b_noise_0',
+      trackId: contestedTrackId,
+      revisionNumber: 1,
+      status: 'authorized',
+      heldOutItemsJson: JSON.stringify([{
+        itemId: 'item_b_0',
+        prompt: 'Explain Vector Spaces & Basis cleanly.',
+        expectedAnswer: 'Vector Spaces',
+        rubricCriteria: ['Mentions Linear Algebra Foundations'],
+      }]),
+    })
+    expect(pkgB.ok).toBe(true)
+
+    // Even if User B's rows exceed maxAssessmentsPerTrack in storage, Creator A's scoped scan MUST NOT overflow!
+    await t.run(async (ctx) => {
+      for (let i = 1; i <= M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack; i++) {
+        await ctx.db.insert('learnM5CreatorTrackAssessments', {
+          userId: USER_B.tokenIdentifier,
+          storageVersion: 'learn-v2.m5-creator-tracks-storage.v1',
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          assessmentPackageId: `assess_b_flood_${i}`,
+          trackId: contestedTrackId,
+          revisionNumber: 1,
+          status: 'draft',
+          heldOutItemCount: 1,
+          heldOutPromptsJson: JSON.stringify([{
+            itemId: `item_f_${i}`,
+            prompt: `Flood prompt ${i}`,
+            expectedAnswer: 'Linear Algebra Foundations',
+            rubricCriteria: ['Criterion'],
+          }]),
+          rubricCommitHash: DIGEST_A,
+          authorizedAtMs: null,
+          createdAt: BASE_TIME,
+          updatedAt: BASE_TIME,
+        })
+      }
+    })
+
+    const preProductB = await asB.mutation(api.learnM5CreatorTracks.configureCreatorTrackProduct, {
+      productId: 'prod_hijack_b_0001',
+      trackId: contestedTrackId,
+      priceCents: 1900,
+      status: 'active',
+    })
+    expect(preProductB.ok).toBe(true)
+
+    // 2. Creator A saves & publishes paid `contestedTrackId` cleanly — User B's #20 rows NEVER interfere or overflow!
+    const savedA = await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_a_canonical',
+      trackId: contestedTrackId,
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: contestedTrackId,
+        slug: 'creator-a-canonical-paid',
+        title: 'Linear Algebra Foundations',
+        pricing: { model: 'paid', currency: 'USD', priceCents: 2900 },
+      })),
+    })
+    expect(savedA.ok).toBe(true)
+
+    const pubA = await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_a_canonical' })
+    expect(pubA.ok).toBe(true)
+
+    // Creator A's published track is visible in catalog & preview (zero interference from User B's #20 packages).
+    const previewA = await asC.query(api.learnM5CreatorTracks.getPublishedCreatorTrack, { trackId: contestedTrackId })
+    expect(previewA?.projection?.availability).toBe('available')
+    expect(previewA?.projection?.title).toBe('Linear Algebra Foundations')
+
+    // 3. Now that Creator A owns the published `contestedTrackId`, User B (even with an existing draft!) is rejected everywhere.
+    expect(await asB.mutation(api.learnM5CreatorTracks.upsertPrivateTrackAssessmentPackage, {
+      assessmentPackageId: 'assess_b_post_pub',
+      trackId: contestedTrackId,
+      revisionNumber: 1,
+      status: 'authorized',
+      heldOutItemsJson: JSON.stringify([{
+        itemId: 'item_post',
+        prompt: 'Unauthorized post-publish prompt',
+        expectedAnswer: 'Blocked',
+        rubricCriteria: ['Blocked criterion'],
+      }]),
+    })).toMatchObject({ ok: false, reason: 'track_not_owned' })
+
+    expect(await asB.mutation(api.learnM5CreatorTracks.configureCreatorTrackProduct, {
+      productId: 'prod_hijack_b_0002',
+      trackId: contestedTrackId,
+      priceCents: 900,
+      status: 'active',
+    })).toMatchObject({ ok: false, reason: 'track_not_owned' })
+
+    await expect(asB.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_b_prepublish',
+      trackId: contestedTrackId,
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({ trackId: contestedTrackId, slug: 'hijack-save' })),
+    })).rejects.toThrow(/belongs to another creator/i)
+
+    await expect(asB.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, {
+      draftId: 'draft_b_prepublish',
+    })).rejects.toThrow(/belongs to another creator/i)
+
+    // 4. Attempting to purchase User B's pre-created product fails closed because product.userId !== latestRev.authorUserId!
+    expect(await asB.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_hijack_b_0001',
+      idempotencyKey: 'buy_mismatch_b_0001',
+    })).toMatchObject({ ok: false, reason: 'product_creator_mismatch' })
+
+    expect(await asC.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_hijack_b_0001',
+      idempotencyKey: 'buy_mismatch_c_0001',
+    })).toMatchObject({ ok: false, reason: 'product_creator_mismatch' })
+
+    // Creator A can still attach their own #20 assessment package without hitting User B's cap!
+    expect(await asA.mutation(api.learnM5CreatorTracks.upsertPrivateTrackAssessmentPackage, {
+      assessmentPackageId: 'assess_a_legit',
+      trackId: contestedTrackId,
+      revisionNumber: 1,
+      status: 'authorized',
+      heldOutItemsJson: JSON.stringify([{
+        itemId: 'item_a_legit',
+        prompt: 'Unique legit owner assessment question',
+        expectedAnswer: 'OwnerOnlyAnswer-7711',
+        rubricCriteria: ['Verify independent proof steps'],
+      }]),
+    })).toMatchObject({ ok: true, assessmentPackageId: 'assess_a_legit' })
+  })
+
+  test('[P1 #2] preserves path case in URL deduplication so withdrawn /guide is suppressed while permitted /Guide stays available', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const t = convexTest(schema, modules)
+    await seedUser(t, USER_A)
+    await seedUser(t, USER_B)
+
+    const URL_UPPER = 'https://oer.example.org/Guide'
+    const URL_LOWER = 'https://oer.example.org/guide'
+    await seedPermittedOerSource(t, URL_UPPER, 0, DIGEST_A)
+    await seedPermittedOerSource(t, URL_LOWER, 0, DIGEST_B)
+
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+
+    // Publish two tracks in the same catalog batch differing only by path case (/Guide vs /guide).
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_case_upper',
+      trackId: 'track_case_upper',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_case_upper',
+        slug: 'guide-upper-track',
+        title: 'Upper Guide Track',
+        sourceUrl: URL_UPPER,
+      })),
+    })
+    expect((await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_case_upper' })).ok).toBe(true)
+
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_case_lower',
+      trackId: 'track_case_lower',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_case_lower',
+        slug: 'guide-lower-track',
+        title: 'Lower Guide Track',
+        sourceUrl: URL_LOWER,
+      })),
+    })
+    expect((await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_case_lower' })).ok).toBe(true)
+
+    // Withdraw ONLY lowercase /guide; uppercase /Guide remains permitted!
+    await withdrawCanonicalSource(t, URL_LOWER)
+
+    // Same-batch catalog & studio queries suppress /guide while keeping /Guide available!
+    const catalog = await asB.query(api.learnM5CreatorTracks.listPublishedCreatorTracks, {})
+    expect(catalog?.tracks.map(tr => tr.trackId)).toEqual(['track_case_upper'])
+
+    const studio = await asB.query(api.learnM5CreatorTracks.getCreatorTrackStudioState, { selectedTrackId: 'track_case_lower' })
+    expect(studio?.publishedRevisions.map(r => r.trackId)).toEqual(['track_case_upper'])
+    expect(studio?.suppressedSelectedTrack).toMatchObject({ suppressed: true, trackId: 'track_case_lower' })
+
+    // Same-manifest case: permitted /Guide in sources + withdrawn /guide embedded in summary text MUST fail closed!
+    const mixedCaseDraft = await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_case_mixed',
+      trackId: 'track_case_mixed',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_case_mixed',
+        slug: 'guide-mixed-manifest',
+        title: 'Mixed Case Manifest',
+        summary: `Cites ${URL_UPPER} as primary source and also references ${URL_LOWER} in notes.`,
+        sourceUrl: URL_UPPER,
+      })),
+    })
+    expect(mixedCaseDraft).toMatchObject({ ok: false, reason: 'source_withdrawn_suppressed' })
+  })
+
+  test('[P1 #3] evaluates every enrolled revision independently in getCreatorTrackStudioState even after a clean newer revision is published', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const t = convexTest(schema, modules)
+    await seedUser(t, USER_A)
+    await seedUser(t, USER_C)
+    await seedPermittedOerSource(t, OER_URL_ROOT, 0, DIGEST_A)
+    await seedPermittedOerSource(t, OER_URL_SECOND, 0, DIGEST_B)
+
+    const asA = t.withIdentity(USER_A)
+    const asC = t.withIdentity(USER_C)
+
+    // 1. Creator A publishes Revision 1 citing OER_URL_ROOT; Learner C enrolls in Revision 1.
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_rev_split',
+      trackId: 'track_rev_split',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_rev_split',
+        slug: 'revision-split-track',
+        title: 'Linear Algebra Edition 1',
+        sourceUrl: OER_URL_ROOT,
+      })),
+    })
+    const pubV1 = await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_rev_split' })
+    expect(pubV1.ok).toBe(true)
+
+    const enrV1 = await asC.mutation(api.learnM5CreatorTracks.enrollInPublishedTrack, { trackId: 'track_rev_split' })
+    expect(enrV1.ok).toBe(true)
+    if (enrV1.ok) expect(enrV1.revisionNumber).toBe(1)
+
+    // 2. Creator A publishes clean Revision 2 (`isLatest: true`) citing ONLY OER_URL_SECOND.
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_rev_split',
+      trackId: 'track_rev_split',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_rev_split',
+        slug: 'revision-split-track',
+        title: 'Linear Algebra Edition 2',
+        sourceUrl: OER_URL_SECOND,
+      })),
+    })
+    const pubV2 = await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_rev_split' })
+    expect(pubV2.ok).toBe(true)
+    if (pubV2.ok) expect(pubV2.revision.revisionNumber).toBe(2)
+
+    // 3. Withdraw ONLY OER_URL_ROOT (cited only by Revision 1, NOT Revision 2!).
+    await withdrawCanonicalSource(t, OER_URL_ROOT)
+
+    // 4. Studio state MUST suppress/redact Learner C's Revision 1 enrollment while keeping clean Revision 2 in catalog!
+    const studioC = await asC.query(api.learnM5CreatorTracks.getCreatorTrackStudioState, {})
+    expect(studioC?.publishedRevisions).toHaveLength(1)
+    expect(studioC?.publishedRevisions[0]).toMatchObject({ trackId: 'track_rev_split', revisionNumber: 2 })
+    expect(studioC?.catalogProjections[0]).toMatchObject({ trackId: 'track_rev_split', revisionNumber: 2, availability: 'available' })
+    expect(studioC?.enrollments).toHaveLength(1)
+    expect(studioC?.enrollments[0]).toMatchObject({
+      trackId: 'track_rev_split',
+      revisionNumber: 1,
+      revisionId: 'redacted-withdrawn',
+      status: 'paused_withdrawn',
+      availability: 'source_withdrawn_suppressed',
+    })
+    expect(studioC?.enrolledTrackIds).toEqual([])
+  })
+
+  test('[P1 #4] isolates per-row sourceAuthorityPins drift from globalWithdrawnUrls so unrelated fresh tracks stay available while drifted track + forks are suppressed', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const t = convexTest(schema, modules)
+    await seedUser(t, USER_A)
+    await seedUser(t, USER_B)
+    await seedUser(t, USER_C)
+
+    // 1. Seed shared OER URL at rightsRevision 0 -> Track A and its fork Fork A pin rightsRevision 0.
+    await seedPermittedOerSource(t, OER_URL_ROOT, 0, DIGEST_A)
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+    const asC = t.withIdentity(USER_C)
+
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_pin_a',
+      trackId: 'track_pin_a',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_pin_a',
+        slug: 'pin-track-a',
+        title: 'Stale Pin Track A',
+        sourceUrl: OER_URL_ROOT,
+      })),
+    })
+    expect((await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_pin_a' })).ok).toBe(true)
+
+    const forkA = await asB.mutation(api.learnM5CreatorTracks.forkPublishedCreatorTrack, {
+      parentTrackId: 'track_pin_a',
+      newDraftId: 'draft_pin_fork_a',
+      newTrackId: 'track_pin_fork_a',
+      newSlug: 'pin-fork-a',
+    })
+    expect(forkA.ok).toBe(true)
+    expect((await asB.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_pin_fork_a' })).ok).toBe(true)
+
+    // 2. Withdraw and re-permit OER_URL_ROOT at rightsRevision 1 (so Track A + Fork A now have stale pins!).
+    await withdrawCanonicalSource(t, OER_URL_ROOT)
+    await seedPermittedOerSource(t, OER_URL_ROOT, 1, DIGEST_B)
+
+    // 3. Creator C publishes UNRELATED Track B citing the SAME currently-permitted OER_URL_ROOT (pinned at rightsRevision 1!).
+    await asC.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_pin_b',
+      trackId: 'track_pin_b',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_pin_b',
+        slug: 'pin-track-b',
+        title: 'Fresh Pin Track B',
+        sourceUrl: OER_URL_ROOT,
+      })),
+    })
+    expect((await asC.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_pin_b' })).ok).toBe(true)
+
+    // 4. Batch evaluation suppresses Track A + Fork A ONLY, keeping unrelated Track B available!
+    const catalog = await asC.query(api.learnM5CreatorTracks.listPublishedCreatorTracks, {})
+    expect(catalog?.tracks.map(tr => tr.trackId)).toEqual(['track_pin_b'])
+
+    const studio = await asC.query(api.learnM5CreatorTracks.getCreatorTrackStudioState, { selectedTrackId: 'track_pin_fork_a' })
+    expect(studio?.publishedRevisions.map(r => r.trackId)).toEqual(['track_pin_b'])
+    expect(studio?.suppressedSelectedTrack).toMatchObject({
+      suppressed: true,
+      trackId: 'track_pin_fork_a',
+      inheritedWithdrawalTriggered: true,
+    })
+
+    // Even if Fork A's own pins were refreshed, Track A's pin drift STILL propagates to Fork A without affecting Track B!
+    await t.run(async (ctx) => {
+      const forkRow = await ctx.db
+        .query('learnM5CreatorTrackRevisions')
+        .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', 'track_pin_fork_a'))
+        .first()
+      if (forkRow) {
+        await ctx.db.patch(forkRow._id, {
+          sourceAuthorityPins: forkRow.sourceAuthorityPins.map(pin => ({
+            ...pin,
+            pathRightsRevision: 1,
+            representationRightsRevision: 1,
+          })),
+        })
+      }
+    })
+    const catalogAfterForkRefresh = await asC.query(api.learnM5CreatorTracks.listPublishedCreatorTracks, {})
+    expect(catalogAfterForkRefresh?.tracks.map(tr => tr.trackId)).toEqual(['track_pin_b'])
+    const forkPreview = await asC.query(api.learnM5CreatorTracks.getPublishedCreatorTrack, { trackId: 'track_pin_fork_a' })
+    expect(forkPreview?.projection?.availability).toBe('source_withdrawn_suppressed')
+    expect(forkPreview?.projection?.inheritedWithdrawalTriggered).toBe(true)
+  })
+
+  test('[P1 #5, P2 #6, P2 #7, P2 #8] enforces atomic settlement cap, entitlement priority ordering, transition hardening, deleted-creator guard, and deferred owner marker stamping', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    m5CreatorFlags.paidCreatorCommerce = true
+    const t = convexTest(schema, modules)
+    await seedUser(t, USER_A)
+    await seedUser(t, USER_B)
+    await seedUser(t, USER_C)
+    await seedPermittedOerSource(t, OER_URL_ROOT, 0, DIGEST_B)
+
+    const asA = t.withIdentity(USER_A)
+    const asB = t.withIdentity(USER_B)
+    const asC = t.withIdentity(USER_C)
+
+    // --- [P2 #8] Deferred hasM5CreatorTrackRecords: rejections MUST keep +0 marker writes ---
+    expect(await asC.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_missing' }))
+      .toMatchObject({ ok: false, reason: 'draft_not_found' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.forkPublishedCreatorTrack, {
+      parentTrackId: 'track_missing',
+      newDraftId: 'draft_f_miss',
+      newTrackId: 'track_f_miss',
+      newSlug: 'missing-fork',
+    })).toMatchObject({ ok: false, reason: 'parent_not_found' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.upsertPrivateTrackAssessmentPackage, {
+      assessmentPackageId: 'assess_no_owner',
+      trackId: 'track_missing',
+      revisionNumber: 1,
+      status: 'draft',
+      heldOutItemsJson: JSON.stringify([{ itemId: 'item_1', prompt: 'Valid prompt', expectedAnswer: 'Ans', rubricCriteria: ['Crit'] }]),
+    })).toMatchObject({ ok: false, reason: 'track_not_owned' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.enrollInPublishedTrack, { trackId: 'track_missing' }))
+      .toMatchObject({ ok: false, reason: 'track_not_found' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.configureCreatorTrackProduct, {
+      productId: 'prod_no_owner',
+      trackId: 'track_missing',
+      priceCents: 1900,
+      status: 'active',
+    })).toMatchObject({ ok: false, reason: 'track_not_owned' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_missing',
+      idempotencyKey: 'idem_missing_prod_1',
+    })).toMatchObject({ ok: false, reason: 'product_not_found' })
+    expect(await asC.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+      entitlementId: 'ent_missing_0001',
+      nextStatus: 'refunded',
+      idempotencyKey: 'idem_missing_ent_1',
+    })).toMatchObject({ ok: false, reason: 'entitlement_not_found' })
+
+    const userCAfterRejects = await t.run(ctx =>
+      ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_C.tokenIdentifier)).unique())
+    expect(userCAfterRejects?.hasM5CreatorTrackRecords).toBeUndefined()
+
+    // Setup paid track + product owned by USER_A.
+    await asA.mutation(api.learnM5CreatorTracks.saveCreatorTrackDraft, {
+      draftId: 'draft_commerce_hard',
+      trackId: 'track_commerce_hard',
+      manifestJson: canonicalizeCreatorTrackJson(buildManifest({
+        trackId: 'track_commerce_hard',
+        slug: 'commerce-hardening-track',
+        title: 'Commerce Hardening Seminar',
+        pricing: { model: 'paid', currency: 'USD', priceCents: 2500 },
+      })),
+    })
+    expect((await asA.mutation(api.learnM5CreatorTracks.publishCreatorTrackDraft, { draftId: 'draft_commerce_hard' })).ok).toBe(true)
+    expect((await asA.mutation(api.learnM5CreatorTracks.configureCreatorTrackProduct, {
+      productId: 'prod_commerce_hard',
+      trackId: 'track_commerce_hard',
+      priceCents: 2500,
+      status: 'active',
+    })).ok).toBe(true)
+
+    // --- [P2 #6] Expired + repurchased valid active entitlement ordering ---
+    const expiredBuyC = await asC.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_commerce_hard',
+      idempotencyKey: 'buy_c_expired_old',
+      expiresAtMs: BASE_TIME - 10_000,
+    })
+    expect(expiredBuyC.ok).toBe(true)
+    vi.setSystemTime(BASE_TIME + 5_000)
+    const freshBuyC = await asC.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_commerce_hard',
+      idempotencyKey: 'buy_c_valid_new',
+      expiresAtMs: BASE_TIME + 120_000,
+    })
+    expect(freshBuyC.ok).toBe(true)
+    if (!freshBuyC.ok) throw new Error('Expected fresh purchase to succeed')
+
+    // Studio state & enrollment MUST select the valid active entitlement (never clobbered by older expired active!).
+    const studioCValid = await asC.query(api.learnM5CreatorTracks.getCreatorTrackStudioState, {})
+    expect(studioCValid?.purchaseEntitlements.track_commerce_hard?.entitlementId).toBe(freshBuyC.entitlement.entitlementId)
+    const enrollCValid = await asC.mutation(api.learnM5CreatorTracks.enrollInPublishedTrack, { trackId: 'track_commerce_hard' })
+    expect(enrollCValid).toMatchObject({
+      ok: true,
+      enrollment: { eligible: true, entitlementId: freshBuyC.entitlement.entitlementId },
+    })
+
+    // Refund the newer entitlement -> newer refunded MUST outrank older expired active,
+    // AND creator's hasM5CreatorTrackRecords is stamped when creator row is active!
+    await t.run(async (ctx) => {
+      const creatorRow = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier)).unique()
+      if (creatorRow) await ctx.db.patch(creatorRow._id, { hasM5CreatorTrackRecords: undefined })
+    })
+    vi.setSystemTime(BASE_TIME + 10_000)
+    const refundC = await asC.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+      entitlementId: freshBuyC.entitlement.entitlementId,
+      nextStatus: 'refunded',
+      idempotencyKey: 'idem_refund_c_0001',
+    })
+    expect(refundC.ok).toBe(true)
+    const creatorAfterRefund = await t.run(ctx =>
+      ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier)).unique())
+    expect(creatorAfterRefund?.hasM5CreatorTrackRecords).toBe(true)
+    const studioCRefunded = await asC.query(api.learnM5CreatorTracks.getCreatorTrackStudioState, {})
+    expect(studioCRefunded?.purchaseEntitlements.track_commerce_hard).toMatchObject({
+      entitlementId: freshBuyC.entitlement.entitlementId,
+      status: 'refunded',
+    })
+    expect(await asC.mutation(api.learnM5CreatorTracks.enrollInPublishedTrack, { trackId: 'track_commerce_hard' }))
+      .toMatchObject({ ok: false, reason: 'purchase_refunded_or_revoked' })
+
+    // --- [P2 #7] Buyer-only revocation blocked; exact vs mismatched idempotencyKey replays ---
+    const buyB = await asB.mutation(api.learnM5CreatorTracks.recordCreatorTrackPurchaseEntitlement, {
+      productId: 'prod_commerce_hard',
+      idempotencyKey: 'buy_b_hard_0001',
+    })
+    expect(buyB.ok).toBe(true)
+    if (!buyB.ok) throw new Error('Expected Buyer B purchase to succeed')
+    const enrollB = await asB.mutation(api.learnM5CreatorTracks.enrollInPublishedTrack, { trackId: 'track_commerce_hard' })
+    expect(enrollB.ok).toBe(true)
+
+    // Buyer-only caller cannot revoke!
+    await expect(asB.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+      entitlementId: buyB.entitlement.entitlementId,
+      nextStatus: 'revoked',
+      idempotencyKey: 'idem_buyer_revoke_blocked',
+    })).rejects.toThrow(/Buyers cannot revoke/i)
+
+    // Exact replay on refunded entitlement C returns idempotentReplay: true with same settlementId!
+    if (refundC.ok) {
+      expect(await asC.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+        entitlementId: freshBuyC.entitlement.entitlementId,
+        nextStatus: 'refunded',
+        idempotencyKey: 'idem_refund_c_0001',
+      })).toMatchObject({ ok: true, idempotentReplay: true, settlementId: refundC.settlementId })
+
+      // Mismatched status with same key rejected!
+      expect(await asA.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+        entitlementId: freshBuyC.entitlement.entitlementId,
+        nextStatus: 'revoked',
+        idempotencyKey: 'idem_refund_c_0001',
+      })).toMatchObject({ ok: false, reason: 'idempotency_key_conflict' })
+
+      // Same key against a DIFFERENT entitlement throws LearnAccessError!
+      await expect(asB.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+        entitlementId: buyB.entitlement.entitlementId,
+        nextStatus: 'refunded',
+        idempotencyKey: 'idem_refund_c_0001',
+      })).rejects.toThrow(/different entitlement/i)
+
+      // Already-refunded entitlement with a DIFFERENT key rejected cleanly!
+      expect(await asC.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+        entitlementId: freshBuyC.entitlement.entitlementId,
+        nextStatus: 'refunded',
+        idempotencyKey: 'idem_refund_c_different_key',
+      })).toMatchObject({ ok: false, reason: 'idempotency_key_conflict' })
+    }
+
+    // --- [P1 #5] Atomic settlement cap check BEFORE patching entitlement or enrollment ---
+    await t.run(async (ctx) => {
+      for (let i = 1; i < M5_CREATOR_TRACK_BOUNDED_LIMITS.maxSettlementsPerEntitlement; i++) {
+        await ctx.db.insert('learnM5CreatorTrackSettlements', {
+          userId: USER_A.tokenIdentifier,
+          storageVersion: 'learn-v2.m5-creator-tracks-storage.v1',
+          policyVersion: LEARN_M5_CREATOR_TRACK_POLICY_VERSION,
+          settlementId: `stl_cap_fill_${i}`,
+          entitlementId: buyB.entitlement.entitlementId,
+          productId: 'prod_commerce_hard',
+          trackId: 'track_commerce_hard',
+          idempotencyKey: `cap_fill:${buyB.entitlement.entitlementId}:${i}`,
+          entryKind: 'payout_hold',
+          grossCents: 0,
+          platformFeeCents: 0,
+          creatorNetCents: 0,
+          currency: 'USD',
+          status: 'pending',
+          recordedAtMs: BASE_TIME,
+          createdAt: BASE_TIME,
+          updatedAt: BASE_TIME,
+        })
+      }
+    })
+
+    const capBlocked = await asB.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+      entitlementId: buyB.entitlement.entitlementId,
+      nextStatus: 'refunded',
+      idempotencyKey: 'idem_cap_blocked_refund',
+    })
+    expect(capBlocked).toMatchObject({ ok: false, reason: 'settlement_cap_exceeded' })
+
+    // Verify entitlement & paid enrollment are 100% UNCHANGED after cap failure!
+    const stateAfterCap = await t.run(async ctx => ({
+      ent: await ctx.db.query('learnM5CreatorTrackEntitlements').withIndex('by_entitlementId', q => q.eq('entitlementId', buyB.entitlement.entitlementId)).unique(),
+      enr: await ctx.db.query('learnM5CreatorTrackEnrollments').withIndex('by_userId_and_trackId', q => q.eq('userId', USER_B.tokenIdentifier).eq('trackId', 'track_commerce_hard')).unique(),
+    }))
+    expect(stateAfterCap.ent?.status).toBe('active')
+    expect(stateAfterCap.ent?.refundedAtMs).toBeNull()
+    expect(stateAfterCap.ent?.revision).toBe(1)
+    expect(stateAfterCap.enr?.status).toBe('active')
+
+    // --- [P2 #7] Deleted-creator guard: skips reversal settlement cleanly when creator account is deleted ---
+    // Remove cap-filler rows and put creator A under account deletion tombstone, then refund Buyer B.
+    await t.run(async (ctx) => {
+      const fillers = await ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_entitlementId', q => q.eq('entitlementId', buyB.entitlement.entitlementId)).take(20)
+      for (const row of fillers) {
+        if (row.entryKind === 'payout_hold') await ctx.db.delete(row._id)
+      }
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: USER_A.tokenIdentifier,
+        status: 'active',
+        phase: 'user',
+        startedAt: BASE_TIME + 20_000,
+        updatedAt: BASE_TIME + 20_000,
+      })
+    })
+
+    const refundDeletedCreator = await asB.mutation(api.learnM5CreatorTracks.transitionCreatorTrackEntitlement, {
+      entitlementId: buyB.entitlement.entitlementId,
+      nextStatus: 'refunded',
+      idempotencyKey: 'idem_refund_deleted_creator',
+    })
+    expect(refundDeletedCreator).toMatchObject({
+      ok: true,
+      entitlement: { status: 'refunded' },
+      settlementId: null,
+      idempotentReplay: false,
+    })
+
+    const settlementsForB = await t.run(ctx =>
+      ctx.db.query('learnM5CreatorTrackSettlements').withIndex('by_entitlementId', q => q.eq('entitlementId', buyB.entitlement.entitlementId)).take(10))
+    expect(settlementsForB.map(s => s.entryKind)).toEqual(['sale_credit'])
+  })
 })

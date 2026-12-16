@@ -20,7 +20,6 @@ import {
   creatorTrackForkLineageSchema,
   creatorTrackManifestSchema,
   detectCreatorTrackStandard20Violation,
-  evaluateForkTreeWithdrawalCascade,
   evaluateTrackAndForkRights,
   isCanonicalSourceUrlWithdrawn,
   isLearnM5OpenTrackSchemaEnabled,
@@ -333,7 +332,7 @@ export type RecordCreatorTrackPurchaseEntitlementResult =
   | {
     readonly ok: false
     readonly enabled: true
-    readonly reason: 'product_not_found' | 'product_inactive' | 'track_not_paid' | 'source_withdrawn_suppressed' | 'withdrawal_authority_unavailable' | 'entitlement_cap_exceeded'
+    readonly reason: 'product_not_found' | 'product_inactive' | 'product_creator_mismatch' | 'track_not_paid' | 'source_withdrawn_suppressed' | 'withdrawal_authority_unavailable' | 'entitlement_cap_exceeded'
     readonly detail: string
   }
   | {
@@ -351,7 +350,7 @@ export type TransitionCreatorTrackEntitlementResult =
   | {
     readonly ok: false
     readonly enabled: true
-    readonly reason: 'entitlement_not_found' | 'invalid_state_transition' | 'settlement_cap_exceeded'
+    readonly reason: 'entitlement_not_found' | 'invalid_state_transition' | 'settlement_cap_exceeded' | 'idempotency_key_conflict'
     readonly detail: string
   }
   | {
@@ -432,6 +431,12 @@ export function hasOerContradictionText(text: string): boolean {
   return FORBIDDEN_OER_CONTRADICTION_RE.test(text.replace(/\p{Cf}/gu, ''))
 }
 
+export function normalizeCreatorTrackCanonicalUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  const upgraded = /^http:\/\//iu.test(trimmed) ? `https://${trimmed.slice(7)}` : trimmed
+  return normalizeCanonicalSourceUrl(upgraded)
+}
+
 export function normalizeUniqueCanonicalUrls(urls: readonly (string | null | undefined)[]): string[] {
   const seen = new Map<string, string>()
   for (const raw of urls) {
@@ -439,10 +444,8 @@ export function normalizeUniqueCanonicalUrls(urls: readonly (string | null | und
     const trimmed = raw.trim()
     if (!trimmed) continue
     try {
-      const upgraded = /^http:\/\//iu.test(trimmed) ? `https://${trimmed.slice(7)}` : trimmed
-      const normalized = normalizeCanonicalSourceUrl(upgraded)
-      const key = normalized.toLowerCase()
-      if (!seen.has(key)) seen.set(key, normalized)
+      const normalized = normalizeCreatorTrackCanonicalUrl(trimmed)
+      if (!seen.has(normalized)) seen.set(normalized, normalized)
     }
     catch {
       // Ignore unparseable non-URL strings during text extraction
@@ -521,12 +524,29 @@ export async function resolveCreatorOwnerRowInTx(ctx: ReadCtx, userId: string): 
   return ownerRow
 }
 
-export async function markOwnerHasM5CreatorTrackRecords(ctx: MutationCtx, userId: string): Promise<Doc<'users'>> {
-  const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
+export async function resolveActiveCreatorUserRowInTx(ctx: ReadCtx, creatorUserId: string): Promise<Doc<'users'> | null> {
+  const creatorRow = singleOrThrow(
+    await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', creatorUserId)).take(2),
+    'creator user',
+  )
+  if (!creatorRow) return null
+  if (await hasAccountDeletionTombstone(ctx, creatorRow.tokenIdentifier)) return null
+  return creatorRow
+}
+
+export async function ensureOwnerRowMarkedHasM5CreatorTrackRecords(
+  ctx: MutationCtx,
+  ownerRow: Doc<'users'>,
+): Promise<Doc<'users'>> {
   if (ownerRow.hasM5CreatorTrackRecords !== true) {
     await ctx.db.patch(ownerRow._id, { hasM5CreatorTrackRecords: true })
   }
   return ownerRow
+}
+
+export async function markOwnerHasM5CreatorTrackRecords(ctx: MutationCtx, userId: string): Promise<Doc<'users'>> {
+  const ownerRow = await resolveCreatorOwnerRowInTx(ctx, userId)
+  return await ensureOwnerRowMarkedHasM5CreatorTrackRecords(ctx, ownerRow)
 }
 
 export async function deriveCreatorIdentityFromUserRow(ownerRow: Doc<'users'>): Promise<CreatorTrackIdentityDto> {
@@ -608,7 +628,7 @@ function hasLivePermittedSharedAuthority(auth: Authority | null): boolean {
   const rows = [auth.root, auth.cache].filter((r): r is Doc<'phaseGSharedPublicSources'> => r !== null && r !== undefined)
   if (rows.length === 0) return false
   for (const r of rows) {
-    if (r.rightsStatus !== 'permitted' || r.rightsWithdrawnAt !== undefined) return false
+    if (r.rightsStatus !== 'permitted') return false
     if (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license') return false
     if (r.license && hasOerContradictionText(r.license)) return false
     if (r.attribution && hasOerContradictionText(r.attribution)) return false
@@ -621,7 +641,7 @@ function hasAnySharedWithdrawalOrRestriction(auth: Authority | null): boolean {
   if (auth.denied) return true
   const rows = [auth.root, auth.cache].filter((r): r is Doc<'phaseGSharedPublicSources'> => r !== null && r !== undefined)
   for (const r of rows) {
-    if (r.rightsStatus === 'prohibited' || r.rightsWithdrawnAt !== undefined) return true
+    if (r.rightsStatus === 'prohibited') return true
     if (r.rightsProvenance === 'noarchive' || r.rightsProvenance === 'robots_denied') return true
   }
   return false
@@ -647,7 +667,7 @@ export async function evaluateCanonicalUrlsLiveInTx(
     const pathPermitted = hasLivePermittedSharedAuthority(pathAuth)
     const reprPermitted = hasLivePermittedSharedAuthority(reprAuth)
     const reprRows = [reprAuth?.root, reprAuth?.cache].filter((r): r is Doc<'phaseGSharedPublicSources'> => r !== null && r !== undefined)
-    const reprHasInvalidProvenance = reprRows.some(r => r.rightsStatus !== 'permitted' || r.rightsWithdrawnAt !== undefined || (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license'))
+    const reprHasInvalidProvenance = reprRows.some(r => r.rightsStatus !== 'permitted' || (r.rightsProvenance !== 'link_license' && r.rightsProvenance !== 'html_license'))
     let snapshotWithdrawn = false
 
     // Bounded N+1 live snapshot check using unified `isDownstreamPublicSourceWithdrawn(..., { forceCanonicalCheck: true })`.
@@ -727,7 +747,7 @@ export function evaluateSourceAuthorityPinsDrift(
   const drifted: string[] = []
   if (!pins) return drifted
   for (const pin of pins) {
-    const norm = normalizeCanonicalSourceUrl(pin.canonicalUrl)
+    const norm = normalizeCreatorTrackCanonicalUrl(pin.canonicalUrl)
     const live = authorityByUrl.get(norm)
     if (
       !live
@@ -774,7 +794,7 @@ export function verifyManifestLiveT0Admission(
   for (const source of manifest.sources) {
     if (heldOut.has(source.sourceAlias)) continue
     if (source.origin === 'oer_t0') {
-      const norm = normalizeCanonicalSourceUrl(source.canonicalUrl)
+      const norm = normalizeCreatorTrackCanonicalUrl(source.canonicalUrl)
       const live = authorityByUrl.get(norm)
       if (!live || live.denied || isCanonicalSourceUrlWithdrawn(norm, withdrawnIdx)) {
         heldOut.add(source.sourceAlias)
@@ -790,7 +810,7 @@ export function verifyManifestLiveT0Admission(
     }
     else {
       if (source.canonicalUrl !== null) {
-        const norm = normalizeCanonicalSourceUrl(source.canonicalUrl)
+        const norm = normalizeCreatorTrackCanonicalUrl(source.canonicalUrl)
         const live = authorityByUrl.get(norm)
         if (!live || live.denied || isCanonicalSourceUrlWithdrawn(norm, withdrawnIdx)) {
           heldOut.add(source.sourceAlias)
@@ -858,34 +878,56 @@ export function parseHeldOutAssessmentItems(rawJson: string): readonly CreatorTr
   return items
 }
 
+export interface TrackHeldOutScanTarget {
+  readonly ownerUserId: string
+  readonly trackId: string
+}
+
+export const makeTrackHeldOutTargetKey = (ownerUserId: string, trackId: string): string =>
+  `${ownerUserId}\u0000${trackId}`
+
 export async function collectTrackHeldOutTextsInTx(
   ctx: ReadCtx,
-  trackIds: readonly string[],
-): Promise<{ readonly overflow: boolean, readonly heldOutTexts: readonly string[] }> {
-  const uniqueTrackIds = [...new Set(trackIds.filter(Boolean))]
-  const texts: string[] = []
-  for (const trackId of uniqueTrackIds) {
+  targets: readonly TrackHeldOutScanTarget[],
+): Promise<{
+  readonly overflow: boolean
+  readonly heldOutTexts: readonly string[]
+  readonly heldOutTextsByTargetKey: ReadonlyMap<string, readonly string[]>
+}> {
+  const uniqueTargets = new Map<string, TrackHeldOutScanTarget>()
+  for (const target of targets) {
+    if (!target.ownerUserId || !target.trackId) continue
+    const key = makeTrackHeldOutTargetKey(target.ownerUserId, target.trackId)
+    if (!uniqueTargets.has(key)) uniqueTargets.set(key, target)
+  }
+
+  const allTexts: string[] = []
+  const heldOutTextsByTargetKey = new Map<string, readonly string[]>()
+  for (const [key, target] of uniqueTargets.entries()) {
     const packages = await ctx.db
       .query('learnM5CreatorTrackAssessments')
-      .withIndex('by_trackId', q => q.eq('trackId', trackId))
+      .withIndex('by_userId_and_trackId', q => q.eq('userId', target.ownerUserId).eq('trackId', target.trackId))
       .take(M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack + 1)
     if (packages.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAssessmentsPerTrack) {
-      return { overflow: true, heldOutTexts: [] }
+      return { overflow: true, heldOutTexts: [], heldOutTextsByTargetKey: new Map() }
     }
+    const targetTexts: string[] = []
     for (const pkg of packages) {
       try {
         const items = parseHeldOutAssessmentItems(pkg.heldOutPromptsJson)
         for (const item of items) {
-          texts.push(item.prompt, item.expectedAnswer, ...item.rubricCriteria)
+          targetTexts.push(item.prompt, item.expectedAnswer, ...item.rubricCriteria)
         }
       }
       catch {
         // Fail closed if stored held-out package is corrupted
-        return { overflow: true, heldOutTexts: [] }
+        return { overflow: true, heldOutTexts: [], heldOutTextsByTargetKey: new Map() }
       }
     }
+    heldOutTextsByTargetKey.set(key, targetTexts)
+    allTexts.push(...targetTexts)
   }
-  return { overflow: false, heldOutTexts: texts }
+  return { overflow: false, heldOutTexts: allTexts, heldOutTextsByTargetKey }
 }
 
 // ============================================================================
@@ -904,40 +946,65 @@ export async function loadBoundedAncestorRevisionRowsInTx(
   if (revisionRow.ancestorTrackIds.length > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAncestorsPerChain) {
     return { overflow: true, overflowReason: 'fork_depth_overflow', ancestorRows: [], missingRequiredParent: false }
   }
-  const byTrackId = new Map<string, Doc<'learnM5CreatorTrackRevisions'>>()
+  const byRevisionId = new Map<string, Doc<'learnM5CreatorTrackRevisions'>>()
+  const coveredTrackIds = new Set<string>()
+  const visitedTrackIds = new Set<string>([revisionRow.trackId])
+  const visitedRevisionIds = new Set<string>([revisionRow.revisionId])
   let missingRequiredParent = false
 
-  if (revisionRow.parentRevisionId !== null) {
+  // Walk the exact pinned parentRevisionId chain first so forks stay bound to the exact parent revision they forked from.
+  let cursorParentRevId = revisionRow.parentRevisionId
+  let hops = 0
+  while (cursorParentRevId !== null) {
+    hops += 1
+    if (hops > M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAncestorsPerChain) {
+      return { overflow: true, overflowReason: 'fork_depth_overflow', ancestorRows: [], missingRequiredParent: false }
+    }
+    if (visitedRevisionIds.has(cursorParentRevId)) {
+      return { overflow: true, overflowReason: 'fork_cycle_detected', ancestorRows: [], missingRequiredParent: false }
+    }
+    visitedRevisionIds.add(cursorParentRevId)
     const parentRows = await ctx.db
       .query('learnM5CreatorTrackRevisions')
-      .withIndex('by_revisionId', q => q.eq('revisionId', revisionRow.parentRevisionId!))
+      .withIndex('by_revisionId', q => q.eq('revisionId', cursorParentRevId!))
       .take(2)
     if (parentRows.length !== 1) {
       missingRequiredParent = true
+      break
     }
-    else {
-      byTrackId.set(parentRows[0]!.trackId, parentRows[0]!)
+    const parentDoc = parentRows[0]!
+    if (visitedTrackIds.has(parentDoc.trackId)) {
+      return { overflow: true, overflowReason: 'fork_cycle_detected', ancestorRows: [], missingRequiredParent: false }
     }
+    visitedTrackIds.add(parentDoc.trackId)
+    byRevisionId.set(parentDoc.revisionId, parentDoc)
+    coveredTrackIds.add(parentDoc.trackId)
+    cursorParentRevId = parentDoc.parentRevisionId
   }
 
   for (const ancestorTrackId of revisionRow.ancestorTrackIds) {
     if (ancestorTrackId === revisionRow.trackId) {
       return { overflow: true, overflowReason: 'fork_cycle_detected', ancestorRows: [], missingRequiredParent: false }
     }
-    if (byTrackId.has(ancestorTrackId)) continue
+    if (coveredTrackIds.has(ancestorTrackId)) continue
     const latest = await ctx.db
       .query('learnM5CreatorTrackRevisions')
       .withIndex('by_trackId_and_revisionNumber', q => q.eq('trackId', ancestorTrackId))
       .order('desc')
       .take(1)
-    if (latest[0]) byTrackId.set(ancestorTrackId, latest[0])
-    else missingRequiredParent = true
+    if (latest[0]) {
+      byRevisionId.set(latest[0].revisionId, latest[0])
+      coveredTrackIds.add(ancestorTrackId)
+    }
+    else {
+      missingRequiredParent = true
+    }
   }
 
   return {
     overflow: false,
     overflowReason: null,
-    ancestorRows: [...byTrackId.values()],
+    ancestorRows: [...byRevisionId.values()],
     missingRequiredParent,
   }
 }
@@ -947,6 +1014,7 @@ export interface EvaluatedRevisionLive {
   readonly revision: PublishedCreatorTrackRevision | null
   readonly evaluation: TrackAndForkRightsEvaluation | null
   readonly projection: PublicCreatorTrackProjection | null
+  readonly scopedHeldOutTexts: readonly string[]
   readonly available: boolean
   readonly suppressed: boolean
   readonly unavailableOverflow: boolean
@@ -961,43 +1029,93 @@ export async function evaluateRevisionRowsLiveInTx(
   readonly overflow: boolean
   readonly overflowReason: string | null
   readonly authorityByUrl: Map<string, LiveCreatorTrackUrlAuthority>
+  readonly evaluatedByRevisionId: Map<string, EvaluatedRevisionLive>
   readonly evaluatedByTrackId: Map<string, EvaluatedRevisionLive>
 }> {
-  const allRowsByKey = new Map<string, Doc<'learnM5CreatorTrackRevisions'>>()
-  const missingParentTrackIds = new Set<string>()
-  const allTrackIds = new Set<string>()
+  const emptyOverflow = (
+    overflowReason: string | null,
+    authorityByUrl: Map<string, LiveCreatorTrackUrlAuthority> = new Map(),
+  ) => ({
+    overflow: true as const,
+    overflowReason,
+    authorityByUrl,
+    evaluatedByRevisionId: new Map<string, EvaluatedRevisionLive>(),
+    evaluatedByTrackId: new Map<string, EvaluatedRevisionLive>(),
+  })
+
+  const allRowsByRevisionId = new Map<string, Doc<'learnM5CreatorTrackRevisions'>>()
+  const directAncestorsByRevisionId = new Map<string, Doc<'learnM5CreatorTrackRevisions'>[]>()
+  const missingParentRevisionIds = new Set<string>()
   const allUrls: string[] = []
 
   for (const row of revisionRows) {
-    allRowsByKey.set(row.revisionId, row)
-    allTrackIds.add(row.trackId)
-    for (const tid of row.ancestorTrackIds) allTrackIds.add(tid)
+    allRowsByRevisionId.set(row.revisionId, row)
     allUrls.push(...row.dependencyCanonicalUrls)
     for (const pin of row.sourceAuthorityPins) allUrls.push(pin.canonicalUrl)
     const ancRes = await loadBoundedAncestorRevisionRowsInTx(ctx, row)
     if (ancRes.overflow) {
-      return { overflow: true, overflowReason: ancRes.overflowReason, authorityByUrl: new Map(), evaluatedByTrackId: new Map() }
+      return emptyOverflow(ancRes.overflowReason)
     }
-    if (ancRes.missingRequiredParent) missingParentTrackIds.add(row.trackId)
+    directAncestorsByRevisionId.set(row.revisionId, ancRes.ancestorRows)
+    if (ancRes.missingRequiredParent) missingParentRevisionIds.add(row.revisionId)
     for (const anc of ancRes.ancestorRows) {
-      allRowsByKey.set(anc.revisionId, anc)
-      allTrackIds.add(anc.trackId)
+      allRowsByRevisionId.set(anc.revisionId, anc)
       allUrls.push(...anc.dependencyCanonicalUrls)
       for (const pin of anc.sourceAuthorityPins) allUrls.push(pin.canonicalUrl)
+      if (!directAncestorsByRevisionId.has(anc.revisionId)) {
+        const ancOwnAncestors = ancRes.ancestorRows.filter(candidate =>
+          candidate.revisionId !== anc.revisionId
+          && (candidate.revisionId === anc.parentRevisionId || anc.ancestorTrackIds.includes(candidate.trackId)),
+        )
+        directAncestorsByRevisionId.set(anc.revisionId, ancOwnAncestors)
+      }
     }
   }
 
-  const heldOut = await collectTrackHeldOutTextsInTx(ctx, [...allTrackIds])
-  if (heldOut.overflow) {
-    return { overflow: true, overflowReason: 'standard_20_assessment_scan_overflow', authorityByUrl: new Map(), evaluatedByTrackId: new Map() }
+  const maxEvalNodes = M5_CREATOR_TRACK_BOUNDED_LIMITS.maxCatalogRevisionsScan
+    + M5_CREATOR_TRACK_BOUNDED_LIMITS.maxEnrollmentsPerOwner
+    + M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAncestorsPerChain
+    + 16
+  if (allRowsByRevisionId.size > maxEvalNodes) {
+    return emptyOverflow('fork_tree_cascade_invalid')
   }
 
-  // Parse all revisions and collect every embedded URL too so no URL hidden in text escapes withdrawal checks.
+  // Scope Learn Standard #20 assessment scans strictly by each revision's (authorUserId, trackId).
+  const heldOut = await collectTrackHeldOutTextsInTx(
+    ctx,
+    [...allRowsByRevisionId.values()].map(r => ({ ownerUserId: r.authorUserId, trackId: r.trackId })),
+  )
+  if (heldOut.overflow) {
+    return emptyOverflow('standard_20_assessment_scan_overflow')
+  }
+
+  const scopedHeldOutByRevisionId = new Map<string, readonly string[]>()
+  const getScopedHeldOutTexts = (row: Doc<'learnM5CreatorTrackRevisions'>): readonly string[] => {
+    const cached = scopedHeldOutByRevisionId.get(row.revisionId)
+    if (cached) return cached
+    const seenKeys = new Set<string>()
+    const texts: string[] = []
+    const appendFor = (targetRow: Doc<'learnM5CreatorTrackRevisions'>): void => {
+      const k = makeTrackHeldOutTargetKey(targetRow.authorUserId, targetRow.trackId)
+      if (seenKeys.has(k)) return
+      seenKeys.add(k)
+      const list = heldOut.heldOutTextsByTargetKey.get(k)
+      if (list) texts.push(...list)
+    }
+    appendFor(row)
+    for (const anc of directAncestorsByRevisionId.get(row.revisionId) ?? []) {
+      appendFor(anc)
+    }
+    scopedHeldOutByRevisionId.set(row.revisionId, texts)
+    return texts
+  }
+
+  // Parse all revisions using owner-scoped held-out texts and collect embedded URLs so no hidden URL escapes withdrawal checks.
   const parsedByRevisionId = new Map<string, PublishedCreatorTrackRevision>()
   const corruptedRevisionIds = new Set<string>()
-  for (const row of allRowsByKey.values()) {
+  for (const row of allRowsByRevisionId.values()) {
     try {
-      const rev = buildRevisionFromRow(row, heldOut.heldOutTexts)
+      const rev = buildRevisionFromRow(row, getScopedHeldOutTexts(row))
       parsedByRevisionId.set(row.revisionId, rev)
       allUrls.push(...extractAllManifestUrls(rev.manifest), ...extractAllForkLineageUrls(rev.forkLineage))
     }
@@ -1008,147 +1126,171 @@ export async function evaluateRevisionRowsLiveInTx(
 
   const liveUrls = await evaluateCanonicalUrlsLiveInTx(ctx, allUrls)
   if (liveUrls.overflow) {
-    return { overflow: true, overflowReason: liveUrls.overflowReason, authorityByUrl: liveUrls.authorityByUrl, evaluatedByTrackId: new Map() }
+    return emptyOverflow(liveUrls.overflowReason, liveUrls.authorityByUrl)
   }
 
-  // Aggregate withdrawn URLs including per-row pin drift & missing OER live admission.
+  // Keep globalWithdrawnUrls strictly to globally denied/withdrawn canonical URLs.
+  // Isolate per-row pin drift & missing OER live admission to per-revision suppression (propagated ONLY to that revision's forks).
   const globalWithdrawnUrls = new Set<string>(liveUrls.withdrawnUrls)
   const perRowForcedSuppressed = new Set<string>()
-  for (const row of allRowsByKey.values()) {
-    if (row.status === 'suppressed' || missingParentTrackIds.has(row.trackId)) {
-      perRowForcedSuppressed.add(row.trackId)
+  const perRowExtraWithdrawnUrls = new Map<string, Set<string>>()
+  const addPerRowWithdrawnUrl = (revisionId: string, url: string): void => {
+    let bucket = perRowExtraWithdrawnUrls.get(revisionId)
+    if (!bucket) {
+      bucket = new Set<string>()
+      perRowExtraWithdrawnUrls.set(revisionId, bucket)
+    }
+    bucket.add(url)
+  }
+
+  for (const row of allRowsByRevisionId.values()) {
+    if (row.status === 'suppressed' || missingParentRevisionIds.has(row.revisionId) || corruptedRevisionIds.has(row.revisionId)) {
+      perRowForcedSuppressed.add(row.revisionId)
     }
     const drifted = evaluateSourceAuthorityPinsDrift(row.sourceAuthorityPins, liveUrls.authorityByUrl)
-    for (const url of drifted) globalWithdrawnUrls.add(url)
+    if (drifted.length > 0) {
+      perRowForcedSuppressed.add(row.revisionId)
+      for (const url of drifted) addPerRowWithdrawnUrl(row.revisionId, url)
+    }
     const rev = parsedByRevisionId.get(row.revisionId)
     if (rev) {
       for (const src of rev.manifest.sources) {
         if (src.origin === 'oer_t0') {
-          const norm = normalizeCanonicalSourceUrl(src.canonicalUrl)
+          const norm = normalizeCreatorTrackCanonicalUrl(src.canonicalUrl)
           const live = liveUrls.authorityByUrl.get(norm)
           if (!live || live.denied || !live.hasLivePermittedOerAdmission) {
-            globalWithdrawnUrls.add(norm)
+            perRowForcedSuppressed.add(row.revisionId)
+            addPerRowWithdrawnUrl(row.revisionId, norm)
           }
         }
       }
       for (const dep of rev.sourceDependencies) {
         if (dep.origin === 'oer_t0') {
-          const norm = normalizeCanonicalSourceUrl(dep.canonicalUrl)
+          const norm = normalizeCreatorTrackCanonicalUrl(dep.canonicalUrl)
           const live = liveUrls.authorityByUrl.get(norm)
           if (!live || live.denied || !live.hasLivePermittedOerAdmission) {
-            globalWithdrawnUrls.add(norm)
+            perRowForcedSuppressed.add(row.revisionId)
+            addPerRowWithdrawnUrl(row.revisionId, norm)
           }
         }
       }
     }
   }
 
-  const authority: CanonicalWithdrawalAuthority = {
-    status: 'complete',
-    withdrawnCanonicalUrls: [...globalWithdrawnUrls],
-  }
+  // Evaluate each revision independently with its own authority (global withdrawals + its own drifted/unadmitted URLs).
+  const baseEvalByRevisionId = new Map<string, TrackAndForkRightsEvaluation>()
+  const rowAuthorityByRevisionId = new Map<string, CanonicalWithdrawalAuthority>()
+  const suppressedRevisionIds = new Set<string>(perRowForcedSuppressed)
+  const inheritedSuppressionByRevisionId = new Set<string>()
 
-  // Build deduplicated fork-tree revision set (latest/target per trackId) for cascade evaluation.
-  const revByTrackIdForCascade = new Map<string, PublishedCreatorTrackRevision>()
-  for (const row of allRowsByKey.values()) {
+  for (const row of allRowsByRevisionId.values()) {
     const rev = parsedByRevisionId.get(row.revisionId)
-    if (!rev) continue
-    // Prefer explicitly requested target rows over ancestor defaults if same trackId
-    if (!revByTrackIdForCascade.has(row.trackId) || revisionRows.some(r => r.revisionId === row.revisionId)) {
-      revByTrackIdForCascade.set(row.trackId, rev)
+    const extra = perRowExtraWithdrawnUrls.get(row.revisionId)
+    const rowWithdrawn = extra && extra.size > 0
+      ? [...new Set<string>([...globalWithdrawnUrls, ...extra])]
+      : [...globalWithdrawnUrls]
+    const rowAuthority: CanonicalWithdrawalAuthority = {
+      status: 'complete',
+      withdrawnCanonicalUrls: rowWithdrawn,
+    }
+    rowAuthorityByRevisionId.set(row.revisionId, rowAuthority)
+    if (!rev) {
+      suppressedRevisionIds.add(row.revisionId)
+      continue
+    }
+    const rowHeldOut = getScopedHeldOutTexts(row)
+    const rowScanOptions = rowHeldOut.length > 0 ? { heldOutTexts: rowHeldOut } : undefined
+    const baseEval = evaluateTrackAndForkRights(rev, rowAuthority, rowScanOptions)
+    baseEvalByRevisionId.set(row.revisionId, baseEval)
+    if (baseEval.availability === 'source_withdrawn_suppressed') {
+      suppressedRevisionIds.add(row.revisionId)
     }
   }
 
-  const scanOptions = heldOut.heldOutTexts.length > 0 ? { heldOutTexts: heldOut.heldOutTexts } : undefined
-  let cascadeMap: ReadonlyMap<string, TrackAndForkRightsEvaluation>
-  try {
-    cascadeMap = evaluateForkTreeWithdrawalCascade([...revByTrackIdForCascade.values()], authority, {
-      maxNodes: M5_CREATOR_TRACK_BOUNDED_LIMITS.maxForkTreeScan + M5_CREATOR_TRACK_BOUNDED_LIMITS.maxAncestorsPerChain,
-      scanOptions,
-    })
-  }
-  catch {
-    return { overflow: true, overflowReason: 'fork_tree_cascade_invalid', authorityByUrl: liveUrls.authorityByUrl, evaluatedByTrackId: new Map() }
-  }
-
-  // Also propagate any forced suppression (e.g. missing parent revision or corrupted ancestor) to descendants.
-  const suppressedTrackIds = new Set<string>(perRowForcedSuppressed)
-  for (const [tid, ev] of cascadeMap.entries()) {
-    if (ev.availability === 'source_withdrawn_suppressed') suppressedTrackIds.add(tid)
-  }
-  for (const row of allRowsByKey.values()) {
-    if (corruptedRevisionIds.has(row.revisionId)) suppressedTrackIds.add(row.trackId)
-  }
+  // Propagate suppression strictly along exact ancestor revision edges (never across unrelated tracks or clean newer revisions).
   let changed = true
   while (changed) {
     changed = false
-    for (const row of allRowsByKey.values()) {
-      if (suppressedTrackIds.has(row.trackId)) continue
-      if (
-        (row.parentTrackId !== null && suppressedTrackIds.has(row.parentTrackId))
-        || row.ancestorTrackIds.some(id => suppressedTrackIds.has(id))
-      ) {
-        suppressedTrackIds.add(row.trackId)
-        changed = true
+    for (const row of allRowsByRevisionId.values()) {
+      const ancs = directAncestorsByRevisionId.get(row.revisionId) ?? []
+      const hasSuppressedAncestor =
+        (row.parentRevisionId !== null && suppressedRevisionIds.has(row.parentRevisionId))
+        || ancs.some(anc => suppressedRevisionIds.has(anc.revisionId))
+      if (hasSuppressedAncestor) {
+        inheritedSuppressionByRevisionId.add(row.revisionId)
+        if (!suppressedRevisionIds.has(row.revisionId)) {
+          suppressedRevisionIds.add(row.revisionId)
+          changed = true
+        }
       }
     }
   }
 
+  const evaluatedByRevisionId = new Map<string, EvaluatedRevisionLive>()
   const evaluatedByTrackId = new Map<string, EvaluatedRevisionLive>()
   for (const row of revisionRows) {
+    const rowHeldOut = getScopedHeldOutTexts(row)
     const rev = parsedByRevisionId.get(row.revisionId) ?? null
+    let result: EvaluatedRevisionLive
     if (!rev) {
-      evaluatedByTrackId.set(row.trackId, {
+      result = {
         row,
         revision: null,
         evaluation: null,
         projection: null,
+        scopedHeldOutTexts: rowHeldOut,
         available: false,
         suppressed: true,
         unavailableOverflow: false,
         withdrawnCount: 1,
         inheritedWithdrawalTriggered: row.forkDepth > 0,
-      })
-      continue
+      }
     }
-    const baseEval = cascadeMap.get(row.trackId) ?? evaluateTrackAndForkRights(rev, authority, scanOptions)
-    const forcedSuppressed = suppressedTrackIds.has(row.trackId)
-    const isSuppressed = forcedSuppressed || baseEval.availability === 'source_withdrawn_suppressed'
-    const inheritedTriggered = baseEval.inheritedWithdrawalTriggered
-      || (row.parentTrackId !== null && suppressedTrackIds.has(row.parentTrackId))
-      || row.ancestorTrackIds.some(id => suppressedTrackIds.has(id))
+    else {
+      const rowAuthority = rowAuthorityByRevisionId.get(row.revisionId) ?? { status: 'complete', withdrawnCanonicalUrls: [...globalWithdrawnUrls] }
+      const rowScanOptions = rowHeldOut.length > 0 ? { heldOutTexts: rowHeldOut } : undefined
+      const baseEval = baseEvalByRevisionId.get(row.revisionId) ?? evaluateTrackAndForkRights(rev, rowAuthority, rowScanOptions)
+      const isSuppressed = suppressedRevisionIds.has(row.revisionId) || baseEval.availability === 'source_withdrawn_suppressed'
+      const inheritedTriggered = baseEval.inheritedWithdrawalTriggered || inheritedSuppressionByRevisionId.has(row.revisionId)
 
-    const effectiveRev: PublishedCreatorTrackRevision = isSuppressed && rev.status !== 'suppressed'
-      ? { ...rev, status: 'suppressed', suppressedReason: 'source_withdrawn' }
-      : rev
-    const rawProjection = projectPublicCreatorTrack(effectiveRev, { withdrawalAuthority: authority, scanOptions })
-    const projection: PublicCreatorTrackProjection = isSuppressed && inheritedTriggered && !rawProjection.inheritedWithdrawalTriggered
-      ? Object.freeze({
-          ...rawProjection,
-          inheritedWithdrawalTriggered: true,
-          suppressedSourceCount: Math.max(1, rawProjection.suppressedSourceCount, baseEval.totalWithdrawnCount),
-        })
-      : rawProjection
+      const effectiveRev: PublishedCreatorTrackRevision = isSuppressed && rev.status !== 'suppressed'
+        ? { ...rev, status: 'suppressed', suppressedReason: 'source_withdrawn' }
+        : rev
+      const rawProjection = projectPublicCreatorTrack(effectiveRev, { withdrawalAuthority: rowAuthority, scanOptions: rowScanOptions })
+      const projection: PublicCreatorTrackProjection = isSuppressed && inheritedTriggered && !rawProjection.inheritedWithdrawalTriggered
+        ? Object.freeze({
+            ...rawProjection,
+            inheritedWithdrawalTriggered: true,
+            suppressedSourceCount: Math.max(1, rawProjection.suppressedSourceCount, baseEval.totalWithdrawnCount),
+          })
+        : rawProjection
 
-    const finalSuppressed = isSuppressed || projection.availability === 'source_withdrawn_suppressed'
-    const available = !finalSuppressed && projection.availability === 'available'
-    evaluatedByTrackId.set(row.trackId, {
-      row,
-      revision: available ? rev : null,
-      evaluation: baseEval,
-      projection,
-      available,
-      suppressed: finalSuppressed,
-      unavailableOverflow: projection.availability === 'withdrawal_authority_unavailable',
-      withdrawnCount: finalSuppressed ? Math.max(1, baseEval.totalWithdrawnCount, projection.suppressedSourceCount) : 0,
-      inheritedWithdrawalTriggered: inheritedTriggered,
-    })
+      const finalSuppressed = isSuppressed || projection.availability === 'source_withdrawn_suppressed'
+      const available = !finalSuppressed && projection.availability === 'available'
+      result = {
+        row,
+        revision: available ? rev : null,
+        evaluation: baseEval,
+        projection,
+        scopedHeldOutTexts: rowHeldOut,
+        available,
+        suppressed: finalSuppressed,
+        unavailableOverflow: projection.availability === 'withdrawal_authority_unavailable',
+        withdrawnCount: finalSuppressed ? Math.max(1, baseEval.totalWithdrawnCount, projection.suppressedSourceCount) : 0,
+        inheritedWithdrawalTriggered: inheritedTriggered,
+      }
+    }
+    evaluatedByRevisionId.set(row.revisionId, result)
+    if (!evaluatedByTrackId.has(row.trackId) || row.isLatest) {
+      evaluatedByTrackId.set(row.trackId, result)
+    }
   }
 
   return {
     overflow: false,
     overflowReason: null,
     authorityByUrl: liveUrls.authorityByUrl,
+    evaluatedByRevisionId,
     evaluatedByTrackId,
   }
 }
@@ -1194,6 +1336,14 @@ export async function evaluateDraftLiveInTx(
       if (!parentDoc) missingAncestor = true
       else ancestorRows.push(parentDoc)
     }
+    else {
+      const parentByRev = await ctx.db
+        .query('learnM5CreatorTrackRevisions')
+        .withIndex('by_revisionId', q => q.eq('revisionId', draft.forkLineage!.parentRevisionId))
+        .take(2)
+      if (parentByRev.length === 1) ancestorRows.push(parentByRev[0]!)
+      else missingAncestor = true
+    }
     for (const tid of ancestorTrackIds) {
       if (ancestorRows.some(r => r.trackId === tid)) continue
       const latest = await ctx.db
@@ -1221,7 +1371,7 @@ export async function evaluateDraftLiveInTx(
         withdrawnUrls: new Set(),
       }
     }
-    for (const ev of ancEval.evaluatedByTrackId.values()) {
+    for (const ev of ancEval.evaluatedByRevisionId.values()) {
       if (!ev.available || ev.suppressed) ancestorSuppressed = true
       ancestorUrls.push(...ev.row.dependencyCanonicalUrls)
     }
@@ -1298,6 +1448,26 @@ export function computeCreatorSettlementSplit(grossCents: number): {
   }
 }
 
+export function isEntitlementCurrentlyValidActive(
+  row: Pick<Doc<'learnM5CreatorTrackEntitlements'>, 'status' | 'refundedAtMs' | 'expiresAtMs'>,
+  nowMs: number,
+): boolean {
+  return row.status === 'active'
+    && row.refundedAtMs === null
+    && (row.expiresAtMs === null || row.expiresAtMs > nowMs)
+}
+
+export function compareEntitlementPriority(
+  a: Doc<'learnM5CreatorTrackEntitlements'>,
+  b: Doc<'learnM5CreatorTrackEntitlements'>,
+  nowMs: number,
+): number {
+  const aValid = isEntitlementCurrentlyValidActive(a, nowMs) ? 0 : 1
+  const bValid = isEntitlementCurrentlyValidActive(b, nowMs) ? 0 : 1
+  if (aValid !== bValid) return aValid - bValid
+  return cmpUpdatedDesc(a, b, a.entitlementId, b.entitlementId)
+}
+
 export function toEntitlementDto(row: Doc<'learnM5CreatorTrackEntitlements'>): CreatorTrackPurchaseEntitlement {
   return {
     entitlementId: row.entitlementId,
@@ -1331,7 +1501,7 @@ export async function isCreatorTrackRowSourceWithdrawnForExportInTx(
     if (!revRow || revRow.trackId !== enr.trackId) return true
     const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [revRow])
     if (evalRes.overflow) return true
-    const item = evalRes.evaluatedByTrackId.get(revRow.trackId)
+    const item = evalRes.evaluatedByRevisionId.get(revRow.revisionId)
     return !item || !item.available || item.suppressed
   }
   // Products, entitlements, and settlements check latest published revision of `trackId` if published.
@@ -1343,7 +1513,7 @@ export async function isCreatorTrackRowSourceWithdrawnForExportInTx(
   if (!latestRev[0]) return false
   const evalRes = await evaluateRevisionRowsLiveInTx(ctx, [latestRev[0]])
   if (evalRes.overflow) return true
-  const item = evalRes.evaluatedByTrackId.get(row.trackId)
+  const item = evalRes.evaluatedByRevisionId.get(latestRev[0].revisionId)
   return !item || !item.available || item.suppressed
 }
 

@@ -671,4 +671,112 @@ describe('useLearnM5CreatorTracksLive', () => {
 
     wrapper.unmount()
   })
+
+  it('[P2 #9] preserves in-flight mutationEpoch across search/discipline/selection filter changes and forwards parentRevisionNumber in onFork', async () => {
+    m5CreatorFlags.openTrackSchema = true
+    m5CreatorFlags.trackForkAndPublish = true
+    const harness = createFakeConvexHarness()
+    const searchQuery = ref<string | null>(null)
+    const discipline = ref<'all' | 'data_and_math' | 'computer_science'>('all')
+    const selectedTrackId = ref<string | null>('creator_track_0001')
+    const draftId = ref<string | null>('draft_0001')
+
+    let resolvePendingMutation: ((value: unknown) => void) | null = null
+    harness.setMutationHandler(() => new Promise((resolve) => {
+      resolvePendingMutation = resolve
+    }))
+
+    const rev3Base = buildPublishedRevision('creator_track_0001')
+    const rev3Manifest = rev3Base.manifest
+    const rev3: PublishedCreatorTrackRevision = {
+      ...rev3Base,
+      revisionId: 'rev_pub_0003',
+      revisionNumber: 3,
+      canonicalDigest: computeCreatorTrackCanonicalDigest({
+        schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION,
+        trackId: rev3Base.trackId,
+        revisionNumber: 3,
+        manifest: rev3Manifest,
+        forkLineage: null,
+        sourceDependencies: rev3Base.sourceDependencies,
+      }),
+    }
+
+    const Host = defineComponent({
+      setup() {
+        const live = useLearnM5CreatorTracksLive({
+          allowed: true,
+          checkingAccess: false,
+          searchQuery,
+          discipline,
+          selectedTrackId,
+          draftId,
+          convexClient: harness.client,
+        })
+        return { live }
+      },
+      render() {
+        return h('div')
+      },
+    })
+
+    const wrapper = mount(Host)
+    expect(harness.subscriptions).toHaveLength(1)
+    harness.subscriptions[0]!.emit(buildLiveDto({ publishedRevisions: [rev3] }))
+    await nextTick()
+
+    // 1. Start an in-flight mutation, then change search, discipline, selectedTrackId, and draftId filters.
+    const inFlight = wrapper.vm.live.publishDraft('draft_0001')
+    expect(wrapper.vm.live.submittingMutation.value).toBe(true)
+
+    searchQuery.value = 'vector'
+    discipline.value = 'data_and_math'
+    selectedTrackId.value = 'creator_track_0002'
+    draftId.value = 'draft_0002'
+    await nextTick()
+
+    // New subscription opened for updated filters, while in-flight mutation stays active (NOT discarded)!
+    expect(harness.subscriptions.length).toBeGreaterThan(1)
+    expect(wrapper.vm.live.submittingMutation.value).toBe(true)
+
+    resolvePendingMutation?.({ ok: true, enabled: true, revision: rev3 })
+    const result = await inFlight
+    expect(result).toEqual({ ok: true, enabled: true, revision: rev3 })
+    expect(wrapper.vm.live.submittingMutation.value).toBe(false)
+
+    // 2. Re-hydrate latest subscription with rev3 and invoke controller.forkSelectedTrack() -> forwards parentRevisionNumber: 3!
+    harness.setMutationHandler(async () => ({ ok: true, enabled: true }))
+    harness.subscriptions[harness.subscriptions.length - 1]!.emit(buildLiveDto({ publishedRevisions: [rev3] }))
+    await nextTick()
+
+    const forkedDraft = wrapper.vm.live.controller.forkSelectedTrack()
+    expect(forkedDraft).not.toBeNull()
+    expect(forkedDraft?.forkLineage?.parentRevisionNumber).toBe(3)
+    await Promise.resolve()
+    await nextTick()
+    expect(wrapper.vm.live.submittingMutation.value).toBe(false)
+
+    const forkCall = harness.mutationCalls.find(c => c.fnName === 'learnM5CreatorTracks:forkPublishedCreatorTrack')
+    expect(forkCall).toBeDefined()
+    expect(forkCall?.args).toMatchObject({
+      parentTrackId: 'creator_track_0001',
+      parentRevisionNumber: 3,
+      newDraftId: forkedDraft?.draftId,
+      newTrackId: forkedDraft?.trackId,
+      newSlug: forkedDraft?.manifest.slug,
+    })
+
+    // 3. Server disablement (`null` payload) mid-flight DOES bump mutationEpoch and discards late resolution!
+    let resolveDisabledMutation: ((value: unknown) => void) | null = null
+    harness.setMutationHandler(() => new Promise((resolve) => {
+      resolveDisabledMutation = resolve
+    }))
+    const pendingBeforeDisable = wrapper.vm.live.publishDraft('draft_0001')
+    harness.subscriptions[harness.subscriptions.length - 1]!.emit(null)
+    await nextTick()
+    resolveDisabledMutation?.({ ok: true, enabled: true })
+    expect(await pendingBeforeDisable).toEqual({ ok: false, reason: 'stale_epoch_discarded' })
+
+    wrapper.unmount()
+  })
 })
