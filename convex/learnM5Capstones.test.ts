@@ -2020,7 +2020,7 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       .toMatchObject({ verified: false, status: 'invalid', reason: 'policy_violation' })
   }, 30_000)
 
-  test('Stage 0 Delta Finding #2 regression: getCapstoneWorkspaceState suppresses server-side when persisted defense is invalidated OR matchingAward.sourceSnapshotIds/excerpt is withdrawn/purged', async () => {
+  test('Stage 0 Delta Finding #2 + Cycle 2 P1 #1/#2 regression: invalidating persisted defense submission, opportunity, scoring execution, OR award snapshot blocks workspace, award replay, issuance, verification, owner list, AND off-mode rollback export', async () => {
     m5Flags.appliedCapstones = true
     m5Flags.verifiableCompetenceLinks = true
     const t = convexTest(schema, modules)
@@ -2051,6 +2051,36 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     })
     if (!awarded.ok) throw new Error('expected awarded ok')
 
+    // Clean idempotent replay works without inserting a duplicate award
+    const cleanReplay = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(cleanReplay).toMatchObject({
+      ok: true,
+      awarded: true,
+      idempotentReplay: true,
+      capstoneAwardId: awarded.capstoneAwardId,
+      capabilityLabel: awarded.capabilityLabel,
+      milestoneTitle: awarded.milestoneTitle,
+    })
+    expect(await t.run(async ctx => (await ctx.db.query('learnM5CapstoneAwards').take(5)).length)).toBe(1)
+
+    // Issue a live competence link while clean and confirm baseline verification & owner list
+    const issuedLink = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: cap.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    if (!issuedLink.ok) throw new Error('expected issuedLink ok')
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issuedLink.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified', credentialRef: issuedLink.credentialRef })
+    const cleanList = await asA.query(api.learnM5Capstones.listOwnerCompetenceLinks, { learningVoidId: seeded.learningVoidId })
+    expect(cleanList?.links[0]).toMatchObject({
+      credentialRef: issuedLink.credentialRef,
+      opaqueUrl: buildCompetenceVerificationUrl(issuedLink.credentialRef),
+      verification: { verified: true, status: 'verified' },
+    })
+
     // Baseline: workspace is clean and hydrated
     const cleanWs = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
     expect(cleanWs).toMatchObject({
@@ -2060,8 +2090,14 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       deliverable: { title: 'Workspace Suppression Target' },
     })
 
-    const assertSuppressedWs = (ws: Awaited<ReturnType<typeof asA.query<typeof api.learnM5Capstones.getCapstoneWorkspaceState>>>, label: string) => {
-      expect(ws, label).toMatchObject({
+    const assertAllSurfacesBlocked = async (
+      label: string,
+      expectedVerifyStatus: 'unavailable' | 'revoked',
+      expectedVerifyReason: 'withdrawal_authority_unavailable' | 'backing_source_withdrawn',
+    ) => {
+      // 1. Workspace suppressed server-side
+      const ws = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
+      expect(ws, `${label} workspace`).toMatchObject({
         enabled: true,
         deliverable: null,
         writeup: null,
@@ -2074,32 +2110,96 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
         awardsMastery: false,
         withdrawnSourceDetected: true,
       })
-      const raw = JSON.stringify(ws)
-      expect(raw, label).not.toContain('Workspace Suppression Target')
-      expect(raw, label).not.toContain('delta2-memo.md')
-      expect(raw, label).not.toContain('Sensitive delta2 writeup excerpt')
-      expect(raw, label).not.toContain(SOURCE_URL_A)
+      const rawWs = JSON.stringify(ws)
+      expect(rawWs, `${label} ws`).not.toContain('Workspace Suppression Target')
+      expect(rawWs, `${label} ws`).not.toContain('delta2-memo.md')
+      expect(rawWs, `${label} ws`).not.toContain('Sensitive delta2 writeup excerpt')
+      expect(rawWs, `${label} ws`).not.toContain(SOURCE_URL_A)
+
+      // 2. Award replay fails closed without returning suppressed labels and without inserting a duplicate award
+      const replay = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+        capstoneArtifactId: cap.capstoneArtifactId,
+        defenseSubmissionId: def.defenseSubmissionId,
+        defenseAttemptId: def.defenseAttemptId,
+      })
+      expect(replay, `${label} award replay`).toMatchObject({ ok: false, enabled: true, awarded: false })
+      const rawReplay = JSON.stringify(replay)
+      expect(rawReplay, `${label} replay no capabilityLabel`).not.toContain(awarded.capabilityLabel)
+      expect(rawReplay, `${label} replay no milestoneTitle`).not.toContain(awarded.milestoneTitle)
+      expect(await t.run(async ctx => (await ctx.db.query('learnM5CapstoneAwards').take(5)).length), `${label} no dup award`).toBe(1)
+
+      // 3. New competence link issuance is rejected fail-closed
+      const reIssue = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+        capstoneArtifactId: cap.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+      })
+      expect(reIssue, `${label} issueCompetenceLink`).toMatchObject({ ok: false, enabled: true })
+
+      // 4. Public verifyCompetenceLink fails closed with allowlisted keys and zero labels
+      const verify = await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issuedLink.credentialRef })
+      expect(verify, `${label} verifyCompetenceLink`).toMatchObject({
+        verified: false,
+        status: expectedVerifyStatus,
+        reason: expectedVerifyReason,
+      })
+      expect(Object.keys(verify!).every(k => (PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS as readonly string[]).includes(k)), `${label} allowlist`).toBe(true)
+      const rawVerify = JSON.stringify(verify)
+      expect(rawVerify, `${label} verify no capabilityLabel`).not.toContain(awarded.capabilityLabel)
+      expect(rawVerify, `${label} verify no milestoneTitle`).not.toContain(awarded.milestoneTitle)
+
+      // 5. Owner competence link list suppresses shareable URL and labels
+      const ownerList = await asA.query(api.learnM5Capstones.listOwnerCompetenceLinks, { learningVoidId: seeded.learningVoidId })
+      expect(ownerList?.links[0], `${label} listOwnerCompetenceLinks`).toMatchObject({
+        credentialRef: issuedLink.credentialRef,
+        opaqueUrl: null,
+        verification: { verified: false, status: expectedVerifyStatus, reason: expectedVerifyReason },
+      })
+      const rawList = JSON.stringify(ownerList)
+      expect(rawList, `${label} list no capabilityLabel`).not.toContain(awarded.capabilityLabel)
+      expect(rawList, `${label} list no milestoneTitle`).not.toContain(awarded.milestoneTitle)
+
+      // 6. Off-mode rollback dataExport redacts/suppresses artifact, award, AND competence link rows
+      m5Flags.appliedCapstones = false
+      m5Flags.verifiableCompetenceLinks = false
+      try {
+        const authorizationId = await authorizeExport(asA)
+        for (const collection of ['learnM5CapstoneArtifacts', 'learnM5CapstoneAwards', 'learnM5CompetenceLinks'] as const) {
+          const page: { page: Array<Record<string, unknown>> } = await asA.query(api.dataExport.getUserDataPage, {
+            collection, authorizationId, paginationOpts: { cursor: null, numItems: 8 },
+          })
+          expect(page.page.length, `${label} export ${collection}`).toBeGreaterThanOrEqual(1)
+          expect(page.page[0]?.availability, `${label} export ${collection}`).toBe('source_withdrawn_suppressed')
+          if (collection === 'learnM5CapstoneArtifacts') expect(page.page[0]?.title, `${label} export title`).toBeNull()
+          if (collection === 'learnM5CapstoneAwards' || collection === 'learnM5CompetenceLinks') {
+            expect(page.page[0]?.capabilityLabel, `${label} export capabilityLabel`).toBeNull()
+            expect(page.page[0]?.milestoneTitle, `${label} export milestoneTitle`).toBeNull()
+          }
+        }
+      }
+      finally {
+        m5Flags.appliedCapstones = true
+        m5Flags.verifiableCompetenceLinks = true
+      }
     }
 
-    // (a1) Invalidated persisted defense submission -> suppressed server-side!
+    // (a1) Invalidated persisted defense submission -> ALL 6 surfaces blocked!
     await t.run(async (ctx) => {
       await ctx.db.patch(def.defenseSubmissionId, { invalidatedAt: BASE_TIME + 12_000, evidenceStatus: 'evidence_unavailable' })
     })
-    assertSuppressedWs(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }), 'invalidated defense submission')
+    await assertAllSurfacesBlocked('invalidated defense submission', 'unavailable', 'withdrawal_authority_unavailable')
     await t.run(async (ctx) => {
       await ctx.db.patch(def.defenseSubmissionId, { invalidatedAt: undefined, evidenceStatus: 'available' })
     })
 
-    // (a2) Invalidated persisted defense opportunity -> suppressed server-side!
+    // (a2) Invalidated persisted defense opportunity -> ALL 6 surfaces blocked!
     await t.run(async (ctx) => {
       await ctx.db.patch(opp, { invalidatedAt: BASE_TIME + 13_000, phase: 'invalid' })
     })
-    assertSuppressedWs(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }), 'invalidated defense opportunity')
+    await assertAllSurfacesBlocked('invalidated defense opportunity', 'unavailable', 'withdrawal_authority_unavailable')
     await t.run(async (ctx) => {
       await ctx.db.patch(opp, { invalidatedAt: undefined, phase: 'scored_pass' })
     })
 
-    // (a3) Invalidated persisted scoring execution -> suppressed server-side!
+    // (a3) Invalidated persisted scoring execution -> ALL 6 surfaces blocked!
     const execId = await t.run(async (ctx) => {
       const execs = await ctx.db.query('learnScoringExecutions')
         .withIndex('by_userId_and_submissionId', q => q.eq('userId', USER_A.tokenIdentifier).eq('submissionId', def.defenseSubmissionId))
@@ -2108,12 +2208,21 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
       await ctx.db.patch(first._id, { invalidatedAt: BASE_TIME + 14_000 })
       return first._id
     })
-    assertSuppressedWs(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }), 'invalidated scoring execution')
+    await assertAllSurfacesBlocked('invalidated scoring execution', 'unavailable', 'withdrawal_authority_unavailable')
     await t.run(async (ctx) => {
       await ctx.db.patch(execId, { invalidatedAt: undefined })
     })
 
-    // (b) Award `sourceSnapshotIds` / excerpt withdrawn/purged while SOURCE_URL_A stays permitted -> suppressed server-side!
+    // After restoring clean persisted defense, idempotent award replay and verification succeed cleanly again
+    expect(await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })).toMatchObject({ ok: true, awarded: true, idempotentReplay: true, capstoneAwardId: awarded.capstoneAwardId })
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issuedLink.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified' })
+
+    // (b) Award `sourceSnapshotIds` / excerpt withdrawn/purged while SOURCE_URL_A stays permitted -> ALL 6 surfaces blocked!
     const extraAwardExcerptId = await t.run(async (ctx) => {
       const srcIdB = await ctx.db.insert('learnSourceIdentities', {
         userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, origin: 'open_database',
@@ -2140,10 +2249,400 @@ describe('convex/learnM5Capstones (M5-01B registered backend E2E)', () => {
     expect(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }))
       .toMatchObject({ enabled: true, awardsMastery: true, withdrawnSourceDetected: false })
 
-    // Purge excerpt on `matchingAward.sourceSnapshotIds` -> workspace MUST immediately suppress server-side!
+    // Purge excerpt on `matchingAward.sourceSnapshotIds` -> ALL 6 surfaces immediately fail closed!
     await t.run(async (ctx) => {
       await ctx.db.patch(extraAwardExcerptId, { evidencePurgedAt: BASE_TIME + 15_000, rightsStatus: 'prohibited' })
     })
-    assertSuppressedWs(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }), 'purged award sourceSnapshotIds excerpt')
+    await assertAllSurfacesBlocked('purged award sourceSnapshotIds excerpt', 'revoked', 'backing_source_withdrawn')
+  }, 30_000)
+
+  test('Cycle 2 P1 #3 + sibling replay regression: pending defense invalidation, tampered/partial defenseHandoffBinding, and withdrawn source suppress workspace, export, and handoff/bridge replays', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.bridgeLocalVerification = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    const cap = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-pending-defense-guard', kind: 'github_repo', title: 'Pending Defense Guard Title',
+      summary: 'Pending defense deliverable summary that must suppress when handoff is invalidated or tampered.',
+      artifactUrl: 'https://github.com/learner-lab/pending-defense-guard',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      approvedTestManifestDigest: MANIFEST_SHA256,
+      writeupMeta: { filename: 'pending-memo.md', wordCountLabel: '640 words', updatedAtLabel: 'Dec 16', excerpt: 'Pending defense writeup excerpt.' },
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!cap.ok) throw new Error('expected cap ok')
+    const signedBridge = await buildSignedBridgeSummary(cap.ownerKey, seeded.objectiveId, {
+      capstoneId: 'cap-pending-defense-guard', idempotencyKey: 'bridge_pending_guard_1',
+    })
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(signedBridge),
+      workstationLabel: 'Pending-Workstation-M4',
+      bridgeVersion: 'budds-bridge v1.0.0',
+      commandLabel: 'budds-bridge run pending-check',
+    })).toMatchObject({ ok: true, idempotentReplay: false })
+
+    // Open pending defense handoff WITHOUT any submission, attempt, or award yet
+    const pendingOpp = await seedFreshDefenseOpportunity(t, seeded, 'pending-guard')
+    const handoff = await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: pendingOpp,
+    })
+    expect(handoff).toMatchObject({ ok: true, lifecycleState: 'defense_pending', defenseOpportunityId: pendingOpp })
+
+    // Baseline: workspace shows pending handoff cleanly and idempotent replay succeeds
+    const cleanPendingWs = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
+    expect(cleanPendingWs).toMatchObject({
+      enabled: true,
+      lifecycleState: 'defense_pending',
+      defenseOpportunityId: pendingOpp,
+      deliverable: { title: 'Pending Defense Guard Title' },
+      writeup: { filename: 'pending-memo.md' },
+      localBridgeMeta: { workstationLabel: 'Pending-Workstation-M4' },
+      withdrawnSourceDetected: false,
+    })
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: pendingOpp,
+    })).toMatchObject({ ok: true, idempotentReplay: true, defenseOpportunityId: pendingOpp })
+
+    const assertPendingSuppressed = async (label: string) => {
+      const ws = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId })
+      expect(ws, label).toMatchObject({
+        enabled: true,
+        defenseOpportunityId: null,
+        deliverable: null,
+        writeup: null,
+        localLabSummary: null,
+        localBridgeMeta: null,
+        sealedDefense: null,
+        prerequisites: [],
+        backingSourceUrls: [],
+        awardsMastery: false,
+        withdrawnSourceDetected: true,
+      })
+      const raw = JSON.stringify(ws)
+      expect(raw, label).not.toContain('Pending Defense Guard Title')
+      expect(raw, label).not.toContain('pending-memo.md')
+      expect(raw, label).not.toContain('Pending defense writeup excerpt')
+      expect(raw, label).not.toContain('Pending-Workstation-M4')
+      expect(raw, label).not.toContain(SOURCE_URL_A)
+    }
+
+    const origArtifact = (await t.run(ctx => ctx.db.get(cap.capstoneArtifactId)))!
+
+    // (a) Invalidated pending defenseOpportunityId (with NO submission/attempt/award) -> full workspace suppression + replay blocked + off-mode export suppressed!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(pendingOpp, { invalidatedAt: BASE_TIME + 2_000, phase: 'cancelled', evidenceStatus: 'evidence_unavailable' })
+    })
+    await assertPendingSuppressed('invalidated pending defenseOpportunityId')
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: pendingOpp,
+    })).toMatchObject({ ok: false, reason: 'defense_opportunity_unavailable' })
+    m5Flags.appliedCapstones = false
+    const authIdPending = await authorizeExport(asA)
+    for (const collection of ['learnM5CapstoneArtifacts', 'learnM5CapstoneLocalReceipts'] as const) {
+      const page: { page: Array<Record<string, unknown>> } = await asA.query(api.dataExport.getUserDataPage, {
+        collection, authorizationId: authIdPending, paginationOpts: { cursor: null, numItems: 8 },
+      })
+      expect(page.page[0]?.availability, `pending invalidated export ${collection}`).toBe('source_withdrawn_suppressed')
+    }
+    m5Flags.appliedCapstones = true
+    await t.run(async (ctx) => {
+      await ctx.db.patch(pendingOpp, { invalidatedAt: undefined, phase: 'ready', evidenceStatus: 'available' })
+    })
+
+    // (b) Tampered/mismatched defenseHandoffBinding -> full workspace suppression + replay blocked!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(cap.capstoneArtifactId, {
+        defenseHandoffBinding: { ...origArtifact.defenseHandoffBinding!, deliverableSha256: '9'.repeat(64) },
+      })
+    })
+    await assertPendingSuppressed('tampered defenseHandoffBinding')
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: pendingOpp,
+    })).toMatchObject({ ok: false, reason: 'defense_opportunity_unavailable' })
+
+    // (c1) Partial pending handoff: defenseOpportunityId WITHOUT defenseHandoffBinding -> full workspace suppression!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(cap.capstoneArtifactId, {
+        defenseOpportunityId: pendingOpp,
+        defenseHandoffBinding: undefined,
+      })
+    })
+    await assertPendingSuppressed('partial handoff: opportunity without binding')
+
+    // (c2) Partial pending handoff: defenseHandoffBinding WITHOUT defenseOpportunityId -> full workspace suppression!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(cap.capstoneArtifactId, {
+        defenseOpportunityId: undefined,
+        defenseHandoffBinding: origArtifact.defenseHandoffBinding,
+      })
+    })
+    await assertPendingSuppressed('partial handoff: binding without opportunity')
+
+    // Restore valid pending handoff before testing linked submission invalidation
+    await t.run(async (ctx) => {
+      await ctx.db.patch(cap.capstoneArtifactId, {
+        defenseOpportunityId: pendingOpp,
+        defenseHandoffBinding: origArtifact.defenseHandoffBinding,
+        defenseHandoffOpenedAtMs: origArtifact.defenseHandoffOpenedAtMs,
+      })
+    })
+    // (c3) Pending opportunity bound to an invalidated submission (before artifact records submissionId) -> full workspace suppression!
+    const linkedPendingDef = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, {
+      defenseOpportunityId: pendingOpp, acceptedAtMs: BASE_TIME + 3_000,
+    })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(linkedPendingDef.defenseSubmissionId, { invalidatedAt: BASE_TIME + 4_000, evidenceStatus: 'evidence_unavailable' })
+    })
+    await assertPendingSuppressed('pending opportunity linked to invalidated submission')
+    await t.run(async (ctx) => {
+      await ctx.db.patch(pendingOpp, { phase: 'ready', submissionId: undefined, authoritativeAttemptId: undefined })
+    })
+
+    // Verify workspace returns clean once pending opportunity is restored
+    expect(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }))
+      .toMatchObject({ enabled: true, withdrawnSourceDetected: false, deliverable: { title: 'Pending Defense Guard Title' } })
+
+    // (d) Sibling replay audit: withdrawing SOURCE_URL_A blocks BOTH openSealedDefenseHandoff replay AND recordBridgeLocalReceipt replay!
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SOURCE_URL_A], reason: 'robots_denied', now: BASE_TIME + 5_000 })
+    })
+    expect(await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, {
+      capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: pendingOpp,
+    })).toMatchObject({ ok: false, enabled: true, reason: 'source_withdrawn_suppressed' })
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(signedBridge),
+    })).toMatchObject({ ok: false, enabled: true, awardsMastery: false, reason: 'source_withdrawn_suppressed' })
+  }, 30_000)
+
+  test('Cycle 2 P1 #4 + P1 #1 overflow regression: post-award prerequisite rubric or held-out collision blocks workspace, award replay, issueCompetenceLink, verifyCompetenceLink, AND listOwnerCompetenceLinks', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.verifiableCompetenceLinks = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+    await t.mutation(internal.learnM5Capstones.rotateCompetenceSigningKey, { keyId: 'budds-ed25519-prereq-s20-v1', nowMs: BASE_TIME })
+
+    const cap = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-prereq-s20', kind: 'github_repo', title: 'Prereq Standard 20 Capstone',
+      summary: 'Implements log replication recovery invariants cleanly.',
+      artifactUrl: 'https://github.com/learner-lab/prereq-s20',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!cap.ok) throw new Error('expected cap ok')
+    const opp = await seedFreshDefenseOpportunity(t, seeded, 'prereq-s20')
+    await asA.mutation(api.learnM5Capstones.openSealedDefenseHandoff, { capstoneArtifactId: cap.capstoneArtifactId, defenseOpportunityId: opp })
+    const def = await seedAuthoritativeDefenseAndRetainedLadders(t, seeded, { defenseOpportunityId: opp, acceptedAtMs: BASE_TIME + 5_000 })
+    vi.setSystemTime(BASE_TIME + 10_000)
+    const awarded = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    if (!awarded.ok) throw new Error('expected awarded ok')
+    const issued = await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+      capstoneArtifactId: cap.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+    })
+    if (!issued.ok) throw new Error('expected issued ok')
+
+    // Baseline clean across all surfaces
+    expect(await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }))
+      .toMatchObject({ enabled: true, awardsMastery: true, withdrawnSourceDetected: false })
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issued.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified' })
+
+    const assertAllStandard20Blocked = async (label: string) => {
+      // 1. Workspace rejects fail-closed
+      await expect(
+        asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId }),
+        `${label} workspace`,
+      ).rejects.toThrow(/Standard #20|rubric|held-out|disclosure/i)
+
+      // 2. Award replay fails closed without leaking suppressed labels and without inserting a duplicate award
+      const replay = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+        capstoneArtifactId: cap.capstoneArtifactId,
+        defenseSubmissionId: def.defenseSubmissionId,
+        defenseAttemptId: def.defenseAttemptId,
+      })
+      expect(replay, `${label} award replay`).toMatchObject({
+        ok: false, enabled: true, awarded: false, reason: 'standard_20_violation',
+      })
+      expect(JSON.stringify(replay), `${label} replay no capabilityLabel`).not.toContain(awarded.capabilityLabel)
+      expect(JSON.stringify(replay), `${label} replay no milestoneTitle`).not.toContain(awarded.milestoneTitle)
+      expect(await t.run(async ctx => (await ctx.db.query('learnM5CapstoneAwards').take(5)).length), `${label} no dup`).toBe(1)
+
+      // 3. issueCompetenceLink rejects fail-closed
+      expect(await asA.mutation(api.learnM5Capstones.issueCompetenceLink, {
+        capstoneArtifactId: cap.capstoneArtifactId, learnerConsentGranted: true, ttlDays: 90,
+      }), `${label} issueCompetenceLink`).toMatchObject({ ok: false, enabled: true, reason: 'approved_labels_mismatch' })
+
+      // 4. verifyCompetenceLink fails closed (`policy_violation`, zero labels)
+      const verify = await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issued.credentialRef })
+      expect(verify, `${label} verifyCompetenceLink`).toMatchObject({
+        verified: false, status: 'invalid', reason: 'policy_violation',
+      })
+      expect(JSON.stringify(verify), `${label} verify no labels`).not.toContain(awarded.capabilityLabel)
+      expect(JSON.stringify(verify), `${label} verify no milestoneTitle`).not.toContain(awarded.milestoneTitle)
+
+      // 5. listOwnerCompetenceLinks suppresses shareable URL and labels
+      const ownerList = await asA.query(api.learnM5Capstones.listOwnerCompetenceLinks, { learningVoidId: seeded.learningVoidId })
+      expect(ownerList?.links[0], `${label} listOwnerCompetenceLinks`).toMatchObject({
+        credentialRef: issued.credentialRef,
+        opaqueUrl: null,
+        verification: { verified: false, status: 'invalid', reason: 'policy_violation' },
+      })
+      expect(JSON.stringify(ownerList), `${label} list no labels`).not.toContain(awarded.capabilityLabel)
+    }
+
+    // (a) Post-award newly stored PREREQUISITE objective rubric matching approved capabilityLabel
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.prereqObjectiveId, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'structured',
+          instructions: 'Evaluate prerequisite durability guarantees.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'prereq-c1', description: awarded.capabilityLabel, weightPercent: 100, essential: true }],
+        },
+      })
+    })
+    await assertAllStandard20Blocked('prerequisite rubric matching capabilityLabel')
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.prereqObjectiveId, { assessmentContract: undefined })
+    })
+
+    // Confirm clean again after clearing prerequisite rubric
+    expect(await t.query(api.learnM5Capstones.verifyCompetenceLink, { credentialRef: issued.credentialRef }))
+      .toMatchObject({ verified: true, status: 'verified' })
+
+    // (b) Post-award newly stored PREREQUISITE learnMeasurementItems held-out prompt matching approved milestoneTitle
+    const prereqItemId = await t.run(async (ctx) => {
+      const templateItem = (await ctx.db.get(seeded.measurementFixture.rows.learnMeasurementItems))!
+      const { _id: _iId, _creationTime: _iCt, ...itemRest } = templateItem
+      return await ctx.db.insert('learnMeasurementItems', {
+        ...itemRest,
+        objectiveId: seeded.prereqObjectiveId,
+        itemKey: 'prereq-heldout-item',
+        prompt: awarded.milestoneTitle,
+      })
+    })
+    await assertAllStandard20Blocked('prerequisite measurement item matching milestoneTitle')
+    await t.run(async (ctx) => {
+      await ctx.db.delete(prereqItemId)
+    })
+
+    // (c) Evidence scan overflow on award replay fails closed with zero labels & zero duplicate awards
+    await t.run(async (ctx) => {
+      for (let i = 0; i < M5_CAPSTONE_BOUNDED_LIMITS.maxEvidenceLinksPerSubmission; i++) {
+        await ctx.db.insert('learnResponseEvidenceLinks', {
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          userId: USER_A.tokenIdentifier, learningVoidId: seeded.learningVoidId, submissionId: def.defenseSubmissionId,
+          aggregate: { learningVoidId: seeded.learningVoidId }, evidenceStatus: 'available',
+          dependency: { kind: 'snapshot', sourceSnapshotId: seeded.sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: `replay-ov-${i}` },
+          createdAt: BASE_TIME + 12_000 + i,
+        })
+      }
+    })
+    const overflowReplay = await asA.mutation(api.learnM5Capstones.awardCapstoneFromSealedDefense, {
+      capstoneArtifactId: cap.capstoneArtifactId,
+      defenseSubmissionId: def.defenseSubmissionId,
+      defenseAttemptId: def.defenseAttemptId,
+    })
+    expect(overflowReplay).toMatchObject({
+      ok: false, enabled: true, awarded: false, reason: 'withdrawal_authority_unavailable',
+    })
+    expect(JSON.stringify(overflowReplay)).not.toContain(awarded.capabilityLabel)
+    expect(JSON.stringify(overflowReplay)).not.toContain(awarded.milestoneTitle)
+    expect(await t.run(async ctx => (await ctx.db.query('learnM5CapstoneAwards').take(5)).length)).toBe(1)
+  }, 30_000)
+
+  test('Cycle 2 P2-low regression: same-revision workspace receipt selection requires matching approvedTestManifestDigest (cleared and changed)', async () => {
+    m5Flags.appliedCapstones = true
+    m5Flags.bridgeLocalVerification = true
+    const t = convexTest(schema, modules)
+    await seedPublicSource(t, SOURCE_URL_A, 0)
+    const seeded = await seedCapstoneOwner(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    const MANIFEST_SHA256_2 = '2'.repeat(64)
+
+    // 1. Attach with COMMIT_SHA + MANIFEST_SHA256 and record valid bridge receipt
+    const v1 = await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-manifest-digest', kind: 'github_repo', title: 'Manifest Digest Pin Capstone',
+      summary: 'Tests same-revision manifest digest matching for local bridge receipts.',
+      artifactUrl: 'https://github.com/learner-lab/manifest-digest',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      approvedTestManifestDigest: MANIFEST_SHA256,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })
+    if (!v1.ok) throw new Error('expected v1 ok')
+    const r1Summary = await buildSignedBridgeSummary(v1.ownerKey, seeded.objectiveId, {
+      capstoneId: 'cap-manifest-digest',
+      artifactRevision: COMMIT_SHA,
+      approvedTestManifestDigest: MANIFEST_SHA256,
+      idempotencyKey: 'bridge_manifest_1',
+    })
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: v1.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(r1Summary),
+      workstationLabel: 'Workstation-M1',
+    })).toMatchObject({ ok: true })
+    const ws1 = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-manifest-digest' })
+    expect(ws1?.localLabSummary?.approvedTestManifestDigest).toBe(MANIFEST_SHA256)
+    expect(ws1?.localBridgeMeta?.workstationLabel).toBe('Workstation-M1')
+
+    // 2. Replace keeping EXACT SAME artifactRevision & assessmentRevision, but CLEARING approvedTestManifestDigest -> stale receipt MUST NOT be selected!
+    expect(await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-manifest-digest', kind: 'github_repo', title: 'Manifest Digest Cleared',
+      summary: 'Same commit revision with cleared approved test manifest digest.',
+      artifactUrl: 'https://github.com/learner-lab/manifest-digest',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })).toMatchObject({ ok: true })
+    const wsCleared = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-manifest-digest' })
+    expect(wsCleared?.localLabSummary).toBeNull()
+    expect(wsCleared?.localBridgeMeta).toBeNull()
+
+    // 3. Replace keeping EXACT SAME artifactRevision & assessmentRevision, with CHANGED approvedTestManifestDigest -> stale receipt STILL NOT selected!
+    expect(await asA.mutation(api.learnM5Capstones.attachCapstoneDeliverable, {
+      learningVoidId: seeded.learningVoidId, milestoneId: seeded.milestoneId, objectiveId: seeded.objectiveId,
+      capstoneId: 'cap-manifest-digest', kind: 'github_repo', title: 'Manifest Digest Changed',
+      summary: 'Same commit revision with updated approved test manifest digest.',
+      artifactUrl: 'https://github.com/learner-lab/manifest-digest',
+      revisionPinKind: 'git_commit_sha', artifactRevision: COMMIT_SHA, deliverableSha256: DELIVERABLE_SHA256,
+      approvedTestManifestDigest: MANIFEST_SHA256_2,
+      sourceCanonicalUrls: [SOURCE_URL_A],
+    })).toMatchObject({ ok: true })
+    const wsChanged = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-manifest-digest' })
+    expect(wsChanged?.localLabSummary).toBeNull()
+    expect(wsChanged?.localBridgeMeta).toBeNull()
+
+    // 4. Record new receipt matching MANIFEST_SHA256_2 -> workspace now selects the matching receipt!
+    vi.setSystemTime(BASE_TIME + 5_000)
+    const r2Summary = await buildSignedBridgeSummary(v1.ownerKey, seeded.objectiveId, {
+      capstoneId: 'cap-manifest-digest',
+      artifactRevision: COMMIT_SHA,
+      approvedTestManifestDigest: MANIFEST_SHA256_2,
+      idempotencyKey: 'bridge_manifest_2',
+    })
+    expect(await asA.mutation(api.learnM5Capstones.recordBridgeLocalReceipt, {
+      capstoneArtifactId: v1.capstoneArtifactId,
+      localLabSummaryJson: JSON.stringify(r2Summary),
+      workstationLabel: 'Workstation-M2',
+    })).toMatchObject({ ok: true })
+    const ws2 = await asA.query(api.learnM5Capstones.getCapstoneWorkspaceState, { learningVoidId: seeded.learningVoidId, capstoneId: 'cap-manifest-digest' })
+    expect(ws2?.localLabSummary?.approvedTestManifestDigest).toBe(MANIFEST_SHA256_2)
+    expect(ws2?.localBridgeMeta?.workstationLabel).toBe('Workstation-M2')
   }, 30_000)
 })

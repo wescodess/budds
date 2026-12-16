@@ -12,6 +12,7 @@ import { withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_M5_CAPSTONE_STORAGE_VERSION } from './lib/learnV2PersonalExportCollections'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import {
+  CLOSED_OPPORTUNITY_PHASES,
   COMPETENCE_SIGNING_ENVELOPE_FORMAT,
   CREDENTIAL_REF_RE,
   KEY_ID_RE,
@@ -33,6 +34,7 @@ import {
   collectObjectiveStandard20GuardsInTx,
   collectVoidWithdrawalContextInTx,
   computeBridgeLocalReceiptSignature,
+  deduplicateObjectives,
   deriveOpaqueOwnerKey,
   drainLearnM5CapstonesForAccountDeletion,
   evaluateAwardLineageLiveInTx,
@@ -59,9 +61,10 @@ import {
   unwrapEd25519PrivateKey,
   validateInputSourceUrls,
   validateOptionalSafeText,
+  validatePersistedDefenseHandoffInTx,
   verifyBridgeLocalReceiptSignature,
   verifyLiveT0SourceSnapshotInTx,
-  verifySubmissionAndAttemptEvidenceInTx,
+  verifyOpportunityAssessmentPinsInTx,
   wrapEd25519PrivateKey,
   type AttachCapstoneDeliverableResult,
   type AwardCapstoneFromSealedDefenseResult,
@@ -91,6 +94,7 @@ import {
   capstoneLearnerDefenseSummarySchema,
   capstoneLocalLabSummarySchema,
   computeEvidenceCommitmentDigest,
+  detectPublicLabelPrivacyViolation,
   evaluateCapstoneAwardEligibility,
   generateCompetenceSigningKeyPair,
   isAppliedCapstonesEnabled,
@@ -184,9 +188,13 @@ export const getCapstoneWorkspaceState = pilotQuery({
           .withIndex('by_userId_and_capstoneArtifactId', q => q.eq('userId', userId).eq('capstoneArtifactId', primary._id))
           .take(M5_CAPSTONE_BOUNDED_LIMITS.maxLocalReceiptsPerCapstone + 1)
         if (primaryReceipts.length > M5_CAPSTONE_BOUNDED_LIMITS.maxLocalReceiptsPerCapstone) return null
-        // Restrict workspace receipt selection strictly to receipts matching the current artifact & assessment revision.
+        // Restrict workspace receipt selection strictly to receipts matching the current artifact revision,
+        // assessment revision, AND approvedTestManifestDigest (including cleared -> null).
         latestReceipt = [...primaryReceipts]
-          .filter(r => r.artifactRevision === primary.artifactRevision && r.assessmentRevision === primary.assessmentRevision)
+          .filter(r =>
+            r.artifactRevision === primary.artifactRevision
+            && r.assessmentRevision === primary.assessmentRevision
+            && (r.approvedTestManifestDigest ?? null) === (primary.approvedTestManifestDigest ?? null))
           .sort((a, b) => b.createdAt - a.createdAt)[0] ?? null
       }
 
@@ -230,11 +238,12 @@ export const getCapstoneWorkspaceState = pilotQuery({
       }
 
       const matchingAward = primary?.capstoneAwardId ? (awardsRaw.find(a => a._id === primary.capstoneAwardId) ?? null) : null
+      const awardPrereqObjectives: Doc<'learnObjectives'>[] = []
       let sealedDefenseSummary: CapstoneLearnerDefenseSummary | null = null
       let defenseOverflow = false
       let defenseWithdrawn = false
 
-      if (primary?.capstoneAwardId && !matchingAward) {
+      if ((primary?.capstoneAwardId || primary?.lifecycleState === 'capstone_awarded') && !matchingAward) {
         defenseWithdrawn = true
       }
       if (matchingAward) {
@@ -257,6 +266,10 @@ export const getCapstoneWorkspaceState = pilotQuery({
           const checkedPrereqIds = new Set(prereqObjectives.map(o => String(o._id)))
           for (const prereqObjId of matchingAward.prerequisiteObjectiveIds) {
             if (checkedPrereqIds.has(String(prereqObjId))) continue
+            const storedObj = await budgetCtx.db.get(prereqObjId)
+            if (storedObj && storedObj.userId === userId && storedObj.blueprintRevisionId === revId && !hasStoredPilotScope(storedObj)) {
+              awardPrereqObjectives.push(storedObj)
+            }
             const ladder = await resolveObjectiveLadderLiveInTx(budgetCtx, userId, scope.learningVoid, revId, prereqObjId, snapCache)
             if (ladder.overflow) prereqOverflow = true
             if (ladder.withdrawn) anyPrereqWithdrawn = true
@@ -265,8 +278,33 @@ export const getCapstoneWorkspaceState = pilotQuery({
         }
       }
 
+      const hasPersistedHandoffOrDefenseState = Boolean(
+        primary
+        && (
+          primary.lifecycleState === 'defense_pending'
+          || primary.lifecycleState === 'defense_scored'
+          || primary.lifecycleState === 'capstone_awarded'
+          || primary.defenseOpportunityId !== undefined
+          || primary.defenseHandoffBinding !== undefined
+          || primary.defenseHandoffOpenedAtMs !== undefined
+          || primary.defenseSubmissionId !== undefined
+          || primary.defenseAttemptId !== undefined
+          || matchingAward !== null
+        ),
+      )
+
       if (primary && (primary.defenseSubmissionId !== undefined || primary.defenseAttemptId !== undefined)) {
         if (!primary.defenseSubmissionId || !primary.defenseAttemptId) {
+          defenseWithdrawn = true
+        }
+        else if (
+          matchingAward
+          && (
+            matchingAward.defenseSubmissionId !== primary.defenseSubmissionId
+            || matchingAward.defenseAttemptId !== primary.defenseAttemptId
+            || (matchingAward.defenseOpportunityId !== undefined && matchingAward.defenseOpportunityId !== primary.defenseOpportunityId)
+          )
+        ) {
           defenseWithdrawn = true
         }
         else {
@@ -283,6 +321,9 @@ export const getCapstoneWorkspaceState = pilotQuery({
             sealedDefenseSummary = projectLearnerSafeDefenseSummary(def.verdict)
             candidateUrls.push(...def.canonicalUrls)
             if (def.withdrawn) defenseWithdrawn = true
+            if ((primary.lifecycleState === 'capstone_awarded' || matchingAward !== null) && !def.verdict.passed) {
+              defenseWithdrawn = true
+            }
           }
           else if (def.overflow) {
             defenseOverflow = true
@@ -292,18 +333,60 @@ export const getCapstoneWorkspaceState = pilotQuery({
           }
         }
       }
-      else if (matchingAward) {
-        const defEv = await verifySubmissionAndAttemptEvidenceInTx(
+      else if (primary && matchingAward) {
+        const def = await resolveAuthoritativeSealedDefenseInTx(
           budgetCtx,
           userId,
           scope.learningVoid,
+          primary,
           matchingAward.defenseSubmissionId,
           matchingAward.defenseAttemptId,
           snapCache,
         )
-        if (defEv.overflow) defenseOverflow = true
-        else if (!defEv.ok || defEv.withdrawn) defenseWithdrawn = true
-        else candidateUrls.push(...defEv.sourceDeps.map(d => d.canonicalUrl))
+        if (def.ok) {
+          if (
+            (matchingAward.defenseOpportunityId !== undefined && def.opportunityId !== matchingAward.defenseOpportunityId)
+            || def.withdrawn
+            || !def.verdict.passed
+          ) {
+            defenseWithdrawn = true
+          }
+          else {
+            sealedDefenseSummary = projectLearnerSafeDefenseSummary(def.verdict)
+            candidateUrls.push(...def.canonicalUrls)
+          }
+        }
+        else if (def.overflow) {
+          defenseOverflow = true
+        }
+        else {
+          defenseWithdrawn = true
+        }
+      }
+      else if (primary && hasPersistedHandoffOrDefenseState) {
+        if (primary.lifecycleState === 'defense_scored' || primary.lifecycleState === 'capstone_awarded') {
+          defenseWithdrawn = true
+        }
+        else {
+          const handoff = await validatePersistedDefenseHandoffInTx(
+            budgetCtx,
+            userId,
+            scope.learningVoid,
+            primary,
+            snapCache,
+            { verifyLinkedOpportunityEvidence: true },
+          )
+          if (handoff.ok) {
+            candidateUrls.push(...handoff.canonicalUrls)
+            if (handoff.withdrawn) defenseWithdrawn = true
+          }
+          else if (handoff.overflow) {
+            defenseOverflow = true
+          }
+          else {
+            defenseWithdrawn = true
+          }
+        }
       }
 
       // Prefer an active competence link over previously revoked links so fresh reissuance immediately replaces revoked state.
@@ -446,15 +529,15 @@ export const getCapstoneWorkspaceState = pilotQuery({
 
       if (response.sealedDefense) capstoneLearnerDefenseSummarySchema.parse(response.sealedDefense)
 
-      // Stored-content Learn Standard #20 check across the COMPLETE learner workspace projection.
-      const objectivesToGuard = [...new Map([...(objective ? [objective] : []), ...prereqObjectives].map(o => [String(o._id), o])).values()]
+      // Stored-content Learn Standard #20 check across the COMPLETE learner workspace projection (target + live & award prerequisites + defense opportunity rubric snapshots).
+      const objectivesToGuard = deduplicateObjectives([objective, ...prereqObjectives, ...awardPrereqObjectives])
       const std20Guards = await collectObjectiveStandard20GuardsInTx(
         budgetCtx,
         userId,
         vid,
         revId,
         objectivesToGuard,
-        primary?.defenseOpportunityId,
+        matchingAward?.defenseOpportunityId ?? primary?.defenseOpportunityId,
       )
       assertPayloadCleanAgainstStoredAssessments(
         {
@@ -544,12 +627,14 @@ export const attachCapstoneDeliverable = pilotMutation({
     const scope = await resolveOwnedScopeInTx(ctx, userId, args.learningVoidId, args.blueprintRevisionId, args.milestoneId, args.objectiveId)
     if (!scope || !scope.milestone || !scope.objective) throw new LearnAccessError('Applied Capstone resource access denied')
 
+    const prereqRes = await resolvePrerequisiteObjectivesInTx(ctx, userId, scope.blueprintRevision._id, scope.milestone._id, scope.objective._id)
+    if (prereqRes.overflow) throw new LearnAccessError('Applied Capstone prerequisite scan overflowed')
     const std20Guards = await collectObjectiveStandard20GuardsInTx(
       ctx,
       userId,
       scope.learningVoid._id,
       scope.blueprintRevision._id,
-      [scope.objective],
+      deduplicateObjectives([scope.objective, ...prereqRes.objectives]),
     )
     assertPayloadCleanAgainstStoredAssessments(writeupMeta ? { deliverable, writeupMeta } : deliverable, 'Capstone deliverable and writeup', std20Guards)
 
@@ -692,14 +777,17 @@ export const recordBridgeLocalReceipt = pilotMutation({
     const artifact = await ctx.db.get(args.capstoneArtifactId)
     if (!artifact || artifact.userId !== userId) throw new LearnAccessError('Applied Capstone artifact access denied')
     const scope = await resolveOwnedScopeInTx(ctx, userId, artifact.learningVoidId, artifact.blueprintRevisionId, artifact.milestoneId, artifact.objectiveId)
-    if (!scope || !scope.objective) throw new LearnAccessError('Applied Capstone scope access denied')
+    if (!scope || !scope.milestone || !scope.objective) throw new LearnAccessError('Applied Capstone scope access denied')
 
+    const prereqRes = await resolvePrerequisiteObjectivesInTx(ctx, userId, scope.blueprintRevision._id, scope.milestone._id, scope.objective._id)
+    if (prereqRes.overflow) throw new LearnAccessError('Applied Capstone prerequisite scan overflowed')
     const std20Guards = await collectObjectiveStandard20GuardsInTx(
       ctx,
       userId,
       scope.learningVoid._id,
       scope.blueprintRevision._id,
-      [scope.objective],
+      deduplicateObjectives([scope.objective, ...prereqRes.objectives]),
+      artifact.defenseOpportunityId,
     )
     assertPayloadCleanAgainstStoredAssessments({ summary, workstationLabel, bridgeVersion, commandLabel }, 'budds-bridge local receipt', std20Guards)
 
@@ -731,6 +819,18 @@ export const recordBridgeLocalReceipt = pilotMutation({
         && existingReceipt.expiresAtMs === summary.expiresAtMs
         && timingSafeEqualStrings(existingReceipt.bridgeSignature, summary.signature)
       if (!samePayload) throw new LearnInputValidationError('Conflicting budds-bridge receipt payload for existing idempotencyKey')
+      if (!(await verifyBridgeLocalReceiptSignature(summary))) {
+        return { ok: false, enabled: true, awardsMastery: false, reason: 'bridge_signature_unverified' }
+      }
+      const { liveAuthorityByUrl, voidWithdrawnUrls, overflow } = await collectVoidWithdrawalContextInTx(
+        ctx,
+        userId,
+        scope.learningVoid,
+        artifact.sourceCanonicalUrls,
+      )
+      if (overflow || evaluateRowWithdrawnUrls(artifact.sourceCanonicalUrls, artifact.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0) {
+        return { ok: false, enabled: true, awardsMastery: false, reason: 'source_withdrawn_suppressed' }
+      }
       return {
         ok: true,
         enabled: true,
@@ -858,6 +958,10 @@ export const openSealedDefenseHandoff = pilotMutation({
       || opportunity.objectiveId !== artifact.objectiveId
       || opportunity.evidenceStatus !== 'available'
       || opportunity.invalidatedAt !== undefined
+      || opportunity.operationalEligibility === 'blocked'
+      || opportunity.pilotDeliveryDeniedAt !== undefined
+      || opportunity.pilotLearnerCancelledAt !== undefined
+      || CLOSED_OPPORTUNITY_PHASES.has(opportunity.phase)
     ) {
       return {
         ok: false,
@@ -869,31 +973,75 @@ export const openSealedDefenseHandoff = pilotMutation({
     }
 
     if (artifact.lifecycleState === 'defense_pending') {
-      if (
-        artifact.defenseOpportunityId === opportunity._id
-        && artifact.defenseHandoffBinding !== undefined
-        && artifact.defenseHandoffBinding.capstoneId === artifact.capstoneId
-        && artifact.defenseHandoffBinding.artifactRevision === artifact.artifactRevision
-        && artifact.defenseHandoffBinding.deliverableSha256 === artifact.deliverableSha256
-        && artifact.defenseHandoffBinding.assessmentRevision === artifact.assessmentRevision
-      ) {
+      if (artifact.defenseOpportunityId !== opportunity._id) {
         return {
-          ok: true,
+          ok: false,
           enabled: true,
-          idempotentReplay: true,
           awardsMastery: false,
-          capstoneArtifactId: artifact._id,
-          defenseOpportunityId: opportunity._id,
-          defenseHandoffOpenedAtMs: artifact.defenseHandoffOpenedAtMs,
-          lifecycleState: 'defense_pending',
-          revision: artifact.revision,
+          reason: 'defense_opportunity_already_bound',
+          lifecycleState: artifact.lifecycleState,
         }
       }
+      const handoff = await validatePersistedDefenseHandoffInTx(
+        ctx,
+        userId,
+        scope.learningVoid,
+        artifact,
+        new Map<string, SnapCheck>(),
+        { verifyLinkedOpportunityEvidence: true },
+      )
+      if (!handoff.ok) {
+        if (handoff.overflow) return { ok: false, enabled: true, awardsMastery: false, reason: 'source_withdrawn_suppressed' }
+        return {
+          ok: false,
+          enabled: true,
+          awardsMastery: false,
+          reason: 'defense_opportunity_unavailable',
+          lifecycleState: artifact.lifecycleState,
+        }
+      }
+      const replayUrls = normalizeUniqueUrls([...artifact.sourceCanonicalUrls, ...handoff.canonicalUrls])
+      const { liveAuthorityByUrl, voidWithdrawnUrls, overflow } = await collectVoidWithdrawalContextInTx(
+        ctx,
+        userId,
+        scope.learningVoid,
+        replayUrls,
+      )
+      if (
+        overflow
+        || handoff.withdrawn
+        || voidWithdrawnUrls.size > 0
+        || evaluateRowWithdrawnUrls(artifact.sourceCanonicalUrls, artifact.sourceAuthorityPins, liveAuthorityByUrl, voidWithdrawnUrls).size > 0
+      ) {
+        return { ok: false, enabled: true, awardsMastery: false, reason: 'source_withdrawn_suppressed' }
+      }
+      return {
+        ok: true,
+        enabled: true,
+        idempotentReplay: true,
+        awardsMastery: false,
+        capstoneArtifactId: artifact._id,
+        defenseOpportunityId: opportunity._id,
+        defenseHandoffOpenedAtMs: artifact.defenseHandoffOpenedAtMs,
+        lifecycleState: 'defense_pending',
+        revision: artifact.revision,
+      }
+    }
+
+    const oppPinCheck = await verifyOpportunityAssessmentPinsInTx(
+      ctx,
+      userId,
+      scope.learningVoid._id,
+      artifact.blueprintRevisionId,
+      artifact.objectiveId,
+      opportunity,
+    )
+    if (!oppPinCheck.ok) {
       return {
         ok: false,
         enabled: true,
         awardsMastery: false,
-        reason: 'defense_opportunity_already_bound',
+        reason: 'defense_opportunity_unavailable',
         lifecycleState: artifact.lifecycleState,
       }
     }
@@ -1001,28 +1149,134 @@ export const awardCapstoneFromSealedDefense = pilotMutation({
     const scope = await resolveOwnedScopeInTx(ctx, userId, artifact.learningVoidId, artifact.blueprintRevisionId, artifact.milestoneId, artifact.objectiveId)
     if (!scope || !scope.milestone || !scope.objective) throw new LearnAccessError('Applied Capstone scope access denied')
 
-    if (artifact.lifecycleState === 'capstone_awarded' && artifact.capstoneAwardId) {
-      const existingAward = await ctx.db.get(artifact.capstoneAwardId)
+    if (artifact.lifecycleState === 'capstone_awarded') {
+      const existingAward = artifact.capstoneAwardId ? await ctx.db.get(artifact.capstoneAwardId) : null
       if (
-        existingAward
-        && existingAward.userId === userId
-        && existingAward.defenseSubmissionId === args.defenseSubmissionId
-        && existingAward.defenseAttemptId === args.defenseAttemptId
+        !existingAward
+        || existingAward.userId !== userId
+        || existingAward.capstoneArtifactId !== artifact._id
+        || existingAward.defenseSubmissionId !== args.defenseSubmissionId
+        || existingAward.defenseAttemptId !== args.defenseAttemptId
+        || (existingAward.defenseOpportunityId !== undefined && existingAward.defenseOpportunityId !== artifact.defenseOpportunityId)
       ) {
+        return { ok: false, enabled: true, awarded: false, reason: 'terminal_state_locked', lifecycleState: artifact.lifecycleState }
+      }
+
+      // Live persisted-defense, unified lineage/withdrawal, and stored-assessment #20 checks MUST pass BEFORE replaying any award labels!
+      const replaySnapCache = new Map<string, SnapCheck>()
+      const replayDefenseRes = await resolveAuthoritativeSealedDefenseInTx(
+        ctx,
+        userId,
+        scope.learningVoid,
+        artifact,
+        args.defenseSubmissionId,
+        args.defenseAttemptId,
+        replaySnapCache,
+      )
+      if (!replayDefenseRes.ok) {
         return {
-          ok: true,
+          ok: false,
           enabled: true,
-          awarded: true,
-          idempotentReplay: true,
-          capstoneAwardId: existingAward._id,
-          lifecycleState: 'capstone_awarded',
-          evidenceCommitmentDigest: existingAward.evidenceCommitmentDigest,
-          awardedAtMs: existingAward.awardedAtMs,
-          capabilityLabel: existingAward.capabilityLabel,
-          milestoneTitle: existingAward.milestoneTitle,
+          awarded: false,
+          reason: replayDefenseRes.overflow ? 'withdrawal_authority_unavailable' : replayDefenseRes.reason,
+          lifecycleState: artifact.lifecycleState,
         }
       }
-      return { ok: false, enabled: true, awarded: false, reason: 'terminal_state_locked', lifecycleState: artifact.lifecycleState }
+      if (existingAward.defenseOpportunityId !== undefined && existingAward.defenseOpportunityId !== replayDefenseRes.opportunityId) {
+        return {
+          ok: false,
+          enabled: true,
+          awarded: false,
+          reason: 'defense_opportunity_mismatch',
+          lifecycleState: artifact.lifecycleState,
+        }
+      }
+
+      const replayLineage = await evaluateAwardLineageLiveInTx(ctx, userId, scope.learningVoid, {
+        blueprintRevisionId: existingAward.blueprintRevisionId,
+        milestoneId: existingAward.milestoneId,
+        objectiveId: existingAward.objectiveId,
+        artifact,
+        defenseOpportunityId: existingAward.defenseOpportunityId ?? replayDefenseRes.opportunityId,
+        defenseSubmissionId: args.defenseSubmissionId,
+        defenseAttemptId: args.defenseAttemptId,
+        requirePassedDefense: true,
+        prevalidatedDefense: replayDefenseRes,
+        prerequisiteObjectiveIds: existingAward.prerequisiteObjectiveIds,
+        sourceSnapshotIds: existingAward.sourceSnapshotIds,
+        sourceCanonicalUrls: existingAward.sourceCanonicalUrls,
+        sourceAuthorityPins: existingAward.sourceAuthorityPins,
+        extraSnapshotIds: replayDefenseRes.snapshotIds,
+        snapCache: replaySnapCache,
+      })
+      if (replayLineage.livePrereqObjectives.length === 0) {
+        return { ok: false, enabled: true, awarded: false, reason: 'prerequisites_unavailable', lifecycleState: artifact.lifecycleState }
+      }
+      if (replayLineage.overflow || replayLineage.anyEvidenceWithdrawn || replayLineage.withdrawnCount > 0 || replayDefenseRes.withdrawn) {
+        return {
+          ok: false,
+          enabled: true,
+          awarded: false,
+          reason: replayLineage.overflow ? 'withdrawal_authority_unavailable' : 'source_withdrawn_suppressed',
+          lifecycleState: artifact.lifecycleState,
+        }
+      }
+      if (!replayLineage.defenseAuthoritative || !replayDefenseRes.verdict.passed) {
+        return { ok: false, enabled: true, awarded: false, reason: 'defense_not_passed', lifecycleState: artifact.lifecycleState }
+      }
+      if (!replayLineage.phaseELadderReady || !replayLineage.allPrerequisitesRetained) {
+        return { ok: false, enabled: true, awarded: false, reason: 'phase_e_ladder_not_ready', lifecycleState: artifact.lifecycleState }
+      }
+      if (existingAward.rightsDependent && replayLineage.backingSourceUrls.length === 0) {
+        return { ok: false, enabled: true, awarded: false, reason: 'source_withdrawn_suppressed', lifecycleState: artifact.lifecycleState }
+      }
+
+      const replayObjectivesToGuard = deduplicateObjectives([scope.objective, ...replayLineage.allPrereqObjectives])
+      const replayStd20Guards = await collectObjectiveStandard20GuardsInTx(
+        ctx,
+        userId,
+        scope.learningVoid._id,
+        scope.blueprintRevision._id,
+        replayObjectivesToGuard,
+        existingAward.defenseOpportunityId ?? replayDefenseRes.opportunityId,
+      )
+      if (replayStd20Guards.overflow) {
+        return { ok: false, enabled: true, awarded: false, reason: 'standard_20_scan_overflow', lifecycleState: artifact.lifecycleState }
+      }
+      if (
+        detectPublicLabelPrivacyViolation(existingAward.capabilityLabel) !== null
+        || detectPublicLabelPrivacyViolation(existingAward.milestoneTitle) !== null
+      ) {
+        return { ok: false, enabled: true, awarded: false, reason: 'label_privacy_or_policy_violation', lifecycleState: artifact.lifecycleState }
+      }
+      try {
+        assertPayloadCleanAgainstStoredAssessments(
+          {
+            deliverable: buildDeliverableFromRow(artifact),
+            writeupMeta: artifact.writeupMeta ?? null,
+            capabilityLabel: existingAward.capabilityLabel,
+            milestoneTitle: existingAward.milestoneTitle,
+          },
+          'Applied Capstone award replay payload',
+          replayStd20Guards,
+        )
+      }
+      catch {
+        return { ok: false, enabled: true, awarded: false, reason: 'standard_20_violation', lifecycleState: artifact.lifecycleState }
+      }
+
+      return {
+        ok: true,
+        enabled: true,
+        awarded: true,
+        idempotentReplay: true,
+        capstoneAwardId: existingAward._id,
+        lifecycleState: 'capstone_awarded',
+        evidenceCommitmentDigest: existingAward.evidenceCommitmentDigest,
+        awardedAtMs: existingAward.awardedAtMs,
+        capabilityLabel: existingAward.capabilityLabel,
+        milestoneTitle: existingAward.milestoneTitle,
+      }
     }
     if (artifact.lifecycleState !== 'defense_pending' && artifact.lifecycleState !== 'defense_scored') {
       return {
@@ -1072,13 +1326,16 @@ export const awardCapstoneFromSealedDefense = pilotMutation({
       return { ok: false, enabled: true, awarded: false, reason: defenseRes.reason, lifecycleState: artifact.lifecycleState }
     }
 
-    // Unified bounded T0, prerequisite ladder/excerpt, and canonical withdrawal evaluator.
+    // Unified bounded persisted-defense, T0, prerequisite ladder/excerpt, and canonical withdrawal evaluator.
     const lineage = await evaluateAwardLineageLiveInTx(ctx, userId, scope.learningVoid, {
       blueprintRevisionId: scope.blueprintRevision._id,
       milestoneId: scope.milestone._id,
       objectiveId: scope.objective._id,
+      artifact,
+      defenseOpportunityId: defenseRes.opportunityId,
       defenseSubmissionId: args.defenseSubmissionId,
       defenseAttemptId: args.defenseAttemptId,
+      prevalidatedDefense: defenseRes,
       sourceSnapshotIds: defenseRes.snapshotIds,
       sourceCanonicalUrls: artifact.sourceCanonicalUrls,
       sourceAuthorityPins: artifact.sourceAuthorityPins,
@@ -1103,7 +1360,7 @@ export const awardCapstoneFromSealedDefense = pilotMutation({
     }
 
     // Stored-assessment Learn Standard #20 echo guard across target + prerequisite objectives and defense opportunity rubric snapshots.
-    const objectivesToGuard = [...new Map([scope.objective, ...lineage.livePrereqObjectives].map(o => [String(o._id), o])).values()]
+    const objectivesToGuard = deduplicateObjectives([scope.objective, ...lineage.allPrereqObjectives])
     const std20Guards = await collectObjectiveStandard20GuardsInTx(
       ctx,
       userId,
@@ -1378,28 +1635,15 @@ export const issueCompetenceLink = pilotMutation({
       return { ok: false, enabled: true, reason: 'approved_labels_mismatch' }
     }
 
-    const std20Guards = await collectObjectiveStandard20GuardsInTx(
-      ctx,
-      userId,
-      scope.learningVoid._id,
-      scope.blueprintRevision._id,
-      [scope.objective],
-      award.defenseOpportunityId ?? artifact.defenseOpportunityId,
-    )
-    if (std20Guards.overflow) return { ok: false, enabled: true, reason: 'standard_20_scan_overflow' }
-    try {
-      assertPayloadCleanAgainstStoredAssessments(approvedLabels, 'Public competence labels', std20Guards)
-    }
-    catch {
-      return { ok: false, enabled: true, reason: 'approved_labels_mismatch' }
-    }
-
     const lineage = await evaluateAwardLineageLiveInTx(ctx, userId, scope.learningVoid, {
       blueprintRevisionId: award.blueprintRevisionId,
       milestoneId: award.milestoneId,
       objectiveId: award.objectiveId,
+      artifact,
+      defenseOpportunityId: award.defenseOpportunityId ?? artifact.defenseOpportunityId,
       defenseSubmissionId: award.defenseSubmissionId,
       defenseAttemptId: award.defenseAttemptId,
+      requirePassedDefense: true,
       prerequisiteObjectiveIds: award.prerequisiteObjectiveIds,
       sourceSnapshotIds: award.sourceSnapshotIds,
       sourceCanonicalUrls: award.sourceCanonicalUrls,
@@ -1408,11 +1652,31 @@ export const issueCompetenceLink = pilotMutation({
     if (lineage.overflow || lineage.anyEvidenceWithdrawn || lineage.withdrawnCount > 0) {
       return { ok: false, enabled: true, reason: 'backing_source_withdrawn' }
     }
+    if (!lineage.defenseAuthoritative) {
+      return { ok: false, enabled: true, reason: 'defense_evidence_unavailable' }
+    }
     if (!lineage.phaseELadderReady || !lineage.allPrerequisitesRetained) {
       return { ok: false, enabled: true, reason: 'phase_e_ladder_not_ready' }
     }
     if (lineage.backingSourceUrls.length === 0) {
       return { ok: false, enabled: true, reason: 'missing_backing_sources' }
+    }
+
+    const objectivesToGuard = deduplicateObjectives([scope.objective, ...lineage.allPrereqObjectives])
+    const std20Guards = await collectObjectiveStandard20GuardsInTx(
+      ctx,
+      userId,
+      scope.learningVoid._id,
+      scope.blueprintRevision._id,
+      objectivesToGuard,
+      award.defenseOpportunityId ?? artifact.defenseOpportunityId,
+    )
+    if (std20Guards.overflow) return { ok: false, enabled: true, reason: 'standard_20_scan_overflow' }
+    try {
+      assertPayloadCleanAgainstStoredAssessments(approvedLabels, 'Public competence labels', std20Guards)
+    }
+    catch {
+      return { ok: false, enabled: true, reason: 'approved_labels_mismatch' }
     }
 
     const [capstoneLinks, ownerLinks] = await Promise.all([
@@ -1565,19 +1829,22 @@ export const listOwnerCompetenceLinks = pilotQuery({
       const links = await Promise.all(
         [...filtered]
           .sort((a, b) => cmpUpdated(a, b, a.credentialRef, b.credentialRef))
-          .map(async row => ({
-            competenceLinkId: row._id,
-            capstoneArtifactId: row.capstoneArtifactId,
-            credentialRef: row.credentialRef,
-            keyId: row.keyId,
-            opaqueUrl: buildCompetenceVerificationUrl(row.credentialRef),
-            revocationState: row.revocationState,
-            previouslyRevokedOrWithdrawn: row.previouslyRevokedOrWithdrawn,
-            issuedAtMs: row.issuedAtMs,
-            expiresAtMs: row.expiresAtMs,
-            ...(row.revokedAtMs !== undefined ? { revokedAtMs: row.revokedAtMs } : {}),
-            verification: await evaluateCompetenceLinkLiveInTx(budgetCtx, row, nowMs, keys),
-          })),
+          .map(async (row) => {
+            const verification = await evaluateCompetenceLinkLiveInTx(budgetCtx, row, nowMs, keys)
+            return {
+              competenceLinkId: row._id,
+              capstoneArtifactId: row.capstoneArtifactId,
+              credentialRef: row.credentialRef,
+              keyId: row.keyId,
+              opaqueUrl: verification.verified ? buildCompetenceVerificationUrl(row.credentialRef) : null,
+              revocationState: verification.status === 'revoked' ? ('revoked' as const) : row.revocationState,
+              previouslyRevokedOrWithdrawn: row.previouslyRevokedOrWithdrawn || verification.status === 'revoked',
+              issuedAtMs: row.issuedAtMs,
+              expiresAtMs: row.expiresAtMs,
+              ...(row.revokedAtMs !== undefined ? { revokedAtMs: row.revokedAtMs } : {}),
+              verification,
+            }
+          }),
       )
       return { enabled: true, policyVersion: LEARN_M5_CAPSTONE_CONTRACT_VERSION, links, evaluatedAtMs: nowMs }
     }, null)
