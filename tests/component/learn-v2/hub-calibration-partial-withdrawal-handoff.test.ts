@@ -857,4 +857,57 @@ describe('Hub -> Workspace -> Calibration partial-withdrawal recovery handoff', 
     expect(subscribedNames).toContain('learnV2Teaching:getCalibrationState')
     treatmentPausedFallback.unmount()
   })
+
+  it('rejects unconfirmed ordinary acceptPlanPreview resolutions (undefined, wrong _id, or non-accepted status) with an actionable error and never shows Study plan scheduled after query removal', async () => {
+    const feasiblePreview = {
+      _id: 'plan_rev_expired',
+      status: 'draft',
+      revision: 1,
+      recordRevision: 1,
+      feasibility: 'feasible',
+      reasonCodes: [],
+      scheduleInput: PERSISTED_SCHEDULE_INPUT,
+    }
+    const makeOrdinaryFeasible = () => makeCalibrationState({
+      status: 'plan_review',
+      voidRevision: 3,
+      blueprintRecordRevision: 4,
+      completed: true,
+      attempts: COMPLETED_ATTEMPTS,
+      planPreview: feasiblePreview,
+    })
+
+    for (const [label, returnedReceipt] of [
+      ['undefined (@convex-vue/core caught rejection)', undefined],
+      ['mismatched preview _id', { _id: 'plan_rev_other', status: 'accepted', revision: 1, recordRevision: 2 }],
+      ['non-accepted status', { _id: 'plan_rev_expired', status: 'draft', revision: 1, recordRevision: 1 }],
+    ] as const) {
+      queryResolver = (name) => {
+        if (name === 'learnV2Journey:getMission') return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+        if (name === 'learnV2Journey:getCalibrationState') return { kind: 'value', value: makeOrdinaryFeasible() }
+        return { kind: 'value', value: null }
+      }
+      mutationResolver = async () => returnedReceipt
+
+      const wrapper = await mountPage(LearnCalibrationPage, '/app/learn/void_cs/calibration')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+      await wrapper.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+      await flushPromises()
+      await nextTick()
+
+      // Must keep preview intact, never display "Study plan scheduled", and surface an actionable alert
+      expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists(), `${label}: no accepted confirmation`).toBe(false)
+      expect(wrapper.text(), `${label}: no scheduled heading`).not.toContain('Study plan scheduled')
+      expect(wrapper.find('[data-testid="learn-v2-calibration-plan-preview-ready"]').exists(), `${label}: preview remains visible`).toBe(true)
+      expect(wrapper.get('[role="alert"]').text(), `${label}: actionable error`).toContain('Could not accept this study plan preview')
+
+      // Subsequent loss of the calibration record must render unavailable, NEVER false acceptance confirmation
+      pushQueryUpdate('learnV2Journey:getCalibrationState', { kind: 'value', value: null })
+      await flushPromises()
+      await nextTick()
+      expect(wrapper.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists(), `${label}: no false confirmation after query removal`).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-calibration-unavailable"]').exists(), `${label}: renders unavailable after query removal`).toBe(true)
+      wrapper.unmount()
+    }
+  })
 })

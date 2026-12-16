@@ -40,6 +40,8 @@ type AcceptedPlanConfirmation = {
   readonly attemptCount: number
 }
 const acceptedPlanConfirmation = ref<AcceptedPlanConfirmation | null>(null)
+const acceptPlanError = ref<string | null>(null)
+const displayError = computed(() => error.value || acceptPlanError.value)
 const effectiveReadFailure = computed(() => calibrationFallbackActive.value ? calibrationStateFailure.value : readFailure.value)
 const isPausedReadFailure = computed(() => Boolean(effectiveReadFailure.value && !effectiveReadFailure.value.retryable))
 const hasAcceptedPlanConfirmation = computed(() => Boolean(
@@ -177,6 +179,7 @@ watch(
       inFlightObjectiveId = null
       inFlightAcceptScope = null
       acceptedPlanConfirmation.value = null
+      acceptPlanError.value = null
     }
   },
   { flush: 'sync' },
@@ -193,6 +196,7 @@ watch(
     localCompletedScopeKey.value = null
     planPreviewReceipt.value = null
     acceptedPlanConfirmation.value = null
+    acceptPlanError.value = null
     editingFallbackPlan.value = false
   },
   { flush: 'sync' },
@@ -229,6 +233,7 @@ watch(
     localCompletedScopeKey.value = null
     planPreviewReceipt.value = null
     acceptedPlanConfirmation.value = null
+    acceptPlanError.value = null
     editingFallbackPlan.value = false
   },
   { flush: 'sync' },
@@ -278,6 +283,7 @@ async function finish() {
 }
 async function saveFallbackPlan(input: LearnScheduleInput) {
   if (!canBuildFallbackPlan.value || busy.value || checkingAccess.value) return
+  acceptPlanError.value = null
   const currentContext = contextGeneration
   const current = ++submitGeneration
   try {
@@ -309,10 +315,16 @@ async function acceptFallbackPlan() {
   const confirmedAttemptCount = attemptCount.value
   const currentContext = contextGeneration
   const current = ++submitGeneration
+  acceptPlanError.value = null
   inFlightAcceptScope = { voidId: confirmedVoidId, blueprintId: confirmedBlueprintId }
   try {
-    await journey.acceptPlanPreviewReceipt(activePreview)
+    const receipt = await journey.acceptPlanPreviewReceipt(activePreview)
     if (disposed || currentContext !== contextGeneration || current !== submitGeneration || !allowed.value || checkingAccess.value || isPausedReadFailure.value) return
+    const accepted = receipt && typeof receipt === 'object' && '_id' in receipt ? (receipt as { _id: unknown, status?: unknown }) : null
+    if (!accepted || String(accepted._id) !== activePreview._id || accepted.status !== 'accepted') {
+      if (!error.value) acceptPlanError.value = 'Could not accept this study plan preview. Adjust the schedule and try again.'
+      return
+    }
     planPreviewReceipt.value = null
     acceptedPlanConfirmation.value = {
       voidId: confirmedVoidId,
@@ -395,7 +407,7 @@ function cancelFallbackPlan() {
                 </div>
               </div>
               <div v-else data-testid="learn-v2-calibration-plan-editor">
-                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" :submit-label="effectivePlanPreview ? 'Update plan preview' : 'Build plan preview'" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
+                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="displayError" :submit-label="effectivePlanPreview ? 'Update plan preview' : 'Build plan preview'" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
               </div>
             </div>
             <div v-else class="mt-4">
@@ -418,7 +430,7 @@ function cancelFallbackPlan() {
           <p class="mt-2 text-sm text-muted-foreground">{{ canFinish ? 'Your calibration is ready to inform the plan.' : (calibratableObjectives.length < 3 && achievableUniqueCount < 3) ? 'Add and accept supporting sources for at least three capabilities before calibration can finish.' : 'Complete at least three unique calibration attempts before continuing.' }}</p>
           <UiButton ref="completeButton" class="mt-4" data-testid="learn-v2-calibration-complete" :disabled="busy || checkingAccess || !canFinish" @click="finish">Build plan preview</UiButton>
         </UiCard>
-        <p v-if="error" role="alert" class="mt-4 text-sm text-destructive">{{ error }}</p>
+        <p v-if="displayError" role="alert" class="mt-4 text-sm text-destructive">{{ displayError }}</p>
       </section>
     </div>
   </main>
