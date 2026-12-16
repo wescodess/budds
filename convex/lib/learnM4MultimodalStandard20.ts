@@ -83,7 +83,7 @@ const MAX_ORDERED_STEP_GAP_SYMBOL_CHARS = 8
 
 const SEQUENCE_BRIDGE_TOKENS = new Set([
   'first', 'then', 'next', 'before', 'after', 'second', 'third', 'fourth', 'fifth',
-  'sixth', 'finally', 'lastly', 'last', 'afterward', 'afterwards',
+  'sixth', 'finally', 'lastly', 'last', 'later', 'eventually', 'afterward', 'afterwards',
   'subsequently', 'thereafter', 'followed', 'precedes', 'preceding',
   'yields', 'becomes', 'into', 'to', 'onto',
 ])
@@ -851,7 +851,7 @@ function matchesSequencedShortOrderedSteps(
         const gapTokens = tokens.slice(prevEnd, pos)
         const rawBridge = surface.slice(spans[prevEnd - 1]!.end, spans[pos]!.start)
         const bridgeCue = hasSequenceBridgeCue(rawBridge, gapTokens, surface, spans, start)
-        if (!bridgeCue && (gapTokens.length > 2 || /[.!?;]/u.test(rawBridge))) {
+        if (!bridgeCue && ((gapTokens.length > 2 && !hasSeqCue) || /[.!?;]/u.test(rawBridge))) {
           continue
         }
         if (search(stepIdx + 1, pos + step.length, hasSeqCue || bridgeCue)) {

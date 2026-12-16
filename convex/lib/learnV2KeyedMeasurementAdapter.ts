@@ -365,20 +365,20 @@ function buildSemanticPolarityMap(): ReadonlyMap<string, SemanticPolarity> {
       'boost', 'boosts', 'boosted', 'boosting', 'amplify', 'amplifies', 'amplified', 'amplifying',
       'augment', 'augments', 'augmented', 'augmenting', 'heighten', 'heightens', 'heightened',
       'intensify', 'intensifies', 'intensified', 'escalate', 'escalates', 'escalated',
-      'climb', 'climbs', 'climbed', 'surge', 'surges', 'surged', 'maximize', 'maximizes', 'maximized',
+      'climb', 'climbs', 'climbed', 'surge', 'surges', 'surged',
       'steepen', 'steepens', 'steepened', 'accumulate', 'accumulates', 'accumulated',
       'replenish', 'replenishes', 'replenished', 'concentrate', 'concentrates', 'concentrated',
-      'enrich', 'enriches', 'enriched', 'double', 'doubles', 'doubled', 'multiply', 'multiplies', 'multiplied',
+      'enrich', 'enriches', 'enriched',
     ]],
     ['magnitude_change', -1, [
       'decrease', 'decreases', 'decreased', 'decreasing', 'lower', 'lowers', 'lowered', 'lowering',
       'reduce', 'reduces', 'reduced', 'reducing', 'fall', 'falls', 'fell', 'fallen', 'falling',
       'drop', 'drops', 'dropped', 'dropping', 'diminish', 'diminishes', 'diminished', 'diminishing',
       'decline', 'declines', 'declined', 'declining', 'attenuate', 'attenuates', 'attenuated', 'attenuating',
-      'lessen', 'lessens', 'lessened', 'minimize', 'minimizes', 'minimized',
+      'lessen', 'lessens', 'lessened',
       'deplete', 'depletes', 'depleted', 'dissipate', 'dissipates', 'dissipated',
       'dilute', 'dilutes', 'diluted', 'dampen', 'dampens', 'dampened',
-      'halve', 'halves', 'halved', 'halving', 'flatten', 'flattens', 'flattened',
+      'flatten', 'flattens', 'flattened',
       'shrink', 'shrinks', 'shrank', 'shrunk', 'shrinking',
     ]],
     ['magnitude_change', 0, [
@@ -617,6 +617,11 @@ function extractContentTokens(text: string): string[] {
     out.push(stemToken(tok))
   }
   return out
+}
+
+function extractRelationalOperatorSignature(text: string): string {
+  const matches = text.match(/<=|>=|!=|==|[≤≥≠<>=]/gu)
+  return matches ? matches.join(',') : ''
 }
 
 function hasNegationCue(text: string): boolean {
@@ -1079,10 +1084,14 @@ async function findEntailingSourceClause(
       const clauseAllTokens = extractContentTokens(clause)
       if (clauseAllTokens.length < 3) continue
 
+      const optRelOps = extractRelationalOperatorSignature(cleanedOpt)
+      const clauseRelOps = extractRelationalOperatorSignature(clause)
+      if (optRelOps !== clauseRelOps) continue
+
       const normClause = normalizeComparable(clause)
       let entailed = false
       if (normOpt.length > 0 && normOpt === normClause) {
-        // Exact normalized source-proposition fast path: verbatim subject + predicate fidelity.
+        // Exact normalized source-proposition fast path: verbatim subject + predicate + relational operator fidelity.
         entailed = true
       }
       else {

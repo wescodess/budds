@@ -1816,7 +1816,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       sources: [liveSource1],
     })).toBeNull()
 
-    for (const swappedVerb of ['reverses', 'halves', 'eliminates', 'fluctuates']) {
+    for (const swappedVerb of ['doubles', 'multiplies', 'maximizes', 'reverses', 'halves', 'eliminates', 'fluctuates']) {
       const swappedMember = {
         ...multiSelectMember,
         deliveredOptions: [
@@ -1878,6 +1878,65 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       excerpts: [liveExcerpt1],
       sources: [liveSource1],
     })).toBeNull()
+
+    // Cycle 2 F4 symbolic relational operator regression: pH > 7 vs pH < 7 MUST reject even in exact-normalized fast path!
+    const phExcerptText = 'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.'
+    const phContentHash = await measurementDigest(phExcerptText)
+    const phExcerptDigest = await measurementDigest(phExcerptText)
+    const phSource = {
+      ...liveSource1,
+      _id: 'snap_live_ph' as Id<'learnSourceSnapshots'>,
+      contentHash: phContentHash,
+    } as Doc<'learnSourceSnapshots'>
+    const phExcerpt = {
+      ...liveExcerpt1,
+      _id: 'ex_live_ph' as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: phSource._id,
+      excerpt: phExcerptText,
+    } as Doc<'learnSourceExcerpts'>
+    const phPinBase = {
+      ...pinBase1,
+      sourceSnapshotId: phSource._id,
+      sourceContentHash: phContentHash,
+      sourceExcerptId: phExcerpt._id,
+      excerptDigest: phExcerptDigest,
+    }
+    const phSupport = { ...phPinBase, supportDigest: await measurementDigest(phPinBase) }
+    const phFlippedMember = {
+      ...multiSelectMember,
+      responseSpec: { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 },
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The enzyme remains active at pH < 7 inside alkaline cytosolic buffers.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+      privateScoring: {
+        kind: 'keyed' as const,
+        acceptedSets: [['srv_opt_1']],
+        normalizationVersion: 'normalize.v1',
+      },
+      claims: buildClaims(phSupport),
+    }
+    const phFlippedDigests = await buildDigests(phFlippedMember)
+    expect(await verifyKeyedSourceKey({
+      member: phFlippedMember,
+      ...phFlippedDigests,
+      excerpts: [phExcerpt],
+      sources: [phSource],
+    })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+    const phMatchingMember = {
+      ...phFlippedMember,
+      deliveredOptions: [
+        { optionId: 'srv_opt_1', text: 'The enzyme remains active at pH > 7 inside alkaline cytosolic buffers.' },
+        { optionId: 'srv_opt_2', text: 'Covalent peptide backbones instantly crystallize at room temperature.' },
+      ],
+    }
+    const phMatchingDigests = await buildDigests(phMatchingMember)
+    expect(await verifyKeyedSourceKey({
+      member: phMatchingMember,
+      ...phMatchingDigests,
+      excerpts: [phExcerpt],
+      sources: [phSource],
+    })).toMatchObject({ decision: 'pass', coverage: 'complete' })
 
     // Positive control: original "increases" paraphrase still passes!
     expect(await verifyKeyedSourceKey({

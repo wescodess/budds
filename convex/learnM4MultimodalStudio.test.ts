@@ -3142,6 +3142,7 @@ describe('convex/learnM4MultimodalStudio (M4-05B registered backend E2E)', () =>
     // 1a. Admission MUST reject Astra's exact counterexample "First Na, then Cl" plus arrow/step/causal forms!
     for (const [cardId, prose] of [
       ['card-short-order-prose', 'First Na, then Cl'],
+      ['card-short-order-lead-later', 'First Na, and only later Cl.'],
       ['card-short-order-bridge', 'In the assay, Na, then Cl enters the chamber.'],
       ['card-short-order-arrow', 'Sequence trace: Na -> Cl'],
       ['card-short-order-numbered', 'Step 1: Na, Step 2: Cl'],
