@@ -1018,7 +1018,7 @@ describe('convex/learnM4PhaseFPlanner (M4-07B registered backend E2E)', () => {
     const expDeepRows: Array<Record<string, unknown>> = []
     let cursor: string | null = null
     for (let p = 0; p < 5; p++) {
-      const page = await asA.query(api.dataExport.getUserDataPage, {
+      const page: { page: unknown[], isDone: boolean, continueCursor: string } = await asA.query(api.dataExport.getUserDataPage, {
         collection: 'learnM4PhaseFMilestoneAssignments', authorizationId: authId3, paginationOpts: { cursor, numItems: 8 },
       })
       expDeepRows.push(...(page.page as Array<Record<string, unknown>>))
