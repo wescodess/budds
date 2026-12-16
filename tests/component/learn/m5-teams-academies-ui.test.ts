@@ -510,6 +510,11 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(instructorCtrl.orgByokPosture.value).toBeNull()
     expect(instructorCtrl.ssoBindings.value).toEqual([])
     expect(instructorCtrl.ssoScimPosture.value).toBeNull()
+    expect(instructorCtrl.activeOrganization.value).toMatchObject({ orgId: ORG_A_ID, slug: 'meridian-systems-academy', displayName: 'Meridian Systems Academy', status: 'active', mandatoryZdr: true })
+    for (const forbiddenKey of ['seatLimit', 'seatUnitPriceCents', 'billingCurrency', 'allowedTenantDomains'] as const) {
+      expect(forbiddenKey in (instructorCtrl.activeOrganization.value ?? {}), `instructor activeOrganization must omit ${forbiddenKey}`).toBe(false)
+      expect((instructorCtrl.activeOrganization.value as Record<string, unknown> | null)?.[forbiddenKey]).toBeUndefined()
+    }
     // Pinned ZDR fail-closed alert STILL surfaces for instructors because org AI sessions are blocked!
     expect(instructorCtrl.zdrBlocked.value).toBe(true)
     expect(instructorCtrl.manageByokDisabled.value).toBe(true)
@@ -574,6 +579,11 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     })
     expect(learnerCtrl.ssoBindings.value).toEqual([])
     expect(learnerCtrl.ssoScimPosture.value).toBeNull()
+    expect(learnerCtrl.activeOrganization.value).toMatchObject({ orgId: ORG_A_ID, slug: 'meridian-systems-academy', displayName: 'Meridian Systems Academy', status: 'active', mandatoryZdr: true })
+    for (const forbiddenKey of ['seatLimit', 'seatUnitPriceCents', 'billingCurrency', 'allowedTenantDomains'] as const) {
+      expect(forbiddenKey in (learnerCtrl.activeOrganization.value ?? {}), `learner activeOrganization must omit ${forbiddenKey}`).toBe(false)
+      expect((learnerCtrl.activeOrganization.value as Record<string, unknown> | null)?.[forbiddenKey]).toBeUndefined()
+    }
 
     // Mounted desk hides seat counts/ratios, billing totals, and BYOK metadata in BOTH rail and tracks pane for non-admins
     for (const roleCase of [
@@ -957,10 +967,13 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     expect(onDeprov).toHaveBeenCalledTimes(1)
     expect(onPort).toHaveBeenCalledTimes(1)
 
-    // Pre-downgrade sanity: admin holds seat counts, full BYOK routing metadata, and all 4 privileged preview results
+    // Pre-downgrade sanity: admin holds seat counts, billing/domain org fields, full BYOK routing metadata, and all 4 privileged preview results
     expect(ctrl.activeSeatCount.value).toBe(38)
     expect(ctrl.seatLimit.value).toBe(50)
     expect(ctrl.seatUtilizationPercent.value).toBe(76)
+    expect(ctrl.activeOrganization.value).toMatchObject({
+      orgId: ORG_A_ID, seatLimit: 50, seatUnitPriceCents: 2900, billingCurrency: 'USD', allowedTenantDomains: ['meridian.example'],
+    })
     expect(ctrl.routingDecision.value).toMatchObject({ allowed: true, provider: 'openrouter', keyId: 'org-byok-key-8f2a', keyVersion: 3, model: 'anthropic/claude-sonnet-4' })
     expect(ctrl.lastSsoLinkDecision.value).not.toBeNull()
     expect(ctrl.lastScimProvisionDecision.value).not.toBeNull()
@@ -970,6 +983,11 @@ describe('M5-03B-UI Teams & Academies Split Governance Desk & Pure Composable', 
     // Same-principal org_admin -> org_instructor downgrade immediately wipes seat counts, BYOK routing metadata, and privileged SCIM/SSO previews!
     membershipRef.value = makeMembership({ role: 'org_instructor' })
     expect(ctrl.activeRole.value).toBe('org_instructor')
+    expect(ctrl.activeOrganization.value).toMatchObject({ orgId: ORG_A_ID, slug: 'meridian-systems-academy', displayName: 'Meridian Systems Academy', status: 'active', mandatoryZdr: true })
+    for (const forbiddenKey of ['seatLimit', 'seatUnitPriceCents', 'billingCurrency', 'allowedTenantDomains'] as const) {
+      expect(forbiddenKey in (ctrl.activeOrganization.value ?? {}), `downgraded activeOrganization must drop ${forbiddenKey}`).toBe(false)
+      expect((ctrl.activeOrganization.value as Record<string, unknown> | null)?.[forbiddenKey]).toBeUndefined()
+    }
     expect(ctrl.activeSeatCount.value).toBe(0)
     expect(ctrl.seatLimit.value).toBe(0)
     expect(ctrl.openSeatCount.value).toBe(0)

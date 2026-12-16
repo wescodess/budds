@@ -36,6 +36,7 @@ export interface OrgByokDisplayPosture {
 export type OrgInferenceRoutingPosture = OrgInferenceRoutingDecision | { readonly allowed: true; readonly reasonCode: Extract<OrgInferenceRoutingDecision, { readonly allowed: true }>['reasonCode']; readonly effectiveLane: OrgInferenceLane; readonly overrodeRequestedLane: boolean; readonly orgId: string; readonly provider: null; readonly keyId: null; readonly keyVersion: null; readonly model: null; readonly requireZeroDataRetention: boolean; readonly denyProviderDataCollection: boolean; readonly allowProviderFallback: false; readonly allowPayloadLogging: false; readonly allowGatewayCache: false }
 export type OrgScopedScimDeprovisionSummary = Extract<ScimDeprovisionDecision, { readonly ok: false }> | { readonly ok: true; readonly idempotencyKey: string; readonly orgId: string; readonly idempotentNoOp: boolean; readonly offboardedCount: number; readonly revokedSeatCount: number; readonly revokedBindingCount: number; readonly personalHistoryPreserved: true; readonly personalHistoryDeletedCount: 0 }
 export type OrgScopedPortabilitySummary = Extract<OrgOffboardingPortabilityResult, { readonly ok: false }> | { readonly ok: true; readonly trigger: 'org_member_offboarded' | 'personal_account_deleted'; readonly orgId: string; readonly immediateRevocations: Extract<OrgOffboardingPortabilityResult, { readonly ok: true }>['immediateRevocations']; readonly learnerPersonalMasteryPreserved: boolean; readonly orgOwnedRecordsPreservedUnderRetention: boolean; readonly orgOwnedAccessRevokedCount: number; readonly orgOwnedRetainedCount: number }
+export type OrgProjectedSummary = Readonly<Pick<OrgRecord, 'orgId' | 'slug' | 'displayName' | 'status' | 'mandatoryZdr' | 'createdAtMs' | 'updatedAtMs'> & Partial<Pick<OrgRecord, 'seatLimit' | 'seatUnitPriceCents' | 'billingCurrency'>>> & { readonly allowedTenantDomains?: readonly string[] }
 
 const safeText = (min: number, max: number) => z.string().refine(isSafeOrgText, 'Unsafe text').refine(v => v === v.trim(), 'Text must be trimmed').refine(v => v.length >= min && v.length <= max, `Length ${min}..${max}`)
 const safeCohortLabel = (min: number, max: number) => safeText(min, max).refine(isSafeAnonymizedCohortLabel, 'Unsafe cohort label')
@@ -165,7 +166,7 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
   const capabilities = shallowRef<LearnM5TeamsCapabilityFlags>(resolveCapabilities(undefined))
   const accessDecision = shallowRef<OrgTenantAccessDecision | null>(null); const accessDeniedMessage = ref<string | null>(null)
   const unavailableReason = ref<TeamsUnavailableReason | null>(null); const unavailableMessage = ref<string | null>(null)
-  const activeOrganization = shallowRef<OrgRecord | null>(null); const activeMembership = shallowRef<OrgMembership | null>(null)
+  const activeOrganization = shallowRef<OrgProjectedSummary | null>(null); const activeMembership = shallowRef<OrgMembership | null>(null)
   const activeSeat = shallowRef<OrgSeatAllocation | null>(null); const activeRole = ref<OrgRole | null>(null); const permissions = shallowRef<OrgScopePermissions>(NO_PERMISSIONS)
   const activeSeatCount = ref(0); const seatLimit = ref(0); const activeMonthlyCostCents = ref(0); const poolMonthlyCostCents = ref(0)
   const cohortDashboard = shallowRef<OrgCohortDashboardOutput | null>(null); const cohortViewState = ref<TeamsCohortViewState>('empty'); const selectedCohortSliceId = ref<string>('all')
@@ -299,7 +300,12 @@ export function useLearnM5TeamsAcademies(options: UseLearnM5TeamsAcademiesOption
     if (!scopePerms.canManageSsoScim && !scopePerms.canManageSeats) lastPortabilityResult.value = null
     lastPrivKey = nextPrivKey
 
-    clearAlerts(); accessDecision.value = entryDecision; activeOrganization.value = Object.freeze(org); activeMembership.value = Object.freeze(membership)
+    const projectedOrg: OrgProjectedSummary = Object.freeze({
+      orgId: org.orgId, slug: org.slug, displayName: org.displayName, status: org.status, mandatoryZdr: org.mandatoryZdr, createdAtMs: org.createdAtMs, updatedAtMs: org.updatedAtMs,
+      ...(scopePerms.canReadSeats ? { seatLimit: org.seatLimit, seatUnitPriceCents: org.seatUnitPriceCents, billingCurrency: org.billingCurrency } : {}),
+      ...(caps.ssoScim && scopePerms.canReadSsoScim ? { allowedTenantDomains: Object.freeze([...org.allowedTenantDomains]) } : {}),
+    })
+    clearAlerts(); accessDecision.value = entryDecision; activeOrganization.value = projectedOrg; activeMembership.value = Object.freeze(membership)
     activeSeat.value = Object.freeze(seat); activeRole.value = entryDecision.role; permissions.value = scopePerms; routingContext = scopePerms.canManageByokConfig && caps.orgByokZdr ? nextRoutingCtx : null
     activeSeatCount.value = hydratedActiveSeats; seatLimit.value = hydratedSeatLimit
     activeMonthlyCostCents.value = scopePerms.canReadSeats ? computeOrgMonthlySeatCostCents(resolvedActiveSeats) : 0
