@@ -337,21 +337,35 @@ export function useLearnV2Journey(
   function planInput(): LearnScheduleInput {
     const fallback = defaultSchedule()
     const raw = mission.value?.plan?.preview?.inputSnapshot
-    if (!raw) return fallback
-    try {
-      const stored = JSON.parse(raw) as Partial<LearnScheduleInput>
-      return {
-        version: 'learn-v2.schedule-input.v1',
-        timezone: stored.timezone ?? fallback.timezone,
-        startLocalDate: stored.startLocalDate ?? fallback.startLocalDate,
-        targetLocalDate: stored.targetLocalDate ?? null,
-        sessionMinutes: stored.sessionMinutes ?? fallback.sessionMinutes,
-        availability: Array.isArray(stored.availability) ? stored.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
-        blackoutDates: Array.isArray(stored.blackoutDates) ? [...stored.blackoutDates] : [],
-        reviewIntervalsDays: Array.isArray(stored.reviewIntervalsDays) ? [...stored.reviewIntervalsDays] : fallback.reviewIntervalsDays,
-        minRestMinutes: stored.minRestMinutes ?? fallback.minRestMinutes,
-      }
-    } catch { return fallback }
+    if (raw) {
+      try {
+        const stored = JSON.parse(raw) as Partial<LearnScheduleInput>
+        return {
+          version: 'learn-v2.schedule-input.v1',
+          timezone: stored.timezone ?? fallback.timezone,
+          startLocalDate: stored.startLocalDate ?? fallback.startLocalDate,
+          targetLocalDate: stored.targetLocalDate ?? null,
+          sessionMinutes: stored.sessionMinutes ?? fallback.sessionMinutes,
+          availability: Array.isArray(stored.availability) ? stored.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
+          blackoutDates: Array.isArray(stored.blackoutDates) ? [...stored.blackoutDates] : [],
+          reviewIntervalsDays: Array.isArray(stored.reviewIntervalsDays) ? [...stored.reviewIntervalsDays] : fallback.reviewIntervalsDays,
+          minRestMinutes: stored.minRestMinutes ?? fallback.minRestMinutes,
+        }
+      } catch { return fallback }
+    }
+    const hydrated = calibrationState.value?.planPreview?.scheduleInput as Partial<LearnScheduleInput> | undefined
+    if (!hydrated) return fallback
+    return {
+      version: 'learn-v2.schedule-input.v1',
+      timezone: hydrated.timezone ?? fallback.timezone,
+      startLocalDate: hydrated.startLocalDate ?? fallback.startLocalDate,
+      targetLocalDate: hydrated.targetLocalDate ?? null,
+      sessionMinutes: hydrated.sessionMinutes ?? fallback.sessionMinutes,
+      availability: Array.isArray(hydrated.availability) ? hydrated.availability.map(item => ({ weekday: item.weekday, start: item.start, end: item.end })) : fallback.availability,
+      blackoutDates: Array.isArray(hydrated.blackoutDates) ? [...hydrated.blackoutDates] : [],
+      reviewIntervalsDays: Array.isArray(hydrated.reviewIntervalsDays) ? [...hydrated.reviewIntervalsDays] : fallback.reviewIntervalsDays,
+      minRestMinutes: hydrated.minRestMinutes ?? fallback.minRestMinutes,
+    }
   }
   async function createPlanPreview(schedulingInput: LearnScheduleInput) { const row = calibrationTarget(); if (!row?.currentBlueprint) return; return await run(() => createPreviewMutation.mutate({ learningVoidId: row.learningVoid._id, blueprintRevisionId: row.currentBlueprint._id, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, idempotencyKey: key('plan-preview'), schedulingInput })) }
   async function editPlanPreview(schedulingInput: LearnScheduleInput, changeReason: 'availability_changed' | 'deadline_changed' | 'session_length_changed') { const row = mission.value; const preview = row?.plan?.preview; if (!row?.currentBlueprint || !preview) return; return await run(() => editPreviewMutation.mutate({ studyPlanRevisionId: preview._id, expectedPlanRecordRevision: preview.recordRevision, expectedVoidRevision: row.learningVoid.revision, expectedBlueprintRecordRevision: row.currentBlueprint.recordRevision, changeReason, idempotencyKey: key('edit-plan-preview'), schedulingInput })) }

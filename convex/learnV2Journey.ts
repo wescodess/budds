@@ -560,6 +560,117 @@ async function objectiveCanCalibrate(
  * metadata, rubrics, or answer keys) so calibration can continue on surviving
  * supported objectives after a partial source withdrawal denies `getMission`.
  */
+function projectSafeCalibrationScheduleInput(raw: string | undefined) {
+  if (!raw) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  }
+  catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  if (
+    typeof record.timezone !== 'string' || !record.timezone.trim()
+    || typeof record.startLocalDate !== 'string' || !record.startLocalDate.trim()
+    || (record.targetLocalDate !== null && record.targetLocalDate !== undefined && typeof record.targetLocalDate !== 'string')
+    || typeof record.sessionMinutes !== 'number' || !Number.isFinite(record.sessionMinutes)
+    || !Array.isArray(record.availability)
+  ) {
+    return undefined
+  }
+  const availability = record.availability.flatMap((slot) => {
+    if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return []
+    const row = slot as Record<string, unknown>
+    if (
+      typeof row.weekday !== 'number' || !Number.isInteger(row.weekday)
+      || typeof row.start !== 'string' || typeof row.end !== 'string'
+    ) {
+      return []
+    }
+    return [{ weekday: row.weekday, start: row.start, end: row.end }]
+  })
+  const blackoutDates = Array.isArray(record.blackoutDates)
+    ? record.blackoutDates.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  const reviewIntervalsDays = Array.isArray(record.reviewIntervalsDays)
+    ? record.reviewIntervalsDays.filter((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
+    : [1, 3]
+  const minRestMinutes = typeof record.minRestMinutes === 'number' && Number.isFinite(record.minRestMinutes)
+    ? record.minRestMinutes
+    : 720
+  return {
+    version: 'learn-v2.schedule-input.v1' as const,
+    timezone: record.timezone,
+    startLocalDate: record.startLocalDate,
+    targetLocalDate: typeof record.targetLocalDate === 'string' ? record.targetLocalDate : null,
+    sessionMinutes: record.sessionMinutes,
+    availability,
+    blackoutDates,
+    reviewIntervalsDays,
+    minRestMinutes,
+  }
+}
+
+function projectSafeCalibrationPlanReasonCodes(raw: string | undefined): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as { reasonCodes?: unknown }
+    return Array.isArray(parsed?.reasonCodes)
+      ? parsed.reasonCodes.filter((code): code is string => typeof code === 'string')
+      : []
+  }
+  catch {
+    return []
+  }
+}
+
+async function readCalibrationPlanPreview(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  userId: string,
+  voidRow: VoidRow,
+  blueprint: BlueprintRow,
+  cohort: JourneyTeachingCohort,
+) {
+  if (voidRow.status !== 'plan_review') return null
+  const roots = await ctx.db.query('studyPlans')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', voidRow._id))
+    .take(2)
+  if (roots.length !== 1) return null
+  const root = roots[0]!
+  if (!cohort.allows([voidRow.teachingExecutionRef, root.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(root))) {
+    return null
+  }
+  const latest = await ctx.db.query('studyPlanRevisions')
+    .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', root._id))
+    .order('desc')
+    .first()
+  if (
+    !latest
+    || latest.userId !== userId
+    || latest.learningVoidId !== voidRow._id
+    || latest.status !== 'draft'
+    || typeof latest.recordRevision !== 'number'
+    || latest.blueprintRevisionId !== blueprint._id
+    || latest.blueprintRecordRevision !== blueprint.recordRevision
+    || !cohort.allows([voidRow.teachingExecutionRef, latest.teachingExecutionRef])
+    || (cohort.teachingGuard && hasStoredPilotScope(latest))
+  ) {
+    return null
+  }
+  const scheduleInput = projectSafeCalibrationScheduleInput(latest.inputSnapshot)
+  return {
+    _id: latest._id,
+    status: 'draft' as const,
+    revision: latest.revision,
+    recordRevision: latest.recordRevision,
+    ...(latest.feasibility ? { feasibility: latest.feasibility } : {}),
+    reasonCodes: projectSafeCalibrationPlanReasonCodes(latest.resultSnapshot),
+    ...(scheduleInput ? { scheduleInput } : {}),
+  }
+}
+
 export async function readJourneyCalibrationState(
   ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
   id: Id<'learningVoids'> | string | null,
@@ -684,6 +795,7 @@ export async function readJourneyCalibrationState(
         return projectFields(journeyCalibrationAttemptValidator.fields, safe)
       }
       const projectedAttempts = await Promise.all(calibrationAttempts.map(readAttempt))
+      const planPreview = await readCalibrationPlanPreview(privacyCtx, userId, owned.row, blueprint, cohort)
 
       return {
         learningVoid: {
@@ -702,6 +814,7 @@ export async function readJourneyCalibrationState(
           attempts: projectedAttempts,
           completed: owned.row.status !== 'calibration' && calibrationAttempts.length >= 3,
         },
+        planPreview,
       }
     }
     catch (error) {

@@ -1739,10 +1739,69 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
       status: 'draft',
       feasibility: 'feasible',
     })
+    // Simulate reload after creating preview: `getCalibrationState` hydrates the draft receipt + safe scheduleInput
+    // with zero withdrawn source metadata or #20 leaks, and `editPlanPreview` -> `acceptPlanPreview` succeed
+    // using ONLY those re-queried pins while `getMission` remains fail-closed unavailable.
+    const reloadedAfterPreview = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(reloadedAfterPreview).not.toBeNull()
+    expect(reloadedAfterPreview!.planPreview).toMatchObject({
+      _id: (planPreview as { _id: Id<'studyPlanRevisions'> })._id,
+      status: 'draft',
+      revision: 1,
+      recordRevision: 1,
+      feasibility: 'feasible',
+      scheduleInput: {
+        version: 'learn-v2.schedule-input.v1',
+        timezone: 'America/Toronto',
+        startLocalDate: '2026-12-16',
+        targetLocalDate: null,
+        sessionMinutes: 60,
+      },
+    })
+    const serializedPreviewReload = JSON.stringify(reloadedAfterPreview)
+    assertWithdrawnTrackRedactedInSerializedPayload(serializedPreviewReload, 'cs-foundations', csTrack.sources[1]!.canonicalUrl)
+    expect(scanStarterTrackStandard20(reloadedAfterPreview).ok).toBe(true)
+    expect(serializedPreviewReload).not.toContain('workloadPins')
+    expect(serializedPreviewReload).not.toContain('rubric')
+
+    const editedPreview = await asLearner.mutation(api.learnV2Plans.editPlanPreview, {
+      studyPlanRevisionId: reloadedAfterPreview!.planPreview!._id,
+      expectedPlanRecordRevision: reloadedAfterPreview!.planPreview!.recordRevision,
+      expectedVoidRevision: reloadedAfterPreview!.learningVoid.revision,
+      expectedBlueprintRecordRevision: reloadedAfterPreview!.currentBlueprint.recordRevision,
+      changeReason: 'availability_changed',
+      idempotencyKey: 'cs-foundations-cal-proj-plan-edit',
+      schedulingInput: {
+        ...reloadedAfterPreview!.planPreview!.scheduleInput!,
+        availability: [
+          { weekday: 2, start: '18:00', end: '20:00' },
+          { weekday: 4, start: '18:00', end: '20:00' },
+          { weekday: 6, start: '10:00', end: '12:00' },
+        ],
+      },
+    })
+    expect(editedPreview).toMatchObject({
+      status: 'draft',
+      revision: 2,
+      feasibility: 'feasible',
+    })
+    const reloadedAfterEdit = await asLearner.query(api.learnV2Journey.getCalibrationState, {
+      learningVoidId: enrolled.learningVoidId,
+    })
+    expect(reloadedAfterEdit!.planPreview).toMatchObject({
+      _id: (editedPreview as { _id: Id<'studyPlanRevisions'> })._id,
+      status: 'draft',
+      revision: 2,
+      recordRevision: 1,
+      feasibility: 'feasible',
+    })
+
     const acceptedPlan = await asLearner.mutation(api.learnV2Plans.acceptPlanPreview, {
-      studyPlanRevisionId: (planPreview as { _id: Id<'studyPlanRevisions'> })._id,
-      expectedVoidRevision: afterComplete!.learningVoid.revision,
-      expectedPlanRecordRevision: (planPreview as { recordRevision: number }).recordRevision,
+      studyPlanRevisionId: reloadedAfterEdit!.planPreview!._id,
+      expectedVoidRevision: reloadedAfterEdit!.learningVoid.revision,
+      expectedPlanRecordRevision: reloadedAfterEdit!.planPreview!.recordRevision,
       idempotencyKey: 'cs-foundations-cal-proj-plan-accept',
     })
     expect(acceptedPlan).toMatchObject({
@@ -1754,6 +1813,7 @@ describe('learnM3StarterTracks.enrollInStarterTrack (B4 server-side enrollment)'
     expect(afterPlanAccept).not.toBeNull()
     expect(afterPlanAccept!.learningVoid.status).toBe('scheduled')
     expect(afterPlanAccept!.calibration.completed).toBe(true)
+    expect(afterPlanAccept!.planPreview).toBeNull()
     await expect(asLearner.query(api.learnV2Journey.getMission, {
       learningVoidId: enrolled.learningVoidId,
     })).rejects.toThrow(/unavailable/)

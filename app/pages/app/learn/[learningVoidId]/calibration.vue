@@ -91,7 +91,36 @@ const activeBlueprintId = computed(() => String(activeRecord.value?.currentBluep
 const activeLifecycleStatus = computed(() => String(activeRecord.value?.learningVoid?.status ?? ''))
 const activeScopeKey = computed(() => `${id.value}:${activeBlueprintId.value}`)
 const localCompletedScopeKey = ref<string | null>(null)
-const planPreviewReceipt = ref<{ _id: string, status: string, revision: number, recordRevision: number, feasibility?: string, reasonCodes: string[] } | null>(null)
+type PlanPreviewSummary = {
+  _id: string
+  status: string
+  revision: number
+  recordRevision: number
+  feasibility?: string
+  reasonCodes: string[]
+}
+const planPreviewReceipt = ref<PlanPreviewSummary | null>(null)
+const serverPlanPreview = computed<PlanPreviewSummary | null>(() => {
+  const preview = calibrationState.value?.planPreview as { _id?: unknown, status?: unknown, revision?: unknown, recordRevision?: unknown, feasibility?: unknown, reasonCodes?: unknown } | null | undefined
+  if (!preview || !preview._id || preview.status !== 'draft') return null
+  return {
+    _id: String(preview._id),
+    status: String(preview.status),
+    revision: Number(preview.revision ?? 1),
+    recordRevision: Number(preview.recordRevision ?? 1),
+    feasibility: typeof preview.feasibility === 'string' ? preview.feasibility : undefined,
+    reasonCodes: Array.isArray(preview.reasonCodes) ? preview.reasonCodes.filter((code): code is string => typeof code === 'string') : [],
+  }
+})
+const effectivePlanPreview = computed<PlanPreviewSummary | null>(() => {
+  const local = planPreviewReceipt.value
+  const remote = serverPlanPreview.value
+  if (!local) return remote
+  if (!remote) return local
+  if (remote.revision > local.revision) return remote
+  if (remote.revision === local.revision && remote.recordRevision >= local.recordRevision) return remote
+  return local
+})
 const planAccepted = ref(false)
 const editingFallbackPlan = ref(false)
 const calibrationCompleted = computed(() => Boolean(
@@ -182,8 +211,9 @@ async function saveFallbackPlan(input: LearnScheduleInput) {
   if (!canBuildFallbackPlan.value || busy.value || checkingAccess.value) return
   const current = ++submitGeneration
   try {
-    const receipt = planPreviewReceipt.value
-      ? await journey.editPlanPreviewReceipt(planPreviewReceipt.value, input, 'availability_changed')
+    const existingPreview = effectivePlanPreview.value
+    const receipt = existingPreview
+      ? await journey.editPlanPreviewReceipt(existingPreview, input, 'availability_changed')
       : await journey.createPlanPreview(input)
     if (disposed || current !== submitGeneration || !receipt || typeof receipt !== 'object' || !('_id' in receipt)) return
     const record = receipt as { _id: unknown, status?: unknown, revision?: unknown, recordRevision?: unknown, feasibility?: unknown, reasonCodes?: unknown }
@@ -202,11 +232,13 @@ async function saveFallbackPlan(input: LearnScheduleInput) {
   }
 }
 async function acceptFallbackPlan() {
-  if (!planPreviewReceipt.value || planPreviewReceipt.value.feasibility !== 'feasible' || busy.value || checkingAccess.value) return
+  const activePreview = effectivePlanPreview.value
+  if (!activePreview || activePreview.feasibility !== 'feasible' || busy.value || checkingAccess.value) return
   const current = ++submitGeneration
   try {
-    await journey.acceptPlanPreviewReceipt(planPreviewReceipt.value)
+    await journey.acceptPlanPreviewReceipt(activePreview)
     if (disposed || current !== submitGeneration) return
+    planPreviewReceipt.value = null
     planAccepted.value = true
   }
   catch {
@@ -214,7 +246,7 @@ async function acceptFallbackPlan() {
   }
 }
 function cancelFallbackPlan() {
-  if (planPreviewReceipt.value) {
+  if (effectivePlanPreview.value) {
     editingFallbackPlan.value = false
     return
   }
@@ -266,17 +298,17 @@ function cancelFallbackPlan() {
               <NuxtLink to="/app/learn" data-testid="learn-v2-calibration-back-to-hub" class="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Open Learning Hub</NuxtLink>
             </div>
             <div v-else-if="canBuildFallbackPlan" class="mt-4">
-              <div v-if="planPreviewReceipt && !editingFallbackPlan" class="space-y-3" data-testid="learn-v2-calibration-plan-preview-ready">
-                <p class="text-sm font-medium">{{ planPreviewReceipt.feasibility === 'feasible' ? 'Your study plan preview is feasible.' : 'Your study plan preview needs an adjustment.' }}</p>
-                <p v-if="planPreviewReceipt.reasonCodes.length > 0" class="text-xs text-muted-foreground">{{ planPreviewReceipt.reasonCodes.join(', ') }}</p>
+              <div v-if="effectivePlanPreview && !editingFallbackPlan" class="space-y-3" data-testid="learn-v2-calibration-plan-preview-ready">
+                <p class="text-sm font-medium">{{ effectivePlanPreview.feasibility === 'feasible' ? 'Your study plan preview is feasible.' : 'Your study plan preview needs an adjustment.' }}</p>
+                <p v-if="effectivePlanPreview.reasonCodes.length > 0" class="text-xs text-muted-foreground">{{ effectivePlanPreview.reasonCodes.join(', ') }}</p>
                 <div class="flex flex-wrap items-center gap-3">
-                  <UiButton v-if="planPreviewReceipt.feasibility === 'feasible'" data-testid="learn-v2-calibration-accept-plan" :disabled="busy || checkingAccess" @click="acceptFallbackPlan">Accept study plan</UiButton>
+                  <UiButton v-if="effectivePlanPreview.feasibility === 'feasible'" data-testid="learn-v2-calibration-accept-plan" :disabled="busy || checkingAccess" @click="acceptFallbackPlan">Accept study plan</UiButton>
                   <UiButton variant="outline" data-testid="learn-v2-calibration-adjust-plan" :disabled="busy || checkingAccess" @click="editingFallbackPlan = true">Adjust schedule</UiButton>
                   <NuxtLink to="/app/learn" data-testid="learn-v2-calibration-back-to-hub" class="text-sm text-muted-foreground hover:text-foreground">Back to Learning Hub</NuxtLink>
                 </div>
               </div>
               <div v-else data-testid="learn-v2-calibration-plan-editor">
-                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" :submit-label="planPreviewReceipt ? 'Update plan preview' : 'Build plan preview'" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
+                <LearnV2StudyPlanEditor :input="journey.planInput()" :busy="busy" :error="error" :submit-label="effectivePlanPreview ? 'Update plan preview' : 'Build plan preview'" @submit="saveFallbackPlan" @cancel="cancelFallbackPlan" />
               </div>
             </div>
             <div v-else class="mt-4">

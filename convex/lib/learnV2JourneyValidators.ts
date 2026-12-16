@@ -53,6 +53,30 @@ export const journeyCalibrationAttemptValidator = v.object({
   masteryStateAfter: attemptSummary.fields.masteryStateAfter,
 })
 
+export const journeyCalibrationPlanPreviewValidator = v.object({
+  _id: v.id('studyPlanRevisions'),
+  status: v.literal('draft'),
+  revision: v.number(),
+  recordRevision: v.number(),
+  feasibility: v.optional(v.union(v.literal('pending'), v.literal('feasible'), v.literal('infeasible'))),
+  reasonCodes: v.array(v.string()),
+  scheduleInput: v.optional(v.object({
+    version: v.literal('learn-v2.schedule-input.v1'),
+    timezone: v.string(),
+    startLocalDate: v.string(),
+    targetLocalDate: v.union(v.string(), v.null()),
+    sessionMinutes: v.number(),
+    availability: v.array(v.object({
+      weekday: v.number(),
+      start: v.string(),
+      end: v.string(),
+    })),
+    blackoutDates: v.array(v.string()),
+    reviewIntervalsDays: v.array(v.number()),
+    minRestMinutes: v.number(),
+  })),
+})
+
 export const journeyCalibrationStateValidator = v.object({
   learningVoid: v.object({
     _id: v.id('learningVoids'),
@@ -70,6 +94,7 @@ export const journeyCalibrationStateValidator = v.object({
     attempts: v.array(journeyCalibrationAttemptValidator),
     completed: v.boolean(),
   }),
+  planPreview: v.optional(v.union(journeyCalibrationPlanPreviewValidator, v.null())),
 })
 
 export const journeySessionCandidateValidator = v.object({ status: sessionSummary.fields.status, studySessionId: v.id('studySessions'), sessionRevision: v.number(),

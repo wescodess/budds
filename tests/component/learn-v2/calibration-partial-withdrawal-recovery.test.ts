@@ -117,6 +117,25 @@ function makeCalibrationState(attempts: Array<{ _id: string, objectiveId: string
   blueprintId?: string
   blueprintRecordRevision?: number
   completed?: boolean
+  planPreview?: {
+    _id: string
+    status: 'draft'
+    revision: number
+    recordRevision: number
+    feasibility?: 'pending' | 'feasible' | 'infeasible'
+    reasonCodes: string[]
+    scheduleInput?: {
+      version: 'learn-v2.schedule-input.v1'
+      timezone: string
+      startLocalDate: string
+      targetLocalDate: string | null
+      sessionMinutes: number
+      availability: Array<{ weekday: number, start: string, end: string }>
+      blackoutDates: string[]
+      reviewIntervalsDays: number[]
+      minRestMinutes: number
+    }
+  } | null
   objectives?: Array<{ _id: string, order: number, title: string, capability: string, coverage?: string, calibratable: boolean }>
 }) {
   return {
@@ -133,6 +152,7 @@ function makeCalibrationState(attempts: Array<{ _id: string, objectiveId: string
       attempts: [...attempts],
       completed: overrides?.completed ?? false,
     },
+    planPreview: overrides?.planPreview ?? null,
   }
 }
 
@@ -730,5 +750,168 @@ describe('Calibration partial-withdrawal recovery (/app/learn/:learningVoidId/ca
     expect(preCalibrationWrapper.find('[data-testid="learn-v2-calibration-response"]').exists()).toBe(false)
     expect((preCalibrationWrapper.get('[data-testid="learn-v2-calibration-complete"]').element as HTMLButtonElement).disabled).toBe(true)
     preCalibrationWrapper.unmount()
+  })
+
+  it('hydrates an existing fallback plan preview and schedule preferences across remount (create -> remount -> edit -> accept) in both ordinary and treatment modes', async () => {
+    const completedAttempts = [
+      { _id: 'att_1', objectiveId: 'obj_3', attemptedAt: 1_800_000_000_000 },
+      { _id: 'att_2', objectiveId: 'obj_4', attemptedAt: 1_800_000_000_001 },
+      { _id: 'att_3', objectiveId: 'obj_5', attemptedAt: 1_800_000_000_002 },
+    ]
+    const persistedScheduleInput = {
+      version: 'learn-v2.schedule-input.v1' as const,
+      timezone: 'Europe/London',
+      startLocalDate: '2026-12-20',
+      targetLocalDate: '2027-01-15',
+      sessionMinutes: 45,
+      availability: [{ weekday: 2, start: '09:00', end: '11:00' }],
+      blackoutDates: ['2026-12-25'],
+      reviewIntervalsDays: [1, 3],
+      minRestMinutes: 720,
+    }
+    let persistedPreview: NonNullable<Parameters<typeof makeCalibrationState>[1]>['planPreview'] = null
+
+    queryResolver = (name) => {
+      if (name === 'learnV2Journey:getMission') {
+        return { kind: 'error', error: new TeachingReadDeniedError('unavailable') }
+      }
+      if (name === 'learnV2Journey:getCalibrationState') {
+        return {
+          kind: 'value',
+          value: makeCalibrationState(completedAttempts, {
+            status: 'plan_review',
+            voidRevision: 3,
+            completed: true,
+            planPreview: persistedPreview,
+          }),
+        }
+      }
+      return { kind: 'value', value: null }
+    }
+    mutationResolver = async (name) => {
+      if (name === 'learnV2Plans:createPlanPreview') {
+        persistedPreview = {
+          _id: 'plan_rev_persisted_1',
+          status: 'draft',
+          revision: 1,
+          recordRevision: 1,
+          feasibility: 'infeasible',
+          reasonCodes: ['target_date_too_soon'],
+          scheduleInput: persistedScheduleInput,
+        }
+        return { _id: 'plan_rev_persisted_1', status: 'draft', revision: 1, recordRevision: 1, feasibility: 'infeasible', reasonCodes: ['target_date_too_soon'] }
+      }
+      if (name === 'learnV2Plans:editPlanPreview') {
+        persistedPreview = {
+          _id: 'plan_rev_persisted_2',
+          status: 'draft',
+          revision: 2,
+          recordRevision: 1,
+          feasibility: 'feasible',
+          reasonCodes: [],
+          scheduleInput: persistedScheduleInput,
+        }
+        return { _id: 'plan_rev_persisted_2', status: 'draft', revision: 2, recordRevision: 1, feasibility: 'feasible', reasonCodes: [] }
+      }
+      if (name === 'learnV2Plans:acceptPlanPreview') {
+        persistedPreview = null
+        pushQueryUpdate('learnV2Journey:getCalibrationState', {
+          kind: 'value',
+          value: makeCalibrationState(completedAttempts, { status: 'scheduled', voidRevision: 4, completed: true, planPreview: null }),
+        })
+        return { _id: 'plan_rev_persisted_2', status: 'accepted', revision: 2, recordRevision: 2 }
+      }
+      return { ok: true }
+    }
+
+    // 1. Create initial preview, then unmount (simulating page reload / return from Learning Hub)
+    const firstMount = await mountCalibrationPage()
+    await vi.waitFor(() => expect(firstMount.find('[data-testid="learn-v2-calibration-plan-editor"]').exists()).toBe(true))
+    await firstMount.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    expect(mutationCalls[0]?.name).toBe('learnV2Plans:createPlanPreview')
+    firstMount.unmount()
+
+    // 2. Remount fresh: server-hydrated planPreview restores ready state and scheduleInput; Adjust calls editPlanPreview (never duplicate createPlanPreview)
+    const secondMount = await mountCalibrationPage()
+    await vi.waitFor(() => expect(secondMount.find('[data-testid="learn-v2-calibration-plan-preview-ready"]').exists()).toBe(true))
+    expect(secondMount.text()).toContain('target_date_too_soon')
+    await secondMount.get('[data-testid="learn-v2-calibration-adjust-plan"]').trigger('click')
+    await nextTick()
+    expect((secondMount.get('[data-testid="learn-v2-schedule-timezone"]').element as HTMLInputElement).value).toBe('Europe/London')
+    expect(secondMount.get('[data-testid="learn-v2-create-plan-preview"]').text()).toBe('Update plan preview')
+    await secondMount.get('[data-testid="learn-v2-schedule-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[1]).toMatchObject({
+      name: 'learnV2Plans:editPlanPreview',
+      args: {
+        studyPlanRevisionId: 'plan_rev_persisted_1',
+        expectedPlanRecordRevision: 1,
+        expectedVoidRevision: 3,
+        expectedBlueprintRecordRevision: 4,
+      },
+    })
+    await secondMount.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(mutationCalls[2]).toMatchObject({
+      name: 'learnV2Plans:acceptPlanPreview',
+      args: {
+        studyPlanRevisionId: 'plan_rev_persisted_2',
+        expectedVoidRevision: 3,
+        expectedPlanRecordRevision: 1,
+      },
+    })
+    expect(secondMount.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    secondMount.unmount()
+
+    // 3. Treatment cohort remount with server-hydrated feasible preview accepts cleanly via learnV2Teaching:acceptPlanPreview
+    mutationCalls.length = 0
+    treatmentContract.value = CONTRACT
+    queryResolver = (name) => {
+      if (name === 'learnV2Teaching:getMission') return { kind: 'value', value: { status: 'unavailable' } }
+      if (name === 'learnV2Teaching:getCalibrationState') {
+        return {
+          kind: 'value',
+          value: {
+            status: 'available',
+            contract: CONTRACT,
+            calibrationState: makeCalibrationState(completedAttempts, {
+              status: 'plan_review',
+              voidRevision: 6,
+              blueprintRecordRevision: 6,
+              completed: true,
+              planPreview: {
+                _id: 'plan_rev_t_hydrated',
+                status: 'draft',
+                revision: 1,
+                recordRevision: 1,
+                feasibility: 'feasible',
+                reasonCodes: [],
+                scheduleInput: persistedScheduleInput,
+              },
+            }),
+          },
+        }
+      }
+      return { kind: 'value', value: { status: 'unavailable' } }
+    }
+    mutationResolver = async () => ({ status: 'ok', contract: CONTRACT, receipt: { _id: 'plan_rev_t_hydrated', status: 'accepted', revision: 1, recordRevision: 2 } })
+    const treatmentRemount = await mountCalibrationPage()
+    await vi.waitFor(() => expect(treatmentRemount.find('[data-testid="learn-v2-calibration-accept-plan"]').exists()).toBe(true))
+    await treatmentRemount.get('[data-testid="learn-v2-calibration-accept-plan"]').trigger('click')
+    await flushPromises()
+    expect(mutationCalls[0]).toMatchObject({
+      name: 'learnV2Teaching:acceptPlanPreview',
+      args: {
+        contract: CONTRACT,
+        studyPlanRevisionId: 'plan_rev_t_hydrated',
+        expectedVoidRevision: 6,
+        expectedPlanRecordRevision: 1,
+      },
+    })
+    expect(treatmentRemount.find('[data-testid="learn-v2-calibration-plan-accepted"]').exists()).toBe(true)
+    treatmentRemount.unmount()
   })
 })
