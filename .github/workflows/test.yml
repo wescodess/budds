@@ -109,6 +109,8 @@ jobs:
       - name: Enforce lint warning baseline
         run: pnpm lint:ci
       - name: Typecheck application
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm typecheck
       - name: Typecheck Convex functions and tests
         run: pnpm typecheck:convex
@@ -398,6 +400,7 @@ jobs:
           pnpm exec vitest run --maxWorkers=1 --testTimeout=30000 convex/learnV2PostSealTransitions.test.ts
       - name: Run synthetic calendar admission contracts
         env:
+          NODE_OPTIONS: --max-old-space-size=6144
           LEARN_V2_ENABLED: 'true'
           LEARN_V2_CALENDAR_ENABLED: 'true'
           LEARN_V2_CALENDAR_WEBHOOK_URL: 'https://calendar-webhook.invalid/learn-v2/calendar/webhook'
