@@ -1662,8 +1662,8 @@ describe('M5-03A verified SSO identity linking & org-scoped idempotent SCIM tran
       ],
       ssoBindings: [
         makeSsoBinding({ bindingId: 'bind-org1-old-oidc', orgId: 'org-fixture-01', idpIssuer: 'https://old-idp.example', protocol: 'oidc', externalSubject: 'subj-fixture-01' }),
-        makeSsoBinding({ bindingId: 'bind-org1-new-issuer', orgId: 'org-fixture-01', idpIssuer: 'https://new-idp.example', protocol: 'oidc', externalSubject: 'subj-new-issuer-01' }),
-        makeSsoBinding({ bindingId: 'bind-org1-old-saml2', orgId: 'org-fixture-01', idpIssuer: 'https://old-idp.example', protocol: 'saml2', externalSubject: 'subj-saml2-01' }),
+        makeSsoBinding({ bindingId: 'bind-org1-new-issuer', orgId: 'org-fixture-01', idpIssuer: 'https://new-idp.example', protocol: 'oidc', externalSubject: 'subj-fixture-01' }),
+        makeSsoBinding({ bindingId: 'bind-org1-old-saml2', orgId: 'org-fixture-01', idpIssuer: 'https://old-idp.example', protocol: 'saml2', externalSubject: 'subj-fixture-01' }),
         makeSsoBinding({ bindingId: 'bind-org2', orgId: 'org-fixture-02', idpId: 'idp-fixture-02', externalSubject: 'subj-fixture-02' }),
       ],
       personalHistoryRecordCount: 42,

@@ -882,19 +882,23 @@ export function evaluateScimDeprovision(rawInput: unknown): ScimDeprovisionDecis
 
   let exactActiveMatches = 0
   let exactRevokedMatches = 0
+  let fallbackConflict: ScimBindingConflictReason | null = null
   for (const b of ssoBindings) {
-    if (b.orgId !== orgId) continue
-    if (b.status === 'active' && b.externalSubject === verifiedBinding.externalSubject) {
-      const conflict = checkActiveScimBindingConflict(b, verifiedBinding, canonicalTokenIdentifier)
-      if (conflict !== null) return fail(conflict)
-      exactActiveMatches += 1
+    if (b.orgId !== orgId || b.externalSubject !== verifiedBinding.externalSubject) continue
+    const sameTuple = b.idpId === verifiedBinding.idpId && b.idpIssuer === verifiedBinding.idpIssuer && b.protocol === verifiedBinding.protocol
+    if (b.status === 'active') {
+      if (sameTuple) {
+        if (b.canonicalTokenIdentifier !== canonicalTokenIdentifier) return fail('principal_mismatch')
+        exactActiveMatches += 1
+      }
+      else if (fallbackConflict === null) { fallbackConflict = checkActiveScimBindingConflict(b, verifiedBinding, canonicalTokenIdentifier) }
     }
-    else if (b.status === 'revoked' && isExactScimBinding(b, orgId, verifiedBinding, canonicalTokenIdentifier)) { exactRevokedMatches += 1 }
+    else if (sameTuple && b.canonicalTokenIdentifier === canonicalTokenIdentifier) { exactRevokedMatches += 1 }
   }
   if (exactActiveMatches > 1) return fail('ambiguous_duplicate_external_subject')
   const hasNonTerminalTargetMembership = memberships.some(m => m.orgId === orgId && m.tokenIdentifier === canonicalTokenIdentifier && m.status !== 'offboarded' && m.status !== 'revoked')
   const hasNonRevokedTargetSeat = seats.some(s => s.orgId === orgId && s.assignedTokenIdentifier === canonicalTokenIdentifier && s.status !== 'revoked')
-  if (exactActiveMatches === 0 && (exactRevokedMatches === 0 || hasNonTerminalTargetMembership || hasNonRevokedTargetSeat)) return fail('binding_authority_missing')
+  if (exactActiveMatches === 0 && (exactRevokedMatches === 0 || hasNonTerminalTargetMembership || hasNonRevokedTargetSeat)) return fail(fallbackConflict ?? 'binding_authority_missing')
 
   const offboardedMembershipIds: string[] = []
   const preservedOtherOrgMembershipIds: string[] = []
