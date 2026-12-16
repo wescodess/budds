@@ -1856,10 +1856,12 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       }
     }
 
-    // Plural-first ordering guarantees plural subjects cross-pair with singular "catalyzes" / "attaches" / "caches".
+    // Plural-first ordering puts catalyzes/attaches/caches immediately after the two plural subjects so
+    // form 0 pairs modify/catalyze/attach and form 1 pairs catalyze/attach/cache (all 3 exercised).
+    const pluralOrderedSources = [sources[5]!, sources[6]!, sources[2]!, sources[3]!, sources[4]!, sources[0]!, sources[1]!]
     const pluralFirst = await generateKeyedMeasurementFamily({
       family,
-      sources: [...sources.slice(5), ...sources.slice(0, 5)],
+      sources: pluralOrderedSources,
       keyedContext: {
         sourceWithdrawn: false,
         excerptOverflow: false,
@@ -1870,7 +1872,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
           title: 'Biochemical Catalysis',
           assessmentContract: { version: 'contract.v1', masteryRubric: { version: 'rubric.v1', criteria: [] } },
         } as unknown as Doc<'learnObjectives'>,
-        excerpts: [...sources.slice(5), ...sources.slice(0, 5)].map(source => ({
+        excerpts: pluralOrderedSources.map(source => ({
           source,
           excerpt: excerpts.find(e => e.sourceSnapshotId === source._id)!,
         })),
@@ -1883,7 +1885,9 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
     )
     expect(pluralMembers.length).toBe(2)
     const pluralOptionTexts = pluralMembers.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
-    expect(pluralOptionTexts.some(t => /\b(?:catalyze|attach|cache)\b/u.test(t))).toBe(true)
+    expect(pluralOptionTexts.some(t => /\bcatalyze\b/u.test(t))).toBe(true)
+    expect(pluralOptionTexts.some(t => /\battach\b/u.test(t))).toBe(true)
+    expect(pluralOptionTexts.some(t => /\bcache\b/u.test(t))).toBe(true)
     for (const text of pluralOptionTexts) {
       expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|attache|detache)\b/iu)
       expect(text).not.toMatch(/^(?:Membrane channels|Allosteric effectors) (?:does|has|caches|catalyzes|attaches)\b/u)
