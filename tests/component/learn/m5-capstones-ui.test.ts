@@ -1285,14 +1285,89 @@ describe('M5-01B-UI Applied Capstones & Verifiable Competence Portfolio (Quiet C
       expect(failedScoredWrapper.text()).not.toContain('62')
       expect(failedScoredWrapper.text()).not.toContain(RUBRIC_SHA256)
 
-      // 4. Non-authoritative verdict claiming passed: true still reports isDefensePassed === false and blocks restart
+      // 4. Non-authoritative verdict claiming passed: true renders verdict-unavailable (NEVER final failure!) and keeps Begin disabled
       const nonAuthScoredWrapper = mountFolio({
         lifecycleState: 'defense_scored',
         sealedDefense: buildSealedDefense({ passed: true, authoritative: false }),
       })
       expect(nonAuthScoredWrapper.vm.controller.isDefensePassed.value).toBe(false)
+      expect(nonAuthScoredWrapper.vm.controller.isDefenseScoredAuthoritative.value).toBe(false)
       expect(nonAuthScoredWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
-      expect(nonAuthScoredWrapper.get('[data-testid="capstone-defense-failed"]').exists()).toBe(true)
+      expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-verdict-unavailable"]').exists()).toBe(true)
+      expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-failed"]').exists()).toBe(false)
+      expect(nonAuthScoredWrapper.find('[data-testid="capstone-defense-passed"]').exists()).toBe(false)
+      expect(nonAuthScoredWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
+
+      // 5. Missing sealedDefense when lifecycleState is defense_scored also renders verdict-unavailable (NEVER final failure!) and keeps Begin disabled
+      const missingVerdictWrapper = mountFolio({
+        lifecycleState: 'defense_scored',
+        sealedDefense: undefined,
+      })
+      expect(missingVerdictWrapper.vm.controller.isDefensePassed.value).toBe(false)
+      expect(missingVerdictWrapper.vm.controller.isDefenseScoredAuthoritative.value).toBe(false)
+      expect(missingVerdictWrapper.vm.controller.canBeginSealedDefense.value).toBe(false)
+      expect(missingVerdictWrapper.get('[data-testid="capstone-defense-verdict-unavailable"]').text()).toContain('Defense verdict unavailable')
+      expect(missingVerdictWrapper.find('[data-testid="capstone-defense-failed"]').exists()).toBe(false)
+      expect(missingVerdictWrapper.get('[data-stage-id="scored"]').attributes('data-stage-status')).toBe('pending')
+      expect(missingVerdictWrapper.get('[data-testid="capstone-dock-primary"]').attributes('disabled')).toBeDefined()
+    })
+
+    it('rejects unavailable/inconsistent verifier envelopes with omitted or mismatched reasons without retaining private state or enabling reissue (Fix Cycle 2 P1 #1)', () => {
+      // 1. status: 'unavailable', verified: false with OMITTED reason MUST fail closed (NEVER default to 'revoked' / enable reissue!)
+      const omittedReasonWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'unavailable',
+          verified: false,
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      expect(omittedReasonWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(omittedReasonWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(omittedReasonWrapper.vm.controller.state.value.publicVerifier).toBeNull()
+      expect(omittedReasonWrapper.vm.controller.canReissueLink.value).toBe(false)
+      expect(omittedReasonWrapper.vm.controller.requestReissueLink()).toBe(false)
+
+      // 2. status: 'unavailable' with inconsistent reason: 'revoked' MUST ALSO fail closed
+      const inconsistentWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'unavailable',
+          verified: false,
+          reason: 'revoked',
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      expect(inconsistentWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(inconsistentWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(inconsistentWrapper.vm.controller.canReissueLink.value).toBe(false)
+      expect(inconsistentWrapper.vm.controller.requestReissueLink()).toBe(false)
+
+      // 3. status: 'revoked' with omitted reason MUST ALSO fail closed (requires affirmative owner-revocation reason)
+      const revokedOmittedReasonWrapper = mountFolio({
+        lifecycleState: 'capstone_awarded',
+        sealedDefense: buildSealedDefense(),
+        publicVerification: {
+          schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+          issuer: COMPETENCE_LINK_ISSUER,
+          credentialRef: CREDENTIAL_REF,
+          status: 'revoked',
+          verified: false,
+          verifiedAt: BASE_NOW_MS,
+        },
+      })
+      expect(revokedOmittedReasonWrapper.get('[data-testid="capstone-quiet-void-folio"]').attributes('data-lifecycle')).toBe('unavailable')
+      expect(revokedOmittedReasonWrapper.vm.controller.state.value.deliverable).toBeNull()
+      expect(revokedOmittedReasonWrapper.vm.controller.canReissueLink.value).toBe(false)
+      expect(revokedOmittedReasonWrapper.vm.controller.requestReissueLink()).toBe(false)
     })
 
     it('keeps copiedLink false and skips onCopyLink when clipboard write rejects or is unavailable', async () => {

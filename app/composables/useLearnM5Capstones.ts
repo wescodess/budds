@@ -42,7 +42,7 @@ export interface CapstonePublicVerifierProjection {
 }
 export interface CapstoneProjectedState {
   readonly lifecycle: CapstoneUiLifecycle; readonly unavailableReason: CapstoneUnavailableReason | null; readonly unavailableMessage: string | null
-  readonly withdrawnSourceCount: number; readonly backingSourceWithdrawn: boolean; readonly ownerRevoked: boolean; readonly linkConsentActive: boolean; readonly defensePassed: boolean
+  readonly withdrawnSourceCount: number; readonly backingSourceWithdrawn: boolean; readonly ownerRevoked: boolean; readonly linkConsentActive: boolean; readonly defensePassed: boolean; readonly defenseScoredAuthoritative: boolean
   readonly subjectTitle: string; readonly milestoneTitle: string; readonly capstoneTitle: string; readonly capabilityLabel: string
   readonly deliverable: CapstoneDeliverableAttachment | null; readonly writeup: CapstoneWriteupSummaryInput | null; readonly bridge: CapstoneLocalBridgeProjection | null
   readonly prerequisites: readonly CapstonePrerequisiteItemInput[]; readonly defense: CapstoneSealedDefenseVerdict | null
@@ -84,9 +84,11 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/u
 const KEY_ID_RE = /^[a-z0-9][a-z0-9._-]{3,63}$/u
 const PUBLIC_ALLOWED_KEYS: ReadonlySet<string> = new Set(PUBLIC_COMPETENCE_VERIFICATION_ALLOWED_KEYS)
 const VALID_VERIFIER_STATUSES = new Set<CompetenceVerificationStatus>(['verified', 'revoked', 'expired', 'unavailable', 'invalid'])
+const REVOKED_VERIFIER_REASONS = new Set<string>(['revoked', 'backing_source_withdrawn', 'prior_revocation_requires_reissuance', 'key_revoked'])
+const VALID_NON_VERIFIED_REASONS = new Set<Exclude<CompetenceVerificationReason, 'verified'>>(['malformed_envelope', 'revoked', 'prior_revocation_requires_reissuance', 'owner_deleted', 'withdrawal_authority_unavailable', 'backing_source_withdrawn', 'key_unknown', 'key_revoked', 'key_retired_for_issuance', 'invalid_signature', 'policy_violation', 'invalid_claim', 'credential_expired', 'credential_not_yet_valid', 'phase_e_ladder_not_ready', 'missing_backing_sources'])
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 const EMPTY_STATE: CapstoneProjectedState = Object.freeze({
-  lifecycle: 'disabled', unavailableReason: null, unavailableMessage: null, withdrawnSourceCount: 0, backingSourceWithdrawn: false, ownerRevoked: false, linkConsentActive: false, defensePassed: false,
+  lifecycle: 'disabled', unavailableReason: null, unavailableMessage: null, withdrawnSourceCount: 0, backingSourceWithdrawn: false, ownerRevoked: false, linkConsentActive: false, defensePassed: false, defenseScoredAuthoritative: false,
   subjectTitle: DEFAULTS.subject, milestoneTitle: DEFAULTS.milestone, capstoneTitle: DEFAULTS.capstone, capabilityLabel: DEFAULTS.capability,
   deliverable: null, writeup: null, bridge: null, prerequisites: Object.freeze([]), defense: null, publicVerifier: null, awardEligibility: null,
 })
@@ -145,12 +147,14 @@ const safeText = (raw: unknown, fallback: string, maxLen: number): { readonly ok
   return t.length === 0 ? { ok: true, text: fallback } : (t.length <= maxLen && isSafeMicroLabText(t) ? { ok: true, text: t } : { ok: false, text: fallback })
 }
 
-const isAuthoritativePassedDefense = (d: CapstoneSealedDefenseVerdict | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
+const isAuthoritativeScoredDefense = (d: CapstoneSealedDefenseVerdict | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
   d && deliv && d.ownerKey === deliv.ownerKey && d.capstoneId === deliv.capstoneId && d.objectiveId === deliv.objectiveId
   && d.artifactRevisionId === deliv.artifactRevision && d.deliverableSha256 === deliv.deliverableSha256
-  && d.sealedAt <= nowMs && d.passed && d.authoritative && d.scoringStatus === 'scored' && d.independentUnassisted
-  && d.assistanceState === 'unassisted' && d.scorePercent >= CAPSTONE_LIMITS.defensePassingScorePercent
-  && d.allEssentialCriteriaMet && d.provenanceTier === 'T0' && d.t0EvidenceChainValid,
+  && d.sealedAt <= nowMs && d.authoritative && d.scoringStatus === 'scored',
+)
+const isAuthoritativePassedDefense = (d: CapstoneSealedDefenseVerdict | null, deliv: CapstoneDeliverableAttachment | null, nowMs: number): boolean => Boolean(
+  isAuthoritativeScoredDefense(d, deliv, nowMs) && d && d.passed && d.independentUnassisted && d.assistanceState === 'unassisted'
+  && d.scorePercent >= CAPSTONE_LIMITS.defensePassingScorePercent && d.allEssentialCriteriaMet && d.provenanceTier === 'T0' && d.t0EvidenceChainValid,
 )
 
 function resolveCapabilities(enabledIn?: MaybeRefOrGetter<boolean>, capsIn?: MaybeRefOrGetter<LearnM5CapstoneCapabilityFlags | null | undefined>): LearnM5CapstoneCapabilityFlags {
@@ -174,7 +178,10 @@ function parsePublicVerifier(raw: unknown, nowMs: number, heldOut: readonly stri
   if (credRef === undefined) return { ok: false, reason: 'invalid_envelope', projection: null }
   const verifiedAt = isValidUtcMs(rec.verifiedAt) ? rec.verifiedAt : nowMs
   if (status !== 'verified' || !verified) {
-    return { ok: true, projection: failClosedVerifier(status === 'verified' ? 'invalid' : (status as Exclude<CompetenceVerificationStatus, 'verified'>), (typeof rec.reason === 'string' && rec.reason !== 'verified' ? rec.reason : 'revoked') as Exclude<CompetenceVerificationReason, 'verified'>, Boolean(rec.reissuanceRequired), credRef, verifiedAt) }
+    const r = typeof rec.reason === 'string' ? rec.reason : ''
+    const validPair = status !== 'verified' && VALID_NON_VERIFIED_REASONS.has(r as Exclude<CompetenceVerificationReason, 'verified'>) && (status === 'revoked' ? REVOKED_VERIFIER_REASONS.has(r) : (r !== 'revoked' && (status !== 'expired' || r === 'credential_expired')))
+    if (!validPair) return { ok: false, reason: 'invalid_envelope', projection: null }
+    return { ok: true, projection: failClosedVerifier(status as Exclude<CompetenceVerificationStatus, 'verified'>, r as Exclude<CompetenceVerificationReason, 'verified'>, Boolean(rec.reissuanceRequired), credRef, verifiedAt) }
   }
   const [capLabel, msTitle, digest, keyId] = [rec.capabilityLabel, rec.milestoneTitle, rec.evidenceCommitmentDigest, rec.keyId].map(v => (typeof v === 'string' ? v : '')) as [string, string, string, string]
   const [awardedAt, issuedAt, expiresAt] = [rec.awardedAt, rec.issuedAt, rec.expiresAt].map(v => (isValidUtcMs(v) ? v : 0)) as [number, number, number]
@@ -331,8 +338,9 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
       eligibility = evaluateCapstoneAwardEligibility(eligRes.data)
     }
 
+    const defenseScoredAuthoritative = isAuthoritativeScoredDefense(defense, deliverable, nowMs)
     const defensePassed = isAuthoritativePassedDefense(defense, deliverable, nowMs)
-    const nextFp = computeCapstoneOpaqueFingerprint({ s: subjectCheck.text, m: milestoneCheck.text, t: titleCheck.text, c: capLabelCheck.text, deliverable, writeup, bridge: bridge?.summary ?? null, prereqs, defense, defensePassed, verifier: verifierRes.projection, isRevoked, isWithdrawn, authUnavailable, lifecycleState: rawLifecycleState ?? null, checking, rawConsent, caps })
+    const nextFp = computeCapstoneOpaqueFingerprint({ s: subjectCheck.text, m: milestoneCheck.text, t: titleCheck.text, c: capLabelCheck.text, deliverable, writeup, bridge: bridge?.summary ?? null, prereqs, defense, defensePassed, defenseScoredAuthoritative, verifier: verifierRes.projection, isRevoked, isWithdrawn, authUnavailable, lifecycleState: rawLifecycleState ?? null, checking, rawConsent, caps })
     if (nextFp !== stateFingerprint.value) { controllerEpoch.value += 1; copiedLink.value = false; confirmRevokeOpen.value = false }
     stateFingerprint.value = nextFp
 
@@ -340,10 +348,12 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
 
     let nextLifecycle: CapstoneUiLifecycle = 'bridge_recorded'; let linkConsentActive = false; let publicVerifier: CapstonePublicVerifierProjection | null = null
     if (isRevoked) {
-      const vReason = verifierRes.projection && !verifierRes.projection.verified && verifierRes.projection.reason !== 'verified' ? verifierRes.projection.reason : null
-      const revokedReason: Exclude<CompetenceVerificationReason, 'verified'> = vReason === 'owner_deleted' ? 'owner_deleted' : (rawPrevRevoked ? 'prior_revocation_requires_reissuance' : (vReason && vReason !== 'revoked' ? vReason : (rawRevocation === 'revoked' ? 'revoked' : (vReason ?? 'revoked'))))
-      const revokedStatus = revokedReason === 'revoked' || revokedReason === 'prior_revocation_requires_reissuance' || revokedReason === 'key_revoked' ? 'revoked' : 'unavailable'
-      if (!(rawLifecycleState === 'capstone_awarded' && revokedReason === 'revoked' && Boolean(eligibility?.eligible) && caps.verifiableCompetenceLinks && !checking)) return applyRedacted({ ownerRevoked: true, publicVerifier: failClosedVerifier(revokedStatus, revokedReason, true, null, nowMs) })
+      const vProj = verifierRes.projection && !verifierRes.projection.verified ? verifierRes.projection : null
+      const vReason = vProj && vProj.reason !== 'verified' ? vProj.reason : null
+      const explicitOwnerRevoked = (rawRevocation === 'revoked' && (!vReason || vReason === 'revoked')) || (vProj?.status === 'revoked' && vReason === 'revoked')
+      const revokedReason: Exclude<CompetenceVerificationReason, 'verified'> = vReason === 'owner_deleted' ? 'owner_deleted' : (rawPrevRevoked ? 'prior_revocation_requires_reissuance' : (vReason ?? (rawRevocation === 'revoked' ? 'revoked' : 'policy_violation')))
+      const revokedStatus = REVOKED_VERIFIER_REASONS.has(revokedReason) ? 'revoked' : 'unavailable'
+      if (!(explicitOwnerRevoked && rawLifecycleState === 'capstone_awarded' && revokedReason === 'revoked' && Boolean(eligibility?.eligible) && caps.verifiableCompetenceLinks && !checking)) return applyRedacted({ ownerRevoked: true, publicVerifier: failClosedVerifier(revokedStatus, revokedReason, true, null, nowMs) })
       nextLifecycle = 'revoked_withdrawn'; publicVerifier = failClosedVerifier('revoked', 'revoked', true, verifierRes.projection?.credentialRef ?? null, nowMs)
     }
     else if (!deliverable) nextLifecycle = 'empty_unstarted'
@@ -353,7 +363,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
 
     state.value = Object.freeze({
       lifecycle: nextLifecycle, unavailableReason: null, unavailableMessage: null, withdrawnSourceCount: 0, backingSourceWithdrawn: false,
-      ownerRevoked: isRevoked, linkConsentActive, defensePassed, subjectTitle: subjectCheck.text, milestoneTitle: milestoneCheck.text, capstoneTitle: titleCheck.text,
+      ownerRevoked: isRevoked, linkConsentActive, defensePassed, defenseScoredAuthoritative, subjectTitle: subjectCheck.text, milestoneTitle: milestoneCheck.text, capstoneTitle: titleCheck.text,
       capabilityLabel: capLabelCheck.text, deliverable, writeup, bridge, prerequisites: Object.freeze(prereqs), defense, publicVerifier, awardEligibility: eligibility,
     })
     if (!hasInitializedStation) { activeStation.value = nextLifecycle === 'defense_handoff' || nextLifecycle === 'defense_scored' ? 'defense' : (nextLifecycle === 'awarded_verified' || nextLifecycle === 'revoked_withdrawn' ? 'verify' : 'apply'); hasInitializedStation = true }
@@ -377,6 +387,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
   const isAwarded = computed(() => lifecycle.value === 'awarded_verified')
   const isRevokedOrWithdrawn = computed(() => lifecycle.value === 'revoked_withdrawn')
   const isDefensePassed = computed(() => state.value.defensePassed)
+  const isDefenseScoredAuthoritative = computed(() => state.value.defenseScoredAuthoritative)
   const canReissueLink = computed(() => !controlsDisabled.value && !state.value.backingSourceWithdrawn && state.value.ownerRevoked && effectiveCapabilities.value.verifiableCompetenceLinks && Boolean(state.value.awardEligibility?.eligible) && state.value.publicVerifier?.reason === 'revoked')
   const isRedacted = computed(() => state.value.backingSourceWithdrawn || (lifecycle.value === 'revoked_withdrawn' && !canReissueLink.value))
   const canBeginSealedDefense = computed(() => !controlsDisabled.value && !isRedacted.value && lifecycle.value === 'defense_handoff' && Boolean(state.value.deliverable))
@@ -387,7 +398,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
     if (lifecycle.value === 'unavailable') return { label: 'Withheld · Verification required', dotClass: 'bg-destructive' }
     if (lifecycle.value === 'revoked_withdrawn') return { label: state.value.backingSourceWithdrawn ? 'Source withdrawn · Fail-closed' : (isRedacted.value ? 'Verification closed · Fail-closed' : 'Public link revoked / withdrawn'), dotClass: 'bg-destructive' }
     if (lifecycle.value === 'awarded_verified') return { label: 'Capstone awarded', dotClass: 'bg-green-700 dark:bg-green-400' }
-    if (lifecycle.value === 'defense_scored') return isDefensePassed.value ? { label: 'Defense passed · Awaiting award', dotClass: 'bg-green-700 dark:bg-green-400' } : { label: 'Defense not passed · Scored', dotClass: 'bg-destructive' }
+    if (lifecycle.value === 'defense_scored') return isDefensePassed.value ? { label: 'Defense passed · Awaiting award', dotClass: 'bg-green-700 dark:bg-green-400' } : (isDefenseScoredAuthoritative.value ? { label: 'Defense not passed · Scored', dotClass: 'bg-destructive' } : { label: 'Defense verdict unavailable', dotClass: 'bg-[var(--learn-attention)]' })
     if (lifecycle.value === 'defense_handoff') return { label: 'Ready to seal defense room', dotClass: 'bg-primary' }
     return lifecycle.value === 'empty_unstarted' ? { label: 'Not started', dotClass: 'bg-muted-foreground' } : { label: 'Defense check pending', dotClass: 'bg-[var(--learn-attention)]' }
   })
@@ -398,7 +409,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
     const n = (id: CapstoneStageNode['id'], label: string, status: CapstoneStageNode['status'], detail: string): CapstoneStageNode => ({ id, label, status, detail })
     if (lc === 'empty_unstarted') return Object.freeze([n('attached', 'Artifact Attached', 'pending', pin), n('bridge', 'Local Bridge Check', 'pending', 'Optional · awardsMastery: false'), n('defense', 'Unassisted Defense', 'pending', 'Sealed check required'), n('scored', 'Defense Scored', 'pending', 'Independent server verdict'), n('awarded', 'Capstone Awarded', 'pending', 'Paired with Phase E Retained')])
     if (lc === 'awarded_verified') return Object.freeze([n('attached', 'Artifact Attached', 'done', pin), n('bridge', 'Local Bridge Check', b ? 'observed' : 'done', b ? 'Recorded · awardsMastery: false' : 'Optional · awardsMastery: false'), n('defense', 'Unassisted Defense', 'done', 'Sealed check completed'), n('scored', 'Defense Scored', 'done', 'Passed · server verified'), n('awarded', 'Capstone Awarded', 'awarded', 'Mastered + Phase E Retained')])
-    if (lc === 'defense_scored') return Object.freeze([n('attached', 'Artifact Attached', 'done', pin), n('bridge', 'Local Bridge Check', b ? 'observed' : 'done', b ? 'Recorded · awardsMastery: false' : 'Optional · awardsMastery: false'), n('defense', 'Unassisted Defense', 'done', 'Sealed check completed'), n('scored', 'Defense Scored', passed ? 'done' : 'error', passed ? 'Passed · server verified' : 'Not passed · retake ineligible'), n('awarded', 'Capstone Awarded', 'pending', passed ? 'Awaiting Phase E Retained' : 'Not awarded · verdict final')])
+    if (lc === 'defense_scored') return Object.freeze([n('attached', 'Artifact Attached', 'done', pin), n('bridge', 'Local Bridge Check', b ? 'observed' : 'done', b ? 'Recorded · awardsMastery: false' : 'Optional · awardsMastery: false'), n('defense', 'Unassisted Defense', 'done', 'Sealed check completed'), n('scored', 'Defense Scored', passed ? 'done' : (isDefenseScoredAuthoritative.value ? 'error' : 'pending'), passed ? 'Passed · server verified' : (isDefenseScoredAuthoritative.value ? 'Not passed · retake ineligible' : 'Verdict verification unavailable')), n('awarded', 'Capstone Awarded', 'pending', passed ? 'Awaiting Phase E Retained' : (isDefenseScoredAuthoritative.value ? 'Not awarded · verdict final' : 'Awaiting verified verdict'))])
     if (lc === 'revoked_withdrawn') return red ? Object.freeze([n('attached', 'Artifact Attached', 'pending', 'Redacted'), n('bridge', 'Local Bridge Check', 'pending', 'Withheld'), n('defense', 'Unassisted Defense', 'pending', 'Withheld'), n('scored', 'Defense Scored', 'pending', wd ? 'Under rights review' : 'Record closed'), n('awarded', 'Public Link Closed', 'error', wd ? 'Fail-closed source withdrawn' : 'Fail-closed closed')]) : Object.freeze([n('attached', 'Artifact Attached', 'done', pin), n('bridge', 'Local Bridge Check', b ? 'observed' : 'done', b ? 'Recorded · awardsMastery: false' : 'Optional · awardsMastery: false'), n('defense', 'Unassisted Defense', 'done', 'Sealed check completed'), n('scored', 'Defense Scored', 'done', 'Private record retained'), n('awarded', 'Public Link Closed', 'error', 'Fail-closed revoked')])
     return Object.freeze([n('attached', 'Artifact Attached', 'done', pin), n('bridge', 'Local Bridge Check', b ? 'observed' : 'pending', bDetail), n('defense', 'Unassisted Defense', 'current', lc === 'defense_handoff' ? 'Sealed room ready (#20)' : 'Pending sealed in-app check'), n('scored', 'Defense Scored', 'pending', 'Awaiting unassisted defense'), n('awarded', 'Capstone Awarded', 'pending', 'Requires defense + Retained')])
   })
@@ -447,7 +458,7 @@ export function useLearnM5Capstones(options: UseLearnM5CapstonesOptions) {
     linksCapabilityEnabled: computed(() => effectiveCapabilities.value.verifiableCompetenceLinks), effectiveCapabilities: readonly(effectiveCapabilities),
     activeStation: readonly(activeStation), selectedDeliverableTab: readonly(selectedDeliverableTab), verifySubView: readonly(verifySubView),
     confirmRevokeOpen: readonly(confirmRevokeOpen), copiedLink: readonly(copiedLink), liveAnnouncement: readonly(liveAnnouncement),
-    isAwarded, isRevokedOrWithdrawn, isRedacted, isDefensePassed, canBeginSealedDefense, publicLinkActive, canReissueLink, retainedPrerequisitesCount, headlineMeta, stages,
+    isAwarded, isRevokedOrWithdrawn, isRedacted, isDefensePassed, isDefenseScoredAuthoritative, canBeginSealedDefense, publicLinkActive, canReissueLink, retainedPrerequisitesCount, headlineMeta, stages,
     setStation, setDeliverableTab, setVerifySubView, requestAttachDeliverable, requestEnterDefenseHandoff, requestBeginSealedDefense,
     requestToggleLinkConsent, copyOpaqueLink, openRevokeConfirm, cancelRevokeConfirm, confirmRevokeLink, requestReissueLink,
   }
