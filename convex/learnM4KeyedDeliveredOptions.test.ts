@@ -13,6 +13,7 @@ import {
 import {
   compareKeyedMeasurementFamily,
   detectKeyedOptionGiveawayCue,
+  generateKeyedMeasurementFamily,
   runKeyedMeasurementHarness,
   verifyKeyedFamilyEquivalence,
   verifyKeyedSourceKey,
@@ -1769,5 +1770,103 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       content: [duplicateFormA, duplicateFormB],
       sources: [liveExcerpt1, liveExcerpt2],
     })).toMatchObject({ decision: 'reject', coverage: 'complete' })
+  })
+
+  test('Stage 0 Cycle 1 grammatical agreement regression: -zes/caches pluralization, singular does/has classification, and plural base verbs', async () => {
+    const clauses = [
+      'The folded enzyme does not unfold at moderate room temperature.',
+      'The selective catalyst has tight binding affinity for phosphorylated intermediates.',
+      'Active-site bonds stabilize transition states across aqueous reaction pathways.',
+      'Membrane channels carry sodium ions across polarized axonal membranes.',
+      'Phosphatase complexes catalyze rapid hydrolysis of terminal phosphate groups.',
+      'An edge proxy caches immutable response headers across regional nodes.',
+      'Allosteric effectors modify catalytic turnover without occupying active pockets.',
+    ]
+    const sources = clauses.map((text, idx) => ({
+      _id: `snap_gram_${idx}` as Id<'learnSourceSnapshots'>,
+      sourceKind: 'public_oer',
+      canonicalUrl: `https://oer.example.org/bio/gram-${idx}`,
+      status: 'user_accepted',
+      effectiveStatus: 'user_accepted',
+      rightsStatus: 'permitted',
+      conflictStatus: 'clear',
+      contentHash: `sha256:${`gram_s_${idx}_`.padEnd(64, 'a').slice(0, 64)}`,
+      sourceRevision: 1,
+      evidenceStatus: 'available',
+    }) as unknown as Doc<'learnSourceSnapshots'>)
+    const excerpts = clauses.map((text, idx) => ({
+      _id: `exc_gram_${idx}` as Id<'learnSourceExcerpts'>,
+      sourceSnapshotId: sources[idx]!._id,
+      excerpt: text,
+      locator: `Section ${idx + 1}`,
+      rightsStatus: 'permitted',
+      evidenceStatus: 'available',
+    }) as unknown as Doc<'learnSourceExcerpts'>)
+
+    const family = {
+      _id: 'fam_gram' as Id<'learnMeasurementFamilies'>,
+      coreFormCount: 3,
+      blueprintRecordRevision: 1,
+      assessmentContractVersion: 'contract.v1',
+      depth: 'functional',
+      equivalenceDescriptor: {
+        responseModality: 'keyed',
+        criteriaDigest: await measurementDigest({ kind: 'keyed' }),
+        thresholdVersion: 'threshold.v1',
+      },
+    } as unknown as Doc<'learnMeasurementFamilies'>
+
+    const generated = await generateKeyedMeasurementFamily({
+      family,
+      sources,
+      keyedContext: {
+        sourceWithdrawn: false,
+        excerptOverflow: false,
+        protocolMismatch: false,
+        scoringBinding: null,
+        objective: {
+          _id: 'obj_gram' as Id<'learnObjectives'>,
+          title: 'Biochemical Catalysis',
+          assessmentContract: { version: 'contract.v1', masteryRubric: { version: 'rubric.v1', criteria: [] } },
+        } as unknown as Doc<'learnObjectives'>,
+        excerpts: sources.map((source, idx) => ({ source, excerpt: excerpts[idx]! })),
+      },
+    })
+
+    expect(generated).not.toBeNull()
+    expect(generated!.members.length).toBe(3)
+
+    const allOptionTexts = generated!.members.flatMap(m => (m.deliveredOptions ?? []).map(o => o.text))
+    for (const text of allOptionTexts) {
+      expect(text).not.toMatch(/\b(?:catalyz|stabiliz|cach|neutraliz|oxidiz)\b/iu)
+      expect(detectKeyedOptionGiveawayCue(text)).toBeNull()
+    }
+
+    // Singular "does" / "has" subjects must keep singular verb agreement on all cross-paired distractors.
+    const singularMembers = generated!.members.filter(m =>
+      (m.deliveredOptions ?? []).length > 0
+      && (m.deliveredOptions ?? []).every(o =>
+        o.text.startsWith('The folded enzyme ') || o.text.startsWith('The selective catalyst '),
+      ),
+    )
+    expect(singularMembers.length).toBeGreaterThanOrEqual(1)
+    for (const m of singularMembers) {
+      for (const opt of m.deliveredOptions ?? []) {
+        expect(opt.text).not.toMatch(/^(?:The folded enzyme|The selective catalyst) (?:stabilize|carry|catalyze|cache|modify)\b/u)
+      }
+    }
+
+    // Plural subjects cross-paired with singular "caches" / "catalyzes" must emit "cache" / "catalyze", never "cach" / "catalyz".
+    const pluralSubjects = ['Active-site bonds ', 'Membrane channels ', 'Phosphatase complexes ', 'Allosteric effectors ']
+    const pluralMembers = generated!.members.filter(m =>
+      (m.deliveredOptions ?? []).some(o => pluralSubjects.some(p => o.text.startsWith(p))),
+    )
+    expect(pluralMembers.length).toBeGreaterThanOrEqual(1)
+    for (const m of pluralMembers) {
+      for (const opt of m.deliveredOptions ?? []) {
+        expect(opt.text).not.toMatch(/\b(?:catalyz|stabiliz|cach)\b/iu)
+        expect(opt.text).not.toMatch(/^(?:Active-site bonds|Membrane channels|Phosphatase complexes|Allosteric effectors) (?:does|has|caches|catalyzes|stabilizes)\b/u)
+      }
+    }
   })
 })
