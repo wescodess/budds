@@ -11,10 +11,10 @@ import { LearnInputValidationError } from './learn-v2-errors'
 
 /**
  * Milestone M5-01A — Pure Shared Applied Capstones, Defense Handoff &
- * Verifiable Competence Link Contracts (`learn-v2.m5-capstones.v1`).
+ * Verifiable Competence Certificate Contracts (`learn-v2.m5-capstones.v1`).
  *
- * 100% module-load-pure TypeScript + Zod v4 module with ZERO Convex, Nitro,
- * Vue, DOM, Node-only, network, or non-deterministic RNG dependencies.
+ * 100% module-load-pure TypeScript + Zod v4 + Web Crypto (`globalThis.crypto.subtle`)
+ * module with ZERO Convex, Nitro, Vue, DOM, Node-only, network, or `Math.random` dependencies.
  */
 
 // ============================================================================
@@ -22,7 +22,8 @@ import { LearnInputValidationError } from './learn-v2-errors'
 // ============================================================================
 
 export const LEARN_M5_CAPSTONE_CONTRACT_VERSION = 'learn-v2.m5-capstones.v1' as const
-export const COMPETENCE_LINK_SCHEMA_VERSION = 'budds.competence-link.v1' as const
+export const COMPETENCE_LINK_SCHEMA_VERSION = 'budds.competence.v1' as const
+export const COMPETENCE_CERTIFICATE_SCHEMA_VERSION = COMPETENCE_LINK_SCHEMA_VERSION
 export const COMPETENCE_LINK_ISSUER = 'https://budds.app' as const
 export const LEARN_M5_CAPSTONE_MODE = 'apply' as const
 
@@ -62,10 +63,10 @@ export type CapstoneDefenseAssistanceState = typeof CAPSTONE_DEFENSE_ASSISTANCE_
 export const CAPSTONE_DEFENSE_PROVENANCE_TIERS = Object.freeze(['T0', 'T1', 'T2'] as const)
 export type CapstoneDefenseProvenanceTier = typeof CAPSTONE_DEFENSE_PROVENANCE_TIERS[number]
 
-export const COMPETENCE_SIGNING_ALGORITHMS = Object.freeze(['Ed25519', 'ES256'] as const)
+export const COMPETENCE_SIGNING_ALGORITHMS = Object.freeze(['Ed25519'] as const)
 export type CompetenceSigningAlgorithm = typeof COMPETENCE_SIGNING_ALGORITHMS[number]
 
-export const COMPETENCE_KEY_STATUSES = Object.freeze(['active', 'verify_only', 'retired', 'revoked'] as const)
+export const COMPETENCE_KEY_STATUSES = Object.freeze(['active', 'retired', 'revoked'] as const)
 export type CompetenceKeyStatus = typeof COMPETENCE_KEY_STATUSES[number]
 
 export const COMPETENCE_VERIFICATION_STATUSES = Object.freeze(['verified', 'revoked', 'expired', 'unavailable', 'invalid'] as const)
@@ -100,7 +101,7 @@ export { buildWithdrawnCanonicalUrlIndex, isCanonicalSourceUrlWithdrawn, normali
 export type { NormalizedWithdrawnUrlIndex }
 
 // ============================================================================
-// Pure Utilities: Withdrawal Count & Synchronous FIPS 180-4 SHA-256
+// Pure Utilities: Base64URL, Withdrawal Count, Privacy & FIPS 180-4 SHA-256
 // ============================================================================
 
 const STABLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/u
@@ -114,7 +115,78 @@ const BRIDGE_SIGNATURE_RE = /^sig_[A-Za-z0-9_-]{32,256}$/u
 const CREDENTIAL_REF_RE = /^cred_[A-Za-z0-9_-]{16,96}$/u
 const COMPETENCE_KEY_ID_RE = /^[a-z0-9][a-z0-9._-]{3,63}$/u
 const BASE64URL_RE = /^[A-Za-z0-9_-]{32,512}$/u
+const ED25519_JWK_X_RE = /^[A-Za-z0-9_-]{43}$/u
 const EMAIL_LIKE_RE = /[^@\s]+@[^@\s]+\.[^@\s]+/u
+const URL_SCHEME_RE = /\b(?:https?|mailto|ftp|file|data|javascript|tel)\s*:/iu
+const PROTOCOL_RELATIVE_URL_RE = /(?:^|[\s([{"'])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/iu
+const WWW_URL_RE = /\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/iu
+const KNOWN_TLD_DOMAIN_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|edu|gov|mil|int|io|dev|app|ai|co|me|gg|tv|cc|ly|to|sh|so|uk|de|fr|jp|ca|au|us|eu|in|cn|br|nl|se|ch|es|it|pl|ru|kr|info|biz|xyz|tech|cloud|site|online|store|blog|news|page|link|wiki|codes|systems|local|internal|localhost)(?:\/[^\s]*|\b)/iu
+const DEEP_DOMAIN_PATH_RE = /\b(?:[a-z0-9-]+\.){2,}[a-z]{2,24}\/\S*/iu
+const IPV4_ADDRESS_RE = /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])/u
+const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u
+const HEX_GROUP_RE = /^[0-9a-f]{1,4}$/iu
+
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+const BASE64URL_DECODE_TABLE = (() => {
+  const table = new Uint8Array(128).fill(255)
+  for (let i = 0; i < BASE64URL_ALPHABET.length; i++) table[BASE64URL_ALPHABET.charCodeAt(i)] = i
+  return table
+})()
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!
+    const has1 = i + 1 < bytes.length
+    const has2 = i + 2 < bytes.length
+    const b1 = has1 ? bytes[i + 1]! : 0
+    const b2 = has2 ? bytes[i + 2]! : 0
+    out += BASE64URL_ALPHABET[b0 >> 2]!
+    out += BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]!
+    if (has1) out += BASE64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)]!
+    if (has2) out += BASE64URL_ALPHABET[b2 & 0x3F]!
+  }
+  return out
+}
+
+function decodeBase64UrlStrict(encoded: string): Uint8Array<ArrayBuffer> | null {
+  const len = encoded.length
+  if (len === 0 || len % 4 === 1) return null
+  const out = new Uint8Array(Math.floor((len * 3) / 4))
+  let outOffset = 0
+  for (let i = 0; i < len; i += 4) {
+    const c0 = encoded.charCodeAt(i)
+    const c1 = encoded.charCodeAt(i + 1)
+    if (c0 >= 128 || c1 >= 128) return null
+    const v0 = BASE64URL_DECODE_TABLE[c0]!
+    const v1 = BASE64URL_DECODE_TABLE[c1]!
+    if (v0 === 255 || v1 === 255) return null
+    const rem = len - i
+    if (rem === 2) {
+      if ((v1 & 0x0F) !== 0) return null
+      out[outOffset] = (v0 << 2) | (v1 >> 4)
+      break
+    }
+    const c2 = encoded.charCodeAt(i + 2)
+    if (c2 >= 128) return null
+    const v2 = BASE64URL_DECODE_TABLE[c2]!
+    if (v2 === 255) return null
+    if (rem === 3) {
+      if ((v2 & 0x03) !== 0) return null
+      out[outOffset++] = (v0 << 2) | (v1 >> 4)
+      out[outOffset] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+      break
+    }
+    const c3 = encoded.charCodeAt(i + 3)
+    if (c3 >= 128) return null
+    const v3 = BASE64URL_DECODE_TABLE[c3]!
+    if (v3 === 255) return null
+    out[outOffset++] = (v0 << 2) | (v1 >> 4)
+    out[outOffset++] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+    out[outOffset++] = ((v2 & 0x03) << 6) | v3
+  }
+  return out
+}
 
 const compareStringsBinary = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
 const addIssue = (ctx: z.RefinementCtx, path: (string | number)[], message: string): void => {
@@ -123,7 +195,7 @@ const addIssue = (ctx: z.RefinementCtx, path: (string | number)[], message: stri
 
 export function countWithdrawnCanonicalUrls(
   candidateUrls: readonly string[],
-  withdrawnCanonicalUrls?: ReadonlySet<string> | ReadonlyArray<string>,
+  withdrawnCanonicalUrls: ReadonlySet<string> | ReadonlyArray<string>,
 ): number {
   const index = buildWithdrawnCanonicalUrlIndex(withdrawnCanonicalUrls)
   if (index.exactMatches.size === 0 && index.querylessPathMatches.size === 0) return 0
@@ -186,8 +258,58 @@ function sha256HexPure(message: string): string {
   return Array.from(h, word => word.toString(16).padStart(8, '0')).join('')
 }
 
+function isValidIpv6Literal(rawToken: string): boolean {
+  let token = rawToken
+  if (token.startsWith('[')) {
+    const close = token.indexOf(']')
+    if (close < 2) return false
+    token = token.slice(1, close)
+  }
+  const zoneIdx = token.indexOf('%')
+  if (zoneIdx >= 0) token = token.slice(0, zoneIdx)
+  if (!token.includes(':')) return false
+  const doubleColonParts = token.split('::')
+  if (doubleColonParts.length > 2) return false
+  const hasCompression = doubleColonParts.length === 2
+  const parseGroups = (part: string, allowIpv4Tail: boolean): number | null => {
+    if (part === '') return 0
+    const segs = part.split(':')
+    let count = 0
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i]!
+      if (allowIpv4Tail && i === segs.length - 1 && seg.includes('.')) {
+        if (!IPV4_EXACT_RE.test(seg)) return null
+        count += 2
+      }
+      else if (HEX_GROUP_RE.test(seg)) {
+        count += 1
+      }
+      else {
+        return null
+      }
+    }
+    return count
+  }
+  if (!hasCompression) return parseGroups(token, true) === 8
+  const leftCount = parseGroups(doubleColonParts[0]!, false)
+  const rightCount = parseGroups(doubleColonParts[1]!, true)
+  if (leftCount === null || rightCount === null) return false
+  const total = leftCount + rightCount
+  return total >= 1 && total <= 7
+}
+
+function containsIpv6Address(text: string): boolean {
+  const tokens = text.split(/[\s,;|(){}"'<>!?]+/u)
+  for (const raw of tokens) {
+    if (!raw.includes(':')) continue
+    const cleaned = raw.replace(/^[:.]+|[:.]+$/u, match => (match === '::' ? match : ''))
+    if (isValidIpv6Literal(raw) || (cleaned !== raw && isValidIpv6Literal(cleaned))) return true
+  }
+  return false
+}
+
 // ============================================================================
-// Learn Standard #20 Structural Isolation Scanner (`G-03`)
+// Learn Standard #20 Structural Isolation & Public Label Privacy Scanner (`G-03`)
 // ============================================================================
 
 export const CAPSTONE_STANDARD_20_FORBIDDEN_KEYS = Object.freeze([
@@ -216,6 +338,19 @@ const EMBEDDED_KEY_TOKEN_RE = /(?:\\*(["'])([A-Za-z_][A-Za-z0-9_.-]{2,64})\\*\1|
 const LATIN_DISCLOSURE_PROSE_RE = /(?<![A-Za-z])(?:answer[\s_.:-]?keys?|expected[\s_.:-]?(?:answers?|responses?|explanations?)|reference[\s_.:-]?answers?|model[\s_.:-]?(?:answers?|solutions?)|solution[\s_.:-]?keys?|worked[\s_.:-]?solutions?|h4[\s_.:-]?worked[\s_.:-]?solutions?|(?:the\s+)?correct\s+(?:answers?|choices?|options?|responses?)\s+(?:is|are|[:=])|rubrics?|(?:grading|scoring|oral|assessment)[\s_.:-]?rubrics?|rubric[\s_.:-]?(?:criteri(?:a|on)|snapshots?)|assessment[\s_.:-]?(?:contracts?|items?|prompts?)|(?:grading|scoring)[\s_.:-]?(?:criteri(?:a|on)|guides?|weights?|thresholds?|tolerances?|specs?|prompts?|bindings?|keys?)|answer[\s_.:-]?tolerances?|passing[\s_.:-]?score[\s_.:-]?percent|mastery[\s_.:-]?(?:formula|threshold)|criteri(?:on|a)[\s_.:-]?(?:results?|weights?|keys?)|essential[\s_.:-]?criteri(?:on|a)(?:[\s_.:-]?keys?)?|scorer[\s_.:-]?notes?|held[\s_.:-]?out[\s_.:-]?(?:items?|prompts?|questions?|assessments?)|unseen[\s_.:-]?prompts?|weight[\s_.:-]?percent|all[\s_.:-]?essential[\s_.:-]?criteri(?:a|on)[\s_.:-]?met)(?![A-Za-z])/iu
 const CJK_DISCLOSURE_PROSE_RE = /(?:标准答案|参考答案|正确答案|答案解析|答案钥匙|评分标准|评分细则|给分标准|采分点|打分标准|阅卷标准|评估量规|评分量规|评分表|评分权重|及格分数线|隐藏题|留出题|模範解答|正解キー|採点基準|評価基準|ルーブリック|配点基準|正答例|모범답안|정답지|채점기준|평가기준|루브릭|배점기준)/u
 const SYMBOL_OBFUSCATED_DISCLOSURE_RE = /(?<![A-Za-z])(?:a[^\p{L}\p{N}]{0,2}n[^\p{L}\p{N}]{0,2}s[^\p{L}\p{N}]{0,2}w[^\p{L}\p{N}]{0,2}e[^\p{L}\p{N}]{0,2}r[^\p{L}\p{N}]{0,3}k[^\p{L}\p{N}]{0,2}e[^\p{L}\p{N}]{0,2}y|r[^\p{L}\p{N}]{0,2}u[^\p{L}\p{N}]{0,2}b[^\p{L}\p{N}]{0,2}r[^\p{L}\p{N}]{0,2}i[^\p{L}\p{N}]{0,2}c|m[^\p{L}\p{N}]{0,2}o[^\p{L}\p{N}]{0,2}d[^\p{L}\p{N}]{0,2}e[^\p{L}\p{N}]{0,2}l[^\p{L}\p{N}]{0,3}s[^\p{L}\p{N}]{0,2}o[^\p{L}\p{N}]{0,2}l[^\p{L}\p{N}]{0,2}u[^\p{L}\p{N}]{0,2}t[^\p{L}\p{N}]{0,2}i[^\p{L}\p{N}]{0,2}o[^\p{L}\p{N}]{0,2}n)(?![A-Za-z])/iu
+
+export type PublicLabelPrivacyViolationKind = 'email_address' | 'url_or_domain' | 'ipv4_address' | 'ipv6_address'
+
+export function detectPublicLabelPrivacyViolation(text: string): PublicLabelPrivacyViolationKind | null {
+  const sanitized = stripZeroWidthAndNfkc(text)
+  if (EMAIL_LIKE_RE.test(sanitized)) return 'email_address'
+  if (URL_SCHEME_RE.test(sanitized) || PROTOCOL_RELATIVE_URL_RE.test(sanitized) || WWW_URL_RE.test(sanitized) || KNOWN_TLD_DOMAIN_RE.test(sanitized) || DEEP_DOMAIN_PATH_RE.test(sanitized)) {
+    return 'url_or_domain'
+  }
+  if (IPV4_ADDRESS_RE.test(sanitized)) return 'ipv4_address'
+  if (containsIpv6Address(sanitized)) return 'ipv6_address'
+  return null
+}
 
 export interface CapstoneDisclosureViolation {
   readonly path: string
@@ -246,8 +381,8 @@ function extractEmbeddedJsonCandidates(text: string): unknown[] {
 
 /**
  * Recursively scans all learner/public text fields and nested structures for
- * Learn Standard `#20` violations, including CJK terms, symbol-only held-out
- * prompts, embedded JSON, obfuscated tokens, and cross-field concatenations.
+ * Learn Standard `#20` violations, including CJK terms, single- and multi-symbol
+ * held-out prompts, embedded JSON, obfuscated tokens, and cross-field concatenations.
  */
 export function detectCapstoneStandard20Violation(
   payload: unknown,
@@ -256,7 +391,7 @@ export function detectCapstoneStandard20Violation(
   const maxDepth = options.maxDepth ?? CAPSTONE_LIMITS.maxObjectScanDepth
   const normalizedHeldOut = (options.heldOutTexts ?? [])
     .map(raw => ({ raw, spaced: normalizeSymbolPreservingText(raw), compact: normalizeSymbolPreservingText(raw).replace(/\s+/gu, '') }))
-    .filter(item => item.compact.length >= 2)
+    .filter(item => item.compact.length >= 1)
 
   const violations: CapstoneDisclosureViolation[] = []
   const dedupe = new Set<string>()
@@ -367,7 +502,7 @@ export function assertCapstoneStandard20Clean(
 }
 
 // ============================================================================
-// Shared Strict Zod Primitives
+// Shared Strict Zod Primitives & Mandatory Live Withdrawal Authority
 // ============================================================================
 
 const safeTextSchema = (min: number, max: number) => z.string()
@@ -393,6 +528,28 @@ const bridgeSignatureSchema = z.string().regex(BRIDGE_SIGNATURE_RE, 'Signature m
 const credentialRefSchema = z.string().regex(CREDENTIAL_REF_RE, 'Credential ref must be an opaque cred_* identifier').refine(v => !EMAIL_LIKE_RE.test(v), 'Credential ref must not contain emails')
 const competenceKeyIdSchema = z.string().regex(COMPETENCE_KEY_ID_RE, 'Key ID must match versioned lowercase key identifier format')
 
+export const capstoneWithdrawalAuthoritySchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('complete'),
+    withdrawnCanonicalUrls: z.array(z.string()),
+  }).strict(),
+  z.object({
+    status: z.literal('unavailable'),
+    reason: safeTextSchema(1, 240).optional(),
+  }).strict(),
+  z.object({
+    status: z.literal('incomplete'),
+    reason: safeTextSchema(1, 240).optional(),
+  }).strict(),
+])
+export type CapstoneWithdrawalAuthority = z.infer<typeof capstoneWithdrawalAuthoritySchema>
+
+export const approvedCompetenceLabelsSchema = z.object({
+  capabilityLabel: safeTextSchema(3, CAPSTONE_LIMITS.maxCapabilityLabelLength),
+  milestoneTitle: safeTextSchema(3, CAPSTONE_LIMITS.maxTitleLength),
+}).strict()
+export type ApprovedCompetenceLabels = z.infer<typeof approvedCompetenceLabelsSchema>
+
 // ============================================================================
 // Pillar 1 — Applied Capstones (`mode: 'apply'`) & `budds-bridge` Verification
 // ============================================================================
@@ -415,6 +572,7 @@ export const capstoneDeliverableAttachmentSchema = z.object({
   artifactUrl: httpsUrlSchema.optional(),
   revisionPinKind: z.enum(CAPSTONE_REVISION_PIN_KINDS),
   artifactRevision: artifactRevisionSchema,
+  deliverableSha256: sha256HexSchema,
   attachedAtMs: safeTimestampSchema,
 }).strict().superRefine((deliverable, ctx) => {
   if (deliverable.kind === 'github_repo') {
@@ -571,11 +729,21 @@ export const capstonePrerequisiteRungSchema = z.object({
 }).strict()
 export type CapstonePrerequisiteRung = z.infer<typeof capstonePrerequisiteRungSchema>
 
+/** Authoritative Phase C sealed unassisted defense verdict strictly bound to deliverable & owner. */
 export const capstoneSealedDefenseVerdictSchema = z.object({
   submissionId: stableIdSchema,
-  attemptId: stableIdSchema,
+  defenseAttemptId: stableIdSchema,
   caseId: stableIdSchema,
+  ownerKey: opaqueOwnerKeySchema,
+  capstoneId: stableIdSchema,
+  objectiveId: stableIdSchema,
+  artifactRevisionId: artifactRevisionSchema,
+  deliverableSha256: sha256HexSchema,
   assessmentRevision: z.number().int().min(1).max(1_000_000),
+  rubricCommitHash: sha256HexSchema,
+  sealedAt: safeTimestampSchema,
+  independentUnassisted: z.literal(true),
+  passed: z.boolean(),
   authoritative: z.boolean(),
   scoringStatus: z.enum(['scored', 'pending', 'failed']),
   assistanceState: z.enum(CAPSTONE_DEFENSE_ASSISTANCE_STATES),
@@ -590,23 +758,30 @@ export type CapstoneSealedDefenseVerdict = z.infer<typeof capstoneSealedDefenseV
 
 export const capstoneAwardEligibilityInputSchema = z.object({
   currentState: z.enum(CAPSTONE_LIFECYCLE_STATES),
+  evaluatedAt: safeTimestampSchema,
+  phaseEMasteryState: z.enum(CAPSTONE_PHASE_E_MASTERY_RUNGS),
   deliverable: capstoneDeliverableAttachmentSchema,
   milestonePrerequisites: z.array(capstonePrerequisiteRungSchema).min(1).max(CAPSTONE_LIMITS.maxPrerequisites)
     .refine(items => new Set(items.map(i => i.objectiveId)).size === items.length, 'Duplicate objectiveId in milestonePrerequisites'),
   sealedDefense: capstoneSealedDefenseVerdictSchema,
   capabilityLabel: safeTextSchema(3, CAPSTONE_LIMITS.maxCapabilityLabelLength),
   milestoneTitle: safeTextSchema(3, CAPSTONE_LIMITS.maxTitleLength),
+  withdrawalAuthority: capstoneWithdrawalAuthoritySchema,
   learnerFacingTexts: z.record(z.string(), z.string()).optional(),
-  withdrawnCanonicalUrls: z.array(z.string()).optional(),
   heldOutTexts: z.array(z.string()).optional(),
 }).strict()
 export type CapstoneAwardEligibilityInput = z.infer<typeof capstoneAwardEligibilityInputSchema>
 
 export type CapstoneAwardBlockingReason =
-  | 'invalid_lifecycle_state' | 'prerequisite_not_retained' | 'prerequisite_not_live_ready'
-  | 'prerequisite_evidence_unavailable' | 'defense_not_authoritative' | 'defense_not_scored'
-  | 'defense_not_unassisted' | 'defense_score_below_threshold' | 'defense_essential_criteria_unmet'
-  | 'defense_t0_evidence_chain_invalid' | 'backing_source_withdrawn' | 'standard_20_violation'
+  | 'invalid_lifecycle_state' | 'phase_e_mastery_not_retained'
+  | 'prerequisite_not_retained' | 'prerequisite_not_live_ready' | 'prerequisite_evidence_unavailable'
+  | 'defense_owner_mismatch' | 'defense_capstone_mismatch' | 'defense_objective_mismatch'
+  | 'defense_artifact_revision_mismatch' | 'defense_deliverable_digest_mismatch'
+  | 'defense_not_sealed_before_evaluation' | 'defense_not_passed' | 'defense_not_authoritative'
+  | 'defense_not_scored' | 'defense_not_unassisted' | 'defense_score_below_threshold'
+  | 'defense_essential_criteria_unmet' | 'defense_t0_evidence_chain_invalid'
+  | 'withdrawal_authority_unavailable' | 'backing_source_withdrawn'
+  | 'label_privacy_violation' | 'standard_20_violation'
 
 export interface CapstoneAwardEligibilityResult {
   readonly eligible: boolean
@@ -621,27 +796,51 @@ export function evaluateCapstoneAwardEligibility(rawInput: CapstoneAwardEligibil
   const reasons = new Set<CapstoneAwardBlockingReason>()
 
   if (!validateCapstoneStateTransition(input.currentState, 'capstone_awarded').allowed) reasons.add('invalid_lifecycle_state')
+  if (input.phaseEMasteryState !== 'retained') reasons.add('phase_e_mastery_not_retained')
   for (const prereq of input.milestonePrerequisites) {
     if (prereq.rung !== 'retained') reasons.add('prerequisite_not_retained')
     if (!prereq.liveReadiness) reasons.add('prerequisite_not_live_ready')
     if (prereq.evidenceAvailability !== 'available') reasons.add('prerequisite_evidence_unavailable')
   }
 
-  const { sealedDefense: defense } = input
+  const { sealedDefense: defense, deliverable } = input
+  if (defense.ownerKey !== deliverable.ownerKey) reasons.add('defense_owner_mismatch')
+  if (defense.capstoneId !== deliverable.capstoneId) reasons.add('defense_capstone_mismatch')
+  if (defense.objectiveId !== deliverable.objectiveId) reasons.add('defense_objective_mismatch')
+  if (defense.artifactRevisionId !== deliverable.artifactRevision) reasons.add('defense_artifact_revision_mismatch')
+  if (defense.deliverableSha256 !== deliverable.deliverableSha256) reasons.add('defense_deliverable_digest_mismatch')
+  if (defense.sealedAt > input.evaluatedAt) reasons.add('defense_not_sealed_before_evaluation')
+  if (!defense.passed) reasons.add('defense_not_passed')
   if (!defense.authoritative) reasons.add('defense_not_authoritative')
   if (defense.scoringStatus !== 'scored') reasons.add('defense_not_scored')
-  if (defense.assistanceState !== 'unassisted') reasons.add('defense_not_unassisted')
+  if (!defense.independentUnassisted || defense.assistanceState !== 'unassisted') reasons.add('defense_not_unassisted')
   if (defense.scorePercent < CAPSTONE_LIMITS.defensePassingScorePercent) reasons.add('defense_score_below_threshold')
   if (!defense.allEssentialCriteriaMet) reasons.add('defense_essential_criteria_unmet')
   if (defense.provenanceTier !== 'T0' || !defense.t0EvidenceChainValid) reasons.add('defense_t0_evidence_chain_invalid')
 
-  const withdrawnSourceCount = countWithdrawnCanonicalUrls(defense.sourceDependencies.map(d => d.canonicalUrl), input.withdrawnCanonicalUrls)
-  if (withdrawnSourceCount > 0) reasons.add('backing_source_withdrawn')
+  let withdrawnSourceCount = 0
+  if (input.withdrawalAuthority.status !== 'complete') {
+    reasons.add('withdrawal_authority_unavailable')
+  }
+  else {
+    withdrawnSourceCount = countWithdrawnCanonicalUrls(
+      defense.sourceDependencies.map(d => d.canonicalUrl),
+      input.withdrawalAuthority.withdrawnCanonicalUrls,
+    )
+    if (withdrawnSourceCount > 0) reasons.add('backing_source_withdrawn')
+  }
+
+  if (
+    detectPublicLabelPrivacyViolation(input.capabilityLabel) !== null
+    || detectPublicLabelPrivacyViolation(input.milestoneTitle) !== null
+  ) {
+    reasons.add('label_privacy_violation')
+  }
 
   const disclosureViolations = detectCapstoneStandard20Violation(
     {
-      deliverableTitle: input.deliverable.title,
-      deliverableSummary: input.deliverable.summary,
+      deliverableTitle: deliverable.title,
+      deliverableSummary: deliverable.summary,
       capabilityLabel: input.capabilityLabel,
       milestoneTitle: input.milestoneTitle,
       ...(input.learnerFacingTexts !== undefined ? { learnerFacingTexts: input.learnerFacingTexts } : {}),
@@ -656,7 +855,7 @@ export function evaluateCapstoneAwardEligibility(rawInput: CapstoneAwardEligibil
 }
 
 // ============================================================================
-// Pillar 2 — Cryptographically Anchored Verifiable Competence Links
+// Pillar 2 — Cryptographically Anchored Ed25519 Verifiable Competence Certificates
 // ============================================================================
 
 function validateCompetenceClaimInvariants(
@@ -667,17 +866,21 @@ function validateCompetenceClaimInvariants(
   if (claim.expiresAt <= claim.issuedAt) addIssue(ctx, ['expiresAt'], 'expiresAt must be strictly greater than issuedAt')
   const ttlMs = claim.expiresAt - claim.issuedAt
   if (ttlMs < CAPSTONE_LIMITS.minCredentialTtlMs || ttlMs > CAPSTONE_LIMITS.maxCredentialTtlMs) addIssue(ctx, ['expiresAt'], 'Credential TTL out of bounds')
+  const capPrivacy = detectPublicLabelPrivacyViolation(claim.capabilityLabel)
+  if (capPrivacy !== null) addIssue(ctx, ['capabilityLabel'], `Public capabilityLabel failed privacy check (${capPrivacy})`)
+  const msPrivacy = detectPublicLabelPrivacyViolation(claim.milestoneTitle)
+  if (msPrivacy !== null) addIssue(ctx, ['milestoneTitle'], `Public milestoneTitle failed privacy check (${msPrivacy})`)
   const violations = detectCapstoneStandard20Violation({ capabilityLabel: claim.capabilityLabel, milestoneTitle: claim.milestoneTitle })
   if (violations.length > 0) addIssue(ctx, ['capabilityLabel'], `Competence claim failed Learn Standard #20 check: ${violations[0]!.detail}`)
 }
 
-const competenceClaimShape = {
+const rawCompetenceClaimShape = {
   schemaVersion: z.literal(COMPETENCE_LINK_SCHEMA_VERSION),
   issuer: z.literal(COMPETENCE_LINK_ISSUER),
   credentialRef: credentialRefSchema,
   keyId: competenceKeyIdSchema,
-  capabilityLabel: safeTextSchema(3, CAPSTONE_LIMITS.maxCapabilityLabelLength),
-  milestoneTitle: safeTextSchema(3, CAPSTONE_LIMITS.maxTitleLength),
+  capabilityLabel: z.string().min(1).max(CAPSTONE_LIMITS.maxCapabilityLabelLength),
+  milestoneTitle: z.string().min(1).max(CAPSTONE_LIMITS.maxTitleLength),
   awardedAt: safeTimestampSchema,
   issuedAt: safeTimestampSchema,
   expiresAt: safeTimestampSchema,
@@ -685,24 +888,50 @@ const competenceClaimShape = {
   evidenceCommitmentDigest: sha256HexSchema,
 } as const
 
-export const verifiableCompetenceClaimSchema = z.object(competenceClaimShape).strict().superRefine(validateCompetenceClaimInvariants)
+const strictCompetenceClaimShape = {
+  ...rawCompetenceClaimShape,
+  capabilityLabel: safeTextSchema(3, CAPSTONE_LIMITS.maxCapabilityLabelLength),
+  milestoneTitle: safeTextSchema(3, CAPSTONE_LIMITS.maxTitleLength),
+} as const
+
+export const verifiableCompetenceClaimSchema = z.object(strictCompetenceClaimShape).strict().superRefine(validateCompetenceClaimInvariants)
 export type VerifiableCompetenceClaim = z.infer<typeof verifiableCompetenceClaimSchema>
 
-export const canonicalCompetenceSigningPayloadSchema = z.object(competenceClaimShape).strict().superRefine(validateCompetenceClaimInvariants)
+export const canonicalCompetenceSigningPayloadSchema = z.object(strictCompetenceClaimShape).strict().superRefine(validateCompetenceClaimInvariants)
 export type CanonicalCompetenceSigningPayload = z.infer<typeof canonicalCompetenceSigningPayloadSchema>
 
+const rawSignedCompetenceEnvelopeSchema = z.object({
+  schemaVersion: z.literal(COMPETENCE_LINK_SCHEMA_VERSION),
+  keyId: competenceKeyIdSchema,
+  algorithm: z.literal('Ed25519'),
+  claim: z.object(rawCompetenceClaimShape).strict(),
+  payloadSha256: sha256HexSchema,
+  signatureBase64Url: z.string().regex(BASE64URL_RE, 'Signature must be a valid base64url asymmetric signature'),
+}).strict().superRefine((envelope, ctx) => {
+  if (envelope.keyId !== envelope.claim.keyId) addIssue(ctx, ['keyId'], 'Envelope keyId must match claim.keyId')
+})
+
 export const signedCompetenceEnvelopeSchema = z.object({
-  payload: canonicalCompetenceSigningPayloadSchema,
-  signatureAlgorithm: z.enum(COMPETENCE_SIGNING_ALGORITHMS),
-  signature: z.string().regex(BASE64URL_RE, 'Signature must be a valid base64url asymmetric signature'),
-}).strict()
+  schemaVersion: z.literal(COMPETENCE_LINK_SCHEMA_VERSION),
+  keyId: competenceKeyIdSchema,
+  algorithm: z.literal('Ed25519'),
+  claim: verifiableCompetenceClaimSchema,
+  payloadSha256: sha256HexSchema,
+  signatureBase64Url: z.string().regex(BASE64URL_RE, 'Signature must be a valid base64url Ed25519 signature'),
+}).strict().superRefine((envelope, ctx) => {
+  if (envelope.keyId !== envelope.claim.keyId) addIssue(ctx, ['keyId'], 'Envelope keyId must match claim.keyId')
+  const expectedDigest = sha256HexPure(serializeCanonicalPhaseFJson(envelope.claim))
+  if (envelope.payloadSha256 !== expectedDigest) addIssue(ctx, ['payloadSha256'], 'payloadSha256 does not match canonicalized claim digest')
+})
 export type SignedCompetenceEnvelope = z.infer<typeof signedCompetenceEnvelopeSchema>
 
-export const canonicalizeCompetencePayload = (payload: CanonicalCompetenceSigningPayload): string =>
-  serializeCanonicalPhaseFJson(canonicalCompetenceSigningPayloadSchema.parse(payload))
+export const canonicalizeCompetenceClaim = (claim: VerifiableCompetenceClaim): string =>
+  serializeCanonicalPhaseFJson(verifiableCompetenceClaimSchema.parse(claim))
 
-export const computeCompetencePayloadDigest = (payload: CanonicalCompetenceSigningPayload): string =>
-  sha256HexPure(canonicalizeCompetencePayload(payload))
+export const canonicalizeCompetencePayload = canonicalizeCompetenceClaim
+
+export const computeCompetencePayloadDigest = (claim: VerifiableCompetenceClaim): string =>
+  sha256HexPure(canonicalizeCompetenceClaim(claim))
 
 export const evidenceCommitmentInputSchema = z.object({
   policyVersion: z.literal(LEARN_M5_CAPSTONE_CONTRACT_VERSION),
@@ -732,66 +961,214 @@ export function computeEvidenceCommitmentDigest(rawInput: EvidenceCommitmentInpu
   }))
 }
 
-export const competenceKeyRegistryEntrySchema = z.object({
+export const competenceEd25519PublicJwkSchema = z.object({
+  kty: z.literal('OKP'),
+  crv: z.literal('Ed25519'),
+  x: z.string().regex(ED25519_JWK_X_RE, 'Ed25519 JWK x coordinate must be 43 base64url chars (32 bytes)'),
+}).strict()
+export type CompetenceEd25519PublicJwk = z.infer<typeof competenceEd25519PublicJwkSchema>
+
+function isEd25519CryptoKey(value: unknown, expectedType: 'public' | 'private', requiredUsage: 'verify' | 'sign'): value is CryptoKey {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as Partial<CryptoKey>
+  return (
+    candidate.type === expectedType
+    && typeof candidate.algorithm === 'object'
+    && candidate.algorithm !== null
+    && candidate.algorithm.name === 'Ed25519'
+    && Array.isArray(candidate.usages)
+    && candidate.usages.includes(requiredUsage)
+  )
+}
+
+export const competenceSigningKeyRegistryEntrySchema = z.object({
   keyId: competenceKeyIdSchema,
-  algorithm: z.enum(COMPETENCE_SIGNING_ALGORITHMS),
+  algorithm: z.literal('Ed25519'),
   status: z.enum(COMPETENCE_KEY_STATUSES),
-  publicKeySpkiBase64Url: z.string().regex(BASE64URL_RE, 'Public key must be a valid base64url SPKI encoding'),
-  activatedAtMs: safeTimestampSchema,
-  rotatedAtMs: safeTimestampSchema.optional(),
+  publicKeySpkiBase64Url: z.string().regex(BASE64URL_RE, 'Public key must be a valid base64url SPKI encoding').optional(),
+  publicKeyJwk: competenceEd25519PublicJwkSchema.optional(),
+  publicKey: z.custom<CryptoKey>(val => isEd25519CryptoKey(val, 'public', 'verify'), 'publicKey must be an Ed25519 verify CryptoKey').optional(),
+  activatedAtMs: safeTimestampSchema.optional(),
   retiredAtMs: safeTimestampSchema.optional(),
   revokedAtMs: safeTimestampSchema.optional(),
 }).strict().superRefine((entry, ctx) => {
-  if (entry.rotatedAtMs !== undefined && entry.rotatedAtMs < entry.activatedAtMs) addIssue(ctx, ['rotatedAtMs'], 'rotatedAtMs must be >= activatedAtMs')
-  if (entry.status === 'active' && (entry.retiredAtMs !== undefined || entry.revokedAtMs !== undefined)) addIssue(ctx, ['status'], 'active key cannot carry retiredAtMs or revokedAtMs')
-  if (entry.status === 'retired' && (entry.retiredAtMs === undefined || entry.retiredAtMs < entry.activatedAtMs)) addIssue(ctx, ['retiredAtMs'], 'retired key requires retiredAtMs >= activatedAtMs')
-  if (entry.status === 'revoked' && (entry.revokedAtMs === undefined || entry.revokedAtMs < entry.activatedAtMs)) addIssue(ctx, ['revokedAtMs'], 'revoked key requires revokedAtMs >= activatedAtMs')
+  if (!entry.publicKeySpkiBase64Url && !entry.publicKeyJwk && !entry.publicKey) {
+    addIssue(ctx, ['publicKeySpkiBase64Url'], 'Key registry entry requires publicKeySpkiBase64Url, publicKeyJwk, or publicKey')
+  }
+  if (entry.status === 'active' && (entry.retiredAtMs !== undefined || entry.revokedAtMs !== undefined)) {
+    addIssue(ctx, ['status'], 'active key cannot carry retiredAtMs or revokedAtMs')
+  }
+  if (entry.retiredAtMs !== undefined && entry.activatedAtMs !== undefined && entry.retiredAtMs < entry.activatedAtMs) {
+    addIssue(ctx, ['retiredAtMs'], 'retiredAtMs must be >= activatedAtMs')
+  }
+  if (entry.revokedAtMs !== undefined && entry.activatedAtMs !== undefined && entry.revokedAtMs < entry.activatedAtMs) {
+    addIssue(ctx, ['revokedAtMs'], 'revokedAtMs must be >= activatedAtMs')
+  }
+  if (entry.status === 'revoked' && entry.revokedAtMs === undefined) {
+    addIssue(ctx, ['revokedAtMs'], 'revoked key requires revokedAtMs')
+  }
 })
-export type CompetenceKeyRegistryEntry = z.infer<typeof competenceKeyRegistryEntrySchema>
+export type CompetenceSigningKeyRegistryEntry = z.infer<typeof competenceSigningKeyRegistryEntrySchema>
+export const competenceKeyRegistryEntrySchema = competenceSigningKeyRegistryEntrySchema
+export type CompetenceKeyRegistryEntry = CompetenceSigningKeyRegistryEntry
 
 export interface CompetenceKeyStatusEvaluation {
   readonly keyId: string
   readonly status: CompetenceKeyStatus
   readonly canSign: boolean
   readonly canVerify: boolean
-  readonly reason: 'active_signing_key' | 'verify_only_rotated_key' | 'signing_key_retired' | 'signing_key_revoked'
+  readonly reason: 'active_signing_key' | 'retired_verify_only_key' | 'key_revoked'
 }
 
-export function evaluateCompetenceKeyStatus(rawEntry: CompetenceKeyRegistryEntry): CompetenceKeyStatusEvaluation {
-  const entry = competenceKeyRegistryEntrySchema.parse(rawEntry)
+export function evaluateCompetenceKeyStatus(rawEntry: CompetenceSigningKeyRegistryEntry): CompetenceKeyStatusEvaluation {
+  const entry = competenceSigningKeyRegistryEntrySchema.parse(rawEntry)
   if (entry.status === 'active') return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: true, canVerify: true, reason: 'active_signing_key' })
-  if (entry.status === 'verify_only') return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: false, canVerify: true, reason: 'verify_only_rotated_key' })
-  if (entry.status === 'retired') return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: false, canVerify: false, reason: 'signing_key_retired' })
-  return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: false, canVerify: false, reason: 'signing_key_revoked' })
+  if (entry.status === 'retired') return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: false, canVerify: true, reason: 'retired_verify_only_key' })
+  return Object.freeze({ keyId: entry.keyId, status: entry.status, canSign: false, canVerify: false, reason: 'key_revoked' })
+}
+
+function getWebCryptoSubtle(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) throw new LearnInputValidationError('Web Crypto SubtleCrypto API is unavailable in this runtime')
+  return subtle
+}
+
+export interface GeneratedCompetenceSigningKeyPair {
+  readonly algorithm: 'Ed25519'
+  readonly privateKey: CryptoKey
+  readonly publicKey: CryptoKey
+  readonly publicKeySpkiBase64Url: string
+  readonly publicKeyJwk: CompetenceEd25519PublicJwk
+}
+
+export async function generateCompetenceSigningKeyPair(): Promise<GeneratedCompetenceSigningKeyPair> {
+  const subtle = getWebCryptoSubtle()
+  const generated = await subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])
+  if (!generated || typeof generated !== 'object' || !('privateKey' in generated) || !('publicKey' in generated)) {
+    throw new LearnInputValidationError('Web Crypto did not return an Ed25519 CryptoKeyPair')
+  }
+  const spkiBuffer = await subtle.exportKey('spki', generated.publicKey)
+  const exportedJwk = await subtle.exportKey('jwk', generated.publicKey)
+  const publicKeyJwk = competenceEd25519PublicJwkSchema.parse({
+    kty: exportedJwk.kty,
+    crv: exportedJwk.crv,
+    x: exportedJwk.x,
+  })
+  return Object.freeze({
+    algorithm: 'Ed25519' as const,
+    privateKey: generated.privateKey,
+    publicKey: generated.publicKey,
+    publicKeySpkiBase64Url: bytesToBase64Url(new Uint8Array(spkiBuffer)),
+    publicKeyJwk,
+  })
+}
+
+async function importCompetencePublicKey(entry: CompetenceSigningKeyRegistryEntry): Promise<CryptoKey | null> {
+  const subtle = getWebCryptoSubtle()
+  if (entry.publicKeySpkiBase64Url && entry.publicKeyJwk) {
+    const spkiBytes = decodeBase64UrlStrict(entry.publicKeySpkiBase64Url)
+    const jwkXBytes = decodeBase64UrlStrict(entry.publicKeyJwk.x)
+    if (!spkiBytes || !jwkXBytes || spkiBytes.length !== 44 || jwkXBytes.length !== 32) return null
+    for (let i = 0; i < 32; i++) {
+      if (spkiBytes[12 + i] !== jwkXBytes[i]) return null
+    }
+  }
+  if (entry.publicKey) {
+    return isEd25519CryptoKey(entry.publicKey, 'public', 'verify') ? entry.publicKey : null
+  }
+  try {
+    if (entry.publicKeySpkiBase64Url) {
+      const spkiBytes = decodeBase64UrlStrict(entry.publicKeySpkiBase64Url)
+      if (!spkiBytes || spkiBytes.length !== 44) return null
+      return await subtle.importKey('spki', spkiBytes, { name: 'Ed25519' }, false, ['verify'])
+    }
+    if (entry.publicKeyJwk) {
+      return await subtle.importKey(
+        'jwk',
+        { kty: 'OKP', crv: 'Ed25519', x: entry.publicKeyJwk.x, key_ops: ['verify'], ext: false },
+        { name: 'Ed25519' },
+        false,
+        ['verify'],
+      )
+    }
+  }
+  catch {
+    return null
+  }
+  return null
+}
+
+export interface SignCompetenceCertificateOptions {
+  readonly keyId: string
+  readonly privateKey: CryptoKey
+  readonly approvedLabels?: ApprovedCompetenceLabels
+  readonly heldOutTexts?: readonly string[]
+}
+
+export async function signCompetenceCertificate(
+  rawClaim: VerifiableCompetenceClaim,
+  options: SignCompetenceCertificateOptions,
+): Promise<SignedCompetenceEnvelope> {
+  const keyId = competenceKeyIdSchema.parse(options.keyId)
+  if (!isEd25519CryptoKey(options.privateKey, 'private', 'sign')) {
+    throw new LearnInputValidationError('Signing requires an Ed25519 private CryptoKey with sign usage')
+  }
+  const claim = verifiableCompetenceClaimSchema.parse(rawClaim)
+  if (claim.keyId !== keyId) {
+    throw new LearnInputValidationError('Signing keyId must match claim.keyId')
+  }
+  if (options.approvedLabels !== undefined) {
+    const approved = approvedCompetenceLabelsSchema.parse(options.approvedLabels)
+    if (claim.capabilityLabel !== approved.capabilityLabel || claim.milestoneTitle !== approved.milestoneTitle) {
+      throw new LearnInputValidationError('Competence claim labels must exactly match server-approved catalog/blueprint labels')
+    }
+  }
+  assertCapstoneStandard20Clean(
+    { capabilityLabel: claim.capabilityLabel, milestoneTitle: claim.milestoneTitle },
+    'Competence certificate claim',
+    options.heldOutTexts ? { heldOutTexts: options.heldOutTexts } : undefined,
+  )
+
+  const canonicalPayload = canonicalizeCompetenceClaim(claim)
+  const payloadSha256 = sha256HexPure(canonicalPayload)
+  const payloadBytes = new Uint8Array(UTF8_ENCODER.encode(canonicalPayload))
+  const subtle = getWebCryptoSubtle()
+  const sigBuffer = await subtle.sign('Ed25519', options.privateKey, payloadBytes)
+  const signatureBase64Url = bytesToBase64Url(new Uint8Array(sigBuffer))
+
+  return Object.freeze(signedCompetenceEnvelopeSchema.parse({
+    schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
+    keyId,
+    algorithm: 'Ed25519',
+    claim,
+    payloadSha256,
+    signatureBase64Url,
+  }))
 }
 
 export const competenceLiveAuthoritySchema = z.object({
+  keyRegistry: z.array(competenceSigningKeyRegistryEntrySchema).max(64)
+    .refine(entries => new Set(entries.map(e => e.keyId)).size === entries.length, 'Duplicate keyId entries in keyRegistry are not allowed'),
+  withdrawalAuthority: capstoneWithdrawalAuthoritySchema,
+  nowMs: safeTimestampSchema,
   ownerDeleted: z.boolean(),
-  credentialRevoked: z.boolean(),
+  revocationState: z.enum(['active', 'revoked']),
+  revokedCertificateIds: z.array(credentialRefSchema).max(1_000).optional(),
   previouslyRevokedOrWithdrawn: z.boolean(),
   phaseELadderReady: z.boolean(),
   allPrerequisitesRetained: z.boolean(),
   backingSourceUrls: z.array(httpsUrlSchema).max(CAPSTONE_LIMITS.maxSourceDependencies),
+  approvedLabels: approvedCompetenceLabelsSchema.optional(),
+  heldOutTexts: z.array(z.string()).optional(),
 }).strict()
 export type CompetenceLiveAuthority = z.infer<typeof competenceLiveAuthoritySchema>
 
-export const competenceVerificationInputSchema = z.object({
-  claim: verifiableCompetenceClaimSchema,
-  signatureVerified: z.boolean(),
-  keyRegistry: z.array(competenceKeyRegistryEntrySchema).max(64)
-    .refine(entries => new Set(entries.map(e => e.keyId)).size === entries.length, 'Duplicate keyId entries in keyRegistry are not allowed'),
-  liveAuthority: competenceLiveAuthoritySchema,
-  nowMs: safeTimestampSchema,
-  withdrawnCanonicalUrls: z.array(z.string()).optional(),
-  heldOutTexts: z.array(z.string()).optional(),
-}).strict()
-export type CompetenceVerificationInput = z.infer<typeof competenceVerificationInputSchema>
-
 export type CompetenceVerificationReason =
-  | 'verified' | 'owner_deleted' | 'unknown_signing_key' | 'signing_key_revoked' | 'signing_key_retired'
-  | 'invalid_signature' | 'credential_revoked' | 'prior_revocation_requires_reissuance'
+  | 'verified' | 'malformed_envelope' | 'revoked' | 'prior_revocation_requires_reissuance'
+  | 'owner_deleted' | 'withdrawal_authority_unavailable' | 'backing_source_withdrawn'
+  | 'key_unknown' | 'key_revoked' | 'invalid_signature' | 'policy_violation' | 'invalid_claim'
   | 'credential_expired' | 'credential_not_yet_valid' | 'phase_e_ladder_not_ready'
-  | 'missing_backing_sources' | 'backing_source_withdrawn' | 'standard_20_violation'
+  | 'missing_backing_sources'
 
 export type PublicCompetenceVerificationProjection =
   | Readonly<{
@@ -815,7 +1192,7 @@ export type PublicCompetenceVerificationProjection =
   | Readonly<{
       schemaVersion: typeof COMPETENCE_LINK_SCHEMA_VERSION
       issuer: typeof COMPETENCE_LINK_ISSUER
-      credentialRef: string
+      credentialRef: string | null
       status: Exclude<CompetenceVerificationStatus, 'verified'>
       verified: false
       reason: Exclude<CompetenceVerificationReason, 'verified'>
@@ -824,49 +1201,130 @@ export type PublicCompetenceVerificationProjection =
     }>
 
 /**
- * Zero-PII public verifier projection with live fail-closed authority checks.
- * Strictly emits allowlisted public fields only; previously revoked/withdrawn
- * credentials never auto-resurrect (`reissuanceRequired: true`).
+ * Cryptographic Web Crypto Ed25519 verifier & zero-PII public projection.
+ * Enforces strict fail-closed precedence:
+ *   1. Malformed envelope structure -> `malformed_envelope`
+ *   2. Live revocation / non-resurrection / owner deletion -> `revoked` / `prior_revocation_requires_reissuance` / `owner_deleted`
+ *   3. Mandatory live withdrawal authority -> `withdrawal_authority_unavailable` / `backing_source_withdrawn`
+ *   4. Signing key registry -> `key_unknown` / `key_revoked` (`retired` keys remain valid for historical verification)
+ *   5. Real Ed25519 signature + canonical `payloadSha256` verification -> `invalid_signature`
+ *   6. Public label provenance (`approvedLabels`), PII/URL/IP & Standard `#20` checks, claim timing, expiry, Phase E, backing sources.
  */
-export function projectPublicCompetenceVerification(
-  rawInput: CompetenceVerificationInput,
-): PublicCompetenceVerificationProjection {
-  const input = competenceVerificationInputSchema.parse(rawInput)
-  const { claim, liveAuthority, nowMs } = input
+export async function verifyCompetenceCertificate(
+  rawEnvelope: unknown,
+  rawLiveAuthority: CompetenceLiveAuthority,
+): Promise<PublicCompetenceVerificationProjection> {
+  const authority = competenceLiveAuthoritySchema.parse(rawLiveAuthority)
   const failClosed = (
+    credentialRef: string | null,
     status: Exclude<CompetenceVerificationStatus, 'verified'>,
     reason: Exclude<CompetenceVerificationReason, 'verified'>,
     reissuanceRequired: boolean,
   ): PublicCompetenceVerificationProjection => Object.freeze({
     schemaVersion: COMPETENCE_LINK_SCHEMA_VERSION,
     issuer: COMPETENCE_LINK_ISSUER,
-    credentialRef: claim.credentialRef,
+    credentialRef,
     status,
     verified: false as const,
     reason,
     reissuanceRequired,
-    verifiedAt: nowMs,
+    verifiedAt: authority.nowMs,
   })
 
-  if (liveAuthority.ownerDeleted) return failClosed('unavailable', 'owner_deleted', true)
-  const keyEntry = input.keyRegistry.find(entry => entry.keyId === claim.keyId)
-  if (!keyEntry) return failClosed('invalid', 'unknown_signing_key', true)
-  const keyEval = evaluateCompetenceKeyStatus(keyEntry)
-  if (!keyEval.canVerify) return keyEval.status === 'revoked' ? failClosed('revoked', 'signing_key_revoked', true) : failClosed('unavailable', 'signing_key_retired', true)
-  if (!input.signatureVerified) return failClosed('invalid', 'invalid_signature', true)
-  if (liveAuthority.credentialRevoked) return failClosed('revoked', 'credential_revoked', true)
-  if (liveAuthority.previouslyRevokedOrWithdrawn) return failClosed('revoked', 'prior_revocation_requires_reissuance', true)
-  if (nowMs >= claim.expiresAt) return failClosed('expired', 'credential_expired', true)
-  if (nowMs < claim.issuedAt) return failClosed('invalid', 'credential_not_yet_valid', false)
-  if (!liveAuthority.phaseELadderReady || !liveAuthority.allPrerequisitesRetained) return failClosed('unavailable', 'phase_e_ladder_not_ready', true)
-  if (liveAuthority.backingSourceUrls.length === 0) return failClosed('unavailable', 'missing_backing_sources', true)
-  if (countWithdrawnCanonicalUrls(liveAuthority.backingSourceUrls, input.withdrawnCanonicalUrls) > 0) return failClosed('revoked', 'backing_source_withdrawn', true)
+  // 1. Strict envelope structure check
+  const parsedEnvelope = rawSignedCompetenceEnvelopeSchema.safeParse(rawEnvelope)
+  if (!parsedEnvelope.success) return failClosed(null, 'invalid', 'malformed_envelope', true)
+  const envelope = parsedEnvelope.data
+  const { claim } = envelope
 
+  // 2. Live revocation, permanent non-resurrection & owner deletion (precedes key/signature)
+  if (authority.revocationState === 'revoked' || authority.revokedCertificateIds?.includes(claim.credentialRef)) {
+    return failClosed(claim.credentialRef, 'revoked', 'revoked', true)
+  }
+  if (authority.previouslyRevokedOrWithdrawn) {
+    return failClosed(claim.credentialRef, 'revoked', 'prior_revocation_requires_reissuance', true)
+  }
+  if (authority.ownerDeleted) {
+    return failClosed(claim.credentialRef, 'unavailable', 'owner_deleted', true)
+  }
+
+  // 3. Mandatory live withdrawal authority (precedes key/signature)
+  if (authority.withdrawalAuthority.status !== 'complete') {
+    return failClosed(claim.credentialRef, 'unavailable', 'withdrawal_authority_unavailable', false)
+  }
+  if (countWithdrawnCanonicalUrls(authority.backingSourceUrls, authority.withdrawalAuthority.withdrawnCanonicalUrls) > 0) {
+    return failClosed(claim.credentialRef, 'revoked', 'backing_source_withdrawn', true)
+  }
+
+  // 4. Key registry lookup (`retired` keys still verify historical certificates; `revoked` fails closed)
+  const keyEntry = authority.keyRegistry.find(entry => entry.keyId === envelope.keyId)
+  if (!keyEntry) return failClosed(claim.credentialRef, 'invalid', 'key_unknown', true)
+  const keyEval = evaluateCompetenceKeyStatus(keyEntry)
+  if (!keyEval.canVerify) return failClosed(claim.credentialRef, 'revoked', 'key_revoked', true)
+
+  // 5. Real cryptographic Ed25519 signature + canonical payloadSha256 verification
+  const canonicalPayload = serializeCanonicalPhaseFJson(claim)
+  if (sha256HexPure(canonicalPayload) !== envelope.payloadSha256) {
+    return failClosed(claim.credentialRef, 'invalid', 'invalid_signature', true)
+  }
+  const signatureBytes = decodeBase64UrlStrict(envelope.signatureBase64Url)
+  if (!signatureBytes || signatureBytes.length !== 64) {
+    return failClosed(claim.credentialRef, 'invalid', 'invalid_signature', true)
+  }
+  const publicKey = await importCompetencePublicKey(keyEntry)
+  if (!publicKey) return failClosed(claim.credentialRef, 'invalid', 'invalid_signature', true)
+  const subtle = getWebCryptoSubtle()
+  let signatureValid: boolean
+  try {
+    signatureValid = await subtle.verify('Ed25519', publicKey, signatureBytes, new Uint8Array(UTF8_ENCODER.encode(canonicalPayload)))
+  }
+  catch {
+    signatureValid = false
+  }
+  if (!signatureValid) return failClosed(claim.credentialRef, 'invalid', 'invalid_signature', true)
+
+  // 6. Standard #20, public label PII/URL/IP & server-approved label provenance checks
+  if (
+    !authority.approvedLabels
+    || claim.capabilityLabel !== authority.approvedLabels.capabilityLabel
+    || claim.milestoneTitle !== authority.approvedLabels.milestoneTitle
+  ) {
+    return failClosed(claim.credentialRef, 'invalid', 'policy_violation', true)
+  }
+  if (
+    !isSafeMicroLabText(claim.capabilityLabel)
+    || !isSafeMicroLabText(claim.milestoneTitle)
+    || claim.capabilityLabel !== claim.capabilityLabel.trim()
+    || claim.milestoneTitle !== claim.milestoneTitle.trim()
+    || claim.capabilityLabel.length < 3
+    || claim.milestoneTitle.length < 3
+    || detectPublicLabelPrivacyViolation(claim.capabilityLabel) !== null
+    || detectPublicLabelPrivacyViolation(claim.milestoneTitle) !== null
+  ) {
+    return failClosed(claim.credentialRef, 'invalid', 'policy_violation', true)
+  }
   const disclosureViolations = detectCapstoneStandard20Violation(
     { capabilityLabel: claim.capabilityLabel, milestoneTitle: claim.milestoneTitle },
-    input.heldOutTexts ? { heldOutTexts: input.heldOutTexts } : undefined,
+    authority.heldOutTexts ? { heldOutTexts: authority.heldOutTexts } : undefined,
   )
-  if (disclosureViolations.length > 0) return failClosed('unavailable', 'standard_20_violation', true)
+  if (disclosureViolations.length > 0) return failClosed(claim.credentialRef, 'invalid', 'policy_violation', true)
+
+  // Claim timing & live authority readiness checks
+  const ttlMs = claim.expiresAt - claim.issuedAt
+  if (
+    claim.issuedAt < claim.awardedAt
+    || claim.expiresAt <= claim.issuedAt
+    || ttlMs < CAPSTONE_LIMITS.minCredentialTtlMs
+    || ttlMs > CAPSTONE_LIMITS.maxCredentialTtlMs
+  ) {
+    return failClosed(claim.credentialRef, 'invalid', 'invalid_claim', true)
+  }
+  if (authority.nowMs >= claim.expiresAt) return failClosed(claim.credentialRef, 'expired', 'credential_expired', true)
+  if (authority.nowMs < claim.issuedAt) return failClosed(claim.credentialRef, 'invalid', 'credential_not_yet_valid', false)
+  if (!authority.phaseELadderReady || !authority.allPrerequisitesRetained) {
+    return failClosed(claim.credentialRef, 'unavailable', 'phase_e_ladder_not_ready', true)
+  }
+  if (authority.backingSourceUrls.length === 0) return failClosed(claim.credentialRef, 'unavailable', 'missing_backing_sources', true)
 
   return Object.freeze({
     schemaVersion: claim.schemaVersion,
@@ -884,6 +1342,17 @@ export function projectPublicCompetenceVerification(
     expiresAt: claim.expiresAt,
     policyVersion: claim.policyVersion,
     evidenceCommitmentDigest: claim.evidenceCommitmentDigest,
-    verifiedAt: nowMs,
+    verifiedAt: authority.nowMs,
   })
+}
+
+export interface CompetenceVerificationInput {
+  readonly envelope: unknown
+  readonly liveAuthority: CompetenceLiveAuthority
+}
+
+export async function projectPublicCompetenceVerification(
+  input: CompetenceVerificationInput,
+): Promise<PublicCompetenceVerificationProjection> {
+  return verifyCompetenceCertificate(input.envelope, input.liveAuthority)
 }
