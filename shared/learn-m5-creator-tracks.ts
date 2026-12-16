@@ -17,6 +17,9 @@ import {
  */
 export { buildWithdrawnCanonicalUrlIndex, isCanonicalSourceUrlWithdrawn, normalizeCanonicalSourceUrl, type NormalizedWithdrawnUrlIndex }
 export type WithdrawnCanonicalUrlInput = ReadonlySet<string> | ReadonlyArray<string> | NormalizedWithdrawnUrlIndex
+export type CanonicalWithdrawalAuthority =
+  | { readonly status: 'complete'; readonly withdrawnCanonicalUrls: WithdrawnCanonicalUrlInput }
+  | { readonly status: 'unavailable' | 'incomplete_overflow'; readonly reason?: string }
 
 // --- Capability Gate & Closed-Set Constants ---
 export const BUDDS_CREATOR_TRACK_SCHEMA_VERSION = 'budds.track.v1' as const
@@ -39,7 +42,7 @@ export const hasAnyLearnM5CreatorTrackCapability = (): boolean => HAS_M5_CREATOR
 export const CREATOR_TRACK_LIMITS = Object.freeze({
   minMilestones: 1, maxMilestones: 12, minObjectives: 1, maxObjectives: 40, maxPrerequisiteEdges: 120,
   minInstructionalMaterials: 1, maxInstructionalMaterials: 40, minSources: 1, maxSources: 32,
-  maxSourceDependencies: 64, maxAttributionEntries: 64, maxForkDepth: 16, maxObjectScanDepth: 24,
+  maxSourceDependencies: 64, maxAttributionEntries: 64, maxForkDepth: 16, maxForkTreeNodes: 256, maxObjectScanDepth: 24,
   minObjectiveMinutes: 10, maxObjectiveMinutes: 480, minWeeklyMinutes: 15, maxWeeklyMinutes: 2_400,
   minDayMinutesFloor: 15, minDayMinutesCeiling: 60, minEstimatedWeeks: 1, maxEstimatedWeeks: 52,
   minPaidPriceCents: 100, maxPaidPriceCents: 99_900,
@@ -56,21 +59,24 @@ export const CREATOR_TRACK_ORIGINAL_LICENSE_IDS = Object.freeze(['CC-BY-4.0', 'C
 export type CreatorTrackOriginalLicenseId = typeof CREATOR_TRACK_ORIGINAL_LICENSE_IDS[number]
 export const CREATOR_TRACK_MATERIAL_KINDS = Object.freeze(['reading_pointer', 'worked_guide', 'concept_diagram', 'practice_prompt', 'video_pointer'] as const)
 export type CreatorTrackMaterialKind = typeof CREATOR_TRACK_MATERIAL_KINDS[number]
+export const CREATOR_TRACK_CANONICAL_RIGHTS_STATUSES = Object.freeze(['permitted', 'locator_only', 'prohibited', 'unknown'] as const)
+export type CreatorTrackCanonicalRightsStatus = typeof CREATOR_TRACK_CANONICAL_RIGHTS_STATUSES[number]
 export const CREATOR_TRACK_PUBLISHED_STATUSES = Object.freeze(['published', 'suppressed'] as const)
 export type CreatorTrackPublishedStatus = typeof CREATOR_TRACK_PUBLISHED_STATUSES[number]
-export const CREATOR_TRACK_AVAILABILITIES = Object.freeze(['available', 'source_withdrawn_suppressed', 'rights_unverified_hold'] as const)
+export const CREATOR_TRACK_AVAILABILITIES = Object.freeze(['available', 'source_withdrawn_suppressed', 'rights_unverified_hold', 'withdrawal_authority_unavailable'] as const)
 export type CreatorTrackAvailability = typeof CREATOR_TRACK_AVAILABILITIES[number]
 export const CREATOR_TRACK_PURCHASE_STATUSES = Object.freeze(['active', 'pending', 'refunded', 'revoked', 'disputed', 'cancelled'] as const)
 export type CreatorTrackPurchaseStatus = typeof CREATOR_TRACK_PURCHASE_STATUSES[number]
 export const CREATOR_TRACK_ENROLLMENT_REASONS = Object.freeze([
   'eligible_free_public_track', 'eligible_paid_entitlement_confirmed', 'open_track_schema_disabled',
-  'source_withdrawn_suppressed', 'rights_unverified_hold', 'paid_commerce_disabled',
-  'billing_unavailable', 'purchase_entitlement_required', 'purchase_not_server_confirmed',
-  'purchase_track_mismatch', 'purchase_refunded_or_revoked', 'purchase_expired',
+  'withdrawal_authority_unavailable', 'source_withdrawn_suppressed', 'rights_unverified_hold',
+  'paid_commerce_disabled', 'billing_unavailable', 'purchase_entitlement_required',
+  'purchase_not_server_confirmed', 'purchase_track_mismatch', 'purchase_refunded_or_revoked', 'purchase_expired',
 ] as const)
 export type CreatorTrackEnrollmentReason = typeof CREATOR_TRACK_ENROLLMENT_REASONS[number]
 export const CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE = 'Track temporarily unavailable' as const
 export const CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE = 'One or more direct or inherited upstream sources backing this track have been withdrawn pending rights review. Track details, enrollment, and forking are suspended.' as const
+export const CREATOR_TRACK_WITHDRAWAL_AUTHORITY_UNAVAILABLE_NOTICE = 'Live canonical rights-withdrawal authority is currently unavailable or incomplete. Track details, enrollment, and forking are suspended fail-closed.' as const
 
 // --- Pure FIPS 180-4 SHA-256 & Canonical JSON ---
 const SHA256_K = Object.freeze([
@@ -138,19 +144,32 @@ export function sha256CreatorTrackHex(message: string): string {
 
 const cmpBin = (l: string, r: string): number => (l < r ? -1 : l > r ? 1 : 0)
 
-export function canonicalizeCreatorTrackJson(value: unknown): string {
-  if (value === null) return 'null'
-  if (typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new LearnInputValidationError('Canonical JSON requires finite numbers')
-    return JSON.stringify(Object.is(value, -0) ? 0 : value)
+export function canonicalizeCreatorTrackJson(value: unknown, maxDepth: number = L.maxObjectScanDepth): string {
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > L.maxObjectScanDepth * 4) {
+    throw new LearnInputValidationError(`Canonical JSON maxDepth must be a safe integer in 1..${L.maxObjectScanDepth * 4}`)
   }
-  if (Array.isArray(value)) return `[${value.map(v => (v === undefined ? 'null' : canonicalizeCreatorTrackJson(v))).join(',')}]`
-  if (typeof value === 'object') {
-    const rec = value as Record<string, unknown>
-    return `{${Object.keys(rec).filter(k => rec[k] !== undefined).sort(cmpBin).map(k => `${JSON.stringify(k)}:${canonicalizeCreatorTrackJson(rec[k])}`).join(',')}}`
+  const active = new WeakSet<object>()
+  const visit = (node: unknown, depth: number): string => {
+    if (node === null) return 'null'
+    if (typeof node === 'boolean' || typeof node === 'string') return JSON.stringify(node)
+    if (typeof node === 'number') {
+      if (!Number.isFinite(node)) throw new LearnInputValidationError('Canonical JSON requires finite numbers')
+      return JSON.stringify(Object.is(node, -0) ? 0 : node)
+    }
+    if (typeof node === 'object') {
+      if (depth > maxDepth) throw new LearnInputValidationError(`Canonical JSON nesting exceeded maxDepth (${maxDepth})`)
+      if (active.has(node)) throw new LearnInputValidationError('Canonical JSON rejected circular reference')
+      active.add(node)
+      try {
+        if (Array.isArray(node)) return `[${node.map(v => (v === undefined ? 'null' : visit(v, depth + 1))).join(',')}]`
+        const rec = node as Record<string, unknown>
+        return `{${Object.keys(rec).filter(k => rec[k] !== undefined).sort(cmpBin).map(k => `${JSON.stringify(k)}:${visit(rec[k], depth + 1)}`).join(',')}}`
+      }
+      finally { active.delete(node) }
+    }
+    throw new LearnInputValidationError(`Unsupported canonical JSON value type: ${typeof node}`)
   }
-  throw new LearnInputValidationError(`Unsupported canonical JSON value type: ${typeof value}`)
+  return visit(value, 0)
 }
 
 function deepFreeze<T>(value: T): T {
@@ -172,16 +191,82 @@ const ZERO_SHA256_RE = /^0{64}$/u
 
 const isNonZeroSha256 = (d: string): boolean => SHA256_RE.test(d) && !ZERO_SHA256_RE.test(d)
 const addIssue = (ctx: z.RefinementCtx, path: (string | number)[], message: string): void => ctx.addIssue({ code: 'custom', path, message })
+const PRIVATE_HOST_SUFFIX_RE = /\.(?:localhost|local|internal|lan|corp|intranet|home\.arpa)$/u
+const EMAIL_OR_MAILTO_RE = /\bmailto\s*:|\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+/iu
+const IPV4_RE = /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])/u
+const IPV6_BRACKETED_RE = /\[[0-9a-fA-F:.]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*(?:%[A-Za-z0-9._-]+)?\]/u
+const IPV6_FULL_RE = /(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?![0-9a-fA-F:])/u
+const IPV6_LOOPBACK_OR_MAPPED_RE = /(?<![A-Za-z0-9_:])::(?:1|[0-9a-fA-F]{0,4}\d[0-9a-fA-F]{0,3}(?::[0-9a-fA-F]{1,4})*|(?:ffff:)?(?:\d{1,3}\.){3}\d{1,3})(?![A-Za-z0-9_:])/iu
+const IPV6_PREFIXED_RE = /(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){1,6}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5})?(?![A-Za-z0-9_:])/gu
+const URL_IN_TEXT_RE = /\b(?:https?|ftp|ws|wss|file):\/\/[^\s"'<>)\]]+/giu
+const BARE_PRIVATE_HOST_RE = /\blocalhost:\d{1,5}\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:localhost|local|internal|intranet|home\.arpa)\b/iu
+const SECRET_TOKEN_CASE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\bsk-(?:live|test|proj|ant|or-v1)?-?[A-Za-z0-9_-]{12,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE\s+KEY-----/u
+const SECRET_TOKEN_CI_RE = /\b(?:bearer\s+(?=[A-Za-z0-9._~+/-]*[\d._~+/-])[A-Za-z0-9._~+/-]{12,}=*|authorization\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/-]{12,}=*|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*['"]?[A-Za-z0-9._~+/-]{8,})/iu
+
+const isValidCreatorTrackHttpsUrl = (rawUrl: string): boolean => {
+  if (!isValidMicroLabHttpsUrl(rawUrl)) return false
+  try { return !PRIVATE_HOST_SUFFIX_RE.test(new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/u, '')) }
+  catch { return false }
+}
+
+function hasIpv6Address(text: string): string | null {
+  const m = IPV6_BRACKETED_RE.exec(text) ?? IPV6_FULL_RE.exec(text) ?? IPV6_LOOPBACK_OR_MAPPED_RE.exec(text)
+  if (m) return m[0]
+  for (const pm of text.matchAll(IPV6_PREFIXED_RE)) {
+    const token = pm[0]
+    if (/\d/u.test(token) || (token.match(/:/gu)?.length ?? 0) >= 3) return token
+  }
+  return null
+}
+
+function findPrivateOrCredentialedUrl(text: string): string | null {
+  for (const m of text.matchAll(URL_IN_TEXT_RE)) {
+    const raw = m[0].replace(/[.,;!?]+$/u, '')
+    if (/^file:\/\//iu.test(raw)) return raw
+    const schemeIdx = raw.indexOf('://')
+    const after = raw.slice(schemeIdx + 3)
+    const authEnd = after.search(/[/?#]/u)
+    const authority = authEnd === -1 ? after : after.slice(0, authEnd)
+    if (authority.includes('@')) return raw
+    try {
+      const parsed = new URL(raw)
+      if (parsed.username !== '' || parsed.password !== '') return raw
+      const h = parsed.hostname.toLowerCase().replace(/\.+$/u, '')
+      if (!h || !h.includes('.') || h === 'localhost' || PRIVATE_HOST_SUFFIX_RE.test(h) || h.startsWith('[') || IPV4_RE.test(h)) return raw
+    }
+    catch { return raw }
+  }
+  const bare = BARE_PRIVATE_HOST_RE.exec(text)
+  return bare ? bare[0] : null
+}
+
+type PublicPrivacyIssue = { readonly kind: 'forbidden_pii_email' | 'forbidden_ip_address' | 'forbidden_private_url' | 'forbidden_secret_token'; readonly key: string; readonly detail: string }
+function detectPublicMetadataPrivacyIssues(text: string): readonly PublicPrivacyIssue[] {
+  const clean = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+  const issues: PublicPrivacyIssue[] = []
+  const privUrl = findPrivateOrCredentialedUrl(clean)
+  if (privUrl) issues.push({ kind: 'forbidden_private_url', key: privUrl.slice(0, 48), detail: 'Private, local, internal, or credentialed URL forbidden in public metadata' })
+  const email = EMAIL_OR_MAILTO_RE.exec(clean)
+  if (email) issues.push({ kind: 'forbidden_pii_email', key: email[0].slice(0, 48), detail: 'Email address or mailto URI forbidden in public metadata' })
+  const ip = IPV4_RE.exec(clean)?.[0] ?? hasIpv6Address(clean)
+  if (ip) issues.push({ kind: 'forbidden_ip_address', key: ip.slice(0, 48), detail: 'IPv4/IPv6 address forbidden in public metadata' })
+  const secret = SECRET_TOKEN_CASE_RE.exec(clean)?.[0] ?? SECRET_TOKEN_CI_RE.exec(clean)?.[0]
+  if (secret) issues.push({ kind: 'forbidden_secret_token', key: secret.slice(0, 24), detail: 'Bearer/API-key/secret token pattern forbidden in public metadata' })
+  return issues
+}
+
 const safeText = (min: number, max: number) => z.string()
   .refine(isSafeMicroLabText, 'Prohibited control, format, HTML, unsafe URI, or executable JS construct')
   .refine(v => v === v.trim() && v.length >= min && v.length <= max, `Trimmed length must be ${min}..${max}`)
+const publicText = (min: number, max: number) => safeText(min, max)
+  .refine(v => detectPublicMetadataPrivacyIssues(v).length === 0, 'Public metadata must not contain emails, mailto URIs, IP addresses, private/credentialed URLs, or secret tokens')
 const nonNegInt = () => z.number().refine(v => Number.isSafeInteger(v) && v >= 0, 'Must be non-negative safe integer')
 const revNum = z.number().int().min(1).max(10_000)
 const stableId = z.string().regex(STABLE_ID_RE, 'Invalid stable ID').refine(isSafeMicroLabText)
 const stableSlug = z.string().min(2).max(64).regex(STABLE_SLUG_RE, 'Must be kebab-case').refine(isSafeMicroLabText)
 const creatorHandle = z.string().regex(CREATOR_HANDLE_RE, 'Invalid creatorHandle').refine(isSafeMicroLabText)
 const sourceAlias = z.string().min(5).max(64).regex(SOURCE_ALIAS_RE, 'sourceAlias must match src-<kebab>').refine(isSafeMicroLabText)
-const httpsUrl = z.string().refine(isValidMicroLabHttpsUrl, 'Must be valid public HTTPS URL')
+const httpsUrl = z.string().refine(isValidCreatorTrackHttpsUrl, 'Must be valid public HTTPS URL')
 const sha256Hex = z.string().regex(SHA256_RE, 'Must be 64-char lowercase SHA-256 hex')
 
 const OER_LICENSE_URLS: Readonly<Record<CreatorTrackOerT0LicenseId, ReadonlySet<string>>> = Object.freeze({
@@ -190,6 +275,12 @@ const OER_LICENSE_URLS: Readonly<Record<CreatorTrackOerT0LicenseId, ReadonlySet<
   'Public-Domain': new Set(['https://creativecommons.org/publicdomain/mark/1.0', 'https://creativecommons.org/publicdomain/mark/1.0/']),
 })
 const FORBIDDEN_OER_CONTRADICTION_RE = /\b(?:cc[\s-]*by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|by[\s-]*nc(?:[\s-]*sa|[\s-]*nd)?|non[\s-]?commercial|cc[\s-]*by[\s-]*nd|no[\s-]?derivatives|cc[\s-]*by[\s-]*sa|share[\s-]?alike|gfdl|gnu\s+free\s+documentation\s+license|all\s+rights\s+reserved|openstax|mit\s+ocw|cs50[px]?|no[\s-]*ai|no[\s-]*llm|ai[\s-]+training[\s-]+prohibited)\b/iu
+const FORBIDDEN_LICENSE_VERSION_RE = /(?:^|[\s._/-])(?:nc|nd|sa|nc-sa|nc-nd|noncommercial|noderivatives|sharealike|gfdl)(?:$|[\s._/-])/iu
+const hasOerContradiction = (text: string): boolean => FORBIDDEN_OER_CONTRADICTION_RE.test(text.replace(/\p{Cf}/gu, ''))
+const hasForbiddenLicenseVersion = (v: string): boolean => {
+  const clean = v.replace(/\p{Cf}/gu, '')
+  return FORBIDDEN_OER_CONTRADICTION_RE.test(clean) || FORBIDDEN_LICENSE_VERSION_RE.test(clean)
+}
 const isDisallowedOerHost = (rawUrl: string): boolean => {
   try { const h = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/u, ''); return h === 'openstax.org' || h.endsWith('.openstax.org') }
   catch { return false }
@@ -211,9 +302,10 @@ const OBFUSCATED_PROSE_TARGETS = Object.freeze([
   'privatefolderid', 'personaldocumentid', 'learnersessionid', 'learnerresponses',
 ] as const)
 const TIGHT_CONCAT_TARGETS = Object.freeze([
-  'answerkey', 'gradingrubric', 'scoringrubric', 'gradingcriteria', 'scoringcriteria',
-  'criterionresults', 'heldoutprompt', 'heldoutrubric', 'scorernotes', 'owneruserid',
-  'privatefolderid', 'scoringinternals', 'rubriccriteria',
+  'answerkey', 'expectedanswer', 'modelsolution', 'correctanswer', 'gradingrubric', 'scoringrubric',
+  'gradingcriteria', 'scoringcriteria', 'criterionresults', 'heldoutprompt', 'heldoutrubric',
+  'passingscorepercent', 'scorernotes', 'owneruserid', 'privatefolderid', 'privateauthornotes',
+  'tokenidentifier', 'scoringinternals', 'rubriccriteria',
 ] as const)
 const HOMOGLYPHS: Readonly<Record<string, string>> = Object.freeze({
   а: 'a', е: 'e', о: 'o', р: 'p', с: 'c', х: 'x', у: 'y', і: 'i', к: 'k', т: 't', м: 'm', н: 'h',
@@ -234,17 +326,24 @@ const WORD_TOKEN_RE = /[A-Za-z0-9_\u0400-\u04FF\u0370-\u03FF-]{2,64}/gu
 export type CreatorTrackStandard20ViolationKind =
   | 'forbidden_key' | 'forbidden_private_boundary_key' | 'forbidden_embedded_key'
   | 'forbidden_disclosure_prose' | 'forbidden_cjk_disclosure' | 'forbidden_symbol_key_pattern'
-  | 'forbidden_held_out_echo' | 'circular_reference' | 'max_depth_exceeded'
+  | 'forbidden_held_out_echo' | 'forbidden_pii_email' | 'forbidden_ip_address'
+  | 'forbidden_private_url' | 'forbidden_secret_token' | 'circular_reference' | 'max_depth_exceeded'
 export interface CreatorTrackStandard20Violation { readonly path: string; readonly kind: CreatorTrackStandard20ViolationKind; readonly key: string | null; readonly detail: string }
 export interface CreatorTrackStandard20ScanOptions { readonly maxDepth?: number; readonly heldOutTexts?: readonly string[] }
 
 const normSpaced = (s: string): string => s.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\s+/gu, ' ').trim().toLowerCase()
 const normCompact = (s: string): string => s.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\s+/gu, '').toLowerCase()
+const SHORT_HELD_OUT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{S}\p{Script=Greek}]/u
+const isActionableHeldOut = (compact: string): boolean => compact.length >= 3 || (compact.length >= 1 && SHORT_HELD_OUT_RE.test(compact))
 
 export function detectCreatorTrackStandard20Violation(payload: unknown, options: CreatorTrackStandard20ScanOptions = {}): readonly CreatorTrackStandard20Violation[] {
-  const maxDepth = options.maxDepth ?? L.maxObjectScanDepth
+  let maxDepth: number = L.maxObjectScanDepth
+  if (options.maxDepth !== undefined) {
+    if (!Number.isSafeInteger(options.maxDepth) || options.maxDepth < 0) throw new LearnInputValidationError('maxDepth must be a non-negative safe integer')
+    maxDepth = Math.min(options.maxDepth, L.maxObjectScanDepth)
+  }
   const violations: CreatorTrackStandard20Violation[] = []; const seen = new Set<string>(); const active = new WeakSet<object>(); const collected: string[] = []
-  const heldOuts = (options.heldOutTexts ?? []).map(raw => ({ raw, spaced: normSpaced(raw), compact: normCompact(raw) })).filter(e => e.compact.length >= 3)
+  const heldOuts = (options.heldOutTexts ?? []).map(raw => ({ raw, spaced: normSpaced(raw), compact: normCompact(raw) })).filter(e => isActionableHeldOut(e.compact))
   const record = (v: CreatorTrackStandard20Violation): void => {
     const sig = `${v.path}|${v.kind}|${v.key ?? ''}`
     if (!seen.has(sig)) { seen.add(sig); violations.push(v) }
@@ -256,13 +355,12 @@ export function detectCreatorTrackStandard20Violation(payload: unknown, options:
     if (cjk) record({ path, kind: 'forbidden_cjk_disclosure', key: cjk[0], detail: `CJK Learn #20 disclosure "${cjk[0]}" detected ${label}` })
     const sym = SYMBOL_KEY_RE.exec(sanitized)
     if (sym) record({ path, kind: 'forbidden_symbol_key_pattern', key: sym[0], detail: `Symbolic answer-key pattern detected ${label}` })
-    if (tight) {
-      const foldedAll = foldObfuscatedAscii(sanitized)
-      for (const target of TIGHT_CONCAT_TARGETS) {
-        if (foldedAll.includes(target)) record({ path, kind: 'forbidden_embedded_key', key: target, detail: `Split-field Learn #20 token "${target}" detected ${label}` })
-      }
+    const foldedAll = foldObfuscatedAscii(sanitized)
+    for (const target of TIGHT_CONCAT_TARGETS) {
+      if (foldedAll.includes(target)) record({ path, kind: 'forbidden_embedded_key', key: target, detail: `${tight ? 'Split-field' : 'Obfuscated'} Learn #20 token "${target}" detected ${label}` })
     }
-    else {
+    if (!tight) {
+      for (const issue of detectPublicMetadataPrivacyIssues(sanitized)) record({ path, kind: issue.kind, key: issue.key, detail: `${issue.detail} ${label}` })
       const spaced = SPACED_OBFUSCATED_RE.exec(sanitized)
       if (spaced) record({ path, kind: 'forbidden_disclosure_prose', key: spaced[0], detail: `Spaced obfuscated Learn #20 phrase detected ${label}` })
       const tokens = sanitized.match(WORD_TOKEN_RE) ?? []
@@ -273,12 +371,18 @@ export function detectCreatorTrackStandard20Violation(payload: unknown, options:
           const pair = `${t1} ${tokens[i + 1]!}`; const f2 = foldObfuscatedAscii(pair)
           if (f2.length >= 6 && OBFUSCATED_KEY_SET.has(f2)) record({ path, kind: 'forbidden_embedded_key', key: pair, detail: `Obfuscated Learn #20 phrase "${pair}" detected ${label}` })
         }
+        if (i + 2 < tokens.length) {
+          const triple = `${t1} ${tokens[i + 1]!} ${tokens[i + 2]!}`; const f3 = foldObfuscatedAscii(triple)
+          if (f3.length >= 8 && OBFUSCATED_KEY_SET.has(f3)) record({ path, kind: 'forbidden_embedded_key', key: triple, detail: `Obfuscated Learn #20 phrase "${triple}" detected ${label}` })
+        }
       }
     }
     if (heldOuts.length > 0) {
       const hs = normSpaced(sanitized); const hc = normCompact(sanitized)
       for (const h of heldOuts) {
-        if ((h.spaced.length >= 3 && hs.includes(h.spaced)) || hc.includes(h.compact)) record({ path, kind: 'forbidden_held_out_echo', key: h.raw.slice(0, 32), detail: `Held-out assessment text echoed ${label}` })
+        if ((h.spaced.length > 0 && hs.includes(h.spaced)) || (h.compact.length > 0 && hc.includes(h.compact))) {
+          record({ path, kind: 'forbidden_held_out_echo', key: h.raw.slice(0, 32), detail: `Held-out assessment text echoed ${label}` })
+        }
       }
     }
   }
@@ -333,31 +437,42 @@ export function assertCreatorTrackStandard20Clean(payload: unknown, label = 'Cre
 // --- Strict `.strict()` Zod Schemas (`budds.track.v1`) ---
 export const creatorTrackSourceDependencySchema = z.object({
   canonicalUrl: httpsUrl, origin: z.enum(['oer_t0', 'original_work']),
-  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: safeText(1, 32),
-  attribution: safeText(4, 300), inheritedFromTrackId: stableId.nullable(),
-}).strict()
+  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
+  attribution: publicText(4, 300), inheritedFromTrackId: stableId.nullable(),
+}).strict().superRefine((dep, ctx) => {
+  if (isDisallowedOerHost(dep.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
+  if (hasForbiddenLicenseVersion(dep.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  if (hasOerContradiction(dep.attribution)) addIssue(ctx, ['attribution'], 'attribution references NC/SA/ND/GFDL/AI-restricted terms')
+})
 export type CreatorTrackSourceDependency = z.infer<typeof creatorTrackSourceDependencySchema>
 
 export const creatorTrackAttributionEntrySchema = z.object({
-  entryId: stableId, trackId: stableId, revisionNumber: revNum, creatorDisplayName: safeText(2, 100),
-  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: safeText(1, 32),
-  attributionText: safeText(8, 360), sourceCanonicalUrls: z.array(httpsUrl).max(L.maxSources), inherited: z.boolean(),
-}).strict()
+  entryId: stableId, trackId: stableId, revisionNumber: revNum, creatorDisplayName: publicText(2, 100),
+  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
+  attributionText: publicText(8, 360), sourceCanonicalUrls: z.array(httpsUrl).max(L.maxSources), inherited: z.boolean(),
+}).strict().superRefine((a, ctx) => {
+  if (hasForbiddenLicenseVersion(a.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  if (hasOerContradiction(a.attributionText)) addIssue(ctx, ['attributionText'], 'attributionText references NC/SA/ND/GFDL/AI-restricted terms')
+  a.sourceCanonicalUrls.forEach((u, i) => { if (isDisallowedOerHost(u)) addIssue(ctx, ['sourceCanonicalUrls', i], 'Disallowed commercial OER host') })
+})
 export type CreatorTrackAttributionEntry = z.infer<typeof creatorTrackAttributionEntrySchema>
 
 const creatorTrackOerSourceSchema = z.object({
-  sourceAlias, origin: z.literal('oer_t0'), title: safeText(2, 200), creator: safeText(2, 200), publisher: safeText(2, 160),
+  sourceAlias, origin: z.literal('oer_t0'), title: publicText(2, 200), creator: publicText(2, 200), publisher: publicText(2, 160),
   canonicalUrl: httpsUrl, licenseId: z.enum(CREATOR_TRACK_OER_T0_LICENSE_IDS), licenseUrl: httpsUrl,
-  licenseVersion: safeText(1, 32), attribution: safeText(8, 360),
+  licenseVersion: publicText(1, 32), attribution: publicText(8, 360),
+  rightsStatus: z.enum(CREATOR_TRACK_CANONICAL_RIGHTS_STATUSES),
   rightsVerificationStatus: z.enum(['verified_t0', 'unverified_hold']), provenanceTier: z.enum(['T0', 'T1']),
   licenseEvidenceDigest: sha256Hex, snapshotContentDigest: sha256Hex.optional(), rightsDependent: z.literal(true),
 }).strict().superRefine((s, ctx) => {
   if (!OER_LICENSE_URLS[s.licenseId].has(s.licenseUrl.toLowerCase())) addIssue(ctx, ['licenseUrl'], `licenseUrl mismatch for ${s.licenseId}`)
   if (isDisallowedOerHost(s.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
+  if (hasForbiddenLicenseVersion(s.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'OER licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
   for (const f of ['title', 'creator', 'publisher', 'attribution'] as const) {
-    if (FORBIDDEN_OER_CONTRADICTION_RE.test(s[f].replace(/\p{Cf}/gu, ''))) addIssue(ctx, [f], `OER ${f} references NC/SA/ND/GFDL/AI-restricted terms`)
+    if (hasOerContradiction(s[f])) addIssue(ctx, [f], `OER ${f} references NC/SA/ND/GFDL/AI-restricted terms`)
   }
   if (s.rightsVerificationStatus === 'verified_t0') {
+    if (s.rightsStatus !== 'permitted') addIssue(ctx, ['rightsStatus'], 'verified_t0 requires canonical rightsStatus "permitted"')
     if (s.provenanceTier !== 'T0') addIssue(ctx, ['provenanceTier'], 'verified_t0 must declare provenanceTier "T0"')
     if (!isNonZeroSha256(s.licenseEvidenceDigest)) addIssue(ctx, ['licenseEvidenceDigest'], 'verified_t0 requires non-zero licenseEvidenceDigest')
     if (!s.snapshotContentDigest || !isNonZeroSha256(s.snapshotContentDigest)) addIssue(ctx, ['snapshotContentDigest'], 'verified_t0 requires non-zero snapshotContentDigest')
@@ -370,15 +485,27 @@ const creatorTrackOerSourceSchema = z.object({
 })
 
 const creatorTrackOriginalSourceSchema = z.object({
-  sourceAlias, origin: z.literal('original_work'), title: safeText(2, 200), creator: safeText(2, 200),
+  sourceAlias, origin: z.literal('original_work'), title: publicText(2, 200), creator: publicText(2, 200),
   canonicalUrl: httpsUrl.nullable(), licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS),
-  licenseVersion: safeText(1, 32), attribution: safeText(8, 360),
-  originalWorkAuthorization: z.object({ declaration: z.literal('expressly_authorized_original'), authorAttestation: safeText(12, 300), authorizedAtMs: nonNegInt() }).strict(),
+  licenseVersion: publicText(1, 32), attribution: publicText(8, 360),
+  originalWorkAuthorization: z.object({ declaration: z.literal('expressly_authorized_original'), authorAttestation: publicText(12, 300), authorizedAtMs: nonNegInt() }).strict(),
+  rightsStatus: z.enum(CREATOR_TRACK_CANONICAL_RIGHTS_STATUSES),
   rightsVerificationStatus: z.enum(['verified_original', 'unverified_hold']), provenanceTier: z.enum(['T0', 'T1']),
   rightsDependent: z.boolean(),
 }).strict().superRefine((s, ctx) => {
-  if (s.canonicalUrl !== null && !s.rightsDependent) addIssue(ctx, ['rightsDependent'], 'URL-backed original work requires rightsDependent: true')
-  if (s.rightsVerificationStatus === 'verified_original' && s.provenanceTier !== 'T0') addIssue(ctx, ['provenanceTier'], 'verified_original requires provenanceTier "T0"')
+  if (s.canonicalUrl !== null) {
+    if (!s.rightsDependent) addIssue(ctx, ['rightsDependent'], 'URL-backed original work requires rightsDependent: true')
+    if (isDisallowedOerHost(s.canonicalUrl)) addIssue(ctx, ['canonicalUrl'], 'Disallowed commercial OER host')
+  }
+  if (hasForbiddenLicenseVersion(s.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
+  for (const f of ['title', 'creator', 'attribution'] as const) {
+    if (hasOerContradiction(s[f])) addIssue(ctx, [f], `original_work ${f} references NC/SA/ND/GFDL/AI-restricted terms`)
+  }
+  if (hasOerContradiction(s.originalWorkAuthorization.authorAttestation)) addIssue(ctx, ['originalWorkAuthorization', 'authorAttestation'], 'authorAttestation references NC/SA/ND/GFDL/AI-restricted terms')
+  if (s.rightsVerificationStatus === 'verified_original') {
+    if (s.rightsStatus !== 'permitted') addIssue(ctx, ['rightsStatus'], 'verified_original requires canonical rightsStatus "permitted"')
+    if (s.provenanceTier !== 'T0') addIssue(ctx, ['provenanceTier'], 'verified_original requires provenanceTier "T0"')
+  }
   if (s.rightsVerificationStatus === 'unverified_hold' && s.provenanceTier === 'T0') addIssue(ctx, ['provenanceTier'], 'unverified_hold must be held out of T0')
 })
 
@@ -386,13 +513,13 @@ export const creatorTrackSourceSchema = z.discriminatedUnion('origin', [creatorT
 export type CreatorTrackSource = z.infer<typeof creatorTrackSourceSchema>
 
 export const creatorTrackMilestoneSchema = z.object({
-  key: stableSlug, order: z.number().int().min(0).max(L.maxMilestones - 1), title: safeText(3, 180), description: safeText(10, 480),
+  key: stableSlug, order: z.number().int().min(0).max(L.maxMilestones - 1), title: publicText(3, 180), description: publicText(10, 480),
 }).strict()
 export type CreatorTrackMilestone = z.infer<typeof creatorTrackMilestoneSchema>
 
 export const creatorTrackObjectiveSchema = z.object({
   key: stableSlug, milestoneKey: stableSlug, order: z.number().int().min(0).max(L.maxObjectives - 1),
-  title: safeText(3, 180), capability: safeText(10, 480),
+  title: publicText(3, 180), capability: publicText(10, 480),
   estimatedMinutes: z.number().int().min(L.minObjectiveMinutes).max(L.maxObjectiveMinutes),
   depth: z.enum(CREATOR_TRACK_OBJECTIVE_DEPTHS), sourceAliases: z.array(sourceAlias).min(1).max(8),
 }).strict()
@@ -404,7 +531,7 @@ export type CreatorTrackPrerequisiteEdge = z.infer<typeof creatorTrackPrerequisi
 
 export const creatorTrackInstructionalMaterialSchema = z.object({
   materialId: stableId, objectiveKey: stableSlug, kind: z.enum(CREATOR_TRACK_MATERIAL_KINDS),
-  title: safeText(3, 160), summary: safeText(10, 480), mediaDescription: safeText(4, 480).nullable(),
+  title: publicText(3, 160), summary: publicText(10, 480), mediaDescription: publicText(4, 480).nullable(),
   sourceAlias, awardsMastery: z.literal(false), disjointFromScoredAssessments: z.literal(true),
 }).strict()
 export type CreatorTrackInstructionalMaterial = z.infer<typeof creatorTrackInstructionalMaterialSchema>
@@ -432,10 +559,10 @@ export function hasPrerequisiteCycle(objectiveKeys: readonly string[], edges: re
 
 export const creatorTrackManifestSchema = z.object({
   schemaVersion: z.literal(BUDDS_CREATOR_TRACK_SCHEMA_VERSION),
-  trackId: stableId, slug: stableSlug, title: safeText(3, 120), subtitle: safeText(8, 220), summary: safeText(20, 600),
+  trackId: stableId, slug: stableSlug, title: publicText(3, 120), subtitle: publicText(8, 220), summary: publicText(20, 600),
   discipline: z.enum(CREATOR_TRACK_DISCIPLINES), language: z.string().regex(BCP47_RE, 'Invalid BCP-47 tag').refine(isSafeMicroLabText),
-  creatorDisplayName: safeText(2, 100), creatorHandle, tags: z.array(stableSlug).min(1).max(8),
-  learningOutcomes: z.array(safeText(8, 220)).min(2).max(8),
+  creatorDisplayName: publicText(2, 100), creatorHandle, tags: z.array(stableSlug).min(1).max(8),
+  learningOutcomes: z.array(publicText(8, 220)).min(2).max(8),
   cadence: z.object({
     estimatedWeeks: z.number().int().min(L.minEstimatedWeeks).max(L.maxEstimatedWeeks),
     weeklyMinutes: z.number().int().min(L.minWeeklyMinutes).max(L.maxWeeklyMinutes),
@@ -515,15 +642,21 @@ export type CreatorTrackManifest = z.infer<typeof creatorTrackManifestSchema>
 export const creatorTrackForkLineageSchema = z.object({
   rootTrackId: stableId, rootRevisionNumber: revNum, parentTrackId: stableId, parentRevisionId: stableId, parentRevisionNumber: revNum,
   ancestorTrackIds: z.array(stableId).min(1).max(L.maxForkDepth), depth: z.number().int().min(1).max(L.maxForkDepth),
-  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: safeText(1, 32),
+  licenseId: z.enum(CREATOR_TRACK_ORIGINAL_LICENSE_IDS), licenseVersion: publicText(1, 32),
   inheritedAttributionChain: z.array(creatorTrackAttributionEntrySchema).min(1).max(L.maxAttributionEntries),
   inheritedSourceDependencies: z.array(creatorTrackSourceDependencySchema).max(L.maxSourceDependencies),
 }).strict().superRefine((lin, ctx) => {
+  if (hasForbiddenLicenseVersion(lin.licenseVersion)) addIssue(ctx, ['licenseVersion'], 'licenseVersion references NC/SA/ND/GFDL/AI-restricted terms')
   if (lin.depth !== lin.ancestorTrackIds.length) addIssue(ctx, ['depth'], 'depth must equal ancestorTrackIds length')
   if (lin.ancestorTrackIds[0] !== lin.rootTrackId) addIssue(ctx, ['rootTrackId'], 'ancestorTrackIds[0] must match rootTrackId')
   if (lin.ancestorTrackIds[lin.ancestorTrackIds.length - 1] !== lin.parentTrackId) addIssue(ctx, ['parentTrackId'], 'Last ancestor must match parentTrackId')
   if (new Set(lin.ancestorTrackIds).size !== lin.ancestorTrackIds.length) addIssue(ctx, ['ancestorTrackIds'], 'Duplicate ancestor trackId (cycle detected)')
-  lin.inheritedAttributionChain.forEach((e, i) => { if (!e.inherited) addIssue(ctx, ['inheritedAttributionChain', i, 'inherited'], 'Must be inherited: true') })
+  const inheritedAttrIds = new Set<string>()
+  lin.inheritedAttributionChain.forEach((e, i) => {
+    if (!e.inherited) addIssue(ctx, ['inheritedAttributionChain', i, 'inherited'], 'Must be inherited: true')
+    if (inheritedAttrIds.has(e.entryId)) addIssue(ctx, ['inheritedAttributionChain', i, 'entryId'], `Duplicate inherited attribution "${e.entryId}"`)
+    inheritedAttrIds.add(e.entryId)
+  })
 })
 export type CreatorTrackForkLineage = z.infer<typeof creatorTrackForkLineageSchema>
 
@@ -548,15 +681,29 @@ export const publishedCreatorTrackRevisionSchema = z.object({
   if (rev.manifest.trackId !== rev.trackId) addIssue(ctx, ['manifest', 'trackId'], 'manifest.trackId must match revision.trackId')
   if (rev.status === 'suppressed' && rev.suppressedReason === null) addIssue(ctx, ['suppressedReason'], 'Suppressed revision requires suppressedReason')
   if (rev.status === 'published' && rev.suppressedReason !== null) addIssue(ctx, ['suppressedReason'], 'Published revision must have suppressedReason: null')
+  const revUrls = new Set<string>()
+  rev.sourceDependencies.forEach((d, i) => {
+    const norm = normalizeCanonicalSourceUrl(d.canonicalUrl).toLowerCase()
+    if (revUrls.has(norm)) addIssue(ctx, ['sourceDependencies', i, 'canonicalUrl'], `Duplicate sourceDependency "${d.canonicalUrl}"`)
+    revUrls.add(norm)
+  })
+  for (const s of rev.manifest.sources) {
+    if (s.canonicalUrl !== null && !revUrls.has(normalizeCanonicalSourceUrl(s.canonicalUrl).toLowerCase())) {
+      addIssue(ctx, ['sourceDependencies'], `Revision dropped manifest source dependency "${s.canonicalUrl}"`)
+    }
+  }
   if (rev.forkLineage) {
     if (rev.forkLineage.ancestorTrackIds.includes(rev.trackId)) addIssue(ctx, ['forkLineage', 'ancestorTrackIds'], 'Fork cycle: revision trackId in ancestorTrackIds')
-    const revUrls = new Set(rev.sourceDependencies.map(d => normalizeCanonicalSourceUrl(d.canonicalUrl).toLowerCase()))
     for (const dep of rev.forkLineage.inheritedSourceDependencies) {
       if (!revUrls.has(normalizeCanonicalSourceUrl(dep.canonicalUrl).toLowerCase())) addIssue(ctx, ['sourceDependencies'], `Fork dropped inherited dependency "${dep.canonicalUrl}"`)
     }
-    const attrIds = new Set(rev.manifest.attributionChain.map(a => a.entryId))
-    for (const attr of rev.forkLineage.inheritedAttributionChain) {
-      if (!attrIds.has(attr.entryId)) addIssue(ctx, ['manifest', 'attributionChain'], `Fork dropped inherited attribution "${attr.entryId}"`)
+    const attrById = new Map(rev.manifest.attributionChain.map(a => [a.entryId, a]))
+    for (const expected of rev.forkLineage.inheritedAttributionChain) {
+      const actual = attrById.get(expected.entryId)
+      if (!actual) addIssue(ctx, ['manifest', 'attributionChain'], `Fork dropped inherited attribution "${expected.entryId}"`)
+      else if (canonicalizeCreatorTrackJson(actual) !== canonicalizeCreatorTrackJson(expected)) {
+        addIssue(ctx, ['manifest', 'attributionChain'], `Fork mutated immutable inherited attribution "${expected.entryId}"`)
+      }
     }
   }
 })
@@ -573,15 +720,39 @@ export type CreatorTrackPurchaseEntitlement = z.infer<typeof creatorTrackPurchas
 export function computeCreatorTrackCanonicalDigest(input: {
   readonly schemaVersion: typeof BUDDS_CREATOR_TRACK_SCHEMA_VERSION; readonly trackId: string
   readonly revisionNumber: number; readonly manifest: CreatorTrackManifest; readonly forkLineage: CreatorTrackForkLineage | null
+  readonly sourceDependencies: readonly CreatorTrackSourceDependency[]
 }): string {
   return sha256CreatorTrackHex(`budds.track.v1:revision:${canonicalizeCreatorTrackJson({
     schemaVersion: input.schemaVersion, trackId: input.trackId, revisionNumber: input.revisionNumber,
-    manifest: input.manifest, forkLineage: input.forkLineage,
+    manifest: input.manifest, forkLineage: input.forkLineage, sourceDependencies: input.sourceDependencies,
   })}`)
 }
 
-const resolveWithdrawnIndex = (input?: WithdrawnCanonicalUrlInput): NormalizedWithdrawnUrlIndex =>
-  input && 'exactMatches' in input && 'querylessPathMatches' in input ? input : buildWithdrawnCanonicalUrlIndex(input)
+function isValidWithdrawnUrlInput(input: unknown): input is WithdrawnCanonicalUrlInput {
+  if (input instanceof Set || Array.isArray(input)) {
+    for (const entry of input) if (typeof entry !== 'string') return false
+    return true
+  }
+  if (input !== null && typeof input === 'object' && 'exactMatches' in input && 'querylessPathMatches' in input) {
+    const idx = input as { exactMatches?: unknown; querylessPathMatches?: unknown }
+    return idx.exactMatches instanceof Set && idx.querylessPathMatches instanceof Set
+  }
+  return false
+}
+
+type ResolvedWithdrawalAuthority = { readonly ok: true; readonly index: NormalizedWithdrawnUrlIndex } | { readonly ok: false; readonly reason: string }
+function resolveLiveWithdrawalAuthority(authority: CanonicalWithdrawalAuthority | null | undefined): ResolvedWithdrawalAuthority {
+  if (!authority || typeof authority !== 'object') return { ok: false, reason: 'missing_withdrawal_authority' }
+  if (authority.status !== 'complete') {
+    const label = authority.status === 'incomplete_overflow' ? 'incomplete_overflow' : authority.status === 'unavailable' ? 'unavailable' : 'invalid_status'
+    const detail = typeof authority.reason === 'string' && authority.reason.trim().length > 0 ? `${label}: ${authority.reason.trim()}` : label
+    return { ok: false, reason: detail }
+  }
+  if (!isValidWithdrawnUrlInput(authority.withdrawnCanonicalUrls)) return { ok: false, reason: 'invalid_withdrawn_urls' }
+  const raw = authority.withdrawnCanonicalUrls
+  const index = 'exactMatches' in raw && 'querylessPathMatches' in raw ? raw : buildWithdrawnCanonicalUrlIndex(raw)
+  return { ok: true, index }
+}
 
 function mergeSourceDependencies(direct: readonly CreatorTrackSourceDependency[], inherited: readonly CreatorTrackSourceDependency[]): CreatorTrackSourceDependency[] {
   const byUrl = new Map<string, CreatorTrackSourceDependency>()
@@ -600,13 +771,32 @@ export interface CreatorTrackRightsVerificationResult {
 export function verifyCreatorTrackSourceRights(manifest: CreatorTrackManifest): CreatorTrackRightsVerificationResult {
   const admitted: string[] = []; const heldOut: string[] = []; const reasons: string[] = []
   for (const s of manifest.sources) {
-    const ok = s.origin === 'oer_t0'
-      ? (s.rightsVerificationStatus === 'verified_t0' && s.provenanceTier === 'T0')
-      : (s.rightsVerificationStatus === 'verified_original' && s.provenanceTier === 'T0' && s.originalWorkAuthorization.declaration === 'expressly_authorized_original')
-    if (ok) admitted.push(s.sourceAlias)
-    else { heldOut.push(s.sourceAlias); reasons.push(`Source "${s.sourceAlias}" held out of T0 (${s.rightsVerificationStatus})`) }
+    const srcReasons: string[] = []
+    if (s.rightsStatus !== 'permitted') srcReasons.push(`canonical rightsStatus "${String(s.rightsStatus ?? 'missing')}" is not "permitted"`)
+    if (typeof s.licenseVersion !== 'string' || hasForbiddenLicenseVersion(s.licenseVersion)) srcReasons.push('licenseVersion violates T0 OER policy')
+    if (s.origin === 'oer_t0') {
+      if (s.rightsVerificationStatus !== 'verified_t0' || s.provenanceTier !== 'T0' || s.rightsDependent !== true) srcReasons.push(`unverified status (${s.rightsVerificationStatus}/${s.provenanceTier})`)
+      if (typeof s.canonicalUrl !== 'string' || !isValidCreatorTrackHttpsUrl(s.canonicalUrl) || isDisallowedOerHost(s.canonicalUrl)) srcReasons.push('disallowed or invalid canonicalUrl')
+      if (typeof s.licenseUrl !== 'string' || !OER_LICENSE_URLS[s.licenseId]?.has(s.licenseUrl.toLowerCase())) srcReasons.push('licenseUrl mismatch')
+      if (typeof s.licenseEvidenceDigest !== 'string' || !isNonZeroSha256(s.licenseEvidenceDigest)) srcReasons.push('invalid licenseEvidenceDigest')
+      if (typeof s.snapshotContentDigest !== 'string' || !isNonZeroSha256(s.snapshotContentDigest)) srcReasons.push('invalid snapshotContentDigest')
+      for (const f of ['title', 'creator', 'publisher', 'attribution'] as const) if (typeof s[f] !== 'string' || hasOerContradiction(s[f])) srcReasons.push(`disallowed OER term in ${f}`)
+    }
+    else {
+      if (s.rightsVerificationStatus !== 'verified_original' || s.provenanceTier !== 'T0' || s.originalWorkAuthorization?.declaration !== 'expressly_authorized_original') srcReasons.push(`unverified original status (${s.rightsVerificationStatus}/${s.provenanceTier})`)
+      if (s.canonicalUrl !== null && (s.rightsDependent !== true || typeof s.canonicalUrl !== 'string' || !isValidCreatorTrackHttpsUrl(s.canonicalUrl) || isDisallowedOerHost(s.canonicalUrl))) srcReasons.push('disallowed or invalid original_work canonicalUrl')
+      for (const f of ['title', 'creator', 'attribution'] as const) if (typeof s[f] !== 'string' || hasOerContradiction(s[f])) srcReasons.push(`disallowed rights term in ${f}`)
+      if (typeof s.originalWorkAuthorization?.authorAttestation !== 'string' || hasOerContradiction(s.originalWorkAuthorization.authorAttestation)) srcReasons.push('disallowed rights term in authorAttestation')
+    }
+    if (srcReasons.length === 0) admitted.push(s.sourceAlias)
+    else { heldOut.push(s.sourceAlias); reasons.push(`Source "${s.sourceAlias}" held out of T0: ${srcReasons.join(', ')}`) }
   }
-  return Object.freeze({ t0Eligible: heldOut.length === 0 && admitted.length > 0, admittedT0SourceAliases: Object.freeze(admitted), heldOutSourceAliases: Object.freeze(heldOut), reasons: Object.freeze(reasons) })
+  for (const attr of manifest.attributionChain) {
+    if (typeof attr.licenseVersion !== 'string' || hasForbiddenLicenseVersion(attr.licenseVersion)) reasons.push(`Attribution "${attr.entryId}" has disallowed licenseVersion`)
+    if (typeof attr.attributionText !== 'string' || hasOerContradiction(attr.attributionText)) reasons.push(`Attribution "${attr.entryId}" references disallowed rights terms`)
+    for (const u of attr.sourceCanonicalUrls) if (!isValidCreatorTrackHttpsUrl(u) || isDisallowedOerHost(u)) reasons.push(`Attribution "${attr.entryId}" references disallowed source URL`)
+  }
+  return Object.freeze({ t0Eligible: heldOut.length === 0 && reasons.length === 0 && admitted.length > 0, admittedT0SourceAliases: Object.freeze(admitted), heldOutSourceAliases: Object.freeze(heldOut), reasons: Object.freeze(reasons) })
 }
 
 export function validatePublishedCreatorTrackRevision(input: unknown, scanOptions?: CreatorTrackStandard20ScanOptions): PublishedCreatorTrackRevision {
@@ -626,9 +816,19 @@ export interface TrackAndForkRightsEvaluation {
   readonly inheritedWithdrawalTriggered: boolean; readonly t0Eligible: boolean; readonly forkDepth: number; readonly suppressionNotice: string | null
 }
 
-export function evaluateTrackAndForkRights(revisionInput: unknown, withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput, scanOptions?: CreatorTrackStandard20ScanOptions): TrackAndForkRightsEvaluation {
+export function evaluateTrackAndForkRights(
+  revisionInput: unknown,
+  withdrawalAuthority: CanonicalWithdrawalAuthority,
+  scanOptions?: CreatorTrackStandard20ScanOptions,
+): TrackAndForkRightsEvaluation {
   const rev = validatePublishedCreatorTrackRevision(revisionInput, scanOptions)
-  const index = resolveWithdrawnIndex(withdrawnCanonicalUrls)
+  const rights = verifyCreatorTrackSourceRights(rev.manifest)
+  const forkDepth = rev.forkLineage?.depth ?? 0
+  const resolved = resolveLiveWithdrawalAuthority(withdrawalAuthority)
+  if (!resolved.ok) {
+    return Object.freeze({ availability: 'withdrawal_authority_unavailable', allowed: false, enrollable: false, forkable: false, directWithdrawnCount: 0, inheritedWithdrawnCount: 0, totalWithdrawnCount: 0, inheritedWithdrawalTriggered: false, t0Eligible: rights.t0Eligible, forkDepth, suppressionNotice: CREATOR_TRACK_WITHDRAWAL_AUTHORITY_UNAVAILABLE_NOTICE })
+  }
+  const index = resolved.index
   const direct = new Set<string>(); const inherited = new Set<string>()
   const check = (url: string, isInherited: boolean): void => {
     if (!isCanonicalSourceUrlWithdrawn(url, index)) return
@@ -644,8 +844,6 @@ export function evaluateTrackAndForkRights(revisionInput: unknown, withdrawnCano
     for (const a of rev.forkLineage.inheritedAttributionChain) for (const u of a.sourceCanonicalUrls) check(u, true)
   }
   const all = new Set<string>([...direct, ...inherited])
-  const rights = verifyCreatorTrackSourceRights(rev.manifest)
-  const forkDepth = rev.forkLineage?.depth ?? 0
 
   if (rev.status === 'suppressed' || all.size > 0) {
     return Object.freeze({ availability: 'source_withdrawn_suppressed', allowed: false, enrollable: false, forkable: false, directWithdrawnCount: direct.size, inheritedWithdrawnCount: inherited.size, totalWithdrawnCount: all.size, inheritedWithdrawalTriggered: inherited.size > 0, t0Eligible: rights.t0Eligible, forkDepth, suppressionNotice: CREATOR_TRACK_WITHDRAWN_SUPPRESSION_NOTICE })
@@ -656,9 +854,20 @@ export function evaluateTrackAndForkRights(revisionInput: unknown, withdrawnCano
   return Object.freeze({ availability: 'available', allowed: true, enrollable: true, forkable: forkDepth < L.maxForkDepth, directWithdrawnCount: 0, inheritedWithdrawnCount: 0, totalWithdrawnCount: 0, inheritedWithdrawalTriggered: false, t0Eligible: true, forkDepth, suppressionNotice: null })
 }
 
-export function evaluateForkTreeWithdrawalCascade(revisionsInput: readonly unknown[], withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput): ReadonlyMap<string, TrackAndForkRightsEvaluation> {
-  const index = resolveWithdrawnIndex(withdrawnCanonicalUrls)
-  const revisions = revisionsInput.map(item => validatePublishedCreatorTrackRevision(item))
+export function evaluateForkTreeWithdrawalCascade(
+  revisionsInput: readonly unknown[],
+  withdrawalAuthority: CanonicalWithdrawalAuthority,
+  options?: { readonly maxNodes?: number; readonly scanOptions?: CreatorTrackStandard20ScanOptions },
+): ReadonlyMap<string, TrackAndForkRightsEvaluation> {
+  let maxNodes: number = L.maxForkTreeNodes
+  if (options?.maxNodes !== undefined) {
+    if (!Number.isSafeInteger(options.maxNodes) || options.maxNodes < 1) throw new LearnInputValidationError('maxNodes must be a positive safe integer')
+    maxNodes = Math.min(options.maxNodes, L.maxForkTreeNodes)
+  }
+  if (revisionsInput.length > maxNodes) throw new LearnInputValidationError(`Fork tree node count (${revisionsInput.length}) exceeds maximum (${maxNodes})`)
+  const resolved = resolveLiveWithdrawalAuthority(withdrawalAuthority)
+  const authorityForEval: CanonicalWithdrawalAuthority = resolved.ok ? { status: 'complete', withdrawnCanonicalUrls: resolved.index } : withdrawalAuthority
+  const revisions = revisionsInput.map(item => validatePublishedCreatorTrackRevision(item, options?.scanOptions))
   const byId = new Map<string, PublishedCreatorTrackRevision>()
   for (const rev of revisions) {
     if (byId.has(rev.trackId)) throw new LearnInputValidationError(`Duplicate trackId "${rev.trackId}" in fork tree`)
@@ -674,9 +883,10 @@ export function evaluateForkTreeWithdrawalCascade(revisionsInput: readonly unkno
   }
   const results = new Map<string, TrackAndForkRightsEvaluation>(); const suppressed = new Set<string>()
   for (const rev of revisions) {
-    const ev = evaluateTrackAndForkRights(rev, index); results.set(rev.trackId, ev)
+    const ev = evaluateTrackAndForkRights(rev, authorityForEval, options?.scanOptions); results.set(rev.trackId, ev)
     if (ev.availability === 'source_withdrawn_suppressed') suppressed.add(rev.trackId)
   }
+  if (!resolved.ok) return results
   let changed = true
   while (changed) {
     changed = false
@@ -696,13 +906,16 @@ export function evaluateForkTreeWithdrawalCascade(revisionsInput: readonly unkno
 export interface DeriveForkDraftOptions {
   readonly newDraftId: string; readonly newTrackId: string; readonly newSlug: string; readonly newTitle?: string
   readonly newCreatorDisplayName: string; readonly newCreatorHandle: string; readonly ownerWorkspaceRef: string
-  readonly privateAuthorNotes?: string | null; readonly updatedAtMs: number; readonly withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput
+  readonly privateAuthorNotes?: string | null; readonly updatedAtMs: number
+  readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly scanOptions?: CreatorTrackStandard20ScanOptions
 }
 
 export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: DeriveForkDraftOptions): CreatorTrackDraft {
-  const parent = validatePublishedCreatorTrackRevision(parentRevisionInput)
-  const parentRights = evaluateTrackAndForkRights(parent, options.withdrawnCanonicalUrls)
-  if (!parentRights.allowed || parentRights.availability !== 'available') throw new LearnInputValidationError(`Cannot fork track "${parent.trackId}": ${parentRights.suppressionNotice ?? parentRights.availability}`)
+  const parent = validatePublishedCreatorTrackRevision(parentRevisionInput, options?.scanOptions)
+  const parentRights = evaluateTrackAndForkRights(parent, options?.withdrawalAuthority, options?.scanOptions)
+  if (!parentRights.allowed || parentRights.availability !== 'available') {
+    throw new LearnInputValidationError(`Cannot fork track "${parent.trackId}" (${parentRights.availability}): ${parentRights.suppressionNotice ?? parentRights.availability}`)
+  }
   const nextDepth = (parent.forkLineage?.depth ?? 0) + 1
   if (nextDepth > L.maxForkDepth) throw new LearnInputValidationError(`Fork depth ${nextDepth} exceeds maximum ${L.maxForkDepth}`)
   const nextAncestors = [...(parent.forkLineage?.ancestorTrackIds ?? []), parent.trackId]
@@ -730,7 +943,8 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
     privateAuthorNotes: options.privateAuthorNotes ?? null, basePublishedRevisionNumber: null, forkLineage, updatedAtMs: options.updatedAtMs,
     manifest: { ...parent.manifest, trackId: options.newTrackId, slug: options.newSlug, title: options.newTitle ?? `${parent.manifest.title} (Fork)`, creatorDisplayName: options.newCreatorDisplayName, creatorHandle: options.newCreatorHandle, attributionChain: [...inheritedAttr, selfAttr] },
   }
-  assertCreatorTrackStandard20Clean(draft.manifest, 'Forked creator track manifest')
+  assertCreatorTrackStandard20Clean(draft.manifest, 'Forked creator track manifest', options.scanOptions)
+  assertCreatorTrackStandard20Clean(draft.forkLineage, 'Forked creator track lineage', options.scanOptions)
   const parsed = creatorTrackDraftSchema.safeParse(draft)
   if (!parsed.success) throw new LearnInputValidationError(`Invalid forked draft: ${parsed.error.issues[0]?.message ?? 'failed'}`)
   return parsed.data
@@ -738,37 +952,55 @@ export function deriveForkedTrackDraft(parentRevisionInput: unknown, options: De
 
 export interface PublishDraftOptions {
   readonly revisionId: string; readonly revisionNumber: number; readonly publishedAtMs: number
-  readonly withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput; readonly scanOptions?: CreatorTrackStandard20ScanOptions
+  readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly scanOptions?: CreatorTrackStandard20ScanOptions
 }
 
 export function publishCreatorTrackDraft(draftInput: unknown, options: PublishDraftOptions): PublishedCreatorTrackRevision {
   const parsed = creatorTrackDraftSchema.safeParse(draftInput)
   if (!parsed.success) throw new LearnInputValidationError(`Invalid creator track draft: ${parsed.error.issues[0]?.message ?? 'failed'}`)
   const draft = parsed.data
-  assertCreatorTrackStandard20Clean(draft.manifest, 'Draft manifest before publication', options.scanOptions)
-  if (draft.forkLineage) assertCreatorTrackStandard20Clean(draft.forkLineage, 'Draft fork lineage before publication', options.scanOptions)
+  assertCreatorTrackStandard20Clean(draft.manifest, 'Draft manifest before publication', options?.scanOptions)
+  if (draft.forkLineage) assertCreatorTrackStandard20Clean(draft.forkLineage, 'Draft fork lineage before publication', options?.scanOptions)
 
   const rights = verifyCreatorTrackSourceRights(draft.manifest)
   if (!rights.t0Eligible) throw new LearnInputValidationError(`Draft cannot publish to T0: ${rights.reasons.join('; ')}`)
 
   let manifest = draft.manifest
   if (draft.forkLineage) {
-    const existingIds = new Set(manifest.attributionChain.map(a => a.entryId))
-    const missing = draft.forkLineage.inheritedAttributionChain.filter(a => !existingIds.has(a.entryId))
-    if (missing.length > 0) manifest = { ...manifest, attributionChain: [...missing, ...manifest.attributionChain] }
+    const existingById = new Map(manifest.attributionChain.map(a => [a.entryId, a]))
+    const missing: CreatorTrackAttributionEntry[] = []
+    for (const expected of draft.forkLineage.inheritedAttributionChain) {
+      const existing = existingById.get(expected.entryId)
+      if (!existing) missing.push(expected)
+      else if (canonicalizeCreatorTrackJson(existing) !== canonicalizeCreatorTrackJson(expected)) {
+        throw new LearnInputValidationError(`Fork mutated immutable inherited attribution entry "${expected.entryId}"`)
+      }
+    }
+    if (missing.length > 0) {
+      const combined = [...missing, ...manifest.attributionChain]
+      if (combined.length > L.maxAttributionEntries) throw new LearnInputValidationError(`Attribution chain (${combined.length}) exceeds maximum (${L.maxAttributionEntries})`)
+      manifest = { ...manifest, attributionChain: combined }
+    }
   }
   const directDeps: CreatorTrackSourceDependency[] = manifest.sources.flatMap(s => s.canonicalUrl === null
     ? []
     : [{ canonicalUrl: normalizeCanonicalSourceUrl(s.canonicalUrl), origin: s.origin, licenseId: s.licenseId, licenseVersion: s.licenseVersion, attribution: s.attribution, inheritedFromTrackId: null }])
   const sourceDependencies = mergeSourceDependencies(directDeps, draft.forkLineage?.inheritedSourceDependencies ?? [])
-  const canonicalDigest = computeCreatorTrackCanonicalDigest({ schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION, trackId: draft.trackId, revisionNumber: options.revisionNumber, manifest, forkLineage: draft.forkLineage })
+  const canonicalDigest = computeCreatorTrackCanonicalDigest({ schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION, trackId: draft.trackId, revisionNumber: options.revisionNumber, manifest, forkLineage: draft.forkLineage, sourceDependencies })
   const validated = validatePublishedCreatorTrackRevision({
     schemaVersion: BUDDS_CREATOR_TRACK_SCHEMA_VERSION, revisionId: options.revisionId, trackId: draft.trackId,
     revisionNumber: options.revisionNumber, status: 'published', publishedAtMs: options.publishedAtMs,
     canonicalDigest, manifest, forkLineage: draft.forkLineage, sourceDependencies, suppressedReason: null,
-  }, options.scanOptions)
-  if (evaluateTrackAndForkRights(validated, options.withdrawnCanonicalUrls, options.scanOptions).availability === 'source_withdrawn_suppressed') {
+  }, options?.scanOptions)
+  const evalRights = evaluateTrackAndForkRights(validated, options?.withdrawalAuthority, options?.scanOptions)
+  if (evalRights.availability === 'withdrawal_authority_unavailable') {
+    throw new LearnInputValidationError('Cannot publish creator track: withdrawal_authority_unavailable (live canonical withdrawal authority is unavailable or incomplete)')
+  }
+  if (evalRights.availability === 'source_withdrawn_suppressed') {
     throw new LearnInputValidationError('Cannot publish creator track: one or more direct or inherited sources are canonically withdrawn')
+  }
+  if (evalRights.availability !== 'available') {
+    throw new LearnInputValidationError(`Cannot publish creator track: ${evalRights.availability}`)
   }
   return deepFreeze(validated)
 }
@@ -801,10 +1033,10 @@ export interface PublicCreatorTrackProjection {
 
 export function projectPublicCreatorTrack(
   revisionInput: unknown,
-  options: { readonly withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput; readonly scanOptions?: CreatorTrackStandard20ScanOptions } = {},
+  options: { readonly withdrawalAuthority: CanonicalWithdrawalAuthority; readonly scanOptions?: CreatorTrackStandard20ScanOptions },
 ): PublicCreatorTrackProjection {
-  const rev = validatePublishedCreatorTrackRevision(revisionInput, options.scanOptions)
-  const rights = evaluateTrackAndForkRights(rev, options.withdrawnCanonicalUrls, options.scanOptions)
+  const rev = validatePublishedCreatorTrackRevision(revisionInput, options?.scanOptions)
+  const rights = evaluateTrackAndForkRights(rev, options?.withdrawalAuthority, options?.scanOptions)
   const m = rev.manifest
   const base = {
     schemaVersion: rev.schemaVersion, trackId: rev.trackId, revisionId: rev.revisionId, revisionNumber: rev.revisionNumber,
@@ -836,12 +1068,12 @@ export function projectPublicCreatorTrack(
           : { isFork: false, depth: 0, rootTrackId: null, parentTrackId: null, parentRevisionNumber: null, licenseId: null, licenseVersion: null },
         suppressedSourceCount: 0, inheritedWithdrawalTriggered: false, suppressionNotice: null,
       }
-  assertCreatorTrackStandard20Clean(out, 'Public creator track projection', options.scanOptions)
+  assertCreatorTrackStandard20Clean(out, 'Public creator track projection', options?.scanOptions)
   return deepFreeze(out)
 }
 
 export interface CreatorTrackEnrollmentInput {
-  readonly revision: unknown; readonly nowMs: number; readonly withdrawnCanonicalUrls?: WithdrawnCanonicalUrlInput
+  readonly revision: unknown; readonly nowMs: number; readonly withdrawalAuthority: CanonicalWithdrawalAuthority
   readonly openTrackSchemaEnabled?: boolean; readonly paidCreatorCommerceEnabled?: boolean
   readonly billingServiceAvailable?: boolean; readonly purchaseEntitlement?: unknown; readonly scanOptions?: CreatorTrackStandard20ScanOptions
 }
@@ -857,8 +1089,9 @@ export function evaluateCreatorTrackEnrollment(input: CreatorTrackEnrollmentInpu
   const outcome = (eligible: boolean, reason: CreatorTrackEnrollmentReason, availability: CreatorTrackAvailability = 'available', entitlementId: string | null = null): CreatorTrackEnrollmentResult =>
     Object.freeze({ eligible, reason, pricingModel, availability, billingRequired, entitlementId })
 
-  if (input.openTrackSchemaEnabled === false) return outcome(false, 'open_track_schema_disabled')
-  const rights = evaluateTrackAndForkRights(rev, input.withdrawnCanonicalUrls, input.scanOptions)
+  if (!(input.openTrackSchemaEnabled ?? isLearnM5OpenTrackSchemaEnabled())) return outcome(false, 'open_track_schema_disabled')
+  const rights = evaluateTrackAndForkRights(rev, input.withdrawalAuthority, input.scanOptions)
+  if (rights.availability === 'withdrawal_authority_unavailable') return outcome(false, 'withdrawal_authority_unavailable', 'withdrawal_authority_unavailable')
   if (rights.availability === 'source_withdrawn_suppressed') return outcome(false, 'source_withdrawn_suppressed', 'source_withdrawn_suppressed')
   if (rights.availability !== 'available') return outcome(false, 'rights_unverified_hold', rights.availability)
   if (pricingModel === 'free') return outcome(true, 'eligible_free_public_track')

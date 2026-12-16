@@ -35,6 +35,7 @@ import {
   sha256CreatorTrackHex,
   validatePublishedCreatorTrackRevision,
   verifyCreatorTrackSourceRights,
+  type CanonicalWithdrawalAuthority,
   type CreatorTrackDraft,
   type CreatorTrackManifest,
   type CreatorTrackPurchaseEntitlement,
@@ -48,6 +49,8 @@ const DIGEST_A = 'a'.repeat(64)
 const DIGEST_B = 'b'.repeat(64)
 const DIGEST_C = 'c'.repeat(64)
 const DIGEST_D = 'd'.repeat(64)
+const COMPLETE_EMPTY_AUTHORITY: CanonicalWithdrawalAuthority = { status: 'complete', withdrawnCanonicalUrls: [] }
+const completeAuthority = (urls: readonly string[]): CanonicalWithdrawalAuthority => ({ status: 'complete', withdrawnCanonicalUrls: urls })
 
 function buildOerSource(overrides: Record<string, unknown> = {}) {
   return {
@@ -61,6 +64,7 @@ function buildOerSource(overrides: Record<string, unknown> = {}) {
     licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
     licenseVersion: '4.0',
     attribution: 'Open Math Collective, Open Linear Algebra Foundations, CC-BY-4.0',
+    rightsStatus: 'permitted' as const,
     rightsVerificationStatus: 'verified_t0' as const,
     provenanceTier: 'T0' as const,
     licenseEvidenceDigest: DIGEST_A,
@@ -85,6 +89,7 @@ function buildOriginalSource(overrides: Record<string, unknown> = {}) {
       authorAttestation: 'I authored this instructional work and authorize public Budds track distribution.',
       authorizedAtMs: NOW_MS - 60_000,
     },
+    rightsStatus: 'permitted' as const,
     rightsVerificationStatus: 'verified_original' as const,
     provenanceTier: 'T0' as const,
     rightsDependent: false,
@@ -198,6 +203,7 @@ function publishFixtureTrack(overrides: Partial<CreatorTrackDraft> = {}, revNumb
     revisionId: `rev-${draft.trackId}-v${revNumber}`,
     revisionNumber: revNumber,
     publishedAtMs: NOW_MS,
+    withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
   })
 }
 
@@ -219,7 +225,7 @@ describe('M5-02A pure creator track contracts: purity & capability gate', () => 
     const source = readFileSync(resolve(REPO_ROOT, 'shared/learn-m5-creator-tracks.ts'), 'utf8')
     const codeOnly = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
     const lineCount = source.split('\n').length
-    expect(lineCount).toBeLessThanOrEqual(950)
+    expect(lineCount).toBeLessThanOrEqual(1200)
     expect(codeOnly).not.toMatch(/from\s+['"]convex\//)
     expect(codeOnly).not.toMatch(/from\s+['"]nitropack/)
     expect(codeOnly).not.toMatch(/from\s+['"]vue['"]/)
@@ -269,12 +275,47 @@ describe('M5-02A pure FIPS 180-4 SHA-256 & canonical digest', () => {
       revisionNumber: rev.revisionNumber,
       manifest: rev.manifest,
       forkLineage: rev.forkLineage,
+      sourceDependencies: rev.sourceDependencies,
     })
     expect(rev.canonicalDigest).toBe(recomputed)
     expect(rev.canonicalDigest).toMatch(/^[a-f0-9]{64}$/)
 
     const tampered = { ...rev, canonicalDigest: DIGEST_D }
     expect(() => validatePublishedCreatorTrackRevision(tampered)).toThrow(/canonicalDigest mismatch/)
+
+    // P1-6: Tampering sourceDependencies fails canonicalDigest and schema validation
+    const tamperedDepMeta = {
+      ...rev,
+      sourceDependencies: rev.sourceDependencies.map(d => ({ ...d, attribution: 'Altered Attribution Metadata' })),
+    }
+    expect(() => validatePublishedCreatorTrackRevision(tamperedDepMeta)).toThrow(/canonicalDigest mismatch/)
+
+    // Missing manifest source URL from sourceDependencies fails schema even with recomputed digest
+    const droppedManifestDep = {
+      ...rev,
+      sourceDependencies: [],
+      canonicalDigest: computeCreatorTrackCanonicalDigest({
+        schemaVersion: rev.schemaVersion,
+        trackId: rev.trackId,
+        revisionNumber: rev.revisionNumber,
+        manifest: rev.manifest,
+        forkLineage: rev.forkLineage,
+        sourceDependencies: [],
+      }),
+    }
+    expect(publishedCreatorTrackRevisionSchema.safeParse(droppedManifestDep).success).toBe(false)
+    expect(() => validatePublishedCreatorTrackRevision(droppedManifestDep)).toThrow(/dropped manifest source dependency/)
+
+    // Duplicate sourceDependencies fails schema validation
+    const dupDeps = [...rev.sourceDependencies, ...rev.sourceDependencies]
+    expect(publishedCreatorTrackRevisionSchema.safeParse({ ...rev, sourceDependencies: dupDeps }).success).toBe(false)
+
+    // P2: canonicalizeCreatorTrackJson guards cycles and maxDepth fail-closed
+    const cyc: Record<string, unknown> = { a: 1 }
+    cyc.self = cyc
+    expect(() => canonicalizeCreatorTrackJson(cyc)).toThrow(/circular reference/)
+    expect(() => canonicalizeCreatorTrackJson({ a: { b: { c: 1 } } }, 1)).toThrow(/exceeded maxDepth/)
+    expect(() => canonicalizeCreatorTrackJson({ a: 1 }, 0)).toThrow(LearnInputValidationError)
   })
 })
 
@@ -362,7 +403,91 @@ describe('M5-02A budds.track.v1 schema, DAG, T0 rights & physical separation', (
       revisionId: 'rev-unverified-01',
       revisionNumber: 1,
       publishedAtMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })).toThrow(/cannot publish to T0/)
+
+    // P1-4: Canonical rightsStatus ('permitted' required; locator_only, prohibited, unknown, missing rejected fail-closed)
+    for (const badStatus of ['locator_only', 'prohibited', 'unknown'] as const) {
+      const badSchemaManifest = buildValidManifest({
+        sources: [buildOerSource({ rightsStatus: badStatus })],
+      })
+      expect(creatorTrackManifestSchema.safeParse(badSchemaManifest).success).toBe(false)
+      // Even bypassing schema validation, verifyCreatorTrackSourceRights refuses self-declared verified_t0/T0
+      const directEval = verifyCreatorTrackSourceRights(badSchemaManifest as CreatorTrackManifest)
+      expect(directEval.t0Eligible).toBe(false)
+      expect(directEval.heldOutSourceAliases).toEqual(['src-open-linear'])
+    }
+
+    // Missing rightsStatus fails schema AND verifyCreatorTrackSourceRights
+    const { rightsStatus: _omittedStatus, ...oerWithoutRightsStatus } = buildOerSource()
+    const missingRightsManifest = buildValidManifest({
+      sources: [oerWithoutRightsStatus as unknown as CreatorTrackManifest['sources'][number]],
+    })
+    expect(creatorTrackManifestSchema.safeParse(missingRightsManifest).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(missingRightsManifest).t0Eligible).toBe(false)
+
+    // verifyCreatorTrackSourceRights independently validates openstax host, digests, and OER terms (does not trust self-declared T0)
+    expect(verifyCreatorTrackSourceRights(buildValidManifest({
+      sources: [buildOerSource({ canonicalUrl: 'https://openstax.org/books/calculus-volume-1/pages/1-1' })],
+    })).t0Eligible).toBe(false)
+    expect(verifyCreatorTrackSourceRights(buildValidManifest({
+      sources: [buildOerSource({ licenseEvidenceDigest: CREATOR_TRACK_PENDING_EVIDENCE_DIGEST })],
+    })).t0Eligible).toBe(false)
+    expect(verifyCreatorTrackSourceRights(buildValidManifest({
+      sources: [buildOerSource({ licenseVersion: '4.0-NC' })],
+    })).t0Eligible).toBe(false)
+
+    // P1-4: licenseVersion '4.0-NC' rejected on OER source, original_work, and attributionChain
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      sources: [buildOerSource({ licenseVersion: '4.0-NC' })],
+    })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      attributionChain: [{
+        ...buildValidManifest().attributionChain[0]!,
+        licenseVersion: '4.0-NC',
+      }],
+    })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      attributionChain: [{
+        ...buildValidManifest().attributionChain[0]!,
+        attributionText: 'Curated material under CC-BY-NC 4.0 license terms.',
+      }],
+    })).success).toBe(false)
+
+    // P1-4: original_work pointing at openstax.org or containing CC-BY-NC / All Rights Reserved / no-ai fails schema & verifier
+    const origOpenStax = buildValidManifest({
+      sources: [buildOriginalSource({
+        sourceAlias: 'src-open-linear',
+        canonicalUrl: 'https://openstax.org/books/algebra/ch1',
+        rightsDependent: true,
+      })],
+    })
+    expect(creatorTrackManifestSchema.safeParse(origOpenStax).success).toBe(false)
+    expect(verifyCreatorTrackSourceRights(origOpenStax).t0Eligible).toBe(false)
+
+    for (const forbiddenPhrase of ['Licensed CC-BY-NC 4.0', 'Copyright 2026 All Rights Reserved', 'Training no-ai restricted']) {
+      const badOrigAttr = buildValidManifest({
+        sources: [buildOriginalSource({
+          sourceAlias: 'src-open-linear',
+          attribution: `Original notes — ${forbiddenPhrase}`,
+        })],
+      })
+      expect(creatorTrackManifestSchema.safeParse(badOrigAttr).success).toBe(false)
+      expect(verifyCreatorTrackSourceRights(badOrigAttr).t0Eligible).toBe(false)
+
+      const badOrigAttest = buildValidManifest({
+        sources: [buildOriginalSource({
+          sourceAlias: 'src-open-linear',
+          originalWorkAuthorization: {
+            declaration: 'expressly_authorized_original',
+            authorAttestation: `I authored this work (${forbiddenPhrase}).`,
+            authorizedAtMs: NOW_MS - 60_000,
+          },
+        })],
+      })
+      expect(creatorTrackManifestSchema.safeParse(badOrigAttest).success).toBe(false)
+      expect(verifyCreatorTrackSourceRights(badOrigAttest).t0Eligible).toBe(false)
+    }
 
     // Expressly authorized original work publishes cleanly to T0
     const originalManifest = buildValidManifest({
@@ -381,7 +506,7 @@ describe('M5-02A budds.track.v1 schema, DAG, T0 rights & physical separation', (
     })
     const origRev = publishFixtureTrack({ trackId: 'track-orig-01', manifest: originalManifest })
     expect(verifyCreatorTrackSourceRights(origRev.manifest).t0Eligible).toBe(true)
-    expect(projectPublicCreatorTrack(origRev).availability).toBe('available')
+    expect(projectPublicCreatorTrack(origRev, { withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY }).availability).toBe('available')
   })
 
   test('physically separates private draft state from immutable published revisions and public projections', () => {
@@ -390,8 +515,9 @@ describe('M5-02A budds.track.v1 schema, DAG, T0 rights & physical separation', (
       revisionId: 'rev-fixture-01',
       revisionNumber: 1,
       publishedAtMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
-    const projection = projectPublicCreatorTrack(published)
+    const projection = projectPublicCreatorTrack(published, { withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY })
 
     expect(Object.isFrozen(published)).toBe(true)
     expect(Object.isFrozen(projection)).toBe(true)
@@ -404,8 +530,13 @@ describe('M5-02A budds.track.v1 schema, DAG, T0 rights & physical separation', (
     }
 
     // Passing a private draft directly to public projection or enrollment fails closed
-    expect(() => projectPublicCreatorTrack(draft)).toThrow(LearnInputValidationError)
-    expect(() => evaluateCreatorTrackEnrollment({ revision: draft, nowMs: NOW_MS })).toThrow(LearnInputValidationError)
+    expect(() => projectPublicCreatorTrack(draft, { withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY })).toThrow(LearnInputValidationError)
+    expect(() => evaluateCreatorTrackEnrollment({
+      revision: draft,
+      nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
+    })).toThrow(LearnInputValidationError)
   })
 })
 
@@ -430,7 +561,27 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-fixture-02',
       ownerWorkspaceRef: 'ws-private-fixture-02',
       updatedAtMs: NOW_MS + 1_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
+
+    // P1-6: Mutating inherited attribution fields while keeping the same entryId fails closed in publish & schema!
+    const mutatedInheritedDraft: CreatorTrackDraft = {
+      ...childDraft,
+      manifest: {
+        ...childDraft.manifest,
+        attributionChain: childDraft.manifest.attributionChain.map(entry =>
+          entry.inherited
+            ? { ...entry, attributionText: 'Rewritten inherited attribution text claiming sole authorship.' }
+            : entry,
+        ),
+      },
+    }
+    expect(() => publishCreatorTrackDraft(mutatedInheritedDraft, {
+      revisionId: 'rev-mutated-attr-01',
+      revisionNumber: 1,
+      publishedAtMs: NOW_MS + 1_500,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })).toThrow(/mutated immutable inherited attribution/)
 
     // Child creator edits manifest to completely replace the original OER source with a brand-new clean source
     // and attempts to omit inherited attribution from manifest.attributionChain
@@ -456,7 +607,30 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       revisionId: 'rev-child-01',
       revisionNumber: 1,
       publishedAtMs: NOW_MS + 2_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
+
+    // P1-6: Published revision schema also rejects mutated inherited attribution (even with same entryId & recomputed digest)
+    const tamperedChildManifest: CreatorTrackManifest = {
+      ...childRev.manifest,
+      attributionChain: childRev.manifest.attributionChain.map(entry =>
+        entry.inherited ? { ...entry, creatorDisplayName: 'Impostor Creator Name' } : entry,
+      ),
+    }
+    const tamperedChildRev = {
+      ...childRev,
+      manifest: tamperedChildManifest,
+      canonicalDigest: computeCreatorTrackCanonicalDigest({
+        schemaVersion: childRev.schemaVersion,
+        trackId: childRev.trackId,
+        revisionNumber: childRev.revisionNumber,
+        manifest: tamperedChildManifest,
+        forkLineage: childRev.forkLineage,
+        sourceDependencies: childRev.sourceDependencies,
+      }),
+    }
+    expect(publishedCreatorTrackRevisionSchema.safeParse(tamperedChildRev).success).toBe(false)
+    expect(() => validatePublishedCreatorTrackRevision(tamperedChildRev)).toThrow(/mutated immutable inherited attribution/)
 
     // Upstream source dependency and attribution are retained despite child replacing manifest.sources!
     expect(childRev.sourceDependencies.map(d => d.canonicalUrl)).toContain('https://oer.example.org/math/Linear-Algebra/Ch1?a=1&b=2')
@@ -472,20 +646,36 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-fixture-03',
       ownerWorkspaceRef: 'ws-private-fixture-03',
       updatedAtMs: NOW_MS + 3_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
     const grandChildRev = publishCreatorTrackDraft(grandChildDraft, {
       revisionId: 'rev-grandchild-01',
       revisionNumber: 1,
       publishedAtMs: NOW_MS + 4_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })
     expect(grandChildRev.forkLineage?.depth).toBe(2)
     expect(grandChildRev.forkLineage?.ancestorTrackIds).toEqual(['track-root-01', 'track-child-01'])
 
+    // P2: deriveForkedTrackDraft enforces scanOptions (e.g. heldOutTexts on parent/fork title)
+    expect(() => deriveForkedTrackDraft(childRev, {
+      newDraftId: 'draft-scan-blocked',
+      newTrackId: 'track-scan-blocked',
+      newSlug: 'linear-algebra-blocked',
+      newTitle: 'Linear Algebra with ⊕ Symbol',
+      newCreatorDisplayName: 'Creator Fixture Three',
+      newCreatorHandle: 'creator-fixture-03',
+      ownerWorkspaceRef: 'ws-private-fixture-03',
+      updatedAtMs: NOW_MS + 3_500,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      scanOptions: { heldOutTexts: ['⊕'] },
+    })).toThrow(LearnInputValidationError)
+
     // Canonical withdrawal of root's OER source (reordered query + uppercase host + :443) suppresses root, child, AND grandchild!
-    const withdrawn = ['HTTPS://OER.EXAMPLE.ORG:443/math/Linear-Algebra/Ch1/?b=2&a=1#frag']
-    const rootRights = evaluateTrackAndForkRights(rootRev, withdrawn)
-    const childRights = evaluateTrackAndForkRights(childRev, withdrawn)
-    const grandChildRights = evaluateTrackAndForkRights(grandChildRev, withdrawn)
+    const withdrawnAuthority = completeAuthority(['HTTPS://OER.EXAMPLE.ORG:443/math/Linear-Algebra/Ch1/?b=2&a=1#frag'])
+    const rootRights = evaluateTrackAndForkRights(rootRev, withdrawnAuthority)
+    const childRights = evaluateTrackAndForkRights(childRev, withdrawnAuthority)
+    const grandChildRights = evaluateTrackAndForkRights(grandChildRev, withdrawnAuthority)
 
     expect(rootRights.availability).toBe('source_withdrawn_suppressed')
     expect(rootRights.enrollable).toBe(false)
@@ -502,7 +692,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
     expect(grandChildRights.forkable).toBe(false)
 
     // Public projection strips ALL withdrawn titles, URLs, domains, excerpts, materials, and forkable/enrollable projections
-    const suppressedProj = projectPublicCreatorTrack(grandChildRev, { withdrawnCanonicalUrls: withdrawn })
+    const suppressedProj = projectPublicCreatorTrack(grandChildRev, { withdrawalAuthority: withdrawnAuthority })
     expect(suppressedProj.availability).toBe('source_withdrawn_suppressed')
     expect(suppressedProj.title).toBe(CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE)
     expect(suppressedProj.enrollable).toBe(false)
@@ -527,14 +717,14 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-fixture-04',
       ownerWorkspaceRef: 'ws-private-fixture-04',
       updatedAtMs: NOW_MS + 5_000,
-      withdrawnCanonicalUrls: withdrawn,
+      withdrawalAuthority: withdrawnAuthority,
     })).toThrow(/Cannot fork track/)
 
     expect(() => publishCreatorTrackDraft(editedChildDraft, {
       revisionId: 'rev-blocked-01',
       revisionNumber: 2,
       publishedAtMs: NOW_MS + 5_000,
-      withdrawnCanonicalUrls: withdrawn,
+      withdrawalAuthority: withdrawnAuthority,
     })).toThrow(/canonically withdrawn/)
 
     // Tree cascade suppresses descendants while leaving unrelated clean tracks available
@@ -549,11 +739,85 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
         attributionChain: [{ entryId: 'attr-clean-r1', trackId: 'track-clean-01', revisionNumber: 1, creatorDisplayName: 'Creator Fixture One', licenseId: 'CC-BY-4.0', licenseVersion: '4.0', attributionText: 'Independent clean OER attribution.', sourceCanonicalUrls: ['https://clean-oer.example.net/vectors/unit-1'], inherited: false }],
       }),
     })
-    const treeEval = evaluateForkTreeWithdrawalCascade([rootRev, childRev, grandChildRev, unrelatedRev], withdrawn)
+    const treeEval = evaluateForkTreeWithdrawalCascade([rootRev, childRev, grandChildRev, unrelatedRev], withdrawnAuthority)
     expect(treeEval.get('track-root-01')?.availability).toBe('source_withdrawn_suppressed')
     expect(treeEval.get('track-child-01')?.availability).toBe('source_withdrawn_suppressed')
     expect(treeEval.get('track-grandchild-01')?.availability).toBe('source_withdrawn_suppressed')
     expect(treeEval.get('track-clean-01')?.availability).toBe('available')
+
+    // P2: evaluateForkTreeWithdrawalCascade enforces explicit max node bound fail-closed
+    expect(() => evaluateForkTreeWithdrawalCascade([rootRev, childRev, grandChildRev], COMPLETE_EMPTY_AUTHORITY, { maxNodes: 2 })).toThrow(/exceeds maximum/)
+    expect(() => evaluateForkTreeWithdrawalCascade([rootRev], COMPLETE_EMPTY_AUTHORITY, { maxNodes: 0 })).toThrow(LearnInputValidationError)
+  })
+
+  test('P1-1: unavailable, incomplete_overflow, and missing withdrawalAuthority fail closed across EVERY entrypoint', () => {
+    const rev = publishFixtureTrack({ trackId: 'track-auth-01', manifest: buildValidManifest({ trackId: 'track-auth-01' }) })
+    const draft = buildValidDraft({ trackId: 'track-auth-02', manifest: buildValidManifest({ trackId: 'track-auth-02' }) })
+    const badAuthorities: readonly CanonicalWithdrawalAuthority[] = [
+      { status: 'unavailable', reason: 'canonical_store_timeout' },
+      { status: 'incomplete_overflow', reason: 'exceeded_take_n_plus_1_bound' },
+      undefined as unknown as CanonicalWithdrawalAuthority,
+      { status: 'complete', withdrawnCanonicalUrls: undefined as unknown as readonly string[] },
+    ]
+
+    for (const auth of badAuthorities) {
+      // 1. evaluateTrackAndForkRights
+      const rights = evaluateTrackAndForkRights(rev, auth)
+      expect(rights.availability).toBe('withdrawal_authority_unavailable')
+      expect(rights.allowed).toBe(false)
+      expect(rights.enrollable).toBe(false)
+      expect(rights.forkable).toBe(false)
+
+      // 2. evaluateForkTreeWithdrawalCascade
+      const tree = evaluateForkTreeWithdrawalCascade([rev], auth)
+      expect(tree.get(rev.trackId)?.availability).toBe('withdrawal_authority_unavailable')
+      expect(tree.get(rev.trackId)?.allowed).toBe(false)
+
+      // 3. projectPublicCreatorTrack (strips sensitive fields fail-closed)
+      const proj = projectPublicCreatorTrack(rev, { withdrawalAuthority: auth })
+      expect(proj.availability).toBe('withdrawal_authority_unavailable')
+      expect(proj.enrollable).toBe(false)
+      expect(proj.forkable).toBe(false)
+      expect(proj.title).toBe(CREATOR_TRACK_WITHDRAWN_SUPPRESSED_TITLE)
+      expect(proj.sources).toEqual([])
+      expect(proj.sourceDependencies).toEqual([])
+      expect(proj.attributionChain).toEqual([])
+      expect(proj.forkSummary).toBeNull()
+      expect(JSON.stringify(proj)).not.toContain('oer.example.org')
+
+      // 4. evaluateCreatorTrackEnrollment
+      const enroll = evaluateCreatorTrackEnrollment({
+        revision: rev,
+        nowMs: NOW_MS,
+        openTrackSchemaEnabled: true,
+        withdrawalAuthority: auth,
+      })
+      expect(enroll).toMatchObject({
+        eligible: false,
+        reason: 'withdrawal_authority_unavailable',
+        availability: 'withdrawal_authority_unavailable',
+      })
+
+      // 5. deriveForkedTrackDraft throws LearnInputValidationError
+      expect(() => deriveForkedTrackDraft(rev, {
+        newDraftId: 'draft-unavail-01',
+        newTrackId: 'track-unavail-01',
+        newSlug: 'unavail-fork',
+        newCreatorDisplayName: 'Creator Fixture Five',
+        newCreatorHandle: 'creator-fixture-05',
+        ownerWorkspaceRef: 'ws-private-fixture-05',
+        updatedAtMs: NOW_MS + 1_000,
+        withdrawalAuthority: auth,
+      })).toThrow(/withdrawal_authority_unavailable/)
+
+      // 6. publishCreatorTrackDraft throws LearnInputValidationError
+      expect(() => publishCreatorTrackDraft(draft, {
+        revisionId: 'rev-unavail-01',
+        revisionNumber: 1,
+        publishedAtMs: NOW_MS + 1_000,
+        withdrawalAuthority: auth,
+      })).toThrow(/withdrawal_authority_unavailable/)
+    }
   })
 
   test('enforces bounded fork depth (<= 16), explicit cycle detection, and rejects dropped inherited dependencies', () => {
@@ -568,16 +832,18 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
         newCreatorHandle: `creator-depth-${depth}`,
         ownerWorkspaceRef: `ws-depth-${depth}`,
         updatedAtMs: NOW_MS + depth * 1_000,
+        withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
       })
       current = publishCreatorTrackDraft(nextDraft, {
         revisionId: `rev-d${depth}`,
         revisionNumber: 1,
         publishedAtMs: NOW_MS + depth * 1_000 + 500,
+        withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
       })
     }
 
     expect(current.forkLineage?.depth).toBe(16)
-    const depth16Rights = evaluateTrackAndForkRights(current)
+    const depth16Rights = evaluateTrackAndForkRights(current, COMPLETE_EMPTY_AUTHORITY)
     expect(depth16Rights.availability).toBe('available')
     expect(depth16Rights.enrollable).toBe(true)
     expect(depth16Rights.forkable).toBe(false)
@@ -591,6 +857,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-depth-17',
       ownerWorkspaceRef: 'ws-depth-17',
       updatedAtMs: NOW_MS + 99_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })).toThrow(/exceeds maximum 16/)
 
     // Cycle detection (forking back into root trackId)
@@ -602,6 +869,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-cycle-01',
       ownerWorkspaceRef: 'ws-cycle-01',
       updatedAtMs: NOW_MS + 100_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })).toThrow(/exceeds maximum 16|cycle/)
 
     const root = publishFixtureTrack({ trackId: 'track-cyc-root', manifest: buildValidManifest({ trackId: 'track-cyc-root' }) })
@@ -613,6 +881,7 @@ describe('M5-02A fork lineage, depth/cycle bounds & inherited canonical withdraw
       newCreatorHandle: 'creator-self-01',
       ownerWorkspaceRef: 'ws-self-01',
       updatedAtMs: NOW_MS + 10_000,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
     })).toThrow(/cycle detected/)
 
     // Schema rejects duplicate ancestors and depth > 16
@@ -675,21 +944,140 @@ describe('M5-02A Learn Standard #20 & private-boundary isolation', () => {
       detectCreatorTrackStandard20Violation({ a: '⊕⊗', b: '≡≠⇒' }, { heldOutTexts: ['⊕⊗≡≠⇒'] }).some(v => v.kind === 'forbidden_held_out_echo'),
     ).toBe(true)
 
+    // P1-2: 1-symbol, 2-symbol, and 1-2 char CJK held-out prompts are NOT dropped by length >= 3
+    for (const shortHeldOut of ['⊕', '∀', '⇒', 'λ', '⊕⊗', '答', '解', '答案', '正解'] as const) {
+      expect(
+        detectCreatorTrackStandard20Violation(
+          { mediaDescription: `Carefully examine ${shortHeldOut} in the worked example.` },
+          { heldOutTexts: [shortHeldOut] },
+        ).some(v => v.kind === 'forbidden_held_out_echo'),
+      ).toBe(true)
+    }
+    expect(
+      detectCreatorTrackStandard20Violation({ a: '⊕', b: '⊗' }, { heldOutTexts: ['⊕⊗'] }).some(v => v.kind === 'forbidden_held_out_echo'),
+    ).toBe(true)
+    expect(
+      detectCreatorTrackStandard20Violation({ a: '答', b: '案' }, { heldOutTexts: ['答案'] }).some(v => v.kind === 'forbidden_held_out_echo'),
+    ).toBe(true)
+
+    // P2: Single-string 3-token & tight obfuscation targets + clamped/validated maxDepth
+    for (const singlePayload of [
+      'h3ld 0ut rubr1c',
+      'p4ss1ng sc0r3 p3rc3nt',
+      'ex pected answer',
+      'm0d3l s0lut10n',
+      'c0rr3ct 4nsw3r',
+      'pr1v4t3 4uth0r n0t3s',
+      't0k3n 1d3nt1f13r',
+    ]) {
+      expect(detectCreatorTrackStandard20Violation(singlePayload).length).toBeGreaterThan(0)
+    }
+    expect(() => detectCreatorTrackStandard20Violation({ a: 1 }, { maxDepth: Number.POSITIVE_INFINITY })).toThrow(LearnInputValidationError)
+    expect(() => detectCreatorTrackStandard20Violation({ a: 1 }, { maxDepth: -1 })).toThrow(LearnInputValidationError)
+    // Excessive maxDepth clamps to CREATOR_TRACK_LIMITS.maxObjectScanDepth (24)
+    let deepObj: Record<string, unknown> = { leaf: 'ok' }
+    for (let i = 0; i < CREATOR_TRACK_LIMITS.maxObjectScanDepth + 2; i++) deepObj = { next: deepObj }
+    expect(detectCreatorTrackStandard20Violation(deepObj, { maxDepth: 999 }).some(v => v.kind === 'max_depth_exceeded')).toBe(true)
+
     // Circular reference & max depth fail-closed
     const circular: Record<string, unknown> = { title: 'loop' }
     circular.self = circular
     expect(detectCreatorTrackStandard20Violation(circular).some(v => v.kind === 'circular_reference')).toBe(true)
     expect(detectCreatorTrackStandard20Violation({ a: { b: { c: 'deep' } } }, { maxDepth: 1 }).some(v => v.kind === 'max_depth_exceeded')).toBe(true)
   })
+
+  test('P1-3: enforces strict email, mailto:, IPv4/IPv6, private/credentialed URL, and secret token hygiene in schema AND scanner', () => {
+    const bearerFixture = `${'Authorization: Bearer '}${'tok_'}${'000000000000'}`
+    const apiKeyFixture = `${'api_key='}${'fixture_00000000'}`
+    const skFixture = `${'sk-'}${'test-'}${'0000000000000000'}`
+    const cases: ReadonlyArray<{ readonly label: string; readonly text: string; readonly kind: string }> = [
+      { label: 'email', text: 'Contact creator at alice.teacher@example.org for notes.', kind: 'forbidden_pii_email' },
+      { label: 'mailto', text: 'Reach support via mailto:help@example.org anytime.', kind: 'forbidden_pii_email' },
+      { label: 'ipv4-loopback', text: 'Run local lab at 127.0.0.1 for demo data.', kind: 'forbidden_ip_address' },
+      { label: 'ipv4-rfc1918', text: 'Connect to cluster node 10.0.0.1 or 192.168.1.5.', kind: 'forbidden_ip_address' },
+      { label: 'ipv6-bracketed', text: 'Bind socket to [::1] for loopback testing.', kind: 'forbidden_ip_address' },
+      { label: 'ipv6-prefixed', text: 'Link-local host fe80::1 or 2001:db8::1 example.', kind: 'forbidden_ip_address' },
+      { label: 'localhost-url', text: 'Inspect http://localhost:3000/internal-admin dashboard.', kind: 'forbidden_private_url' },
+      { label: 'internal-url', text: 'Fetch https://intranet.internal/curriculum/private notes.', kind: 'forbidden_private_url' },
+      { label: 'credentialed-url', text: 'Use https://user:pass@host.org/archive for downloads.', kind: 'forbidden_private_url' },
+      { label: 'bearer-token', text: `Header sample ${bearerFixture} included.`, kind: 'forbidden_secret_token' },
+      { label: 'api-key', text: `Config line ${apiKeyFixture} for testing.`, kind: 'forbidden_secret_token' },
+      { label: 'sk-token', text: `Key prefix ${skFixture} leaked here.`, kind: 'forbidden_secret_token' },
+    ]
+
+    for (const c of cases) {
+      const violations = detectCreatorTrackStandard20Violation({ summary: c.text })
+      expect(violations.some(v => v.kind === c.kind), `Scanner missed ${c.label}`).toBe(true)
+      const manifestWithLeak = buildValidManifest({ summary: c.text })
+      expect(creatorTrackManifestSchema.safeParse(manifestWithLeak).success, `Schema missed ${c.label}`).toBe(false)
+    }
+
+    // Also verify schema rejects PII/private URL across secondary public text fields
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({ creatorDisplayName: 'alice@example.org' })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({ title: 'Course at 192.168.1.5' })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({ subtitle: 'Visit http://localhost:8080/lab now.' })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({ learningOutcomes: ['Master linear spans cleanly.', 'Call https://intranet.internal/api endpoint.'] })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      milestones: [
+        { key: 'ms-vectors', order: 0, title: 'Vectors', description: 'Email instructor@example.org for extra worked notes.' },
+        { key: 'ms-matrices', order: 1, title: 'Matrices as Maps', description: 'Interpret matrix multiplication as composition of linear transformations.' },
+      ],
+    })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      instructionalMaterials: [{
+        ...buildValidManifest().instructionalMaterials[0]!,
+        mediaDescription: 'Diagram showing https://user:pass@host.org/diagram',
+      }],
+    })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      sources: [buildOriginalSource({
+        sourceAlias: 'src-open-linear',
+        originalWorkAuthorization: {
+          declaration: 'expressly_authorized_original',
+          authorAttestation: 'I authored this work — contact creator@example.org for verification.',
+          authorizedAtMs: NOW_MS - 60_000,
+        },
+      })],
+    })).success).toBe(false)
+    expect(creatorTrackManifestSchema.safeParse(buildValidManifest({
+      attributionChain: [{
+        ...buildValidManifest().attributionChain[0]!,
+        attributionText: 'Curated by Creator Fixture One (mailto:creator@example.org).',
+      }],
+    })).success).toBe(false)
+
+    // Clean educational C++/version prose must NOT false-positive
+    const cleanEdu = buildValidManifest({
+      summary: 'Basic concepts of C++ std::vector, v2.0 notation, and matrix multiplication at 12:30 pace.',
+    })
+    expect(creatorTrackManifestSchema.safeParse(cleanEdu).success).toBe(true)
+    expect(detectCreatorTrackStandard20Violation(cleanEdu)).toEqual([])
+  })
 })
 
 describe('M5-02A commerce separation & enrollment eligibility', () => {
-  test('free public tracks remain enrollable completely independently of paid billing availability', () => {
+  test('free public tracks remain enrollable completely independently of paid billing availability, and omitted openTrackSchemaEnabled fails closed', () => {
     const freeRev = publishFixtureTrack({ trackId: 'track-free-01', manifest: buildValidManifest({ trackId: 'track-free-01' }) })
+
+    // P1-5: Omitting openTrackSchemaEnabled fails closed via default-off capability gate
+    expect(evaluateCreatorTrackEnrollment({
+      revision: freeRev,
+      nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+    })).toEqual({
+      eligible: false,
+      reason: 'open_track_schema_disabled',
+      pricingModel: 'free',
+      availability: 'available',
+      billingRequired: false,
+      entitlementId: null,
+    })
 
     const res = evaluateCreatorTrackEnrollment({
       revision: freeRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: false,
       billingServiceAvailable: false,
       purchaseEntitlement: null,
@@ -707,6 +1095,7 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: freeRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
       openTrackSchemaEnabled: false,
     }).reason).toBe('open_track_schema_disabled')
 
@@ -714,7 +1103,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: freeRev,
       nowMs: NOW_MS,
-      withdrawnCanonicalUrls: ['https://oer.example.org/math/Linear-Algebra/Ch1'],
+      openTrackSchemaEnabled: true,
+      withdrawalAuthority: completeAuthority(['https://oer.example.org/math/Linear-Algebra/Ch1']),
     })).toMatchObject({
       eligible: false,
       reason: 'source_withdrawn_suppressed',
@@ -729,10 +1119,21 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     })
     const paidRev = publishFixtureTrack({ trackId: 'track-paid-01', manifest: paidManifest })
 
+    // P1-5: Omitted openTrackSchemaEnabled fails closed even with paid entitlement
+    expect(evaluateCreatorTrackEnrollment({
+      revision: paidRev,
+      nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      paidCreatorCommerceEnabled: true,
+      purchaseEntitlement: buildValidEntitlement(),
+    }).reason).toBe('open_track_schema_disabled')
+
     // Default capability-off paidCreatorCommerce denies even with a valid entitlement
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       purchaseEntitlement: buildValidEntitlement(),
     })).toMatchObject({ eligible: false, reason: 'paid_commerce_disabled', billingRequired: true })
 
@@ -740,6 +1141,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       billingServiceAvailable: false,
       purchaseEntitlement: buildValidEntitlement(),
@@ -749,6 +1152,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: null,
     }).reason).toBe('purchase_entitlement_required')
@@ -756,6 +1161,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ serverConfirmed: false }),
     }).reason).toBe('purchase_not_server_confirmed')
@@ -763,6 +1170,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ trackId: 'track-other-02' }),
     }).reason).toBe('purchase_track_mismatch')
@@ -771,6 +1180,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
       expect(evaluateCreatorTrackEnrollment({
         revision: paidRev,
         nowMs: NOW_MS,
+        withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+        openTrackSchemaEnabled: true,
         paidCreatorCommerceEnabled: true,
         purchaseEntitlement: buildValidEntitlement({ status }),
       }).reason).toBe('purchase_refunded_or_revoked')
@@ -779,6 +1190,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ refundedAtMs: NOW_MS - 1 }),
     }).reason).toBe('purchase_refunded_or_revoked')
@@ -787,6 +1200,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ expiresAtMs: NOW_MS }),
     }).reason).toBe('purchase_expired')
@@ -794,6 +1209,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ expiresAtMs: NOW_MS + 1 }),
     })).toEqual({
@@ -809,6 +1226,8 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      withdrawalAuthority: COMPLETE_EMPTY_AUTHORITY,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement({ expiresAtMs: null }),
     }).eligible).toBe(true)
@@ -817,9 +1236,10 @@ describe('M5-02A commerce separation & enrollment eligibility', () => {
     expect(evaluateCreatorTrackEnrollment({
       revision: paidRev,
       nowMs: NOW_MS,
+      openTrackSchemaEnabled: true,
       paidCreatorCommerceEnabled: true,
       purchaseEntitlement: buildValidEntitlement(),
-      withdrawnCanonicalUrls: ['https://oer.example.org/math/Linear-Algebra/Ch1'],
+      withdrawalAuthority: completeAuthority(['https://oer.example.org/math/Linear-Algebra/Ch1']),
     })).toMatchObject({
       eligible: false,
       reason: 'source_withdrawn_suppressed',
