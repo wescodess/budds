@@ -2958,6 +2958,7 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       readonly factual?: boolean
       readonly forceMatching?: boolean
       readonly expectNoItems?: boolean
+      readonly threeForms?: boolean
       readonly legacy?: boolean
       readonly scoreWrong?: boolean
       readonly delayed?: DelayedCase
@@ -3022,7 +3023,8 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       }
       const begun = await t.mutation(commands.beginFamilyGeneration, {
         tokenIdentifier: userId, studySessionId, expectedSessionRevision: 1,
-        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, coreFormCount: input.scoreWrong || input.scoreMatching || input.delayed ? 3 : 2, equivalenceVersion: 'equivalence.v1',
+        familyKey: `m4-p1a.${input.suffix}.v1`, revision: 1, equivalenceVersion: 'equivalence.v1',
+        coreFormCount: input.threeForms || input.scoreWrong || input.scoreMatching || input.delayed ? 3 : 2,
         equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `m4-p1a-${input.suffix}`,
       })
       if (!begun.leaseToken) throw new Error(`Expected active lease for ${input.suffix}`)
@@ -3310,6 +3312,118 @@ describe('M4-06B Phase F keyed deliveredOptions backend projection', () => {
       suffix: 'short-injected', sources, matchOriginalSubstring: 'raises the pressure',
       replacementDistractor: 'The treatment increases the pressure.',
     })).toMatchObject({ status: 'quarantined' })
+  })
+
+  const pressure = 'The treatment raises the pressure.'
+  const temperature = 'The supplement increases the temperature.'
+  const treatmentEffects = 'The treatment reduces water loss and raises the temperature.'
+  const supplementEffects = 'The supplement lowers salt intake and increases the pressure.'
+
+  test.each([
+    ['original', pressure + ' ' + treatmentEffects, temperature + ' ' + supplementEffects],
+    ['reordered', treatmentEffects + ' ' + pressure, supplementEffects + ' ' + temperature],
+    ['verbs-first', pressure + ' The treatment raises the temperature and reduces water loss.',
+      temperature + ' The supplement increases the pressure and lowers salt intake.'],
+    ['objects', 'The treatment raises the salinity and the pressure.', 'The supplement increases the temperature and the pressure.'],
+    ['mixed', 'The treatment reduces water loss and raises salinity, density and pressure.', 'The supplement increases the pressure.'],
+    ['qualified', pressure, 'The supplement lowers salt intake and might increase the pressure at night.'],
+    ['unresolved', pressure, 'The supplement lowers salt intake and it increases the pressure.'],
+  ])('coordinated observations cannot supply competing options (%s)', async (suffix, first, second) => {
+    const { validateChoices, sources } = shortObservations(first, second)
+    for (const threeForms of [true, false]) {
+      expect(await validateChoices({
+        suffix: 'coord-' + suffix, sources, threeForms, expectNoItems: true, matchOriginalSubstring: '',
+      })).toMatchObject({ status: 'quarantined' })
+    }
+  })
+
+  test.each([
+    ['later', pressure + ' ' + treatmentEffects],
+    ['earlier', treatmentEffects + ' ' + pressure],
+    ['objects', pressure + ' The treatment raises salinity and the temperature during the afternoon.'],
+    ['modal', pressure + ' The treatment reduces water loss and might raise the temperature.'],
+    ['qualified-modal', pressure + ' The treatment reduces water loss and might also raise the temperature.'],
+    ['unclear-verb', pressure + ' The treatment reduces water loss and nudges the temperature upward.'],
+  ])('one shared effect withholds only affected coordinated observations (%s)', async (suffix, first) => {
+    const { validateChoices, sources } = shortObservations(first, temperature)
+    expect(await validateChoices({
+      suffix: 'coord-filter-' + suffix, sources, matchOriginalSubstring: 'raises the pressure',
+      inspectDistractors(choices) {
+        expect(choices).toHaveLength(3)
+        expect(choices).not.toContain('The treatment increases the temperature.')
+      },
+    })).toMatchObject({ status: 'validated', evidenceStatus: 'validated_inventory' })
+  })
+
+  // Recreate issued choices selected from the leading sentences. Sign their
+  // supports against the full original excerpts, including the later evidence.
+  // The registered validator gets the stored family, never a mocked verdict.
+  test.each([
+    ['shared', pressure + ' ' + treatmentEffects, temperature + ' ' + supplementEffects, 'quarantined'],
+    ['clear', pressure + ' The treatment reduces water loss and raises salinity.',
+      temperature + ' The supplement lowers salt intake and increases density.', 'validated'],
+  ])('registered validation reconstructs previously issued coordinated observations (%s)', async (suffix, first, second, status) => {
+    const { validateChoices, sources } = shortObservations(first, second)
+    vi.spyOn(measurementItemAdapters, 'generate').mockImplementationOnce(async ({ family, sources, keyedContext }) => {
+      if (!keyedContext) throw new Error('Missing original evidence')
+      const excerpts = keyedContext.excerpts.map(({ source, excerpt }) => ({
+        source, excerpt: { ...excerpt, excerpt: excerpt.excerpt!.split(/(?<=\.)\s/u)[0]! },
+      }))
+      const prior = await generateKeyedMeasurementFamily({ family, sources, keyedContext: { ...keyedContext, excerpts } })
+      if (!prior) throw new Error('Missing previously issued choices')
+      const members = await Promise.all(prior.members.map(async member => {
+        const claims = await Promise.all(member.claims.map(async claim => {
+          const supports = await Promise.all(claim.supports.map(async ({ supportDigest: _digest, ...pin }) => {
+            const original = keyedContext.excerpts.find(row => row.excerpt._id === pin.sourceExcerptId)!
+            const restored = { ...pin, excerptDigest: await measurementDigest(original.excerpt.excerpt) }
+            return { ...restored, supportDigest: await measurementDigest(restored) }
+          }))
+          if (claim.part !== 'stimulus' || claim.order !== 0) return { ...claim, supports }
+          const digest = await measurementDigest({
+            form: member.formLabel, prompt: member.prompt, stimulus: member.declaredStimulus,
+            choices: member.deliveredOptions!.map(option => option.text), pins: supports.map(pin => pin.supportDigest),
+          })
+          return { ...claim, supports, claim: 'Source matching exercise ' + digest }
+        }))
+        return { ...member, claims }
+      }))
+      return { ...prior, members }
+    })
+    expect(await validateChoices({
+      suffix: 'issued-coord-' + suffix, sources, threeForms: true, matchOriginalSubstring: 'raises the pressure',
+      inspectDistractors(choices) {
+        expect(choices).toHaveLength(3)
+        expect(choices).toContain('The treatment increases the temperature.')
+      },
+    })).toMatchObject({ status })
+  })
+
+  test('distinct coordinated observations keep their complete meaning through delivery and grading', async () => {
+    const accepted = 'The treatment reduces water loss and raises the pressure and the temperature.'
+    const other = 'The supplement lowers salt intake and increases density under dry conditions.'
+    const { validateChoices, sources } = shortObservations(accepted, other)
+    for (const [text, expected] of [[accepted, 100], [other.replace('supplement', 'treatment'), 0]] as const) {
+      expect(await validateChoices({
+        suffix: 'coord-clear-' + expected, sources, matchOriginalSubstring: 'reduces water loss',
+        scoreMatching: { text, expected },
+      })).toMatchObject({ status: 'validated' })
+    }
+  })
+
+  test('coordinated observations preserve qualifiers, negation, relative amounts and their targets', async () => {
+    const effect = 'The treatment reduces water loss and does not raise the pressure tenfold relative to the baseline at night.'
+    const { validateChoices, sources } = shortObservations(effect, temperature)
+    for (const [suffix, answer] of [
+      ['unchanged', effect],
+      ['negation', effect.replace('does not raise', 'raises')],
+      ['condition', effect.replace('at night', 'at noon')],
+      ['amount', effect.replace('tenfold', 'fivefold')],
+      ['direction', effect.replace('pressure tenfold relative to the baseline', 'baseline tenfold relative to the pressure')],
+    ] as const) {
+      expect(await validateChoices({
+        suffix: 'coord-scope-' + suffix, sources, matchOriginalSubstring: 'reduces water loss', replacementAcceptedText: answer,
+      }), suffix).toMatchObject({ status: suffix === 'unchanged' ? 'validated' : 'quarantined' })
+    }
   })
 
   test('M4 Exit P1-A regression: only unique source assignments can supply alternatives', async () => {

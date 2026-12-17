@@ -1693,6 +1693,7 @@ function renderDeclarativeOption(subject: string, predicate: string): string {
 
 async function extractDistinctGroundedPropositions(
   excerpts: readonly VerifiedKeyedSourceExcerpt[],
+  eligible?: readonly EvidenceClause[],
 ): Promise<GroundedSourceProposition[]> {
   const out: GroundedSourceProposition[] = []
   const seenClauseDigests = new Set<string>()
@@ -1703,6 +1704,9 @@ async function extractDistinctGroundedPropositions(
     const clauses = extractRawClauses(excerptText)
     for (let clauseIndex = 0; clauseIndex < clauses.length; clauseIndex++) {
       const rawClause = clauses[clauseIndex]!
+      // Keep the original clause index for the support. An ineligible clause
+      // must not displace a later, unambiguous one about the same subject.
+      if (eligible && !eligible.some(row => row.excerptId === entry.excerpt._id && row.rawClause === rawClause)) continue
       if (detectKeyedOptionGiveawayCue(rawClause) !== null) continue
       const parsed = parseProposition(rawClause)
       if (!parsed) continue
@@ -1993,27 +1997,90 @@ function observationTerms(clause: ParsedProposition) {
   return clause.predicateTokens.filter(token => token !== verb && token !== lead)
 }
 
-function uniqueAssignments(clauses: readonly EvidenceClause[]) {
-  // Both generation and independent reconstruction use all evidence, including
-  // uncertain clauses and clauses which cannot themselves supply an option.
-  const observations = clauses.map(clause => ({
-    clause, wording: matchingObservation(clause.predicate), terms: observationTerms(clause),
-  }))
-  return observations.filter(({ clause, wording, terms }) =>
-    terms.length > 0 && namedSubject(clause.subject)
+interface ObservationArgument {
+  readonly verb: string
+  readonly terms: readonly string[]
+  readonly uncertainVerb?: boolean
+}
+
+// The only positive witness is the complete pinned clause. These additional
+// arguments can veto a pairing, never supply a shortened option or change the
+// subject, negation, conditions, quantities or direction of a comparison.
+function observationArguments(clause: EvidenceClause): ObservationArgument[] | null {
+  const terms = observationTerms(clause)
+  if (!terms.length) return null
+  let verb = clause.mainLexicalVerb
+  const args: ObservationArgument[] = [{ verb, terms }]
+  // Keep the conjunction inside a compound amount out of the list grammar.
+  const predicate = clause.predicate.replace(COMPOUND_MULTIPLIER_RE, amount => amount.replace(/\s+and\s+/giu, '-and-'))
+  if (/\b(?:and|or|nor|but|yet)$/iu.test(predicate)) return null
+  const pieces = predicate.split(/(?:,(?!\d)\s*(?:(?:and|or|nor|but|yet)\s+)?|\s+(?:and|or|nor|but|yet|as well as|&)\s+)/iu)
+  for (const [index, piece] of pieces.entries()) {
+    const words = piece.trim().split(/\s+/u)
+    const start = words.findIndex(word => !LEADING_ADVERBS.has(cleanWordAlpha(word)) && !/^(?:also|then|not|only)$/iu.test(word))
+    if (start < 0) return null
+    const lead = cleanWordAlpha(words[start]!)
+    let objectStart = start
+    if (index === 0 || SINGLE_FINITE_VERB_RE.test(lead) || SEMANTIC_POLARITY_MAP.has(lead)) {
+      verb = index === 0 ? clause.mainLexicalVerb : extractMainLexicalVerb(words, start)
+      const lexical = words.findIndex((word, i) => i >= start && cleanWordAlpha(word) === verb)
+      if (lexical < 0) return null
+      objectStart = lexical + 1
+    }
+    else if (words.some(word => SINGLE_FINITE_VERB_RE.test(cleanWordAlpha(word)))) {
+      // A second subject or an unresolved verb boundary cannot be attributed
+      // to the first subject. Never drop that evidence and assume uniqueness.
+      return null
+    }
+    // A bare list member inherits the most recent verb. Inspect the object
+    // before its modifiers as well, so a qualifier cannot hide a shared effect.
+    const object = words.slice(objectStart).join(' ')
+    if (/^(?:it|them|this|that|these|those|either|the former|the latter)\b/iu.test(object)) return null
+    const full = extractContentTokens(object)
+    if (!full.length) return null
+    // An apparent noun list may instead contain an unfamiliar verb. An
+    // inherited verb or a bare auxiliary cannot disprove a competing reading.
+    const uncertainVerb = objectStart === start || TRUE_AUXILIARIES.has(verb)
+    if (pieces.length > 1 || uncertainVerb) args.push({ verb, terms: full, uncertainVerb })
+    const head = object.split(/\s+(?:at|by|in|on|during|under|when|while|if|relative to|compared (?:with|to)|versus|without|with)\s+/iu, 1)[0]!
+    if (head !== object) {
+      const direct = extractContentTokens(head)
+      if (direct.length) args.push({ verb, terms: direct, uncertainVerb })
+    }
+  }
+  return args
+}
+
+function competingArguments(a: ObservationArgument, b: ObservationArgument) {
+  const covered = a.terms.every(term => b.terms.includes(term))
+  const covers = b.terms.every(term => a.terms.includes(term))
+  if ((covered && b.uncertainVerb) || (covers && a.uncertainVerb)) return true
+  // Incidental context ("at high temperatures") alone is not an assignment.
+  return (covered && covers) || ((covered || covers) && (
+    verbsMatchLemma(a.verb, b.verb) || verbsSharePolarity(a.verb, b.verb)
+  ))
+}
+
+function uniqueAssignments(clauses: readonly EvidenceClause[]): EvidenceClause[] {
+  // Rebuild from every live clause on issuance and again on validation.
+  // Uncertain observations remain in the conflict set even if never selectable.
+  const observations: { clause: EvidenceClause, wording: string, args: ObservationArgument[] }[] = []
+  let argumentCount = 0
+  for (const clause of clauses) {
+    const args = observationArguments(clause)
+    if (!args) return []
+    argumentCount += args.length
+    // Bound pairwise work even on dense lists across all 128 clauses.
+    if (argumentCount > 512) return []
+    observations.push({ clause, wording: matchingObservation(clause.predicate), args })
+  }
+  return observations.filter(({ clause, wording, args }) =>
+    namedSubject(clause.subject)
     && !/\b(?:perhaps|possibly|uncertain|unclear|might|allegedly|reportedly|apparently|maybe)\b/iu.test(clause.rawClause)
-    && !observations.some(other => {
-      if (other.clause === clause) return false
-      if (other.wording === wording || couldShareObservation(clause, other.clause)) return true
-      const covered = tokenCoverage(terms, other.terms).ratio === 1
-      const covers = tokenCoverage(other.terms, terms).ratio === 1
-      // A shared object may be incidental context in a longer observation
-      // ("at high temperatures"). Require a related verb for partial overlaps.
-      return (covered && covers) || ((covered || covers) && (
-        verbsMatchLemma(clause.mainLexicalVerb, other.clause.mainLexicalVerb)
-        || verbsSharePolarity(clause.mainLexicalVerb, other.clause.mainLexicalVerb)
-      ))
-    }),
+    && !observations.some(other => other.clause !== clause && (
+      other.wording === wording || couldShareObservation(clause, other.clause)
+      || args.some(arg => other.args.some(candidate => competingArguments(arg, candidate)))
+    )),
   ).map(({ clause }) => clause)
 }
 
@@ -2222,10 +2289,8 @@ export async function generateKeyedMeasurementFamily(input: {
   const allLiveExcerpts = usableExcerpts.map(entry => entry.excerpt)
   const evidence = readEvidenceClauses(allLiveExcerpts, matching)
   if (!evidence) return null
-  const unique = matching ? uniqueAssignments(evidence.clauses) : []
-  const distinctPropositions = (await extractDistinctGroundedPropositions(usableExcerpts)).filter(prop =>
-    !matching || unique.some(row => row.excerptId === prop.excerpt._id && row.rawClause === prop.rawClause),
-  )
+  const unique = matching ? uniqueAssignments(evidence.clauses) : undefined
+  const distinctPropositions = await extractDistinctGroundedPropositions(usableExcerpts, unique)
   if (distinctPropositions.length < requiredPropositions) {
     return null
   }
