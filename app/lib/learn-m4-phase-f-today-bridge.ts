@@ -492,6 +492,47 @@ export function createLearnM4PhaseFTodayBridge(
     return scoped.find(decision => decision.originalActivityPinId === activityPinId) ?? null
   }
 
+  function buildScopedFreezeIdempotencyKey(
+    sessionId: string | null,
+    voidId: string | null,
+    objectiveId: string | null,
+    opportunityId: string | null,
+    evidenceDigest: string | null | undefined,
+  ): string | null {
+    if (!sessionId || !voidId || !objectiveId) return null
+    const normalizedDigest = normalizeOptionalString(evidenceDigest)
+    if (!normalizedDigest) return null
+    const freezeScopePin = opportunityId ?? 'session'
+    return toSafeStableKey(
+      'today-freeze',
+      sessionId,
+      freezeScopePin,
+      objectiveId,
+      normalizedDigest.slice(0, 16),
+    )
+  }
+
+  function resolveExpectedFreezeIdempotencyKey(
+    planner: PhaseFPlannerController,
+    sessionId: string | null,
+    voidId: string | null,
+    objectiveId: string | null,
+    opportunityId: string | null,
+    bootstrapCandidate?: ReturnType<typeof findObjectiveBootstrapCandidate>,
+  ): string | null {
+    const candidate = bootstrapCandidate !== undefined
+      ? bootstrapCandidate
+      : findObjectiveBootstrapCandidate(planner, objectiveId)
+    if (!candidate || candidate.availability !== 'available') return null
+    return buildScopedFreezeIdempotencyKey(
+      sessionId,
+      voidId,
+      objectiveId,
+      opportunityId,
+      candidate.evidenceDigest,
+    )
+  }
+
   function resolveScopedDecisionKey(
     sessionId: string | null,
     voidId: string | null,
@@ -509,6 +550,7 @@ export function createLearnM4PhaseFTodayBridge(
     options?: {
       readonly allowSubmittedExactPin?: boolean
       readonly scopedDecisionKey?: string | null
+      readonly expectedIdempotencyKey?: string | null
     },
   ) {
     const available = planner.decisions.value.filter(
@@ -526,12 +568,16 @@ export function createLearnM4PhaseFTodayBridge(
       if (exactPin) return exactPin
     }
     const confirmedDecisionKey = options?.scopedDecisionKey ?? null
-    if (!confirmedDecisionKey) return null
+    const expectedIdempotencyKey = options?.expectedIdempotencyKey ?? null
+    if (!confirmedDecisionKey && !expectedIdempotencyKey) return null
     return scoped.find(
       decision =>
-        decision.decisionKey === confirmedDecisionKey
-        && decision.originalActivityPinId === null
-        && decision.workState === 'unstarted',
+        decision.originalActivityPinId === null
+        && decision.workState === 'unstarted'
+        && (
+          (confirmedDecisionKey !== null && decision.decisionKey === confirmedDecisionKey)
+          || (expectedIdempotencyKey !== null && decision.idempotencyKey === expectedIdempotencyKey)
+        ),
     ) ?? null
   }
 
@@ -674,15 +720,23 @@ export function createLearnM4PhaseFTodayBridge(
     const planner = plannerRef.value
     const state = planner?.state.value
     if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
+    const objectiveId = currentObjectiveId.value
     const activeDecision = findActiveDecision(
       planner,
-      currentObjectiveId.value,
+      objectiveId,
       originScope.opportunityId,
       {
         allowSubmittedExactPin: false,
         scopedDecisionKey: resolveScopedDecisionKey(
           originScope.sessionId,
           originScope.voidId,
+          originScope.opportunityId,
+        ),
+        expectedIdempotencyKey: resolveExpectedFreezeIdempotencyKey(
+          planner,
+          originScope.sessionId,
+          originScope.voidId,
+          objectiveId,
           originScope.opportunityId,
         ),
       },
@@ -746,15 +800,23 @@ export function createLearnM4PhaseFTodayBridge(
     const planner = plannerRef.value
     const state = planner?.state.value
     if (!planner || !state || String(state.learningVoidId) !== originScope.voidId) return
+    const objectiveId = currentObjectiveId.value
     const activeDecision = findActiveDecision(
       planner,
-      currentObjectiveId.value,
+      objectiveId,
       originScope.opportunityId,
       {
         allowSubmittedExactPin: false,
         scopedDecisionKey: resolveScopedDecisionKey(
           originScope.sessionId,
           originScope.voidId,
+          originScope.opportunityId,
+        ),
+        expectedIdempotencyKey: resolveExpectedFreezeIdempotencyKey(
+          planner,
+          originScope.sessionId,
+          originScope.voidId,
+          objectiveId,
           originScope.opportunityId,
         ),
       },
@@ -898,9 +960,18 @@ export function createLearnM4PhaseFTodayBridge(
           }
         }
 
+        const expectedIdempotencyKey = resolveExpectedFreezeIdempotencyKey(
+          planner,
+          sessionId,
+          voidId,
+          objectiveId,
+          currentOppId,
+          objectiveBootstrap,
+        )
         const activeDecision = findActiveDecision(planner, objectiveId, currentOppId, {
           allowSubmittedExactPin: true,
           scopedDecisionKey: resolveScopedDecisionKey(sessionId, voidId, currentOppId),
+          expectedIdempotencyKey,
         })
         if (
           canNextMove
@@ -908,18 +979,13 @@ export function createLearnM4PhaseFTodayBridge(
           && !activeDecision
           && bootstrapCandidate
           && bootstrapCandidate.snapshotJson
+          && expectedIdempotencyKey
         ) {
           const freezeScopePin = currentOppId ?? 'session'
           const freezeDedupKey = `${sessionId}:${voidId}:${objectiveId}:${freezeScopePin}:${bootstrapCandidate.evidenceDigest}`
           if (!frozenKeys.has(freezeDedupKey)) {
             frozenKeys.add(freezeDedupKey)
-            const idempotencyKey = toSafeStableKey(
-              'today-freeze',
-              sessionId,
-              freezeScopePin,
-              objectiveId,
-              bootstrapCandidate.evidenceDigest.slice(0, 16),
-            )
+            const idempotencyKey = expectedIdempotencyKey
             void planner.freezeNextMoveDecision({
               objectiveId: bootstrapCandidate.objectiveId,
               idempotencyKey,

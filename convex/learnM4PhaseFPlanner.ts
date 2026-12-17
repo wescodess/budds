@@ -51,6 +51,7 @@ type PhaseFOwnerDoc = Doc<'learnM4PhaseFNextMoveDecisions'> | Doc<'learnM4PhaseF
 export interface PhaseFDecisionStateItem {
   readonly decisionId: Id<'learnM4PhaseFNextMoveDecisions'>
   readonly decisionKey: string
+  readonly idempotencyKey: string
   readonly objectiveId: Id<'learnObjectives'>
   readonly policyVersion: string
   readonly snapshotDigest: string
@@ -1147,7 +1148,7 @@ export const getPhaseFPlannerState = query({
         const availability = effectiveSuppressed || pointOfUse?.reasonCode === 'source_withdrawn_suppressed' ? ('source_withdrawn_suppressed' as const) : isSuperseded ? ('superseded' as const) : isStale ? ('stale' as const) : (withheld ? ('evidence_unavailable' as const) : ('available' as const))
         const replayFailReason = replay?.status === 'unavailable' ? replay.reasonCode : undefined
         return {
-          decisionId: row._id, decisionKey: row.decisionKey, objectiveId: row.objectiveId, policyVersion: row.policyVersion, snapshotDigest: row.snapshotDigest, workState: row.workState,
+          decisionId: row._id, decisionKey: row.decisionKey, idempotencyKey: row.idempotencyKey, objectiveId: row.objectiveId, policyVersion: row.policyVersion, snapshotDigest: row.snapshotDigest, workState: row.workState,
           plannedMove: withheld ? null : (row.plannedMove as PhaseFNextMove), reasonCode: effectiveSuppressed ? 'source_withdrawn_suppressed' : isSuperseded ? 'decision_superseded' : (withheld ? (row.invalidatedReason ?? replayFailReason ?? pointOfUse?.reasonCode ?? 'evidence_unavailable') : row.reasonCode),
           availability, decision: withheld ? null : parsed.decision, pointOfUse, replay: effectiveSuppressed ? null : replay,
           originalActivityPinId: withheld ? null : (row.originalActivityPinId ?? null), originalSubmissionPinId: withheld ? null : (row.originalSubmissionPinId ?? null),

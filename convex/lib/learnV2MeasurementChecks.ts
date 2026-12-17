@@ -13,6 +13,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as sto
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, isRetiringPilot, readPilotSpace } from './learnV2PilotBoundary'
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
+import { measurementFamilyDeliveryReason, requiresKeyedFamilyEvidence } from './learnV2MeasurementItems'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority } from './learnV2FixedChecks'
@@ -168,6 +169,14 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   if (checkContents && (!await measurementPromptMatches(item, pins.promptDigest) || await privacyDigest({ payload: spec.payload,
     referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: spec.scoringBinding }) !== pins.scoringSpecDigest)) return 'pins_mismatch'
   if (canvasReference && await privacyDigest(canvasReference.responseSpec) !== await privacyDigest(item.responseSpec)) return 'pins_mismatch'
+  // Both initial admission and re-reading an open Today grant pass here.
+  // Check the entire keyed family before consulting individual supports.
+  if (LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.responses
+    && scope.purpose?.kind === 'measurement_delayed' && !scope.submissionId
+    && family.pilotSpaceId === undefined && requiresKeyedFamilyEvidence(item)) {
+    const reason = await measurementFamilyDeliveryReason(ctx, userId, pins, caseRow)
+    if (reason) return reason
+  }
   if (dependencies) for (const row of [item, family, spec, caseRow, validation]) dependencies.add(row._id)
   const claimLimit = scope.submissionId ? storageLimits.maxClaims : itemLimits.claims
   const supportLimit = scope.submissionId ? storageLimits.maxSupportsPerClaim : itemLimits.supportsPerClaim

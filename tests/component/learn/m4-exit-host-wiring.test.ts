@@ -10,6 +10,7 @@ import {
   LEARN_M4_PHASE_F_CAPABILITIES,
   LEARN_M4_PHASE_F_EXPERIMENT_ANALYSIS_VERSION,
   LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
+  computePhaseFPlannerSnapshotDigest,
   phaseFPlannerSnapshotSchema,
   serializeCanonicalPhaseFJson,
   type PhaseFPlannerSnapshot,
@@ -371,6 +372,7 @@ function buildValidPhaseFBootstrapCandidate(options: {
   readonly objectiveId: Id<'learnObjectives'>
   readonly milestoneId: Id<'learnMilestones'>
   readonly evidenceDigestHex?: string
+  readonly capturedAtMs?: number
 }) {
   const evidenceDigest = options.evidenceDigestHex ?? 'a'.repeat(64)
   const milestoneRevisionId = `mrev:${options.blueprintRevisionId}:${options.milestoneId}`
@@ -387,7 +389,7 @@ function buildValidPhaseFBootstrapCandidate(options: {
     hasActiveMisconception: false,
     activeInteractiveLabAvailable: false,
     evidenceDigest,
-    capturedAtMs: BASE_NOW_MS,
+    capturedAtMs: options.capturedAtMs ?? BASE_NOW_MS,
     sourceDependencies: [{ canonicalUrl: SOURCE_URL }],
   })
   return {
@@ -2475,7 +2477,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       bridge.dispose()
     }, 30_000)
 
-    it('Fix Cycle 2 P1 regression: switching from Session A BEFORE admission never lets Session B bind Session A unstarted decision on the same objectiveId', async () => {
+    it('Fix Cycle 2 + P1-B regression: switching from Session A BEFORE admission never lets Session B bind Session A unstarted decision, and returning to Session A with advancing capturedAtMs recovers pfd_unstarted_1 via authoritative idempotencyKey without re-calling freezeNextMoveDecision', async () => {
       hoistedFlags.phaseFNextMove = true
       hoistedFlags.phaseFSequencing = true
 
@@ -2495,17 +2497,21 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       const MS_SHARED = 'ms_unstarted_shared' as Id<'learnMilestones'>
       const OPP_A = 'opp_unstarted_A'
       const OPP_B = 'opp_unstarted_B'
-      const bootCandidate = buildValidPhaseFBootstrapCandidate({
+      let currentNowMs = BASE_NOW_MS
+      let suppressBootstrapCandidates = false
+      const makeBootCandidate = () => buildValidPhaseFBootstrapCandidate({
         blueprintRevisionId: REV_ID,
         objectiveId: SHARED_OBJ,
         milestoneId: MS_SHARED,
         evidenceDigestHex: '9'.repeat(64),
+        capturedAtMs: currentNowMs,
       })
 
       interface UnstartedSimDecision {
         decisionId: string
         decisionKey: string
         idempotencyKey: string
+        snapshotDigest: string
         objectiveId: Id<'learnObjectives'>
         workState: 'unstarted' | 'admitted' | 'submitted'
         originalActivityPinId: string | null
@@ -2515,9 +2521,11 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       const exposuresStore: Array<{ exposureKey: string, assignmentKey: string, decisionKey?: string, exposureStatus: string }> = []
       let hasAssignment = false
       let freezeSeq = 0
+      let freezeCallCount = 0
       const plannerListeners: Array<(payload: unknown) => void> = []
 
       const pushPlannerState = () => {
+        const bootCandidate = makeBootCandidate()
         const payload = {
           enabled: true,
           capabilities: { nextMovePlanner: true, milestoneSequencingExperiment: true },
@@ -2527,14 +2535,15 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           blueprintRevisionId: REV_ID,
           withdrawnSourceDetected: false,
           awardsMastery: false,
-          evaluatedAtMs: BASE_NOW_MS,
-          bootstrapCandidates: [bootCandidate],
+          evaluatedAtMs: currentNowMs,
+          bootstrapCandidates: suppressBootstrapCandidates ? [] : [bootCandidate],
           decisions: decisionsStore.map(d => ({
             decisionId: d.decisionId,
             decisionKey: d.decisionKey,
+            idempotencyKey: d.idempotencyKey,
             objectiveId: d.objectiveId,
             policyVersion: LEARN_M4_PHASE_F_PLANNER_POLICY_VERSION,
-            snapshotDigest: '9'.repeat(64),
+            snapshotDigest: d.snapshotDigest,
             workState: d.workState,
             plannedMove: 'held_out_transfer_check',
             reasonCode: 'independent_ready',
@@ -2547,7 +2556,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
             awardsMastery: false,
             revision: 1,
             createdAt: BASE_NOW_MS,
-            updatedAt: BASE_NOW_MS,
+            updatedAt: currentNowMs,
           })),
           milestoneAssignments: hasAssignment
             ? [{
@@ -2564,7 +2573,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
                 awardsMastery: false,
                 revision: 1,
                 createdAt: BASE_NOW_MS,
-                updatedAt: BASE_NOW_MS,
+                updatedAt: currentNowMs,
               }]
             : [],
           deliveredExposures: exposuresStore,
@@ -2605,13 +2614,20 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
           if (name === 'learnM4PhaseFPlanner:assignMilestoneSequencing') {
             hasAssignment = true
             pushPlannerState()
-            return { ok: true, enabled: true, assignmentKey: 'mseq_unstarted_1', milestoneRevisionId: bootCandidate.milestoneRevisionId, arm: 'adaptive' }
+            return { ok: true, enabled: true, assignmentKey: 'mseq_unstarted_1', milestoneRevisionId: makeBootCandidate().milestoneRevisionId, arm: 'adaptive' }
           }
           if (name === 'learnM4PhaseFPlanner:freezeNextMoveDecision') {
+            freezeCallCount += 1
             const idemKey = String(args.idempotencyKey)
+            const incomingSnapshot = phaseFPlannerSnapshotSchema.parse(JSON.parse(String(args.snapshotJson)))
+            const incomingDigest = computePhaseFPlannerSnapshotDigest(incomingSnapshot)
             const existing = decisionsStore.find(d => d.idempotencyKey === idemKey)
             if (existing) {
-              return { ok: true, enabled: true, idempotentReplay: true, decisionKey: existing.decisionKey, workState: existing.workState }
+              // Strictly mirror convex/learnM4PhaseFPlanner.ts:1249 snapshotDigest replay validation!
+              if (existing.snapshotDigest !== incomingDigest) {
+                throw new Error('idempotencyKey already bound to a different Phase F decision')
+              }
+              return { ok: true, enabled: true, idempotentReplay: true, decisionKey: existing.decisionKey, snapshotDigest: existing.snapshotDigest, workState: existing.workState }
             }
             freezeSeq += 1
             const decisionKey = `pfd_unstarted_${freezeSeq}`
@@ -2619,13 +2635,14 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
               decisionId: `dec_unstarted_${freezeSeq}`,
               decisionKey,
               idempotencyKey: idemKey,
+              snapshotDigest: incomingDigest,
               objectiveId: args.objectiveId as Id<'learnObjectives'>,
               workState: 'unstarted',
               originalActivityPinId: null,
               originalSubmissionPinId: null,
             })
             pushPlannerState()
-            return { ok: true, enabled: true, idempotentReplay: false, decisionKey, workState: 'unstarted' }
+            return { ok: true, enabled: true, idempotentReplay: false, decisionKey, snapshotDigest: incomingDigest, workState: 'unstarted' }
           }
           if (name === 'learnM4PhaseFPlanner:evaluateOrAdvanceNextMoveDecision') {
             const row = decisionsStore.find(d => d.decisionKey === String(args.decisionKey))
@@ -2688,7 +2705,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         convexClient: convexClient as never,
       })
 
-      // 1. Session A freezes pfd_unstarted_1 and remains unstarted (originalActivityPinId: null, zero admission!)
+      // 1. At T1: Session A freezes pfd_unstarted_1 and remains unstarted (originalActivityPinId: null, zero admission!)
       await vi.waitFor(async () => {
         await flushPromises()
         await nextTick()
@@ -2697,9 +2714,14 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         expect(decisionsStore[0]!.workState).toBe('unstarted')
         expect(decisionsStore[0]!.originalActivityPinId).toBeNull()
       }, { timeout: 5_000, interval: 20 })
+      expect(freezeCallCount).toBe(1)
       expect(exposuresStore).toHaveLength(0)
 
-      // 2. Leave Session A BEFORE admission and switch to Session B on the EXACT SAME SHARED_OBJ with OPP_B.
+      // 2. Advance clock to T2 > T1: leave Session A BEFORE admission and switch to Session B on the EXACT SAME SHARED_OBJ with OPP_B.
+      //    First verify that if bootstrapCandidates is temporarily empty (no evidenceDigest), Session B NEVER binds Session A's unstarted row!
+      currentNowMs = BASE_NOW_MS + 60_000
+      suppressBootstrapCandidates = true
+      pushPlannerState()
       todayResult.value = {
         status: 'ready',
         learningVoidId: VOID_ID,
@@ -2719,9 +2741,17 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         objectiveTitle: 'Shared Objective Unstarted B',
         reason: 'today',
       }
+      await flushPromises()
+      await nextTick()
+      await flushPromises()
+      expect(decisionsStore[0]!.workState).toBe('unstarted')
+      expect(decisionsStore[0]!.originalActivityPinId).toBeNull()
 
-      // Session B MUST issue its own scoped freeze (pfd_unstarted_2), admit OPP_B strictly on pfd_unstarted_2,
-      // record exposure strictly on pfd_unstarted_2, and leave Session A's pfd_unstarted_1 UNTOUCHED!
+      // Now deliver T2 bootstrapCandidates: Session B MUST issue its own scoped freeze (pfd_unstarted_2),
+      // admit OPP_B strictly on pfd_unstarted_2, record exposure strictly on pfd_unstarted_2, and leave pfd_unstarted_1 UNTOUCHED!
+      suppressBootstrapCandidates = false
+      pushPlannerState()
+
       await vi.waitFor(async () => {
         await flushPromises()
         await nextTick()
@@ -2732,6 +2762,7 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         expect(exposuresStore).toHaveLength(1)
       }, { timeout: 5_000, interval: 20 })
 
+      expect(freezeCallCount).toBe(2)
       expect(decisionsStore[0]).toMatchObject({
         decisionKey: 'pfd_unstarted_1',
         workState: 'unstarted',
@@ -2739,9 +2770,14 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
       })
       expect(exposuresStore[0]!.decisionKey).toBe('pfd_unstarted_2')
 
-      // 3. Returning to Session A after OPP_A is granted delivery idempotently re-resolves pfd_unstarted_1 (NO 3rd decision!)
-      //    and admits OPP_A strictly onto pfd_unstarted_1 while pfd_unstarted_2 stays bound to OPP_B!
+      // 3. Advance clock to T3 > T2 (producing a strictly DIFFERENT bootstrap snapshotDigest than T1!)
+      //    and return to Session A after OPP_A is granted delivery.
+      //    Bridge MUST recover pfd_unstarted_1 from authoritative decision.idempotencyKey WITHOUT calling
+      //    freezeNextMoveDecision a 3rd time (which would throw strict snapshotDigest mismatch!),
+      //    and admit OPP_A strictly onto pfd_unstarted_1 while pfd_unstarted_2 stays bound to OPP_B!
+      currentNowMs = BASE_NOW_MS + 120_000
       deliveredOpps.add(OPP_A)
+      pushPlannerState()
       todayResult.value = {
         status: 'ready',
         learningVoidId: VOID_ID,
@@ -2771,6 +2807,8 @@ describe('M4 Exit Audit Host-Wiring Closure (Findings #4 & #6)', () => {
         expect(exposuresStore).toHaveLength(2)
       }, { timeout: 5_000, interval: 20 })
 
+      // Strictly ZERO extra freezeNextMoveDecision calls on returning to Session A across advancing capturedAtMs!
+      expect(freezeCallCount).toBe(2)
       expect(decisionsStore[1]).toMatchObject({
         decisionKey: 'pfd_unstarted_2',
         workState: 'admitted',

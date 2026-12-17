@@ -21,8 +21,7 @@ import {
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContextForOwner } from './learnV2AssessmentDisclosure'
 import {
-  getValidatedMeasurementFamily,
-  measurementCanonical,
+  measurementFamilyDeliveryReason,
   requireMeasurementCapability,
   verifyInstructionalNoveltyBinding,
   MeasurementValidationError,
@@ -328,16 +327,9 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
       || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
-    if (!row.submissionId) try {
-      const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
-      const itemPins = pins.data.itemPins
-      const caseRow = studyCase ?? await ctx.db.get(itemPins.caseId)
-      if (!manifest.members.some(member => (itemPins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
-        || itemPins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
-        && measurementCanonical({ ...member.pins, noveltyPolicyVersion: itemPins.noveltyPolicyVersion }) === measurementCanonical(itemPins))) return deny('pins_mismatch')
-    } catch (error) {
-      if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof ZodError)) throw error
-      return deny(error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable')
+    if (!row.submissionId) {
+      const reason = await measurementFamilyDeliveryReason(ctx, userId, pins.data.itemPins, studyCase)
+      if (reason) return deny(reason)
     }
   }
   let phaseEMasteryLadderActive = false

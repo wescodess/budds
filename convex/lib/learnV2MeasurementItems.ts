@@ -40,6 +40,8 @@ import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthor
 import {
   compareKeyedMeasurementFamily,
   generateKeyedMeasurementFamily,
+  KEYED_MEASUREMENT_GENERATOR_VERSION,
+  LEGACY_FACTUAL_GENERATOR_VERSION,
   runKeyedMeasurementHarness,
   verifyKeyedFamilyEquivalence,
   verifyKeyedSourceKey,
@@ -54,6 +56,7 @@ export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
 export const MEASUREMENT_HARNESS_VERSION = 'learn-v2.measurement-harness.v1'
 export const MEASUREMENT_JOB_TYPE = 'measurement_family_generation'
 const MAX_CORPUS = 256
+const MAX_KEYED_EXCERPTS_PER_SOURCE = 32
 const MAX_BYTES = itemLimits.generationBytes
 const STAGED_ITEM_BYTES = 32 * 1024
 const STAGED_SCORING_SPEC_BYTES = 64 * 1024
@@ -93,6 +96,9 @@ export type MeasurementHarnessArtifact = {
   checks: { sourceKeyProof: boolean, wrong: boolean, partial: boolean, injection: boolean, scorer: boolean },
 }
 type ValidationInput = {
+  family: Doc<'learnMeasurementFamilies'>
+  objective: Doc<'learnObjectives'>
+  generatorVersion: string
   member: Member
   itemDigest: string
   scoringDigest: string
@@ -393,7 +399,6 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
     const verifiedExcerpts: VerifiedKeyedSourceExcerpt[] = []
     let sourceWithdrawn = false
     let excerptOverflow = false
-    const maxExcerptsPerSource = 32
     for (let i = 0; i < links.length; i++) {
       const link = links[i]!
       const source = validSources[i]!
@@ -420,13 +425,17 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
       }
       const rows = await ctx.db.query('learnSourceExcerpts')
         .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', job.userId).eq('sourceSnapshotId', source._id))
-        .take(maxExcerptsPerSource + 1)
-      if (rows.length > maxExcerptsPerSource) {
+        .take(MAX_KEYED_EXCERPTS_PER_SOURCE + 1)
+      if (rows.length > MAX_KEYED_EXCERPTS_PER_SOURCE || verifiedExcerpts.length + rows.length > itemLimits.sources) {
         excerptOverflow = true
         break
       }
+      if (!rows.length || rows.some(excerpt => excerpt.evidencePurgedAt !== undefined
+        || excerpt.rightsStatus !== 'permitted' || !excerpt.excerpt?.trim() || !excerpt.locator?.trim())) {
+        sourceWithdrawn = true
+        break
+      }
       for (const excerpt of rows) {
-        if (excerpt.evidencePurgedAt !== undefined || excerpt.rightsStatus !== 'permitted' || !excerpt.excerpt?.trim() || !excerpt.locator?.trim()) continue
         verifiedExcerpts.push({ source, excerpt })
       }
     }
@@ -540,6 +549,11 @@ export const equalGroupsFamilyRenderer = {
   },
 }
 type Loaded = Awaited<ReturnType<typeof loadFamily>>
+
+export function requiresKeyedFamilyEvidence(item: Doc<'learnMeasurementItems'>) {
+  return item.generatorVersion === KEYED_MEASUREMENT_GENERATOR_VERSION || item.generatorVersion === LEGACY_FACTUAL_GENERATOR_VERSION
+}
+
 async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasurementFamilies'>) {
   const userId = family.userId
   const learningVoid = await requireMeasurementScope(ctx, userId, family)
@@ -548,6 +562,8 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
   if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') fail('pins_mismatch')
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
   if (items.length < 2 || items.length > 6 || items.length !== family.totalFormCount) fail('family_members_invalid')
+  const completeEvidence = items.some(requiresKeyedFamilyEvidence)
+  if (completeEvidence && items.some(item => item.generatorVersion !== items[0]!.generatorVersion)) fail('pins_mismatch')
   const members: Array<{ item: Doc<'learnMeasurementItems'>, spec: Doc<'learnMeasurementScoringSpecs'>, member: Member, caseRow: Case }> = []
   const excerpts = new Map<Id<'learnSourceExcerpts'>, Doc<'learnSourceExcerpts'>>()
   const sources = new Map<Id<'learnSourceSnapshots'>, Doc<'learnSourceSnapshots'>>()
@@ -580,7 +596,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
           family,
           pin,
           links.length <= itemLimits.sources ? links : null,
-          { learningVoid },
+          { learningVoid, forceCanonicalCheck: completeEvidence || undefined },
         )
         evidenceChecks.set(evidenceKey, verifiedEvidence)
         excerpts.set(verifiedEvidence.excerpt._id, verifiedEvidence.excerpt)
@@ -659,6 +675,22 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
     for (const payload of expected) assertMeasurementScoringContract({ ...scoringInput, learnerResponse: measurementLearnerResponse(payload) }, member.scoringBinding, true)
     members.push({ item, spec, member, caseRow })
   }
+  // liveSupport checks every pinned row. Also check the converse on validation,
+  // publication and subsequent reads: no new link or excerpt may go unseen.
+  if (completeEvidence) {
+    if (links.length > itemLimits.sources) fail('comparison_coverage_unknown')
+    const unvisited = new Set(excerpts.keys())
+    for (const link of links) {
+      if (link.coverage === 'gap') continue
+      if (!sources.has(link.sourceSnapshotId)) fail('evidence_unavailable')
+      const rows = await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', link.sourceSnapshotId))
+        .take(MAX_KEYED_EXCERPTS_PER_SOURCE + 1)
+      if (!rows.length || rows.length > MAX_KEYED_EXCERPTS_PER_SOURCE
+        || rows.some(row => !unvisited.delete(row._id))) fail('evidence_unavailable')
+    }
+    if (unvisited.size) fail('evidence_unavailable')
+  }
   if (excerpts.size > itemLimits.sources || new Set(members.map(row => row.item.caseId)).size !== members.length
     || members.filter(row => !row.item.reserve).map(row => row.item.formLabel).sort().join('') !== 'ABC'.slice(0, family.coreFormCount)) fail('case_collision')
   const manifestDigest = await measurementDigest({ scope: capability(family), revision: family.revision, equivalenceVersion: family.equivalenceVersion,
@@ -666,7 +698,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
     members: members.map(({ item, caseRow }) => ({ itemId: item._id, revision: item.revision, caseId: item.caseId, formLabel: item.formLabel, reserve: item.reserve,
       prompt: item.promptDigest, scoring: item.scoringSpecDigest, supports: item.supportManifestDigest, generator: item.generatorVersion, input: item.inputDigest,
       scenario: caseRow.scenarioFingerprint, solution: caseRow.solutionFingerprint, identity: caseRow.identityPolicyVersion })) })
-  return { members, excerpts: [...excerpts.values()], sources: [...sources.values()], manifestDigest, learningVoid }
+  return { members, excerpts: [...excerpts.values()], sources: [...sources.values()], manifestDigest, learningVoid, objective }
 }
 function itemPins(item: Doc<'learnMeasurementItems'>, family: Doc<'learnMeasurementFamilies'>, validationId: string): LearnMeasurementItemPins {
   return { itemId: item._id, itemRevision: item.revision, promptDigest: item.promptDigest, caseId: item.caseId, familyId: family._id,
@@ -748,6 +780,9 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
     const parts = new Set(row.member.claims.map(claim => claim.part))
     const required = ['solution', row.member.privateScoring.kind === 'bounded_rubric' ? 'rubric' : 'key', ...(row.member.declaredStimulus ? ['stimulus'] : [])]
     const input = {
+      family,
+      objective: loaded.objective,
+      generatorVersion: row.item.generatorVersion,
       member: row.member,
       itemDigest: row.item.promptDigest,
       scoringDigest: row.item.scoringSpecDigest,
@@ -792,7 +827,14 @@ async function requireValidation(ctx: ReadCtx, family: Doc<'learnMeasurementFami
     || validation.subjectRevision !== family.revision || validation.subjectDigest !== loaded.manifestDigest || validation.harnessArtifactDigest !== family.validationArtifactDigest
     || validation.validatorVersion !== measurementItemAdapters.version
     || measurementCanonical(capability(validation)) !== measurementCanonical(capability(family))) fail('validation_pins_mismatch')
-  for (const { item, caseRow } of loaded.members) {
+  for (const { item, caseRow, member } of loaded.members) {
+    // Pre-existing approvals did not prove factual distractors. Recheck v1
+    // against its original question without granting it matching semantics.
+    if (item.generatorVersion === LEGACY_FACTUAL_GENERATOR_VERSION && !passed(await verifyKeyedSourceKey({
+      member, family, objective: loaded.objective, generatorVersion: item.generatorVersion,
+      itemDigest: item.promptDigest, scoringDigest: item.scoringSpecDigest, sourceKeyDigest: item.supportManifestDigest,
+      excerpts: loaded.excerpts, sources: loaded.sources,
+    }))) fail('source_key_coverage_unknown')
     const publication = item.publicationValidationId && await ctx.db.get(item.publicationValidationId)
     const novelty = caseRow.identityValidationId && await ctx.db.get(caseRow.identityValidationId)
     if (!publication || !novelty || publication.subject.kind !== 'item' || publication.subject.itemId !== item._id || publication.check !== 'publication'
@@ -856,6 +898,25 @@ export async function getValidatedMeasurementFamily(ctx: QueryCtx | MutationCtx,
     revision: family.revision, equivalenceVersion: family.equivalenceVersion, equivalenceDescriptor: family.equivalenceDescriptor, status: family.status,
     coreFormCount: family.coreFormCount, members: loaded.members.map(({ item }) => ({ pins: itemPins(item, family, item.publicationValidationId!), reserve: item.reserve })) })
 }
+
+// Publication alone cannot establish that the complete family still has valid
+// evidence. Use the same live inventory and pin comparison for every delivery.
+export async function measurementFamilyDeliveryReason(
+  ctx: QueryCtx | MutationCtx, userId: string, pins: LearnMeasurementItemPins, studyCase: Doc<'learnAssessmentCases'> | null,
+) {
+  try {
+    const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.familyId)
+    const caseRow = studyCase ?? await ctx.db.get(pins.caseId)
+    return manifest.members.some(member => (pins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
+      || pins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
+      && measurementCanonical({ ...member.pins, noveltyPolicyVersion: pins.noveltyPolicyVersion }) === measurementCanonical(pins))
+      ? null : 'pins_mismatch'
+  } catch (error) {
+    if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof z.ZodError)) throw error
+    return error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable'
+  }
+}
+
 export async function selectUnusedMeasurementReserve(ctx: QueryCtx, userId: string, familyId: Id<'learnMeasurementFamilies'>, excludedCaseIds: string[]) {
   const manifest = await getValidatedMeasurementFamily(ctx, userId, familyId)
   for (const member of manifest.members.filter(member => member.reserve && !excludedCaseIds.includes(member.pins.caseId))) {
